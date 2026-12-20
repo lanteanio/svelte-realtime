@@ -41,7 +41,18 @@ Polling burns CPU and database work re-reading unchanged data and adds up to a f
 
 Every registered descriptor includes `labelNames` (as `[]` when unlabeled), so a `prom-client` registry adapter works without special-casing unlabeled metrics.
 
-Durations are seconds with fractional bucket bounds. Realtime passes an explicit `buckets` list (1 ms through 10 s) to every duration histogram. Forward `buckets` when adapting a registry so it records the intended distributions. For smooth rooms, use `svelte_realtime_smooth_ticks_late_total` for late ticks, `svelte_realtime_smooth_tick_dropped_debt_ticks_sum` for discarded deadlines, and `svelte_realtime_smooth_tick_overrun_backoffs_total` for backoff events. These series aggregate authoritative rooms on the worker without room, topic or tenant labels.
+Forward `buckets` unchanged when adapting a registry. Each duration
+histogram uses seconds, including fractional bounds for the buckets
+from 1 ms through 10 s.
+
+For Smooth tick health, the worker combines all authoritative rooms.
+These series have no room, topic or tenant labels.
+
+| What to check | Prometheus series |
+| --- | --- |
+| Late ticks | `svelte_realtime_smooth_ticks_late_total` |
+| Discarded tick deadlines | `svelte_realtime_smooth_tick_dropped_debt_ticks_sum` |
+| Backoff events | `svelte_realtime_smooth_tick_overrun_backoffs_total` |
 
 If you prefer `prom-client`, wire it the same way: `counter: ({ name, help, labelNames }) => new client.Counter({ name, help, labelNames, registers: [register] })`, and likewise for `Histogram` (forwarding `buckets`) and `Gauge`.
 

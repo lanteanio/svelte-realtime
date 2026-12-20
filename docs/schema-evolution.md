@@ -55,6 +55,6 @@ import { subscribeAt } from 'svelte-realtime/testing/client';
 const v1Messages = subscribeAt(messages('room-1'), { schemaVersion: 1 });
 ```
 
-**Faithful production semantics.** Migration is applied ONCE on the initial subscribe response, just as in production. Subsequent live publishes arrive as raw current-version events and merge into the migrated base, exactly as a real reconnected stale client would experience - the panel shows the migrated initial state, then forward-merges new events at the server's current shape.
+The panel migrates the initial subscription response once. That gives you the same starting state a stale client sees after reconnecting in production. Each live event then merges into that state in the server's current format, with no further migration.
 
 Use `svelte-realtime/testing/client` to simulate an older client catching up after a long disconnect. Production clients negotiate their schema version automatically.

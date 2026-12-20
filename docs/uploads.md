@@ -1,6 +1,8 @@
 # Streaming uploads
 
-Use `live.upload()` when `live.binary()`'s atomic-one-frame contract starts to hurt - multi-megabyte files, slow connections, anywhere you want progress, cancellation, and bounded server memory. The handler consumes an async-iterable of chunks, returns a JSON-serialisable result when done, and gets an `AbortSignal` that fires on client cancel, WS disconnect, or capacity-cap rejection.
+Use `live.upload()` to send a large file in chunks over a slow connection. It supports progress and cancellation while bounding server memory. Use `live.binary()` for a payload that fits in one frame.
+
+The handler reads an async iterable of chunks and returns a JSON-serializable result. Its `AbortSignal` fires when the client cancels, the WebSocket disconnects or a capacity limit rejects the transfer.
 
 ```js
 // src/live/uploads.js
@@ -135,7 +137,9 @@ The handle is a thenable - `await handle` resolves with the handler's return val
 
 `upload.stream.started` also carries `credits`, true when the client sends with receiver credits. `invalid` names a malformed stream; an `INVALID_REQUEST` raised by the guard or admission checks (such as a path that is not an upload endpoint) ends as `rejected`.
 
-**A slow handler pauses the sender.** The server grants the client credits for at most `maxBufferedChunks` chunks ahead of what the handler has consumed from `ctx.stream`, and grants more as it consumes, so a handler that awaits a disk or network write per chunk receives every byte at its own pace. Credits start after guards and middleware pass. Only a sender that keeps sending past its credit fails with `FLOW_BACKPRESSURE`.
+**A slow handler pauses the sender.** After guards and middleware pass, the server grants credit for at most `maxBufferedChunks` chunks ahead of the handler. Reading from `ctx.stream` replenishes that credit.
+
+The handler can wait for disk or network writes between chunks without losing bytes. A sender that exceeds its credit gets `FLOW_BACKPRESSURE`.
 
 ## Frame size
 

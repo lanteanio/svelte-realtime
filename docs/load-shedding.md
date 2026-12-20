@@ -35,6 +35,19 @@ export const expensiveSearch = live(async (ctx, query) => {
 });
 ```
 
-`platform.pressure.reason` is a precedence-ordered enum (`MEMORY > CAPACITY > CPU_QUOTA > PSI > PUBLISH_RATE > SUBSCRIBERS > NONE`); class rules using a string-array match if the active reason is in the array. `PRESSURE_REASONS` is the frozen, least-to-most-severe contract shared by runtime validation and the exported `live.PressureReason` type. Predicate rules receive the full pressure snapshot. Existing subscribers are unaffected - shedding applies to NEW subscribes and RPC calls only.
+Shedding affects new subscriptions and RPC calls. Existing subscribers
+keep receiving updates.
 
-`live.admission()` validates rules at registration; unknown reasons throw with a `[svelte-realtime]`-prefixed error so typos fail fast at boot. Pass `null` to clear.
+An array rule matches when it contains `platform.pressure.reason`.
+If several conditions apply, the first one in this precedence order wins.
+
+`MEMORY > CAPACITY > CPU_QUOTA > PSI > PUBLISH_RATE > SUBSCRIBERS > NONE`
+
+The frozen `PRESSURE_REASONS` array lists the same values from least to
+most severe. It defines both the runtime validation rules and the exported
+`live.PressureReason` type. Use a predicate to inspect the full pressure
+snapshot.
+
+`live.admission()` checks your rules at registration. An unknown reason
+throws an error prefixed with `[svelte-realtime]` at startup. Pass `null`
+to clear the rules.

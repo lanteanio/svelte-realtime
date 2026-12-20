@@ -1,6 +1,10 @@
 # Server introspection
 
-`introspect(options?)` returns a structured, PII-free snapshot of the server's live dispatch state - counts and code structure (handler kinds, topic load, cron schedule, lifecycle), never user identifiers or presence rosters. Use it for an admin dashboard, a readiness probe, or ad-hoc debugging.
+Call `introspect(options?)` to see the mix of registered handler types, how
+busy topics are, what cron has scheduled and where the server is in its
+lifecycle. The snapshot works for admin dashboards, readiness probes
+and debugging. By default it omits personal identifiers and presence
+rosters.
 
 ```js
 import { introspect } from 'svelte-realtime/server';
@@ -21,7 +25,14 @@ const snap = introspect();
 // }
 ```
 
-It is **counts-only by default** - PII-conscious. Opt into the structural detail explicitly: `introspect({ handlers: true })` adds the registered handler `paths` (code structure), and `introspect({ topics: true })` adds the top 20 topics by subscriber count (topic names can embed ids, so they are off by default). The read is pure (no mutation) and cheap (in-memory registry sizes), so it is safe to call on a scrape interval.
+The default snapshot reads counts from in-memory registries without
+changing server state. You can collect it on each scrape. Ask for extra
+detail only where you need it.
+
+- `introspect({ handlers: true })` adds the registered handler `paths`.
+- `introspect({ topics: true })` lists the 20 topics with the most
+  subscribers. Topic names can contain IDs, so keep this option off
+  when you need counts alone.
 
 ## Check a worker's transport
 
@@ -35,7 +46,12 @@ If workers disagree, compare `transport.versions` across replicas and against ea
 
 ## The admin route (`/__realtime`)
 
-Opt into an auth-gated HTTP endpoint with `realtime({ admin: { requires } })`. It returns an `admin(request)` handler - a Web `Request` -> `Response` router for the reserved `/__realtime/*` path that serves the snapshot at `GET /__realtime/introspect` (`?handlers=true` / `?topics=true` opt-ins).
+To serve the snapshot over HTTP, configure `realtime({ admin: { requires } })`
+and export the returned `admin(request)` handler. It takes a Web `Request`
+and returns a `Response` for the reserved `/__realtime/*` routes.
+
+Request `GET /__realtime/introspect` for the default snapshot. Add
+`?handlers=true` or `?topics=true` for the same details as in a local call.
 
 ```js
 // hooks.ws.js
@@ -45,7 +61,14 @@ export const { open, close, message, unsubscribe, init, shutdown, admin } = real
 });
 ```
 
-When your handler exports `admin`, the adapter auto-wires the reserved `/__realtime/*` path to it (registered before the SSR catch-all, so it never hits page routing). Relocate it with `websocket.adminPath: '/__ops'` or turn the auto-mount off with `websocket.adminPath: false`. The handler is **mount-prefix agnostic** (it routes on the final path segment), so you can also mount it yourself at any path - on another adapter, behind your own middleware, or under a different prefix:
+The adapter mounts the exported `admin` handler at `/__realtime/*` before
+the SSR catch-all, so admin requests skip page routing. Set
+`websocket.adminPath: '/__ops'` to move it or `websocket.adminPath: false`
+to disable automatic mounting.
+
+The handler routes the snapshot by its final path segment. You can mount
+it yourself under a different prefix, behind middleware or on another
+adapter.
 
 ```js
 // src/routes/__realtime/[...path]/+server.js  (only needed if NOT auto-mounted)
@@ -53,7 +76,14 @@ import { admin } from '../../../hooks.ws.js';
 export const GET = ({ request }) => admin(request);
 ```
 
-The route is **fail-closed**: with no `admin` configured there is no handler at all, and when configured **every** request runs `requires(request)` before any data is gathered. Only a strict `=== true` admits - a non-true return, a thrown check, or a rejected promise all deny with `403`, and the snapshot is never served on a denial. Responses carry `cache-control: no-store`. The `requires` check is yours: a bearer token, a session cookie, an IP allowlist, whatever your deployment trusts.
+Without an `admin` configuration, Realtime creates no handler. With it,
+every request must pass `requires(request)` before Realtime gathers any
+data. Use a bearer token, session cookie, IP allowlist or another check
+your deployment trusts.
+
+The `requires` check must return exactly `true` (`=== true`). Any other
+result, thrown error or rejected promise returns `403` without a snapshot.
+Responses include `cache-control: no-store`.
 
 When the adapter reports a cross-worker state mismatch, its primary log contains
 only an opaque id. Resolve the bounded evidence at

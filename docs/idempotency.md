@@ -1,6 +1,9 @@
 # Idempotency keys
 
-Microtask deduplication only collapses calls within the same tick. For durable safety against retries that span reconnects, tab reloads, or offline replay, wrap the handler with `live.idempotent(config, fn)`. Identical calls (by key) return the cached result without re-running the handler.
+Use `live.idempotent(config, fn)` when an RPC might be retried after a
+reconnect, a tab reload or offline replay. With the same key and arguments,
+a retry gets the cached result without running the handler again.
+Microtask deduplication alone covers only calls made in the same tick.
 
 ```js
 // Server: server-derived key (Stripe-style)
@@ -41,11 +44,24 @@ At a store, tenant or reserve limit, or with nothing replaceable, a new key gets
 
 For multiple instances, pass `store: createIdempotencyStore(redis)` from `svelte-adapter-uws-extensions/redis/idempotency` or use `svelte-adapter-uws-extensions/postgres/idempotency`.
 
-The stored key is built from the RPC path, the tenant and your key, plus the caller for an envelope key. When a release changes how that key is built, the [changelog](../CHANGELOG.md) says so, and old and new instances do not share durable results across the change: during a rolling deploy a retry that reaches the other version runs the handler again, and results stored before the upgrade are not found after it.
+The stored key includes the RPC path, tenant and your key. For an
+envelope key, it also includes the caller.
+
+Check the [changelog](../CHANGELOG.md) for changes to this format.
+When the format changes, old and new instances can't share durable results.
+A retry that reaches the other version during a rolling deploy runs the
+handler again. The new version can't find results stored before the upgrade.
 
 ## Concurrent requests and isolation
 
-A duplicate waits for the active handler in memory and receives its result, even when `ttlSeconds: 0` or a concurrent `live.forget` keeps that result out of the cache. If the active handler throws, one waiting duplicate runs the handler. For stores that report a pending slot, Realtime polls with backoff for up to five seconds, including follow-up reads. Retry `IDEMPOTENCY_IN_PROGRESS` with the same key and payload. The original handler continues.
+With the in-process store, a duplicate waits for the active handler and
+shares its result. This works even if `ttlSeconds: 0` or a concurrent
+`live.forget` prevents caching. If the handler throws, one waiting duplicate
+runs it again.
+
+When a store reports a pending slot, Realtime polls with backoff for up
+to five seconds, including follow-up reads. The original handler keeps
+running. Retry `IDEMPOTENCY_IN_PROGRESS` with the same key and payload.
 
 Each RPC path and tenant gets separate slots.
 

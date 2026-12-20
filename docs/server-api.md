@@ -17,7 +17,7 @@ Import from `svelte-realtime/server`.
 | `live.effect(sources, fn, options?)` | Server-side reactive side effect |
 | `live.aggregate(source, reducers, options)` | Real-time incremental aggregation |
 | `live.room(config)` | Collaborative room (data + presence + cursors + actions) |
-| `live.multiplayer(config)` | Collaborative surface: room sub-streams plus an aggregated roster view (`room(...)` joins and returns `others` / `cursors` / `me`, colored and deduped, following a getter for its args; `watch(...)` returns the same view without joining), live cursors (move / reportViewport), field surfaces (typing / selections / advisory locks / reactions), connection status, and `identify(key)` |
+| `live.multiplayer(config)` | [Multiplayer rooms](multiplayer.md) with a roster, cursors (`move` and `reportViewport`), typing, selections, advisory locks, reactions, connection status and `identify(key)` |
 | `live.webhook(topic, config)` | HTTP webhook-to-stream bridge |
 | `live.gate(predicate, fn)` | Conditional stream activation |
 | `live.rateLimit(config, fn)` | Per-function sliding window rate limiter |
@@ -47,3 +47,5 @@ Import from `svelte-realtime/server`.
 | `_activateDerived(platform)` | Enable derived stream listeners |
 | `live.metrics(registry)` | Opt-in Prometheus metrics |
 | `live.breaker(options, fn)` | Circuit breaker wrapper |
+
+On the client, `room(...)` joins the multiplayer room and can follow a getter for its arguments. The view assigns colors, removes duplicates and exposes `others`, `cursors` and `me`. Use `watch(...)` for the same view without joining.

@@ -6,7 +6,16 @@ Production builds contain no overlay and no keyboard listener, and `__devtools` 
 
 ## Theme and language
 
-The overlay uses a fixed dark theme for diagnostic contrast, plus system colors in forced-color mode. Hosts can override the CSS variables `--svr-dt-surface`, `--svr-dt-raised`, `--svr-dt-border`, `--svr-dt-text`, `--svr-dt-muted`, `--svr-dt-accent`, `--svr-dt-success`, `--svr-dt-warning`, `--svr-dt-error`, and `--svr-dt-focus` on the document root. Keep text and focus contrast when overriding them.
+The overlay uses a fixed dark theme for contrast. In forced-color mode it
+uses system colors. To customize the theme, set these CSS variables on
+the document root and check that text and focus indicators remain legible.
+
+| Element | CSS variables |
+| --- | --- |
+| Surfaces and borders | `--svr-dt-surface`, `--svr-dt-raised`, `--svr-dt-border` |
+| Text and accents | `--svr-dt-text`, `--svr-dt-muted`, `--svr-dt-accent` |
+| Status | `--svr-dt-success`, `--svr-dt-warning`, `--svr-dt-error` |
+| Focus indicator | `--svr-dt-focus` |
 
 Use `configureDevtools` from `svelte-realtime/devtools` in development to set
 `locale`, optional `direction` (`ltr` or `rtl`), and a `messages` map from English

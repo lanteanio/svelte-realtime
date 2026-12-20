@@ -33,11 +33,24 @@ export const tickets = live.stream('tickets', loadTickets, {
 export const feed = live.stream('feed', loadFeed, { piiRedact: (data) => projectForWire(data) });
 ```
 
-Use a plain object or a null-prototype object for `fields`. Only its own rules apply. You can update the same object after declaring the stream. Supply `hashSalt` at declaration if you may add a hash rule later. An inherited policy is rejected at declaration. An invalid rule encountered during projection fails closed.
+Declare `fields` as a plain object or one with a null prototype. Realtime rejects inherited policies at declaration and uses only the object's own rules.
 
-The built-in projection copies dates and unwraps boxed strings, numbers and booleans. HTTP and HTTPS URL objects keep the origin and path. Credentials, query and fragment are removed. Other URL objects become `{}`. URL strings are ordinary strings. Mask or omit the field if its path or string value contains private data.
+You can edit that object after declaring the stream. If you might add a hash rule, supply `hashSalt` at declaration. An invalid rule fails closed when the projection runs.
 
-The projection skips functions and custom `toJSON` methods. For example, an object with a `value` of `5` and a formatter returning `"5 EUR"` sends `{"value":5}`. Classes, maps, sets and errors contribute only their own enumerable fields. Use a custom projection for formats such as decimal strings.
+| Input | Built-in projection |
+| --- | --- |
+| Date | Copies the date. |
+| Boxed string, number or boolean | Unwraps the value. |
+| HTTP or HTTPS URL object | Keeps the origin and path. Removes credentials, query and fragment. |
+| Other URL object | Sends `{}`. |
+| URL string | Treats it as ordinary text. |
+| Class instance, map, set or error | Uses only its own enumerable fields. |
+
+Mask or omit a URL field if the path or string contains private data.
+
+The projection skips functions, including custom `toJSON` methods. An object with a `value` of `5` and a formatter returning `"5 EUR"` sends `{"value":5}`. Use a custom projection if you need a format such as a decimal string.
+
+Choose a mode for each field.
 
 | Mode | Result |
 | --- | --- |
@@ -57,8 +70,9 @@ The publishing worker redacts before sending to the wire or relay. It might have
 
 Start with a literal namespace and keep each variable within one `/` or `:`-delimited segment. Two cases need special care.
 
-- **Warning at declaration.** Reading `ctx` (for example `ctx.user.org + ':' + room`), starting with a variable (`id + ':' + kind`) or returning a constant yields no usable pattern. Development builds name the derived pattern. Use [tenant scoping](multi-tenancy.md) to keep a trusted tenant separate. A client-supplied tenant argument can be spoofed.
-- **No warning.** `chat:{roomId}` looks valid even when a value like `acme:general` resolves to `chat:acme:general`. That value misses the single-segment matcher. A worker that never subscribed can relay raw data.
+**Warning at declaration.** Reading `ctx` (for example `ctx.user.org + ':' + room`), starting with a variable (`id + ':' + kind`) or returning a constant yields no usable pattern. Development builds name the derived pattern. Use [tenant scoping](multi-tenancy.md) to keep a trusted tenant separate. A client-supplied tenant argument can be spoofed.
+
+**No warning.** The pattern `chat:{roomId}` looks valid, but `acme:general` produces `chat:acme:general`, which spans two variable segments. The matcher misses it. A worker that never subscribed can relay raw data.
 
 Without a [shared namespace policy](delta-sync.md#shared-policies-for-high-cardinality-topics), these cases get exact-topic coverage only once a local subscriber resolves the topic. Earlier publishes lack redaction even on one worker.
 

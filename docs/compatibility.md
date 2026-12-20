@@ -32,7 +32,9 @@ npm install --save-exact svelte-adapter-uws@0.6.0-next.99 svelte-realtime@0.6.0-
 npm install --save-exact svelte-adapter-uws@0.6.0-next.99 svelte-adapter-uws-extensions@0.6.0-next.66 svelte-realtime@0.6.0-next.93
 ```
 
-For either setup, install the matching native addon from upstream and `ws` for development, then check the dependency tree and native runtime. Keep the upstream dependency when upgrading from 0.5. If your environment cannot fetch GitHub archives, use the [ws adapter](#adapter-startup-checks) with its coordinated release.
+Both uWS setups need the matching upstream native addon. Keep it when upgrading from 0.5. Install `ws` for development, then check the dependency tree and run the native preflight.
+
+If your environment blocks GitHub archives, use the [ws adapter](#adapter-startup-checks) from the coordinated release.
 
 ```bash
 npm install https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz
@@ -41,14 +43,16 @@ npm ls --all
 npm exec -- svelte-adapter-uws-preflight
 ```
 
-**pnpm 11 and 12.** If the adapter depends on an upstream Git or archive URL, pnpm can stop with `ERR_PNPM_EXOTIC_SUBDEP`. Keep the default `blockExoticSubdeps` policy and remove only the adapter's optional transitive copy in the root `pnpm-workspace.yaml`.
+**pnpm 11 and 12** can report `ERR_PNPM_EXOTIC_SUBDEP` if the adapter uses an upstream Git or archive URL. Keep the default `blockExoticSubdeps` policy. Remove only the adapter's optional transitive copy in the root `pnpm-workspace.yaml`.
 
 ```yaml
 overrides:
   "svelte-adapter-uws>uWebSockets.js": "-"
 ```
 
-Add the matching upstream archive URL as the application's direct production dependency named `uWebSockets.js` in `package.json`. Use the version required by your adapter. Run `pnpm install` and `pnpm exec svelte-adapter-uws-preflight`. A direct dependency alone leaves the blocked transitive URL in the graph. Projects that already set `blockExoticSubdeps: false` allow transitive URLs for the entire workspace.
+In `package.json`, add `uWebSockets.js` as a direct production dependency. Use the upstream archive URL for the version your adapter requires. Then run `pnpm install` and `pnpm exec svelte-adapter-uws-preflight`.
+
+You need both changes. A direct dependency alone leaves the blocked transitive URL in the graph. Setting `blockExoticSubdeps: false` allows transitive URLs across the entire workspace.
 
 Follow the [0.6 upgrade guide](0.6-upgrade.md#installation) for source edits and verification in adapter, extensions and Realtime order.
 
@@ -80,13 +84,27 @@ The 0.6 development build supports three individually optional adapter peers. In
 | `svelte-adapter-ws` | `adapter-ws` | `svelte-adapter-ws/vite` |
 | `svelte-adapter-bunserve` | `adapter-bunserve` | `svelte-adapter-bunserve/vite` |
 
-A renamed adapter wrapper, a separate HTTP adapter such as `adapter-node` or `adapter-static`, and an omitted adapter all leave the WebSocket choice to the provider's Vite plugin. Without that plugin Realtime uses `svelte-adapter-uws` by default, so install it explicitly. An HTTP or static build still needs a WebSocket server at runtime. Two provider plugins or a plugin that conflicts with a recognized adapter name stop the build. With SvelteKit before 2.62, add the provider plugin so Vite can select ws or Bunserve before SvelteKit reports the name.
+If you rename the adapter in a wrapper, use `adapter-node` or `adapter-static`, or omit the adapter, the provider's Vite plugin selects the WebSocket server.
 
-Use the coordinated 0.6 builds. The ws and Bunserve adapters need their new platform and plugin entry points. Run the uWS native preflight only for uWS. With multiple packages installed, TypeScript uses your `App.Platform` declaration or an explicit `adapter` field such as `adapter: 'svelte-adapter-ws'` on `Register` in `svelte-realtime/server`. With neither hint, use the common operations. These type hints do not change the build selection.
+Without the plugin, these setups default to `svelte-adapter-uws`, which you must install explicitly. HTTP and static builds still need a WebSocket server at runtime.
 
-`realtime().init({ platform })` checks the worker methods supplied by `svelte-adapter-uws` starting with `0.6.0-next.99`. The standard adapter needs no extra configuration. If startup reports `PLATFORM_ACTIVATION_FAILED`, check the installed adapter version and each member listed in the error.
+Use only one provider plugin. The build stops if two are present or if a plugin conflicts with a recognized adapter name. Before SvelteKit 2.62, add the plugin for ws or Bunserve so Vite can select it before SvelteKit reports the name.
 
-For an alternate adapter, pass its declaration as `realtime({ platformContract })`. Build it with `definePlatformContract` from `svelte-adapter-uws/platform-contract`. Declare worker-level `publish` and `send`, plus `authorizeWireSubscribe` for strict subscriptions and `authorizeDelivery` when configuring delivery authorization. Realtime rejects an invalid declaration with `INVALID_PLATFORM_CONTRACT`. Setting `authorizeWireSubscribe: false` alone still selects the standard platform contract.
+Use the coordinated 0.6 builds. The ws and Bunserve adapters need their new platform and plugin entry points. Only uWS needs the native preflight.
+
+With multiple providers installed, TypeScript uses your `App.Platform` declaration or the `adapter` field on `Register` in `svelte-realtime/server`. For example, set `adapter: 'svelte-adapter-ws'`.
+
+Without either hint, stick to operations shared by all providers. These type hints leave the build selection unchanged.
+
+`realtime().init({ platform })` checks for worker methods available since `svelte-adapter-uws` `0.6.0-next.99`. The standard adapter needs no extra setup. For `PLATFORM_ACTIVATION_FAILED`, verify the version and each member named in the error.
+
+For an alternate adapter, build a declaration with `definePlatformContract` from `svelte-adapter-uws/platform-contract` and pass it to `realtime({ platformContract })`.
+
+- Always declare worker-level `publish` and `send`.
+- For strict subscriptions, include `authorizeWireSubscribe`.
+- If you configure delivery authorization, include `authorizeDelivery`.
+
+An invalid declaration raises `INVALID_PLATFORM_CONTRACT`. Setting `authorizeWireSubscribe: false` alone leaves the standard platform contract in place.
 
 ## Deprecated names
 

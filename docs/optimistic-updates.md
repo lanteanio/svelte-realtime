@@ -21,12 +21,14 @@ Apply changes to a stream store instantly, then roll back if the server call fai
 </script>
 ```
 
-`optimistic(event, data)` returns a function that removes that local change when called, keeping server updates, accepted pages, and successful `mutate()` changes that arrived since. A later authoritative list replacement supersedes earlier manual edits. Calling the same rollback again has no effect.
+Call the function returned by `optimistic(event, data)` to undo that edit once. Calling it again does nothing. Rollback keeps server updates, accepted pages and successful `mutate()` changes received since the edit. A later authoritative list replacement supersedes earlier manual edits.
+
+For keyed lists, rollback starts from the current server window. Evicted server rows stay out. Surviving local edits keep their positions within the configured cap. The newest write to a key wins, so a server write replaces earlier local edits to that key.
 
 | Merge | Events | Behavior |
 |---|---|---|
-| `crud` | `created`, `updated`, `deleted`, `refreshed` | Rollback starts with the current server window (evicted server rows do not reappear). Surviving local edits keep their positions, the newest write to a key wins, and the configured cap applies. A server write to the same key supersedes earlier local edits. |
-| `presence`, `cursor` | `join`, `update`, `leave`, `remove`, `set`, `refreshed` | Same keyed server-window replay as `crud` (with field-merge for `presence` `update`), preserving per-publisher ordering marks for server events. A server `set`, `refreshed`, or write to the same key supersedes earlier local edits. |
+| `crud` | `created`, `updated`, `deleted`, `refreshed` | Reapplies the remaining keyed edits to the server window. |
+| `presence`, `cursor` | `join`, `update`, `leave`, `remove`, `set`, `refreshed` | Uses the same keyed replay and keeps server ordering marks per publisher. A presence `update` merges fields. A server `set` or `refreshed` replaces earlier edits. |
 | `latest` | any event name | Rollback removes that append (or local `refreshed` list) and keeps the most recent `max` remaining entries in arrival order. Equal-valued entries remain distinct. |
 | `set` | any event name | Rollback keeps a later server replacement. If none has arrived, it restores the preceding value. |
 
@@ -34,9 +36,13 @@ For capped lists, overlapping server events and rollback handle lifetime, see [m
 
 ## Auto-rollback with `store.mutate()`
 
-`store.mutate(asyncOp, optimisticChange)` wraps the apply-await-rollback pattern. Starts the RPC, applies the optimistic change synchronously, awaits the RPC, and on rejection rolls back and re-throws. The call goes out before subscribers see the change, so a subscriber that sends in reaction to it never gets its frame onto the wire first.
+`store.mutate(asyncOp, optimisticChange)` computes the change, starts the RPC and shows the change synchronously. A subscriber reacting to it can only send after the original call goes out. If the RPC rejects, the store rolls back the change and rethrows the error.
 
-An optimistic change that throws rejects the mutate before the RPC starts. Store subscribers must not throw: the call is already out when they run, so a subscriber that throws is reported through `reportError` and the mutate still settles as its call did, but Svelte's stores share one notification queue and stop notifying after a subscriber throws, so the page's stores stay stale until it reloads.
+If the optimistic change throws, `mutate()` rejects before starting the RPC.
+
+**Store subscribers must not throw.** By the time they run, the call has already gone out. Realtime reports a subscriber exception through `reportError`, and the RPC still determines how `mutate` settles.
+
+Svelte stops processing its shared notification queue after a subscriber throws, so stores on the page stay stale until reload.
 
 ```js
 // Event-based: pass the client-generated id so the confirming event reconciles by key
@@ -58,11 +64,15 @@ Replace whole items instead: `draft[i] = { ...draft[i], name: 'x' }`. A change t
 
 ## Concurrent edits
 
-**Concurrent mutates roll back independently.** Pending mutations are tracked in an in-flight queue and the displayed value is recomputed by replaying that queue against the un-overlaid server state after every server event and every settle. If `mutate` A and `mutate` B are both in flight and both fail, the displayed state returns to the latest server state with no phantom traces of either A or B.
+**Concurrent mutations roll back independently.** After each server event or completed call, the store rebuilds the displayed value by replaying pending mutations over the latest server state.
+
+For example, if A and B both fail, neither placeholder survives. The user sees the latest server state.
 
 Server events with a key matching a queue entry's optimistic key absorb the entry, so the typical "client generates UUID, server confirms with same id" flow does not flicker.
 
-On success a change is applied to the server state only when no server event reached what it changed while the call was in flight (its key, the rows a function change touched, or any event on a `set` or `latest` stream). Otherwise the server's own event already carries it, and applying it again would overwrite a later write, so publish the committed change from the handler before it returns.
+On success, the store applies a change to the server state only if no relevant server event arrived during the call. For a keyed change, that means an event for the same key. For a function, it means an event touching an edited row. Any event counts on a `set` or `latest` stream.
+
+Publish the committed change from the handler before returning. Once a relevant event arrives, replaying the change again could overwrite a later write.
 
 ## RPC-bound shorthand: `rpc.createOptimistic()`
 
@@ -78,13 +88,15 @@ await sendMessage.createOptimistic(
 );
 ```
 
-`callArgs` is always passed as an array (so multi-argument RPCs work the same as single-argument ones; pass `[arg]` for the single-arg case). The third argument accepts the same two shapes as `store.mutate()`: a `(current, args) => newValue` function or a `{ event, data }` object. Equivalent to:
+In the three-argument form, pass `callArgs` as an array, even for one argument (`[arg]`). The third argument accepts a function `(current, args) => newValue` or an object `{ event, data }`.
+
+You can write the same operation with `store.mutate()`.
 
 ```js
 store.mutate(() => rpc(...callArgs), wrappedChange);
 ```
 
-so behavior on success/rollback/server-confirmation is identical to `store.mutate()`. The shorthand is purely syntactic; reach for `store.mutate()` directly when the asyncOp isn't an RPC (third-party API call, multi-step flow, etc.).
+Both forms handle success, rollback and server confirmation the same way. Use `store.mutate()` directly for an `asyncOp` such as a third-party API call or a multi-step operation.
 
 **Curried form** - bind once, call many times. Pass two arguments instead of three (`store, change`) and `createOptimistic` returns a callable bound to that store + change:
 

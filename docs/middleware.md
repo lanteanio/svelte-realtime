@@ -24,9 +24,20 @@ Check the ID, not `ctx.user` itself. Visitors without a session [also have a `ct
 
 Middleware runs in registration order and applies to RPC, stream and upload calls. Each must call `next()` and return its result, or return `{ ok: false, code, error }` (or throw a `LiveError`) to refuse the call.
 
-A refusal answers at once, so a middleware can time a call out with `Promise.race`; a handler already started still runs to its end. A failure from `next()` that the middleware swallows answers with that failure, a middleware that returns without calling `next()` and without an envelope fails the call with `INTERNAL_ERROR`, and calling `next()` after the call was answered rejects without running the handler. When no middleware is registered, there is zero overhead.
+A refusal answers immediately. You can enforce a timeout with `Promise.race`,
+though a handler that already started keeps running.
 
-Middleware encloses the module guard, `beforeExecute` and the handler, so it is the place to establish request-scoped context. Run `next` inside an `AsyncLocalStorage` store and every await in that call sees it, even when two sockets' calls interleave:
+- If middleware swallows a failure from `next()`, the caller still receives
+  that failure.
+- Returning without calling `next()` or providing a response envelope fails
+  the call with `INTERNAL_ERROR`.
+- Calling `next()` after the response rejects without running the handler.
+
+When no middleware is registered, the chain adds no overhead.
+
+To keep context local to a request, run `next` inside an `AsyncLocalStorage`
+store. The module guard, `beforeExecute` and the handler can all read that
+store across awaits, even as calls from two sockets interleave.
 <!-- doc-code: ambient names="live" -->
 ```js
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -42,14 +53,43 @@ Avoid `enterWith()` in `beforeExecute`: it leaks the store into whatever runs ne
 
 ## Loader refreshes
 
-The chain also runs around the loader re-runs the server makes later on behalf of a topic's subscribers, so those reads carry a subscriber's context rather than the publisher's:
+Middleware also runs when the server refreshes a loader for subscribers.
+These reads use a subscriber's context, even when a different user
+published the event that triggered the refresh.
 
-- **`ctx.rerun` tells them apart.** It is `null` on every client call and `'invalidateOn'`, `'staleAfterMs'` or `'derived'` on a re-run, so a rate-limit, quota or audit middleware can skip or label them. A re-run does not run the module guard or `beforeExecute` again and is not counted against the per-connection RPC rate limit. A stream reload keeps the subscribe's `ctx.requestId`; a derived recompute's fresh `ctx` carries no subscriber's request id.
-- **One current subscriber per re-run.** A shared topic re-runs once for all its subscribers, under the earliest one, in the order their subscribes completed, that is still subscribed; when it leaves, the next one takes over. A subscriber that resumed from a replay or a delta counts like one that ran the loader.
+Use `ctx.rerun` to skip or label refreshes in rate-limit, quota or audit
+middleware.
 
-  A stream reload gets a copy of that subscriber's subscribe `ctx` (with what the guard attached to it). A `live.derived` recompute gets a fresh `ctx` with `ctx.ws` set to `null`, as in a `.load()` call, because its output serves every subscriber.
-- **Skip or refuse.** Middleware that returns without calling `next` skips the re-run: nothing is loaded or published, and subscribers keep their current value. Middleware that throws before calling `next` refuses that subscriber, and the re-run tries the next one, so each refusal costs one more middleware call; to skip re-runs outright, return instead of throwing.
+| `ctx.rerun` | Source | Request ID |
+| --- | --- | --- |
+| `null` | Client call | The call's own `ctx.requestId` |
+| `'invalidateOn'` or `'staleAfterMs'` | Stream reload | The original subscribe's `ctx.requestId` |
+| `'derived'` | Derived recomputation | No subscriber request ID |
 
-  When every subscriber is refused, the re-run is skipped and the error reaches the stream's `onError` (a derived failure goes to the server error handler). A throw from the loader itself ends the re-run.
+A refresh skips the module guard and `beforeExecute` and doesn't count
+against the per-connection RPC rate limit.
+
+### Which subscriber supplies the context?
+
+A shared topic runs the loader once for all subscribers. It starts with
+the earliest completed subscription still active. If that subscriber
+leaves, the next takes over. A resume from replay or a delta counts just
+like a subscription that ran the loader.
+
+A stream reload copies the subscriber's `ctx`, including anything the
+guard attached. A dynamic `live.derived` recomputation creates a fresh
+`ctx` with `ctx.ws` set to `null`, as in `.load()`, because the result
+serves every subscriber.
+
+### Skipping a refresh
+
+- Return without calling `next` to skip the whole refresh. Nothing loads
+  or publishes, and subscribers keep their current value.
+- Throw before calling `next` to refuse just that subscriber. The server
+  runs middleware again for the next one.
+- If every subscriber is refused, the server skips the refresh and
+  reports the error to the stream's `onError` or, for a derived stream,
+  the server error handler.
+- If the loader itself throws, the refresh ends.
 
 Work with no subscriber identity (cron jobs, effects, aggregates, static derived streams, webhooks) runs outside middleware.

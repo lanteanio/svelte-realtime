@@ -22,7 +22,12 @@ On reconnect the client sends its retained sequence and version when available. 
 
 ## Send buffer overflow
 
-Each WebSocket connection has a send buffer limit (default 1MB, configurable via `maxBackpressure` in the adapter). When the buffer is full, messages are silently dropped. In dev mode, `handleRpc` logs a warning when a response fails to deliver. For streams that produce high-frequency output, wrap the source with `live.breaker()` or use `ctx.publishThrottled()` or `ctx.publishDebounced()` to control the publish rate.
+The adapter's `maxBackpressure` limits each WebSocket send buffer to 1 MB
+by default. A full buffer can silently drop messages. In development,
+`handleRpc` logs a warning if sending a response returns `0` or throws.
+
+For high-frequency streams, wrap the source in `live.breaker()` or limit
+the publish rate with `ctx.publishThrottled()` or `ctx.publishDebounced()`.
 
 ## Batch and queue limits
 

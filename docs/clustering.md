@@ -32,7 +32,9 @@ export const increment = live(async (ctx) => {
 
 For an externally ordered stream, supply the authoritative sequence and `relay: false` and provide fan-out through that authority. Use `ctx.publishBatched(entries)` for a group of updates.
 
-Workers are health-checked every 10 seconds. If a worker fails to respond within 30 seconds, it is terminated and restarted with exponential backoff (starting at 100ms, max 5s, up to 50 restart attempts before the process exits). On graceful shutdown (`SIGTERM` / `SIGINT`), the primary stops accepting connections, sends a shutdown signal to all workers, and waits for them to drain in-flight requests and close WebSocket connections with code 1001 (Going Away) so clients reconnect to another instance.
+Workers receive a health check every 10 seconds. A worker that fails to respond within 30 seconds is terminated and restarted. The retry delay grows exponentially from 100 ms to 5 seconds. After 50 unsuccessful restart attempts, the process exits.
+
+On `SIGTERM` or `SIGINT`, the primary stops accepting connections and signals all workers to shut down. It waits for workers to finish requests and close WebSockets with code 1001 (Going Away) so clients can reconnect to another instance.
 
 | Method | Cross-worker? | Notes in `live()` |
 |---|---|---|

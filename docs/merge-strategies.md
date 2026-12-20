@@ -1,6 +1,9 @@
 # Merge strategies
 
-The `merge` option on `live.stream()` controls how live pub/sub events are applied to the store. Streams, rooms, multiplayer rooms, derived streams and channels reject unknown merge strategies at declaration. Choose `crud`, `latest`, `set`, `presence` or `cursor`.
+Set `merge` on `live.stream()` to choose how each published event changes
+the client store. The supported strategies are `crud`, `latest`, `set`,
+`presence` and `cursor`. Streams, rooms, multiplayer rooms, derived streams
+and channels reject unknown names when you declare them.
 
 ## crud (default)
 
@@ -140,8 +143,27 @@ Events: `update` (add/update by key), `remove` (remove by key), `set` (replace a
 
 ## Reserved keys in keyed rows
 
-`crud`, `presence` and `cursor` rows arrive without own `__proto__`, `constructor` and `prototype` keys at their top level, whether they come from the first load, `loadMore()`, `hydrate()` or a live event. A clean row keeps its identity. A row that carried one of these keys is replaced by a copy without it; the data you passed in is not modified. This covers plain objects, which is what `JSON.parse` produces. Class instances and objects from another realm that you pass to `hydrate()` are kept as they are.
+For `crud`, `presence` and `cursor`, the client checks each plain object
+for three top-level keys of its own. If it finds `__proto__`, `constructor`
+or `prototype`, it makes a copy without those keys. Other rows keep their
+identity. The original data stays unchanged.
 
-Values below the top level are delivered exactly as `JSON.parse` produced them. There a `__proto__` key is an ordinary own property and changes no prototype. The client never copies row data into existing objects by assignment, so these keys cannot reach `Object.prototype` through a stream. They only matter to code that copies or merges received JSON with assignment semantics (`copy[key] = value`), such as a hand-written deep merge or clone helper; Svelte's `$state.snapshot()` copies plain objects this way too. A copy made like that from an object with an own `__proto__` key inherits from that key's value. That holds for every JSON source alike, RPC results and `set` or `latest` streams included: merge received data with a function that skips these three keys.
+This check applies to the initial load, `loadMore()`, `hydrate()` and live
+events. `JSON.parse` creates plain objects. If you pass class instances or
+objects from another realm to `hydrate()`, the client keeps them as they are.
+
+Nested values stay as `JSON.parse` returned them. There, `__proto__` is
+an ordinary own property and leaves the prototype unchanged. The client
+never assigns row data into existing objects, so a stream can't use these
+keys to modify `Object.prototype`.
+
+Be careful when writing your own deep merge or clone. An assignment such
+as `copy[key] = value` can make the copy inherit from the value of an own
+`__proto__` key. Svelte's `$state.snapshot()` also uses assignment to copy
+plain objects.
+
+Use a merge function that skips all three keys at every level. Apply the
+same rule to JSON from any source, including RPC results and `set` or
+`latest` streams.
 
 See [stream options](stream-options.md) for more ways to control delivery.

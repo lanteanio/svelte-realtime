@@ -16,4 +16,6 @@ Compose multiple stream stores into a single derived store. When any source upda
 <p>Pending: {dashboard.current.pendingOrders}</p>
 ```
 
-`combine()` accepts 2-6 stores with typed overloads, plus a variadic fallback for more. A detached `.current` read uses the cached values of realtime stores. It briefly subscribes to each ordinary Svelte input to read its latest value, including any start and stop callbacks that input defines.
+`combine()` has typed overloads for two to six stores and a variadic fallback for more inputs.
+
+When the combined store has no subscribers, reading `.current` uses cached values for realtime inputs. For each ordinary Svelte input it briefly subscribes to get the latest value. This can run that store's start and stop callbacks.

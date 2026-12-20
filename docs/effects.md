@@ -1,6 +1,8 @@
 # Effects
 
-Server-side reactive side effects that fire when source topics publish. Fire-and-forget - no topic, no client subscription.
+Use `live.effect` to run a server-side handler whenever a source topic
+publishes. The publisher doesn't wait for the handler. An effect has no
+output topic for clients to subscribe to.
 
 ```js
 // src/live/notifications.js
@@ -13,11 +15,13 @@ export const orderNotifications = live.effect(['orders'], async (event, data, pl
 });
 ```
 
-Effects are server-only. They fire whenever a matching topic publishes and cannot be subscribed to from the client.
-
 ## Multi-node deployments
 
-With a cluster bus enabled, relayed publishes reach every worker, so an effect runs once per node by default (N times across N replicas). For external side effects such as sending emails or charging webhooks, pass `{ leaderOnly: true }` and configure a cluster leader with `configureCron({ leader })` (from `svelte-adapter-uws-extensions` or your own election hook):
+By default, every worker on the cluster bus runs the effect once per
+publish. With N replicas, one order can trigger N confirmation emails.
+To send emails or call external webhooks from one replica, set
+`leaderOnly: true` and call `configureCron({ leader })`. Supply a leader
+check from `svelte-adapter-uws-extensions` or your own election hook.
 
 ```js
 import { live } from 'svelte-realtime/server';
@@ -29,22 +33,53 @@ export const orderNotifications = live.effect(['orders'], async (event, data) =>
 }, { leaderOnly: true });
 ```
 
-With `leaderOnly: true`, non-leader replicas skip dispatching the effect (and a throwing `leader()` callback fails closed). When no leader is configured (single-node or local development), the effect runs normally. Downstream receivers should still be idempotent because leader transitions are at-least-once.
+With `leaderOnly: true`, followers skip the effect. If `leader()` throws,
+that replica also skips it. Without a configured leader, the effect runs
+normally, as in local development. Keep receivers idempotent because
+delivery during a leadership change is at least once.
 
-`live.derived()` and `live.aggregate()` also accept `{ leaderOnly: true }`: only the elected leader publishes derived or aggregate outputs onto the cluster bus (eliminating N x N broadcast amplification and preventing a freshly restarted follower from overwriting cluster state with cold counts while followers still fold aggregate events locally for warm failover).
+For `live.derived()` and `live.aggregate()`, `{ leaderOnly: true }` lets
+only the leader publish results to the bus. This avoids N x N broadcasts
+and keeps a restarted follower from overwriting cluster counts with its
+initial values. Followers still process aggregate events locally so they
+can take over.
 
-Each effect runs at most `maxConcurrent` calls at once (default 32) and queues at most `maxQueued` more (default 10000) in publish order, so a stalled handler cannot pile up unbounded work. A publish that finds both full is the effect's overflow, set by `overflow`:
+## Queue limits
 
-- `'reject'` (default): that call is skipped. The first skip of an overflow episode reaches `onError('effect', err)` as a `LiveError` with code `OVERLOADED` and emits a `reactive.effect.overflow` event, and the episode ends once the queue is back to half of `maxQueued`; every skip counts in `svelte_realtime_background_total{kind="effect",result="rejected"}`.
-- `'coalesce'`: the new call replaces the newest waiting one, for effects where only the latest event matters (a cache refresh, a recount).
+Each effect has `maxConcurrent` running slots (default 32). When they're
+busy, up to `maxQueued` calls (default 10000) wait in publish order.
+`overflow` decides what to do when the queue fills.
+
+- `'reject'` (default) skips the incoming call. Each skip increments
+  `svelte_realtime_background_total{kind="effect",result="rejected"}`.
+- `'coalesce'` replaces the newest waiting call with the incoming one.
+  Use it when only the latest event matters, as in a cache refresh or recount.
+
+The first rejection sends a `LiveError` with code `OVERLOADED` to
+`onError('effect', err)` and emits `reactive.effect.overflow`. Rejections
+count toward the same overflow episode until the queue drains to half of
+`maxQueued`.
 
 ## Effect deadlines
 
-A call still pending `timeoutMs` after it started (default 30000) gives its slot back, so a handler that never settles cannot stall the effect for good; the handler keeps running, its late result is ignored (a late rejection is still reported through `onError`), and the release reaches `onError('effect', err)` with code `TIMEOUT`. A released call no longer holds a slot, so the next call runs alongside it: past its deadline `maxConcurrent: 1` is no longer a mutex.
+A call that stays pending past `timeoutMs` (default 30000 ms) releases its
+slot when the deadline check runs. Realtime reports `TIMEOUT` through
+`onError('effect', err)`. The handler keeps running. Realtime ignores a late
+result but still reports a late rejection through `onError`.
 
-Pass `timeoutMs: Infinity` to an effect whose calls must never overlap. Released calls count against a total of twice `maxConcurrent` calls alive: the effect starts a new call only while fewer than that are running, so an effect whose calls never settle stops starting calls until one settles. That shows as rising `svelte_realtime_background_queued` and `svelte_realtime_background_oldest_age_seconds` for `kind="effect"`, and as `OVERLOADED` rejections once `maxQueued` calls wait.
+To prevent overlap, set both `maxConcurrent: 1` and `timeoutMs: Infinity`.
+With a finite deadline, the next call can start while the previous handler
+is still running.
 
-Pass `Infinity` to lift a limit or the deadline, for example `live.effect(['orders'], sendReceipt, { maxConcurrent: 4, maxQueued: 500 })`.
+At most twice `maxConcurrent` calls can be running, including those that
+released their slots. At that limit, further calls wait until a handler
+settles. Watch `svelte_realtime_background_queued` and
+`svelte_realtime_background_oldest_age_seconds` for `kind="effect"`.
+With the default overflow policy, calls beyond `maxQueued` get `OVERLOADED`.
+
+For example, `live.effect(['orders'], sendReceipt, { maxConcurrent: 4, maxQueued: 500 })`
+allows four running slots and 500 waiting calls. Use `Infinity` to remove a
+limit or the deadline.
 
 All tenants using the same effect share its queue and running slots. There
 is no per-tenant reservation. Each outbound webhook has its own queue and

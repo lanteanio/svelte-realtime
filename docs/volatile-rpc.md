@@ -1,6 +1,8 @@
 # Volatile RPC (fire-and-forget)
 
-For high-frequency one-way calls where the caller has no reply to await - cursor moves, drag updates, typing indicators, telemetry beacons, heartbeats - use `live.volatile(fn)` server-side + `.fireAndForget(...args)` client-side. The wire frame carries no `id`; the server runs the full handler chain (middleware, guards, rate limits, validation) but does not write a response.
+Use `live.volatile(fn)` on the server and `.fireAndForget(...args)` on the client for frequent one-way calls. Examples include cursor moves, drag updates, typing indicators, telemetry and heartbeats.
+
+The frame has no `id`. The server still runs middleware, guards, rate limits and validation. It sends no reply.
 
 ```js
 // src/live/cursors.js
@@ -27,7 +29,7 @@ The call needs no ID, promise, timer or pending entry on the client, so it stays
 
 **Safety:**
 - **Errors disappear silently from the caller.** A volatile call that fails auth, validation, or throws still runs through metrics and server logs - operators see the failure - but the wire carries no reply, so the caller does not. Use `live.volatile()` only when this is the intended contract.
-- **Backpressure drop.** Before send, the client reads `WS.bufferedAmount`; if it exceeds `volatileBackpressureBytes` (default 4 MB, configurable via `configure(...)`), the frame is dropped silently and `__devtools.volatileDropped` ticks. Dev-mode emits a one-shot `console.warn` on first drop per session.
+- **Backpressure.** Before sending, the client checks `WS.bufferedAmount`. Above `volatileBackpressureBytes` it silently drops the frame and increments `__devtools.volatileDropped`. Set the threshold with `configure(...)`. The default is 4 MB. Development mode emits `console.warn` on the first drop per session.
 - **Offline drop.** Volatile calls made while disconnected are silently dropped. They do not enter the offline queue (which is for awaited mutations).
 - **Inside `batch()`.** Throws in dev, no-op in prod. Volatile bypasses batching by design.
 
@@ -43,4 +45,9 @@ The marker can sit at any depth inside `live.rateLimit`, `live.idempotent`, `liv
 - The call should survive a disconnect -> use the offline queue via the normal RPC.
 - The call is sometimes one-way, sometimes interesting -> keep the handler `live()` (not `live.volatile()`) and choose at each call site.
 
-**`live.notify` vs `.fireAndForget()`.** Both are fire-and-forget, but they go in opposite directions: `live.notify(target, event, data)` is server -> client (server-initiated push, no client reply expected), while `.fireAndForget(...args)` is client -> server (client-initiated RPC, no server reply emitted). Different surfaces, different use cases.
+**Which direction?** Neither call expects a reply.
+
+| Sender | Call | Receiver |
+| --- | --- | --- |
+| Server | `live.notify(target, event, data)` | Client (push) |
+| Client | `.fireAndForget(...args)` | Server (RPC) |

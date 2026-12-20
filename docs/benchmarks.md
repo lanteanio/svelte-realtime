@@ -2,9 +2,11 @@
 
 The benchmark reports in-process RPC dispatch, copied merge kernels and non-RPC rejection.
 
-Requests are encoded before timing; response delivery is mocked and validates correlation, success and returned data. Network, request serialization and response encoding are excluded. Dispatch is a CPU microbenchmark with one request in flight in a closed loop.
+Dispatch measures CPU time in a closed loop with one request in flight. A mock checks response correlation, success and returned data. Requests are pre-encoded. Timings exclude the network, request serialization and response encoding.
 
-Output records the package version, Node runtime, CPU model and logical cores, platform, execution mode, command argument vector, success/error counts and non-RPC diagnostic count. Set `NODE_ENV=production` in your environment for production-mode results; other values use development mode.
+Set `NODE_ENV=production` for production results. All other values select development mode.
+
+Each run records the package version, Node runtime, CPU model and logical cores, platform, execution mode and command arguments. It also reports successes, errors and the number of non-RPC diagnostics.
 
 From a clone of this repository, run `npm ci` and then the command below. Add `--check` for a short correctness check without throughput timings.
 
@@ -12,12 +14,15 @@ From a clone of this repository, run `npm ci` and then the command below. Add `-
 node bench/rpc.mjs
 ```
 
-What gets measured:
-- **RPC dispatch overhead**: time for `handleRpc` to parse, look up the registry, build ctx, execute, and respond - compared to calling the function directly
-- **Stream merge throughput**: copied `crud`, `latest`, `set`, `presence` and `cursor` kernels over varying array sizes; excludes the live client store, subscribers and optimistic queue
-- **Fast-path rejection**: how quickly non-RPC messages are identified and skipped
+| Measurement | Scope |
+| --- | --- |
+| RPC dispatch overhead | Compare a direct call with `handleRpc` parsing the request, looking up the handler, building `ctx`, executing the call and responding. |
+| Stream merge throughput | Run copies of the `crud`, `latest`, `set`, `presence` and `cursor` kernels over varying array sizes. |
+| Fast-path rejection | Measure how quickly the dispatcher identifies and skips non-RPC messages. |
 
-These kernel examples use `Map<key, index>` lookups and array copies; the CRUD and presence examples use swap-remove deletion. Their numbers describe these kernels, not end-to-end client delivery. Every rejection fixture is checked against the real dispatcher before timing, and an invalid RPC outcome fails the run instead of being counted as successful throughput.
+The merge examples use `Map<key, index>` lookups and array copies. CRUD and presence use swap-remove deletion. Merge timings exclude the live client store, subscribers, optimistic queue and delivery to the client.
+
+Before timing starts, the benchmark checks each rejection fixture against the real dispatcher. An invalid RPC outcome fails the run and never counts toward successful throughput.
 
 ## Event batching (browser)
 
@@ -25,7 +30,9 @@ In the browser, a stream folds incoming pub/sub events into its next display val
 
 Before its subscribe answer, a stream can hold up to 1,024 frames and 4 MiB of estimated payloads. On overflow, a loader-backed stream requests a full snapshot. An ephemeral `live.channel` resumes future events because its server stores no history.
 
-With high-frequency streams (e.g. 1000 cursors at 20 updates/sec), this reduces reactive store updates from ~20,000/sec to ~60/sec (one per frame, or in a microtask after 1,024 arrivals within one frame). All merge operations still run, but Svelte only diffs and re-renders once per batch. The [client timing guide](client-timing.md#animation-frames) describes the 1,024-arrival flush, hidden-tab behavior, and the order of local and received changes.
+For example, 1,000 cursors sending 20 updates per second produce 20,000 incoming updates per second. At 60 frames per second, Svelte can usually diff and render about 60 times per second while the stream still runs every merge.
+
+After 1,024 arrivals in one frame, a microtask flushes the batch early. The [client timing guide](client-timing.md#animation-frames) covers this limit, hidden tabs and the order of local and received changes.
 
 In Node/SSR (tests, `__directCall`, etc.), events apply synchronously - no batching overhead.
 

@@ -2,7 +2,9 @@
 
 ## Per-function rate limiting
 
-Use `live.rateLimit()` for a per-worker sliding window. Set `points` and `window` (milliseconds) to positive finite numbers. The only other option is a `key(ctx)` function. Unknown options such as `interval` or `store` throw at declaration. For cross-replica limits use `svelte-adapter-uws-extensions/redis/ratelimit`.
+`live.rateLimit()` counts calls in a sliding window on each worker. For a shared limit across replicas, use `svelte-adapter-uws-extensions/redis/ratelimit`.
+
+Set `points` and `window` to positive finite numbers. The window is in milliseconds. You can also supply a `key(ctx)` function. Any other option, including `interval` or `store`, throws at declaration.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const sendMessage = live.rateLimit({ points: 5, window: 10000 }, async (ctx, text) => {

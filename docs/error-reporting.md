@@ -2,7 +2,12 @@
 
 ## Operational event sink
 
-Unexpected RPC, binary RPC, upload, cron, alarm, derived, effect, polling, webhook-delivery, and webhook dead-letter failures always emit one structured production event. Canonical one-line JSON console diagnostics are the default; install a process-wide sink to route records to your logger or collector:
+Realtime writes a structured event to the console as one line of JSON for
+each unexpected failure in production. This covers RPCs (including binary
+calls), uploads, cron jobs, alarms, derived streams, effects, polling,
+webhook delivery and webhook dead-letter handling.
+
+Use `setOperationalEventSink` to send the records to your logger or collector.
 
 ```js
 import { setOperationalEventSink } from 'svelte-realtime/server';
@@ -12,35 +17,37 @@ const restore = setOperationalEventSink((record) => {
 });
 ```
 
-The sink is shared with `svelte-adapter-uws` and its extensions in the same
-process. A sink that throws or rejects fails over to console, so it cannot hide
-the root cause. Existing `onError` callbacks still run alongside it.
+The sink applies to the whole process, including `svelte-adapter-uws` and
+its extensions. If the sink throws or rejects, the console receives the
+original event. Your `onError` callbacks still run.
 
-The returned disposer unregisters only its own installation: nested
-registrations resume the newest sink that is still active, and disposing an
-older registration out of order can never resurrect it later.
+Call `restore()` to remove this registration. The most recent active sink
+takes over. You can remove registrations in any order without bringing
+back a sink you already removed.
 
-A direct
-`.load()` failure that returns its configured fallback emits
-`direct-call.fallback.used` even when no `onError` observer is configured.
+Other events can help explain missing results.
 
-The sink also reports failures in shutdown handlers, lazy registration and
-configuration, document persistence, cron and alarm leader checks, alarm
-polls, and smooth tick and empty callbacks. It reports skipped alarm misfires
-and empty dynamic derived sources. Aggregate window and room history capture
-failures use the same sink.
+- If a direct `.load()` fails and returns its configured fallback, the sink
+  receives `direct-call.fallback.used` even without an `onError` observer.
+- The sink reports failures in shutdown handlers, lazy registration and
+  configuration, document persistence, aggregate windows and room history
+  capture. A document's `onError` still receives the original failure.
+- Failures during cron and alarm leader checks and alarm polls go to
+  the sink. It also reports skipped alarm misfires and dynamic derived
+  streams with no sources.
+- Smooth reports failures in its tick and empty callbacks. A failing
+  `onTick` emits `smooth.tick.failed` once per record.
 
-These events identify errors, topics and
-paths with worker-local references when a string is available. You can group
-repeat failures within that worker without logging the original text. A
-document's `onError` callback still receives the original failure. A failing
-smooth tick reports once per record.
+When error text, a topic or a path is available as a string, these
+diagnostics use a worker-local reference. You can group repeat failures
+on that worker without logging the original text.
 
 ## onError hook
 
-Both `handleRpc` and `createMessage` accept an `onError` callback for non-LiveError exceptions. `LiveError` throws are expected errors sent to the client; everything else is an unexpected failure.
-
-The callback is an application observer; the operational sink emits independently.
+Pass `onError` to `handleRpc` or `createMessage` to report unexpected
+exceptions to your application. A thrown `LiveError` is an expected error
+that goes to the client. Other exceptions reach the callback and produce
+an operational event independently.
 <!-- doc-code: ambient names="createMessage,realtime" -->
 ```js
 export const { open, close, unsubscribe, init, shutdown } = realtime();
@@ -56,7 +63,8 @@ export const message = createMessage({
 
 ## Standalone onError
 
-Use the standalone `onError` function for cron jobs, effects, derived streams and `live.smooth()` tick callbacks. For an effect or derived recomputation, the first argument stays `'effect'` or `'derived'`. An optional third argument, `{ kind, path }`, identifies the registered export, such as `dashboard/stats`. Every dynamic instance shares this path. A smooth failure passes the topic name and the adapter's `SmoothDrainError`, whose `cause` is the thrown value, after the tick has delivered its `partial` output.
+Register `onError` from `svelte-realtime/server` to observe cron jobs,
+effects, derived recomputations and `live.smooth()` tick callbacks.
 
 ```js
 import { onError } from 'svelte-realtime/server';
@@ -66,11 +74,25 @@ onError((path, error) => {
 });
 ```
 
-> `onCronError` still works but is deprecated - use `onError` instead.
+For an effect or derived recomputation, the first argument is `'effect'`
+or `'derived'`. The optional third argument, `{ kind, path }`, identifies
+the registered export. All dynamic instances of `dashboard/stats`, for
+example, report that same path.
+
+When a Smooth drain fails, the tick delivers its `partial` output first.
+The callback then receives the topic name and the adapter's
+`SmoothDrainError`. Read `cause` for the original thrown value.
+
+> `onCronError` is deprecated. Existing calls still work. Use `onError`
+> for new code.
 
 ## Dev-mode publish rate warning
 
-In development, the framework samples `platform.pressure.topPublishers` at a configurable interval and logs a one-shot warning per topic when message rate crosses a threshold. Suggests `coalesceBy` and `volatile: true` mitigations and suppresses automatically when the topic is already configured with either.
+In development the server checks `platform.pressure.topPublishers` every
+5000 ms by default. When a topic reaches 200 events per second, the warning
+suggests `coalesceBy` to keep the latest value per key or `volatile: true`
+to drop messages under backpressure. Tune both the rate and the interval
+with `live.publishRateWarning`.
 
 ```js
 import { live } from 'svelte-realtime/server';
@@ -82,13 +104,26 @@ live.publishRateWarning({ threshold: 500, intervalMs: 10_000 });
 live.publishRateWarning(false);
 ```
 
-Production builds constant-fold the activation branch to dead code - zero overhead. The sampler runs once per platform on the first ctx-helpers cache miss; per-publish cost is unchanged. Topics already in `_topicCoalesce` or `_topicVolatile` are skipped (the user has already addressed them).
+The first miss in the context helper cache starts one sampler per platform.
+It reads rates the adapter already collected, so individual publishes do
+no extra sampling. The server skips topics registered in `_topicCoalesce`
+or `_topicVolatile`.
 
-The client emits the same hint from the receiving side: in development it measures each stream's inbound frame rate and logs one warning per topic when it crosses the threshold, suggesting `coalesceBy` / `volatile` and linking the same guide. Streams declared with `coalesceBy` are suppressed; silence it everywhere with `configure({ publishRateHint: false })`. Production builds strip the client hint entirely (`import.meta.env`-gated), leaving zero residue on the inbound dispatch path.
+The client counts incoming frames per stream. At 200 events per second
+it suggests `coalesceBy` or `volatile` and links to the same guide as the
+server. It skips streams declared with `coalesceBy`. Use
+`configure({ publishRateHint: false })` to disable all client rate hints.
+
+Both sides warn once per topic while its entry remains in their bounded
+warning history. Production builds remove the server activation branch
+and the client's `import.meta.env` check and hint from frame dispatch.
 
 ## Dev-mode silent-topic warning
 
-In development, the framework arms a one-shot timer when a stream first subscribes to a topic. If no events arrive within `thresholdMs` (default `30000`), it logs a warning naming the topic and the common causes:
+A subscription that never receives an event can point to a missing
+publisher. In development the first subscriber starts a timer for that
+topic. After `thresholdMs` (default `30000`) without a publish, the console
+names the topic and suggests what to check.
 
 ```
 [svelte-realtime] Topic 'audit:org-1' has subscribers but no events arrived within 30000ms.
@@ -115,10 +150,18 @@ live.silentTopicWarning({ suppress: ['admin:audit', 'cron:reports'] });
 live.silentTopicWarning(false);
 ```
 
-Topics starting with `__` (system topics: `__realtime`, `__signal:*`, `__custom`) are always skipped automatically; you don't need to add them to `suppress`. Each topic warns at most once per process; the warning never fires for a topic that has been live, and re-subscribing after a warn does not re-fire. Hard-gated to development - production builds constant-fold the activation branch to dead code, so apps not in dev mode pay zero cost regardless of configuration.
+System topics starting with `__`, including `__realtime`, `__signal:*` and
+`__custom`, are always exempt. Use `suppress` for your own quiet topics.
 
-The watchdog reuses the same lifecycle hooks as the staleness watchdog (`staleAfterMs`): arms on first sub for the topic, observed on every publish, disarms on last unsub. Apps using both features share the per-topic timer machinery without paying twice.
+The warning follows the same subscription and publish hooks as
+`staleAfterMs`. The first publish cancels the timer, as does the last
+subscriber leaving. A topic that has already warned stays quiet across
+resubscriptions while the process retains its warning history.
+
+Production builds remove the activation branch regardless of your settings.
 
 ## Per-stream `onError` for loader observability
 
-For streams whose loader can fail, add `onError(err, ctx, topic)` to the stream options. See [Stream lifecycle hooks](stream-lifecycle.md) for the full pattern. Per-stream observers fire alongside the global `onError` setter, not instead of it.
+To observe a specific loader, set `onError(err, ctx, topic)` in the stream
+options. Both this observer and the global `onError` run. See
+[Stream lifecycle hooks](stream-lifecycle.md) for an example.

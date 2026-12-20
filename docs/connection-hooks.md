@@ -24,7 +24,7 @@ Call `configure()` once at app startup. The hooks fire on state transitions only
 | Option | Description |
 |---|---|
 | `url` | Full WebSocket URL for cross-origin or native app usage (e.g. `'wss://api.example.com/ws'`) |
-| `auth` | `true` (or a custom path) to enable an HTTP preflight before each WebSocket upgrade so cookies set by the server's `authenticate` hook ride a normal HTTP response. Required behind Cloudflare Tunnel and other proxies that drop `Set-Cookie` on 101 responses. |
+| `auth` | Set `true` or a custom path to run an HTTP preflight before each upgrade. Cookies from `authenticate` then reach clients behind Cloudflare Tunnel or other proxies that drop `Set-Cookie` on 101 responses. |
 | `onConnect()` | Called when the WebSocket connection opens after a reconnect |
 | `onDisconnect()` | Called when the WebSocket connection closes |
 | `beforeReconnect()` | Called before each reconnection attempt (can be async) |
@@ -32,7 +32,7 @@ Call `configure()` once at app startup. The hooks fire on state transitions only
 | `rpc.maxPending` | Calls that may await a response at once (default `256`, `0` disables); one more rejects at once with `OVERLOADED`, `scope: 'client'`, unsent. See [RPC admission](rpc-admission.md). |
 | `protocolVersion` | Baked non-negative integer advertised before queued work on every connection. Pair it with the server range policy below. |
 | `resumeGraceMs` | Stream resume-grace window in ms (default `60000`). See [Pause and resume without re-rehydrating](#pause-and-resume-without-re-rehydrating) below. Set to `0` to disable. |
-| `resumeMaxCursorAgeMs` | Max outage in ms a reconnect trusts the retained replay cursor before rehydrating fully (default `60000`). See [Pause and resume without re-rehydrating](#pause-and-resume-without-re-rehydrating) below. Set to `0` to always rehydrate on reconnect. |
+| `resumeMaxCursorAgeMs` | Trust a retained replay cursor for up to `60000` ms by default. Set `0` to reload fully on every reconnect. See [Pause and resume without re-rehydrating](#pause-and-resume-without-re-rehydrating). |
 
 Connection hooks are observers. Thrown errors and rejected promises are reported through `reportError` (or `console.error` where unavailable); reconnect replay and other status subscribers continue.
 
@@ -81,26 +81,31 @@ The executable release/rollback matrix and abort criteria live in the adapter
 
 ## Pause and resume without re-rehydrating
 
-When the last subscriber of a stream unsubs, the stream releases its WebSocket subscription right away (giving the server back its slot, dropping the in-flight counter) but keeps the in-memory data model -- `currentValue`, the last seen `seq` / `version`, the pagination `cursor`, and any history -- for `resumeGraceMs` (default 60 seconds).
+When the last subscriber leaves, the stream releases its WebSocket subscription, freeing the server slot and reducing the in-flight count.
 
-If a new `subscribe()` lands inside that window, the stream re-attaches its listeners and sends its retained sequence and version when available, so the server can apply the stream's resume policy. It tries the replay buffer, then an application log through `delta.fromSeq` when configured, then the loader.
+It keeps `currentValue`, the last `seq` and `version`, the pagination `cursor` and any history in memory for `resumeGraceMs` (60 seconds by default).
 
-A subscribe the server has not answered yet is released as soon as the answer arrives (a `loadMore()` page subscribes too, and is treated the same way), and a subscribe and unsubscribe in the same tick, as `get(store)` does, never reach the server.
+A new `subscribe()` within that window reattaches the listeners and sends the retained sequence and version if available. The server tries the replay buffer, then `delta.fromSeq` if configured, then the loader.
 
-When one tick releases a stream and subscribes another, as switching rooms does, the release goes out first unless another subscribe is still in flight. A release frame also waits while another stream's subscribe is still waiting for the server to name its topic, for at most the RPC timeout, so it does not arrive ahead of a subscribe to the same topic and cut it.
+If the server hasn't answered a subscription yet, the stream releases it when the answer arrives. This includes pages requested by `loadMore()`. A subscribe and unsubscribe in the same tick, as with `get(store)`, never reach the server.
 
-A stream whose socket bounces while still subscribed reconnects and gap-fills the same way, but only while the outage stays under `resumeMaxCursorAgeMs` (default 60 seconds).
+When you switch rooms in one tick, the client normally releases the old subscription first. If another subscription is waiting for its topic name, the release waits up to the RPC timeout to avoid cancelling a new subscription to the same topic.
 
-After a longer outage -- a backgrounded tab, a device sleep, a tunnel drop -- the retained sequence number can point past data the server has since pruned by time, so a gap-fill would silently miss it; the stream instead drops the cursor and takes a full rehydrate, keeping the currently displayed value so there is no blank flash while the fresh data lands.
+A stream that stays subscribed during a socket outage can fill gaps the same way. `resumeMaxCursorAgeMs` limits how long the client trusts its replay cursor. The default is 60 seconds.
 
-The same bound applies to a grace resume whose retained cursor has aged past it. It is independent of `resumeGraceMs` (which bounds the unsubscribe-retention window, a different axis); set `resumeMaxCursorAgeMs: 0` to always rehydrate on reconnect.
+A background tab, sleeping device or dropped tunnel can mean a longer outage. The server may prune data without invalidating the sequence number.
 
-This is the default for two reasons:
+To avoid a silent gap, the client drops the stale cursor and requests a full snapshot. The previous value stays visible while the snapshot loads.
 
-1. **Pause/resume UIs work for free.** A `{#if active} <SubscribedComponent /> {/if}` toggle, or an `$effect` whose subscribe-arm flips on user action, keeps the previous value visible when the subscription resumes within the grace window. A stream with buffered history can catch up from that history.
-2. **Browser back/forward feels instant.** Navigating away and back within the grace window restores the previous data immediately, while the server catches it up with an incremental answer or a fresh snapshot.
+The cursor age limit also applies to a subscription resumed within `resumeGraceMs`. The two limits are independent. Set `resumeMaxCursorAgeMs: 0` to request a full snapshot on every reconnect.
 
-If the grace expires without a new subscriber, the data model resets and the next subscribe is a true cold start. Apps that prefer aggressive memory reclamation can shorten or disable the grace:
+The grace window is useful in two common cases.
+
+1. **Pausing a view.** Toggle `{#if active} <SubscribedComponent /> {/if}` or use an `$effect` that subscribes on user action. Resume within the grace window to see the previous value while the stream catches up from buffered history, if available.
+2. **Navigating back or forward.** Return within the grace window to see the previous data immediately. The server can send an incremental update or a fresh snapshot.
+
+After the grace window expires, the stream resets its local state and the next subscriber starts from scratch. To reclaim memory sooner, shorten or disable the grace window.
+
 <!-- doc-code: ambient names="configure" -->
 ```js
 configure({ resumeGraceMs: 0 });        // every unsub is a full reset (pre-grace behavior)
@@ -129,7 +134,7 @@ const messages = __stream('chat/messages', { merge: 'crud', key: 'id' });
 messages.subscribe((value) => console.log(value));
 ```
 
-The typed `$live/*` imports and stream hydration are generated by the Vite plugin and only work inside a SvelteKit project. Outside SvelteKit, use `__rpc()` and `__stream()` directly. You get the same reconnection, offline queue, and batching - just without codegen and types.
+In SvelteKit, the Vite plugin generates typed `$live/*` imports and handles stream hydration. Outside SvelteKit, call `__rpc()` and `__stream()` directly. Reconnection, offline queuing and batching work without the generated code and types.
 
 Set `url` to bypass the default same-origin WebSocket URL.
 
@@ -160,7 +165,9 @@ configure({ url: 'wss://my-sveltekit-app.com/ws?token=...' });
 
 ## Refreshing session cookies on connect (Cloudflare Tunnel and friends)
 
-Cloudflare Tunnel and other strict edge proxies silently drop the `Set-Cookie` header on WebSocket `101 Switching Protocols` responses. The connection appears to open server-side, then the client immediately sees `close 1006` and never receives a single frame. The classic symptom for this in production: WebSockets work locally and on a bare server, then break the moment you put Cloudflare in front.
+If WebSockets work locally and on a bare server but fail behind Cloudflare Tunnel, check the upgrade response. Cloudflare Tunnel and other strict proxies can silently drop `Set-Cookie` from `101 Switching Protocols` responses.
+
+The server may report an open connection while the client immediately sees `close 1006` without receiving a single frame.
 
 Use an HTTP preflight to refresh cookies on connect.
 
@@ -202,4 +209,4 @@ export function authenticate({ cookies }) {
 
 The client coalesces concurrent connects into a single in-flight preflight, treats `4xx` as terminal, and falls back to normal reconnect backoff on `5xx` and network errors.
 
-> **Detector:** if the client sees two consecutive WebSocket open->close cycles inside one second with no traffic, it logs a one-shot `console.warn` pointing at this section. That is the Cloudflare-Tunnel-eating-cookies fingerprint.
+> After two consecutive WebSocket open and close cycles within one second with no traffic, the client logs a single `console.warn` pointing here. A proxy dropping cookies can cause this pattern.

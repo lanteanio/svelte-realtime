@@ -18,7 +18,13 @@ Continue when the last command prints `preflight OK`. On failure it names the mi
 
 ## Step 2: Configure the adapter and Vite plugins
 
-The example uses `svelte-adapter-uws`. Use one active adapter per app and import its matching Vite plugin. See the [adapter reference](https://svelte-realtime.dev/docs/ecosystem/adapter) for [configuration](https://svelte-realtime.dev/docs/ecosystem/adapter/config), the [platform API](https://svelte-realtime.dev/docs/ecosystem/adapter/platform) and [plugin contracts](https://svelte-realtime.dev/docs/ecosystem/adapter/plugins).
+Use one adapter per app and pair it with the matching Vite plugin.
+This example pairs `svelte-adapter-uws` with `svelte-adapter-uws/vite`.
+
+The [adapter reference](https://svelte-realtime.dev/docs/ecosystem/adapter)
+covers [configuration](https://svelte-realtime.dev/docs/ecosystem/adapter/config),
+the [platform API](https://svelte-realtime.dev/docs/ecosystem/adapter/platform)
+and [plugin contracts](https://svelte-realtime.dev/docs/ecosystem/adapter/plugins).
 
 **SvelteKit 3** requires adapter configuration in `sveltekit({ ... })`. **SvelteKit 2.62 and later 2.x versions** also support this layout. Keep the adapter and both Vite plugins in `vite.config.ts` or `vite.config.js`.
 
@@ -41,7 +47,13 @@ export default defineConfig({
 });
 ```
 
-When switching to this layout, move `kit.adapter` to the top-level `adapter` option shown above. Migrate your other settings and remove `svelte.config.js` or `svelte.config.ts`. SvelteKit 3 stops with `config_file_unsupported` if either file remains. SvelteKit 2.62 and later 2.x versions warn and ignore the file when you pass options to `sveltekit()`.
+To migrate, move `kit.adapter` to the top-level `adapter` option in
+`sveltekit({ ... })`. Transfer the remaining settings, then remove
+`svelte.config.js` or `svelte.config.ts`.
+
+If you leave either file in place, SvelteKit 3 stops with
+`config_file_unsupported`. On SvelteKit 2.62 and later 2.x versions,
+passing options to `sveltekit()` makes it warn and ignore that file.
 
 **SvelteKit 2 before 2.62** requires the two-file layout below. You can keep it on later 2.x versions too. Set the adapter in `svelte.config.js` and call `sveltekit()` without arguments in `vite.config.js`.
 
@@ -130,13 +142,25 @@ The counter is public to every connected client, so `// realtime-allow-public` s
 </button>
 ```
 
-`$live/counter` is generated from `src/live/counter.js`: `increment` is an async RPC function and `counter` is a store that receives the initial value and every published update. No database, Redis or separate backend is needed for this single-process demo.
+The plugin generates `$live/counter` from `src/live/counter.js`. Call
+`increment` as an async RPC and read `counter` as a store. It receives
+the initial count and each published update. This single-process example
+runs without a database, Redis or a separate backend.
 
 ## Step 6: Start, try and stop
 
-Run `npm run dev -- --host 127.0.0.1`. Vite prints a local URL (normally `http://127.0.0.1:5173`); open that exact URL in two tabs. Both show `Count: 0`. Click **Increase count by one** in either tab: both must show `Count: 1` without refreshing.
+1. Run `npm run dev -- --host 127.0.0.1`.
+2. Open the URL Vite prints (usually `http://127.0.0.1:5173`) in two tabs.
+   Check that both show `Count: 0`.
+3. Click **Increase count by one** in either tab. Both should show
+   `Count: 1` without a refresh.
+4. Refresh one tab. The count stays at 1 because the server holds it in memory.
+5. Press Ctrl+C, restart the command and reload both tabs. The count
+   returns to zero.
 
-Stop with Ctrl+C. Restart the command and reload both tabs to reset the counter to zero; refreshing a tab alone preserves the server's count. The counter is intentionally lost on restart or server-module reload. Before deployment, replace the demo identity and choose durable storage for data you need to retain.
+Reloading the server module also resets the counter. Before deployment,
+replace the demo identity and use durable storage for any data you need
+to retain.
 
 If the button stays disabled, check the browser console and terminal. Confirm the hook exports from step 3 and both Vite plugins, then reload. Use Vite's printed URL if the port is busy. For native-addon or Node errors, rerun the preflight in step 1.
 

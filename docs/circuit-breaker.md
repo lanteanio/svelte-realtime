@@ -1,6 +1,8 @@
 # Circuit breaker
 
-Wrap a stream or RPC init function with a circuit breaker from `svelte-adapter-uws-extensions`. When the breaker is open, returns a fallback value or throws `SERVICE_UNAVAILABLE`.
+Wrap a stream or RPC initializer with a circuit breaker from `svelte-adapter-uws-extensions`. An open breaker returns the configured fallback. Without one it throws `SERVICE_UNAVAILABLE` with a retry message.
+
+The breaker must provide a callable `guard()` or `isOpen()` at registration. Both APIs support optional `success()` and `failure(error)` callbacks.
 
 ```js
 import { live } from 'svelte-realtime/server';
@@ -19,13 +21,24 @@ export const items = live.stream('items',
 
 When `live.validated(schema, handler)` is passed directly to `live.breaker`, the schema runs before admission. Invalid input returns `VALIDATION` with its issues, even when a fallback is configured. Valid input reaches the handler in its transformed form. `guard()` admits each operation, including recovery probes.
 
-A guard-based breaker counts unexpected throws and four `LiveError` codes as failures. These are `SERVICE_UNAVAILABLE`, `INTERNAL_ERROR`, `INTERNAL` and `LOCK_EXECUTION_TIMEOUT`. Other typed replies leave the failure count unchanged. Examples include application errors, capacity refusals, a lock waiter timing out and a peer answering `TIMEOUT` during `live.push`. If the caller disconnects first, a subsequent rejection or deadline is neutral.
+A guard-based breaker counts unexpected throws and four `LiveError` codes as failures. Those codes are `SERVICE_UNAVAILABLE`, `INTERNAL_ERROR`, `INTERNAL` and `LOCK_EXECUTION_TIMEOUT`.
 
-When `guard()` returns a release function, a neutral reply returns the probe slot without a verdict. Without a release function, a guard that reports `isHealthy === true` at admission or settlement skips `failure()` on a neutral reply. Otherwise it records a failure so a probe can settle. Legacy `isOpen()` breakers still count handler failures.
+Other typed replies are neutral. Examples include application errors, capacity refusals, a lock waiter timing out and a peer answering `TIMEOUT` during `live.push`. If the caller disconnects first, a subsequent rejection or deadline is also neutral.
 
-Registration requires a callable `guard()` or `isOpen()`. Both APIs may provide `success()` and `failure(error)` callbacks. Without a fallback, an open breaker returns `SERVICE_UNAVAILABLE` with a retry message. The optional `name` appears only in operator events and is trimmed to 120 characters. One `breaker.open` event is emitted on the first refusal after registration or an admitted operation. `openObservedAt` is the epoch timestamp when this wrapper first observed that refusal.
+How the breaker handles a neutral reply depends on the guard.
+
+- If `guard()` returns a release function, the wrapper returns the probe slot without a verdict.
+- Without a release function, the wrapper skips `failure()` if `isHealthy === true` at admission or settlement. Otherwise it records a failure so the probe can finish.
+
+Legacy `isOpen()` breakers still count handler failures.
 
 `live.breaker` counts a connected caller's RPC still running at its [server deadline](rpc-admission.md) as one failure, even if the handler never reads `ctx.abortSignal`. A later result leaves that verdict unchanged. A server timeout of zero disables this deadline.
+
+## When the breaker opens
+
+The first refusal after registration or an admitted operation emits one `breaker.open` event. Further refusals stay silent until the breaker admits another operation.
+
+`openObservedAt` gives the epoch timestamp when the wrapper first saw the refusal. The optional `name` appears only in operator events and is trimmed to 120 characters.
 
 ## Combine with an access check
 

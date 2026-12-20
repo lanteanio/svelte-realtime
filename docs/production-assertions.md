@@ -1,13 +1,18 @@
 # Production assertions
 
-`svelte-realtime` instruments each internal invariant with `assert(cond, category, context)`. Behavior:
+`svelte-realtime` checks internal invariants with `assert(cond, category, context)`. A failed check increments an in-memory counter for that category and writes one line to `console.error`.
 
-- **In production**, a violation increments an in-memory per-category counter, fires the Prometheus counter `svelte_realtime_assertion_violations_total{category,severity}` with `severity="soft"` (when `live.metrics(...)` is wired), and logs one `[lantean/diagnostic source=svelte-realtime component=runtime.assertion event=invariant.violated severity=warn]` line at `console.error`. The assert does NOT throw - a thrown exception inside a publish hot-path microtask or a subscribe callback could leave a half-applied bookkeeping update or a corrupted index. Counter + log give observability without the corruption risk.
-- **In test mode** (`process.env.VITEST` or `NODE_ENV === 'test'`) the assert THROWS so vitest surfaces the failure as a normal test error.
+Look for the prefix `[lantean/diagnostic source=svelte-realtime component=runtime.assertion event=invariant.violated severity=warn]`.
 
-There is also a **hard tier**, `fatal(cond, category, context)`, for genuinely unrecoverable server state where continuing risks silent misdelivery.
+A failed `assert` lets production code continue. Throwing inside a publish microtask or subscribe callback could leave an update half applied or corrupt an index.
 
-It records the same per-category counter and Prometheus series with `severity="fatal"` (matching the canonical diagnostic's `severity=fatal`; use `sum by (category)` to aggregate both severities), but in production it schedules a deferred worker termination with exit code 78 once the current callback frame unwinds, so the supervisor restarts the worker from clean state rather than letting it mis-route publishes; in test mode it throws. On the client it degrades to the log + counter only (there is no worker to terminate).
+Realtime uses `fatal(cond, category, context)` when the server can no longer route publishes safely. A fatal failure increments the same counter and logs a diagnostic with `severity=fatal`.
+
+- On a production server, the worker exits with code 78 after the current callback returns. The supervisor can then restart it with clean state.
+- In the browser, a fatal failure only logs and increments the counter.
+- In test mode (`process.env.VITEST` or `NODE_ENV === 'test'`), both checks throw so Vitest reports the failure.
+
+With `live.metrics(...)` enabled, both checks increment `svelte_realtime_assertion_violations_total{category,severity}`. The metric uses `severity="soft"` for `assert` and `severity="fatal"` for `fatal`. Use `sum by (category)` to combine the two.
 
 Collectors should normalize these lines with `parseDiagnostic()` from
 `svelte-adapter-uws/observability`. During the 0.6 compatibility window it

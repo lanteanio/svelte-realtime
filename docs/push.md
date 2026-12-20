@@ -2,11 +2,13 @@
 
 `live.push({ userId }, event, data, options?)` sends a server-initiated request to a connected user and awaits the reply. Routes through a per-instance userId -> WebSocket registry maintained by a small pair of hooks.
 
-> **Authorize each target on the server.** `live.push` and `live.notify` match the supplied `userId`, `sessionId` or `topic` verbatim. `live.tenant` cannot scope them automatically because there is no calling connection.
->
-> Use globally unique user and session IDs, or encode the tenant in both `configurePush({ identify, sessionIdentify })` and the call site. A second registration replaces the first route for that key. In development a one-time warning flags a move to a different tenant, even when a globally identified user switches tenants.
+> **Authorize each target on the server.** `live.push` and `live.notify` use the exact `userId`, `sessionId` or `topic` you supply. They have no calling connection from which `live.tenant` could infer a tenant.
 >
 > If a client supplies part of a target, read the [target authorization example](#trust-model-targetuserid-is-whatever-the-caller-passes) before deploying.
+
+Use globally unique user and session IDs, or encode the tenant in both `configurePush({ identify, sessionIdentify })` and the target.
+
+Registering a key again replaces its route. Development builds warn once when a key moves to another tenant, even if a globally identified user simply switches tenants.
 
 ## Register connections
 
@@ -105,7 +107,9 @@ The userId and sessionId registries are independent: one connection can register
 
 Session routing is **resume-aware** by the same last-write-wins lifecycle as userId - a session that reconnects with the same id flips the target to its live socket, so a push always reaches the session's current connection. `NOT_FOUND` is thrown when no connection is registered for the sessionId.
 
-For cluster session routing, use a remote registry that implements `requestSession` and registers session keys. With the extensions string-key registry, set `sessionIdentify` to register each session. `live.push({ sessionId })` reaches the session on its owning instance. If cluster session routing is absent, session targets use local entries.
+To reach a session on another instance with `live.push({ sessionId })`, use a remote registry that registers session keys and implements `requestSession`. The extensions string-key registry registers those keys when you supply `sessionIdentify`.
+
+Without cluster routing for sessions, Realtime looks up the session locally.
 
 **Broadcast to a topic.** `live.push({ topic }, event, data)` fans a request out to **every** subscriber of the topic and aggregates the replies - the request/reply analog of `publish`:
 <!-- doc-code: ambient names="live" -->
@@ -119,17 +123,17 @@ Choose exactly one target (`{ userId }`, `{ sessionId }` or `{ topic }`). A subs
 
 A topic broadcast reaches this worker's subscribers by default. To reach every instance and aggregate the responses, set `platform.topicBroadcast = createTopicBroadcast(redis)` using `svelte-adapter-uws-extensions/redis/topic-broadcast`.
 
-> Unlike `ctx.publish`, a connection-less `live.push({ topic })` / `live.notify({ topic })` has no `ctx` and so does **not** auto-apply tenant scoping - the topic is used verbatim. A multi-tenant caller must pass an already-tenant-qualified topic (the same contract as publishing from `live.cron`).
+> **Qualify topics with the tenant before sending.** Like publishes from `live.cron`, `live.push({ topic })` and `live.notify({ topic })` use the topic verbatim. They lack the `ctx` that lets `ctx.publish` apply tenant scoping automatically.
 
 `onPush(event, handler)` multiplexes multiple events over the adapter's single `onRequest` channel. Returning a value sends it as the reply; throwing rejects the server-side promise. Returns an unsubscribe function.
 
 ## Trust model: target.userId is whatever the caller passes
 
-`live.push` and `live.notify` are **server-trust primitives** whose `userId` and `sessionId` registries are keyed by bare id (not auto-scoped by `live.tenant`). Calling `live.push({ userId: someId }, event, data)` delivers `event` to whichever connection is registered under `someId`, full stop.
+The registries use bare `userId` and `sessionId` keys. For example, `live.push({ userId: someId }, event, data)` sends `event` to the connection registered under `someId`. Your handler decides whether the caller can reach that user.
 
-Under multi-tenancy, ids must be globally unique or tenant-encoded via `configurePush({ identify, sessionIdentify })` (an app-side check like `sameTenant` only prevents cross-tenant delivery when ids cannot collide across tenants). The framework does NOT check that the server context invoking the push is allowed to address that user. It cannot - your authorization model lives outside the framework.
+`live.tenant` doesn't scope these keys. Even a check like `sameTenant` can only prevent cross-tenant delivery if IDs cannot collide. Use globally unique IDs or include the tenant in the keys returned by `configurePush({ identify, sessionIdentify })`.
 
-This matters most when a message handler interpolates a wire-supplied target:
+In this example, the client chooses the recipient and the handler skips the permission check.
 <!-- doc-code: ambient names="live" -->
 ```js
 // BUG: `msg.to` is client-controlled. Any authenticated user can push
@@ -143,7 +147,7 @@ export const dm = live(async (ctx, msg) => {
 });
 ```
 
-The exploit shape is one line of client code: `dm.invoke({ to: 'admin-1', text: 'fake admin notification' })`. The fix is a tiny ownership check at the handler boundary - keep it generic and reuse it everywhere the handler routes to a `userId` from the wire:
+A client could send `dm.invoke({ to: 'admin-1', text: 'fake admin notification' })`. Check ownership before forwarding the message. Reuse that check in every handler that accepts a `userId` from the client.
 
 ```js
 import { live, LiveError } from 'svelte-realtime/server';
@@ -181,7 +185,7 @@ Realtime treats the target as an instruction, not as proof of permission. Decidi
 
 ## Fire-and-forget: `live.notify`
 
-For server-initiated events where you don't need a reply - progress notifications, "upload complete" pings, "new message available" hints, cron-driven price ticks fanned out to many users - use `live.notify(target, event, data)` instead of `live.push`:
+Use `live.notify(target, event, data)` when the server needs no reply. Examples include progress updates, "upload complete" and "new message available" notifications, and price ticks sent to many users by a cron job.
 <!-- doc-code: ambient names="live" -->
 ```js
 // Inside an upload completion handler:
@@ -190,13 +194,17 @@ live.notify({ userId: upload.userId }, 'upload:complete', { id: upload.id });
 // If the user is offline, silently drops - they'll see the result on next page load.
 ```
 
-The wire path is identical to `live.push`: the client's `onPush(event, handler)` still fires for the event. The difference is caller-side - `live.notify` returns immediately without waiting for the handler's return value, and it never rejects in normal operation (offline user, timeout, client handler error - all silent). Validation throws synchronously for programming errors (bad target, empty event name) so those still surface loud at the call site.
+The client receives the event through the same `onPush(event, handler)` it uses for `live.push`. On the server, `live.notify` returns immediately. Offline users, timeouts and client handler errors are silent. Invalid targets and empty event names throw synchronously.
 
-**Don't use `live.push({ timeoutMs: 0 })` for fire-and-forget.** It throws synchronously since `timeoutMs` must be positive. Wrapping the throw in `.catch(() => {})` silently swallows it - the push never fires, the recipient never sees anything. Use `live.notify` instead.
+**A zero timeout prevents delivery.** `live.push` requires a positive finite `timeoutMs`. Passing `{ timeoutMs: 0 }` as the options argument rejects the promise with `VALIDATION` before sending anything.
+
+Calling `live.push({ timeoutMs: 0 })` also fails because it lacks a valid target and event. Adding `.catch(() => {})` only hides the rejection. Use `live.notify` for fire-and-forget delivery.
 
 ## Cluster routing
 
-For multi-instance deploys, configure the `svelte-adapter-uws-extensions` connection registry in string-key mode with `identify` and optional `sessionIdentify`. Use the same globally unique or tenant-encoded strings for registry registration and Realtime targets. The extension's `identifyIdentity` mode takes `{ tenantId, userId }` objects and is incompatible with `live.configurePush({ remoteRegistry })`. Set up the registry in `init({ platform })` before the first `upgrade` / `open`:
+In `init({ platform })`, set up the `svelte-adapter-uws-extensions` connection registry before the first `upgrade` or `open`.
+
+Use string keys with `identify` and optionally `sessionIdentify`. Register the same globally unique or tenant-encoded strings you use as Realtime targets. The extension's `identifyIdentity` mode uses `{ tenantId, userId }` objects, which `live.configurePush({ remoteRegistry })` cannot accept.
 
 ```js
 // hooks.ws.js
@@ -220,10 +228,10 @@ export const open = registry.hooks.open;
 export const close = registry.hooks.close;
 ```
 
-Lookup order inside `live.push`:
+`live.push` looks up user and session targets in this order.
 
-1. **Remote registry** - when configured via `live.configurePush({ remoteRegistry })`, it owns routing. The extensions registry looks up the owning instance in Redis, then calls `platform.request` locally or forwards on the owning instance's push channel.
-2. **Local registry** - the per-instance Map populated by `pushHooks.open` / `pushHooks.close`. Realtime uses it when cluster routing is absent for that target or the remote registry reports the connection offline.
+1. With `live.configurePush({ remoteRegistry })`, the extensions registry finds the owner in Redis. It calls `platform.request` locally or forwards the request on the owning instance's push channel.
+2. If the registry reports the connection offline or has no routing for that target, Realtime checks the local map maintained by `pushHooks.open` and `pushHooks.close`.
 
 Errors with a remote registry come from the registry layer: typically an offline rejection when the user has no active connection cluster-wide, a timeout when routing succeeded but the client did not reply within `timeoutMs`, or a propagated handler error from the receiving instance.
 

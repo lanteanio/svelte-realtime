@@ -2,7 +2,9 @@
 
 ## Live replay order
 
-Two publishing replicas can deliver adjacent events in reverse order. For streams with a checked replay cursor, the client briefly holds events ahead of a missing sequence. When the earlier event arrives, the client applies the events in order and ignores duplicates at or below the confirmed cursor. If the hole persists, clients stagger their requests to resume from the last contiguous sequence. The server falls back to the loader if replay cannot fill the gap.
+Two replicas can deliver adjacent events in reverse order. With a checked replay cursor, the client briefly holds later events until the missing event arrives. It then applies them in order and ignores duplicates at or below the confirmed cursor.
+
+If the gap persists, clients stagger their requests to resume from the last contiguous sequence. The server falls back to the loader if replay cannot fill the gap.
 
 Application logs can use sparse numbers. A late live entry is still delivered. The client compares the sequence, event and payload to recognize a duplicate, and keeps a row deleted if a higher-numbered deletion already removed it. A jump leaves the next resume without a trusted cursor.
 
@@ -21,9 +23,13 @@ sourceGap(platform, topic, {
 });
 ```
 
-`source` identifies the bridge and `reason` is an optional diagnostic string. `jitterMs` spreads the reloads over a time window. The helper publishes `__realtime.gap` on the subscribed data topic with `seq: false`, so the default relay fans it out across workers. Resolve patterns to concrete topics and retry the signal when the helper returns false.
+Set `source` to the bridge name. Optionally add a diagnostic `reason` and use `jitterMs` to spread out reloads.
 
-Mounted streams validate the notice before discarding resume cursors and reloading authoritative state; notices received before the reload request coalesce, and a later notice supersedes an in-flight snapshot. The adapter checks the full wire frame before projecting the event. Only notices it marks as valid trigger recovery. Fresh subscriptions ignore cached notices and load current state through the normal snapshot path.
+The helper publishes `__realtime.gap` on the subscribed data topic with `seq: false`. The default relay forwards it across workers. Resolve patterns to concrete topics and retry the signal if the helper returns `false`.
+
+The adapter checks the full wire frame before projecting the event. Mounted streams validate the notice and recover only if the adapter marked it valid. They discard resume cursors and reload authoritative state.
+
+Notices that arrive before the reload request share that request. A later notice supersedes an in-flight snapshot. Fresh subscriptions ignore cached notices and load current state through the normal snapshot path.
 
 ## Delta sync
 
@@ -45,16 +51,23 @@ export const inventory = live.stream('inventory', async (ctx) => {
 });
 ```
 
-How it works:
-- On first connect, the client gets the full dataset plus a `version` value
-- On reconnect, the client sends its last known `version`
-- If versions match: server responds with `{ unchanged: true }` (nearly zero bytes)
-- If versions differ: server calls `diff(sinceVersion)` and sends only the changes
-- A sequence resume tries the atomic replay buffer first. An application log can fill an uncovered gap through `delta.fromSeq` before the server resorts to the loader. A backend without `read()` can use an independent application version when the client has no replay generation. If that diff is unavailable, the loader supplies a snapshot.
+On first connection the client receives the full dataset and a `version`. On reconnect it sends the last known `version`.
+
+| Version check | Server response |
+| --- | --- |
+| Versions match | A short `{ unchanged: true }` reply. |
+| Versions differ | The changes returned by `diff(sinceVersion)`, or a fresh loader snapshot if the diff is unavailable. |
+
+When resuming from a sequence, the server first tries the atomic replay buffer. If the buffer cannot cover the gap, `delta.fromSeq` can read an application log before the server falls back to the loader.
+
+A backend without `read()` can use an independent application version if the client has no replay generation. If that diff is unavailable, the loader supplies a snapshot.
 
 ## Sequence-based reconnect with `delta.fromSeq`
 <a id="three-tier-reconnect-with-deltafromseq"></a>
-For sequence-based reconnects, `delta.fromSeq(sinceSeq, ctx, ...args)` is the user-supplied bridge to the durable store. Like `delta.version(ctx, ...args)` and `delta.diff(sinceVersion, ctx, ...args)`, it receives after its cursor the `ctx` and arguments the loader receives, so a stream with a topic factory reads only the events of the topic they name; a hook that ignored them would answer every subscriber with every topic's events, and declaring `diff` or `fromSeq` with at most one parameter on such a stream warns in dev.
+
+Use `delta.fromSeq(sinceSeq, ctx, ...args)` to read from a durable log. All three hooks receive the same context and arguments as the loader. The other two signatures are `delta.version(ctx, ...args)` and `delta.diff(sinceVersion, ctx, ...args)`.
+
+With a topic factory, use the arguments to limit reads to the subscriber's topic. Otherwise every subscriber could see every topic's events. In development, Realtime warns if `diff` or `fromSeq` on such a stream declares at most one parameter.
 
 Return an array to answer the resume, or `null` to request a fresh loader snapshot. A thrown error also falls through to the loader.
 <!-- doc-code: ambient names="live" -->
@@ -77,13 +90,24 @@ export const auditFeed = live.stream(
 // Single worker: publish each new row with its durable sequence. ctx.publish(`audit:${orgId}`, 'created', row, { seq: row.seq });
 ```
 
-For a stream with both `replay` and `delta.fromSeq`, publish each event with its durable sequence, for example `ctx.publish(topic, 'created', row, { seq: row.seq })`. Choose positive safe integers in strictly increasing order per topic. They can be sparse. The buffer answers a resume only if every number after the cursor through its head is present. A gap can also mean a writer reached the buffer late, so even a legitimate jump uses the application log.
+### Number events in commit order
 
-When retention, a restart or an unavailable buffer prevents that read, Realtime calls the log with the same application cursor. Return every missed event oldest first as `{ event, data, seq }`. An empty array confirms the cursor. A replacement loader snapshot clears it unless the server established a caller-numbered head before loading. A counter from a different numbering system cannot seed a log read.
+With `replay` and `delta.fromSeq`, give each durable event a positive safe integer. Numbers must increase strictly in commit order per topic but can be sparse. Publish that number with `ctx.publish(topic, 'created', row, { seq: row.seq })`.
 
-Assign one number to each durable event in commit order and use that number when publishing it. Writers can publish concurrently. If a buffer refuses a late number or still holds a previous generation of automatic counters, Realtime broadcasts the event with its assigned number and reports the refusal once per streak. Keep the loader consistent with the durable log.
+Writers can publish concurrently. If a buffer refuses a late number or still holds an older generation of automatic counters, Realtime broadcasts the event with its assigned number and reports the refusal once per streak.
 
-Without a buffer, `delta.fromSeq` can read directly from the log. On a multi-worker adapter, an ordered source distributes the event to every worker and each local adapter publish takes `{ seq: row.seq, relay: false }`. See the [adapter's publish options](https://github.com/lanteanio/svelte-adapter-uws#platformpublishtopic-event-data-options). With automatic replay numbering, a gap requires a fresh snapshot. A shared `live.flag` can recover directly from its latest buffered value.
+Keep the loader consistent with the durable log.
+
+The buffer needs every number after the cursor through its head. Even a legitimate jump looks like a late writer, so Realtime checks the application log. It uses the same cursor if retention, a restart or an unavailable buffer prevents a read.
+
+- Return every missed event oldest first as `{ event, data, seq }`. An empty array confirms the cursor.
+- A replacement loader snapshot clears the cursor unless the server established a caller-numbered head before loading. A counter from another numbering system cannot seed a log read.
+
+Without a buffer, `delta.fromSeq` can read the log directly. On a multi-worker adapter, use an ordered source to distribute each event to every worker.
+
+Pass `{ seq: row.seq, relay: false }` on each local publish. See the [adapter's publish options](https://github.com/lanteanio/svelte-adapter-uws#platformpublishtopic-event-data-options).
+
+With automatic replay numbering, a gap requires a fresh snapshot. A shared `live.flag` can recover directly from its latest buffered value.
 
 ## Replay
 
@@ -91,7 +115,15 @@ For an external history store, import `authorizeReplay` from `svelte-realtime/se
 
 The active adapter waits for confirmed membership and checks that the same subscription still holds when sending. The helper resolves to `null` on success or a denial reason. You can omit `requestId`. The adapter must expose `authorizeReplay` in its replay plugin.
 
-A checked replay buffer can resume a stream from a sequence and generation confirmed by a subscribe answer. A live frame with the next sequence advances that cursor. A live frame carrying another generation (such as an unbuffered worker publish) is checked with a single jittered cursor resume before replacing the view: if the buffer still holds the stream's generation, the existing view and cursor stay intact; if the buffer restarted, the loader replaces the view. A `rehydrate` notice or persistent sequence gap also recovers over the open socket. Application logs can number events sparsely, so a jump in their live numbers requests a snapshot on the next resume.
+The subscribe reply confirms the sequence and generation that make up a checked replay cursor. Each live frame with the next sequence advances the cursor.
+
+A frame from another generation, such as an unbuffered worker publish, triggers one resume after a random delay. The client checks the cursor before changing the view.
+
+- If the buffer still holds the original generation, the client keeps its view and cursor.
+- If the buffer restarted, the loader replaces the view.
+
+A `rehydrate` notice or a persistent sequence gap also triggers recovery over the open socket. Application logs can number events sparsely, so a jump in their live numbers requests a snapshot on the next resume.
+
 <!-- doc-code: ambient names="live" -->
 ```js
 export const feed = live.stream('feed', async (ctx) => {
@@ -99,11 +131,15 @@ export const feed = live.stream('feed', async (ctx) => {
 }, { merge: 'latest', max: 50, replay: true });
 ```
 
-Use the adapter's in-memory replay plugin or a durable backend implementing atomic `replay.read(topic, seq, epoch)`. Incremental replay requires a paired cursor and a complete run in that generation. A first read on an empty durable topic can create a generation record before any events exist.
+Choose the adapter's in-memory replay plugin or a durable backend with atomic `replay.read(topic, seq, epoch)`. Incremental replay needs the cursor pair and an unbroken run of events in that generation.
+
+The first read of an empty durable topic can create a generation record before any event exists.
 
 The replay end marker sends `{ reqId }` (replay complete) or `{ reqId, truncated: true }` (cache miss). When truncated, the client automatically resets its sequence number and triggers a full refetch.
 
-The same happens when a clustered server proves it lost relayed frames for a topic and sends a `gap` marker: every mounted stream on that topic drops its sequence number and reloads in full on its own, after a random delay inside the window the marker carries, and markers that arrive before that reload goes out share it.
+If a cluster confirms it lost relayed frames, it sends a `gap` marker for the topic. Each mounted stream drops its sequence number and requests a full reload after a random delay within the marker's window.
+
+Further markers received before that request share the same reload.
 
 ### Auto-routing: `replay: true` is the only declaration you need
 
@@ -113,10 +149,16 @@ Set `platform.replay = createReplay(redisClient)` in your hooks. A worker that l
 | --- | --- |
 | `live.stream(topic, loader, { replay: true })` with a string | At declaration. |
 | Leading literal namespace and one argument per segment, e.g. `(ctx, roomId) => 'chat:' + roomId` | The pattern registers at declaration. |
-| Pure topic function whose primitive arguments round-trip from published topic segments, e.g. numeric validators (`Number(id)`) or `live.topic` | Recognized on any worker from published topic names and verified by calling the function with segments of that name. Topic functions must be pure and free of side effects. |
-| Factory reading `ctx`, accepting object arguments, or transforming arguments into forms it rejects on re-entry (e.g. lowercase-only input mapped to uppercase) | When a local subscriber joins the resolved topic. On a shared/async buffer or multi-worker deployment, Realtime emits `replay.factory.unresolved` once per stream even without local readers; declare a `topicMetadata` family so every publisher buffers it. |
+| Pure function whose primitive inputs round-trip through topic segments, such as a numeric validator (`Number(id)`) or `live.topic` | Any worker can verify a published name by calling the function with its segments. |
+| Factory that needs `ctx` or object arguments, or rejects its own output on re-entry | Replay starts when a local subscriber joins the resolved topic. |
 
-Prefer pure round-tripping topic functions or `topicMetadata` families across replicas. Static, pattern-matched and inferred topics use no exact-topic capacity. Topic functions are called with segments of published topic names (without `ctx` access) to recognize topics on workers with no local subscribers, so they must be synchronous, deterministic and side-effect-free.
+A function accepting only lowercase input but emitting uppercase segments cannot round-trip. With a shared or async buffer or multiple workers, Realtime emits `replay.factory.unresolved` once per unresolved stream, even without local readers.
+
+Across replicas, prefer functions that round-trip or declare a `topicMetadata` family so every publisher buffers the events.
+
+Workers can call a topic function with published name segments and no `ctx`, even with no local subscribers. Keep it synchronous, deterministic and free of side effects.
+
+Static, pattern-matched and inferred topics consume no exact-topic capacity.
 
 ## Size exact-topic registries
 
@@ -136,7 +178,9 @@ Unless transferred to an equivalent family, admitted names keep coverage through
 
 ### Shared policies for high-cardinality topics
 
-If an opaque factory reads `ctx`, publishers can still recognize an entire namespace. Configure the same policy in every publisher's startup hooks, including workers that never load the stream. This covers messages sent before the first subscription and while every reader is offline.
+A `topicMetadata` family lets publishers recognize a namespace even when a topic factory reads `ctx`. Install the same policy in every publisher's startup hooks, including workers that never load the stream.
+
+This covers events published before the first subscription and while all readers are offline.
 
 ```js
 import { live, realtime } from 'svelte-realtime/server';
@@ -158,21 +202,47 @@ export const entries = live.stream(
 
 ## Reserve a namespace
 
-A family reserves the entire logical prefix across all tenants and for `scope: 'shared'` topics. `archive:` also covers `@s/archive:...`, with its own replay buffer, on workers without a subscriber too. Use 1 to 128 ASCII letters, digits, underscores or hyphens followed by one colon. A double underscore at the start is reserved. The policy requires replay, a synchronous redaction function, or both. Pass the same function objects for `piiRedact` and its optional `onError` on this worker.
+A family reserves the logical prefix across all tenants and `scope: 'shared'` topics. For example, `archive:` also covers `@s/archive:...` with a separate replay buffer, even on workers without subscribers.
 
-In a background publish the error handler receives a null context. Keep unrelated topics, static streams, channels and competing selectors outside this namespace. A conflicting stream admission fails with `VALIDATION`. This policy governs replay and redaction only. Keep access checks in the stream and deploy any transforms on every publisher too.
+- Use 1 to 128 ASCII letters, digits, underscores or hyphens followed by one colon. A leading double underscore is reserved.
+- Enable replay, provide a synchronous redaction function or do both. On a given worker, reuse the same function objects for `piiRedact` and its optional `onError`.
 
-Each family uses one declaration per policy instead of an exact slot per name. For existing workers, first install the full list while admissions are settled, matching subscribers have left and before any module reload. Matching idle reservations then release their worker, tenant and principal slots without changing the replay buffer or epoch. Existing incompatible policies block installation.
+A background publish passes a null context to the error handler. The policy covers only replay and redaction. Keep access checks in the stream and deploy transforms on every publisher.
+
+Keep unrelated topics, static streams, channels and competing selectors outside the namespace. Conflicting stream admissions fail with `VALIDATION`.
+
+Each family uses one declaration per policy. To install the full list on existing workers, wait until admissions settle and matching subscribers leave. Install it before any module reload. An incompatible existing policy blocks installation.
+
+Matching idle reservations then release their worker, tenant and principal slots. The replay buffer and epoch stay intact.
 
 Configure identical policies on all workers before publishing to the namespace. Restart workers to change or remove a policy. Omitting the list leaves installed policies intact. When changing redaction rules, use a fresh namespace or migrate stored events first. Historical data is not rewritten.
 
-This applies to every sequenced framework publish surface - `ctx.publish`, `ctx.batch(list)`, `ctx.publishBatched(list, options)`, top-level `publish()`, inbound `live.webhook()`, cron auto-publish (`live.cron('* * * * * *', topic, async (ctx) => result)` where `result !== undefined`), and `ctx.publish` from inside cron handlers - without the user wiring anything beyond `replay: true`. (`ctx.publishThrottled` and `ctx.publishDebounced` publish unsequenced `{ seq: false }` by design and bypass the replay buffer, so do not feed a `replay: true` stream through them.)
+### Which publishes enter replay
 
-Realtime calls the replay buffer once. A synchronous return from `ctx.publish()` confirms routing only. The buffer controls whether a storage failure permits local delivery. Incomplete storage, retention or fan-out emits `replay.publish.incomplete` through the operational event sink, including in production. Realtime never repeats a possibly delivered event automatically. Older buffers returning a boolean cannot confirm storage and are reported as indeterminate.
+With the replay plugin installed, `replay: true` routes sequenced events from all of these sources automatically.
+
+- Handler calls to `ctx.publish`, `ctx.batch(list)` and `ctx.publishBatched(list, options)`
+- Top-level `publish()` and inbound `live.webhook()` events
+- Calls to `ctx.publish` inside cron handlers and automatic cron results from `live.cron('* * * * * *', topic, async (ctx) => result)` when `result !== undefined`
+
+Avoid `ctx.publishThrottled` and `ctx.publishDebounced` for a `replay: true` stream. They publish with `{ seq: false }` and bypass the replay buffer.
+
+Realtime calls the replay buffer once. A synchronous return from `ctx.publish()` confirms routing only. The buffer decides whether local delivery can proceed after a storage failure.
+
+Incomplete storage, retention or fan-out emits `replay.publish.incomplete` through the operational event sink, including in production.
+
+A boolean from an older buffer cannot confirm storage, so Realtime reports an indeterminate outcome. It never automatically retries an event that might have reached a subscriber.
 
 ## Write directly to a replay buffer
 
-If you own the buffer and need a receipt, call `await platform.replay.publishOutcome(platform, wireTopic, event, safeData)` on adapters exposing the separate receipt API or `await platform.replay.publish(platform, wireTopic, event, safeData)` on receipt-returning buffers in place of the framework publish. Supply a tenant-scoped wire name and already projected and redacted data. This low-level call bypasses Realtime publication policies.
+If you own the replay buffer and need a receipt, replace the framework publish with the call your adapter supports.
+
+| Receipt API | Call |
+| --- | --- |
+| Separate method | `await platform.replay.publishOutcome(platform, wireTopic, event, safeData)` |
+| Receipt returned directly | `await platform.replay.publish(platform, wireTopic, event, safeData)` |
+
+These calls bypass Realtime publication policies. Supply a tenant-scoped wire name and data you have already projected and redacted.
 
 Inspect `outcome`, `persisted` and `broadcasted` separately. A committed row with no listeners can report `broadcasted: false`. A failed fan-out can follow a committed write and partial delivery. Reconcile an indeterminate outcome against stored history before deciding whether to resend.
 
@@ -190,4 +260,6 @@ function wrapWithReplay(p) {
 
 The framework defers entirely when this marker is present (no double-write to Redis). Without the marker, the framework's auto-routing runs alongside the user proxy's routing and will issue duplicate Redis writes - explicit opt-out is required.
 
-If `replay: true` is declared but `platform.replay` is never set, dev-mode logs a one-time `console.warn` per tracked topic on the first publish, with the install pointer for the replay extension. The worker tracks up to 10,000 topics for these warnings. Production runs silently (no per-publish overhead) and the local broadcast still happens.
+Without `platform.replay`, a `replay: true` stream still broadcasts locally. In development, the first publish per tracked topic logs a `console.warn` with replay extension installation instructions. Each worker tracks up to 10,000 topics.
+
+Production skips the warning and its per-publish overhead.

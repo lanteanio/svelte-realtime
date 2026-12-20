@@ -89,7 +89,15 @@ Use `scopeKey(ctx, ...args)` to define an explicit sharing boundary. It must be 
 
 For example, sessions of the same user with different roles can use `scopeKey: (ctx) => JSON.stringify([ctx.user.id, ctx.user.role])`. Only use an organization-wide key when every member is authorized to receive the same output. Continue to check authorization in the compute function.
 
-The scope and tenant are checked again before each computation and delivery. Scope callbacks use current session data and platform clock, random and hybrid-clock sources, including when those sources are replaced. A connection whose scope changes is unsubscribed from its old output and receives `FORBIDDEN` in its stream error store; resubscribe to receive its new view. Output topics are opaque framework identifiers; their format is not a public API.
+Realtime checks both the scope and the tenant before each computation and
+again before delivery. The scope callback sees current session data and
+the platform's current clock, random number generator and hybrid logical
+clock. If you replace any of those sources, the next check uses the
+replacement.
+
+If the scope changes, Realtime removes the old subscription and puts
+`FORBIDDEN` in the stream's error store. Subscribe again to get the new
+view. Treat output topics as opaque identifiers. Their format can change.
 
 ## Activation
 

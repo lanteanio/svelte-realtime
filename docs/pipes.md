@@ -1,6 +1,12 @@
 # Pipes
 
-Composable server-side stream transforms for initial data. Fixed-source `live.derived()` also applies context-free pipes (`pipe.sort`, `pipe.limit`, `pipe.join`) to shared recomputes, and rejects `pipe.filter()` (always treated as per-subscriber `(ctx, item)`) and ctx-taking custom transforms. Use the stream's `transform` option for live publish projection. When using the Vite plugin, inline the wrapped stream declaration in its exported initializer so the plugin can generate its subscription stub.
+Use pipes to transform initial data on the server. To project live publishes, use the stream's `transform` option.
+
+A fixed-source `live.derived()` also runs `pipe.sort`, `pipe.limit` and `pipe.join` when it recomputes shared data. These transforms need no subscriber context.
+
+Shared recomputes reject custom transforms that take `ctx`. They always reject `pipe.filter()` because its `(ctx, item)` predicate runs per subscriber.
+
+With the Vite plugin, write the wrapped stream declaration inline in the exported initializer so the plugin can generate its subscription stub.
 
 ```js
 // src/live/notifications.js

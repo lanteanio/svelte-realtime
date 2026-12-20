@@ -125,9 +125,11 @@ Each persisted call carries an idempotency key. The queue creates one if needed.
 
 `IDEMPOTENCY_IN_PROGRESS` and `IDEMPOTENCY_CAPACITY` keep the stored row, key and pending caller.
 
-1. Pause the queue without a conflict or replay-error callback. Wait for `retryAfter` (at least one second), or double the delay from one second up to five minutes when no hint is given. A reconnect retries immediately.
-2. Count the wait from the refusal. Concurrent and batch modes also wait for calls sent alongside it. Each refusal checks a 30-second total hold budget. A slow companion call can push a single round past that budget.
-3. If a wait exceeds 30 seconds or would exceed the total, set the call aside. `onReplayError` reports it and later calls proceed. Keep the row and pending caller. Record its due time so even a page reload honors the wait.
+The queue pauses without invoking a conflict or replay-error callback. It waits for `retryAfter` with a one-second minimum. Without a hint, the delay starts at one second and doubles up to five minutes. A reconnect retries immediately.
+
+The wait starts at refusal. Concurrent and batch modes also wait for calls sent alongside the refused call. Each refusal checks a total hold budget of 30 seconds. A slow companion call can take a round past that budget.
+
+If a wait exceeds 30 seconds or would exhaust the remaining budget before it ends, the queue sets that call aside. `onReplayError` reports it and later calls proceed. The row and pending caller stay in place. The saved due time survives a reload.
 
 Further refusals double the backoff up to five minutes. The backoff itself lives in memory. After a reload a repeated refusal can hold the queue again for about 15 seconds before the call is set aside.
 
@@ -143,17 +145,27 @@ Replaying a set-aside call out of order leaves `gapDetected` set. Retention, sco
 
 ## Isolate accounts and handle storage failures
 
-- **`persistKey` prevents cross-user replay.** One browser profile, two logins: without a per-user key, user B's session would replay user A's stored mutations. Use a stable opaque key for each account. Changing `persistKey` or the store within a page switches queues: pending callers from the former scope reject with `OFFLINE_SCOPE_CHANGED`, and its stored rows remain available when that scope is opened again.
+**Use a stable opaque `persistKey` for each account.** Without one, user B can log in to the same browser profile and replay user A's stored mutations.
 
-  The new scope restores its own rows and checkpoint before assigning sequence numbers to new calls. Enabling or disabling persistence also switches queues; configure it before accepting edits. An RPC already sent before the switch can still complete on the server, and its result settles only its original stored row.
-- **Restored mutations have no promise holders** (the page reloaded); their outcomes surface through `onReplayError` / `onConflict` only.
-- **Storage failures degrade, never break.** A blocked or broken IndexedDB (private windows, storage pressure) falls back to in-memory, with a warning in development: a mutation whose write failed still replays on reconnect, but it does not survive a reload, and a [connection closed for good](error-handling.md#connection-closed-for-good) rejects it.
+Changing `persistKey` or the store switches queues. Enabling or disabling persistence also switches queues, so configure it before accepting edits.
 
-  A failed initial scan pauses persistence. The browser retries on `pageshow` or a later write after backoff. Reconfiguring persistence retries as a new scope and rejects old callers with `OFFLINE_SCOPE_CHANGED`. If a later scan fails during replay, this page sends its own calls with their idempotency keys. Restored copies wait for a later successful scan.
+- Pending callers from the old scope reject with `OFFLINE_SCOPE_CHANGED`. Its rows stay available for the next time you open it.
+- An RPC already sent can still complete on the server. Its result settles only its original stored row.
+- The new scope restores its own rows and checkpoint before assigning sequence numbers to new calls.
 
-  A custom store implementing `{ getAll, put, delete, clear }` (see `OfflineStore`) can replace IndexedDB entirely; its `put` resolves once the value is stored and rejects when it could not be, and its `getAll` rejects when it could not read (an answer that is not an array counts as a failed read).
+After a page reload, restored mutations have no waiting promises. Their outcomes reach you only through `onReplayError` or `onConflict`.
 
-The built-in store scans keys before reading values, so an unreadable mutation does not disable the other rows. Its sequence number stays reserved, the row stays stored for a later retry, and newer calls continue to persist. Custom stores can opt in with both `keys(prefix): Promise<string[]>` and `get(key): Promise<any>`; stores with only `getAll` retain the all-or-nothing restore behavior.
+### Storage failures
+
+If IndexedDB is blocked or unavailable, for example in a private window or under storage pressure, the queue falls back to memory. Development builds warn. A failed write can still replay on reconnect, but a reload loses it and a [connection closed for good](error-handling.md#connection-closed-for-good) rejects it.
+
+A failed initial scan pauses persistence. The browser retries on `pageshow` or a later write after backoff. Reconfiguring persistence retries as a new scope and rejects old callers with `OFFLINE_SCOPE_CHANGED`. If a later scan fails during replay, this page sends its own calls with their idempotency keys. Restored copies wait for a later successful scan.
+
+A custom `OfflineStore` implementing `{ getAll, put, delete, clear }` can replace IndexedDB. Its `put` must resolve after storage succeeds and reject on failure. Its `getAll` must reject if it cannot read the queue. Returning anything other than an array also counts as a failed read.
+
+The built-in store lists keys first, then reads each value separately. If a mutation is unreadable, its row stays in storage for a later retry and its sequence number remains reserved. Other rows can still load, and new calls can still be saved.
+
+For the same behavior in a custom store, implement both `keys(prefix): Promise<string[]>` and `get(key): Promise<any>`. With only `getAll`, the whole restore succeeds or fails together.
 
 ## Inspect persistence
 
@@ -196,11 +208,19 @@ Stop edits in every tab before erasing. A peer may still be writing or have a re
 import { pendingMutations, uploading, offlineCheckpoint } from 'svelte-realtime/client';
 ```
 
-- `pendingMutations` - readable store with the live count of queued mutations waiting to be sent; the data source for a "3 pending edits" indicator. A replay takes its calls out of the count before it sends them, while `uploading` is true, and the ones a lost connection stops it from settling come back into it.
-- `uploading` - readable store, `true` while a reconnect drain is replaying: the UI backpressure signal ("pause local writes while the upload pipe is busy").
-- `offlineCheckpoint()` - `{ lastUploadedSeq, gapDetected }`: the highest enqueue seq that replayed successfully, and whether the upload order got a hole (consider refetching affected data). The gap opens when a mutation goes up while one queued before it failed or was dropped in the same upload batch, whichever of the two settled first, or when a mutation fails below one that already went up.
+Use the two readable stores to show upload progress.
 
-  An upload batch is the calls one reconnect replays, together with the replays that carry on one a lost connection or a page that closed cut off; a call the full queue drops counts in the batch that replays next. Persisted alongside the queue; `gapDetected` clears when a later upload batch goes up in full, with nothing failing, nothing cut off and nothing left queued.
+- `pendingMutations` counts mutations waiting to be sent. Use it for a "3 pending edits" indicator. A replay removes calls from the count before sending them. If the connection drops, unsettled calls return to the count.
+- `uploading` is `true` while a reconnect replays calls. Use it to pause local writes during an upload.
+
+`offlineCheckpoint()` returns `{ lastUploadedSeq, gapDetected }`. The checkpoint persists alongside the queue.
+
+- `lastUploadedSeq` is the highest enqueue sequence number that replayed successfully.
+- `gapDetected` flags a successful upload with an earlier mutation that failed or was dropped in the same upload batch. Either call can settle first. A failure below a sequence number already uploaded also flags a gap. Consider refetching the affected data.
+
+An upload batch includes the calls replayed on one reconnect and any later replays needed to finish after a disconnect or page close. If a full queue drops a call, the drop counts toward the next batch.
+
+A later batch clears `gapDetected` only when it finishes without failures or interruptions and leaves the queue empty.
 
 ## Conflict resolution (replayed mutations)
 
@@ -223,4 +243,6 @@ configure({
 - `'lww'`: re-issue the same call once - the local write wins by being applied last.
 - `'custom'`: `onConflict(call, error)` decides (args array = one re-issue with merged args, taken as JSON; an array that cannot be serialized, or anything else = drop).
 
-One retry ever - a second CONFLICT drops. Server-side, apps encode their preconditions in the handler (a version check, an updated-at compare) and throw `LiveError('CONFLICT')` when they fail. CRDT documents never enter this path: merging is the type's own semantics.
+The queue retries at most once. A second `CONFLICT` drops the call.
+
+In your server handler, check the version or last update time and throw `LiveError('CONFLICT')` if the precondition fails. CRDT documents bypass this policy because the type defines how to merge changes.

@@ -73,12 +73,16 @@ const title  = doc.text('title');     // collaborative text (concurrent characte
 doc.transact(() => { meta.set('a', 1); meta.set('b', 2); });  // one atomic wire update
 ```
 
-All named containers share the topic's single update stream. Reads are rune-backed and granular - a write to one map key re-renders only readers of that key - and multiple components mounting the same document share one replica through a reference-counted cache, so `destroy()` is safe to call per component.
+Named containers share one update stream per topic. Rune-backed reads track individual map keys, so a change re-renders only components reading that key.
+
+Components that mount the same document share a cached replica. The cache counts references, so each component can safely call `destroy()` when it unmounts.
 
 ## Local edits and reconnects
 
-- **Local-first by construction.** Reads never await the network (the page renders offline); a write returns synchronously and the template re-renders against the just-written value in the same tick. Accepted updates merge everywhere. A size refusal discards optimistic changes the server has yet to accept and reloads the document on the current connection.
-- **Reconnect and offline are one mechanism.** On every connection open the store runs one idempotent exchange: it tells the server what it has (a compact state vector), receives exactly the missing changes, and uploads exactly what the server lacks. The local replica IS the offline queue - the exchange uploads pending changes within the negotiated limits, and overlapping updates merge idempotently. Any lost frame in between (backpressure, anything) is detected as a dependency gap and self-heals through the same exchange.
+- **Read and write offline.** The page reads from its local replica without waiting for the network. A write returns synchronously and the template updates in the same tick. Accepted edits merge across replicas. A size refusal discards unaccepted changes and reloads the document on the current connection.
+- **Sync on connect.** The replica doubles as the offline queue. Whenever a connection opens, the client sends a compact state vector. It downloads missing changes and uploads edits the server lacks, within the negotiated limits.
+
+  Repeating the exchange is safe. Overlapping changes merge once. If a frame goes missing, for example under backpressure, a dependency gap triggers the same exchange.
 
 ## Document permissions
 
@@ -92,7 +96,7 @@ The client refreshes displayed access on sync. Disable inputs when `readOnly` is
 
 Each connection can hold 128 distinct mounts per document and 1,024 across documents. Pending distinct IDs count until sync settles. Repeated IDs share a reservation and resync uses the existing slot.
 
-Excess syncs fail with `RATE_LIMITED`. Close unused stores to free slots. Other mounts of the same document stay active. Closing the connection releases them all.
+Up to 1,024 sync requests can wait for admission on each socket. Excess requests fail with `RATE_LIMITED`. Close unused stores to free slots. Other mounts of the same document stay active. Closing the connection releases them all.
 
 ## Persistence and sync
 
@@ -100,13 +104,22 @@ Excess syncs fail with `RATE_LIMITED`. Close unused stores to free slots. Other 
 
   Snapshot size or format refusals have typed codes on budget-aware authorities. For unexpected loading or adapter-plugin failures, inspect the server RPC `onError` cause and correlate the request ID with the operational event.
 - **Status is on the store**: `synced` (this connection completed its exchange), `degraded` (the exchange is failing and retrying - also folded into the shared `health` store), `access`, `readOnly`. Documents survive dev-server hot reloads with their unsaved edits intact. An edited guard, validator, store or persistence hook applies at once. `maxUpdateBytes`, `maxDocumentBytes`, `gc` and the persistence schedule keep their values until the dev server restarts, and the console names the document when its limits changed.
-- **The wire is negotiated.** Document frames ride the binary wire per connection (`crdt.protocol:1`) and degrade transparently to JSON envelopes; updates ride a reliable no-reply send (never the volatile drop tier - a dropped edit would desync the document, a buffered one merely arrives late).
+- **Transport.** Each connection negotiates binary document frames (`crdt.protocol:1`) with a fallback to JSON envelopes. Updates use a reliable send without a reply. Buffering may delay an edit, but dropping one on a volatile channel would leave replicas out of sync.
 
-Values are plain JSON values with replace-on-write semantics (`m.set(k, { ...m.get(k), title })`); nested collaborative structures are sibling named containers on the same document, not nested values. Presence (who is here, where their cursor is) stays a sibling concern - pair a document with `live.multiplayer()` / the cursor plugin; ephemeral state never belongs in the document.
+A write replaces the entire plain JSON value. To change only the title, use `m.set(k, { ...m.get(k), title })`. Give nested collaborative structures their own named containers on the same document.
+
+Keep temporary information such as presence and cursor positions out of the document. Pair it with `live.multiplayer()` or the cursor plugin.
 
 ## Document limits and validation
 
-The default client update limit is 256 KiB and the default retained document limit is 1 MiB. Set `maxUpdateBytes` and `maxDocumentBytes` in bytes. An omitted update limit is capped at the document limit. The retained limit includes pending edits. The negotiated WebSocket frame limit also applies, including the cost of representing bytes as numbers on JSON connections. Configuration overrides and validation require an adapter with `features.documentBudget`, such as `0.6.0-next.99`.
+| Option | Default | Counts |
+| --- | ---: | --- |
+| `maxUpdateBytes` | 256 KiB | One update. When omitted, the default is capped at the document limit. |
+| `maxDocumentBytes` | 1 MiB | The retained document, including pending edits. |
+
+Set both limits in bytes. The negotiated WebSocket frame limit also applies. On JSON connections, allow for the extra space to encode bytes as numbers.
+
+To override limits or validate edits, choose an adapter with `features.documentBudget`, such as `0.6.0-next.99`.
 
 Use `guard` for access and `validate` to decide whether to accept the resulting content. The same options work on `live.doc`, `live.map` and `live.array`. This single-worker example accepts a small list of display labels.
 
@@ -131,9 +144,25 @@ export const labels = live.map({
 
 Validation runs synchronously on an isolated Yjs document. Returning `false` refuses the edit with `VALIDATION`. Return `true` or no value to accept. Throw a `LiveError` for an application refusal.
 
-Unexpected exceptions stay on the server and the writer receives `INTERNAL`. The third argument gives the tenant-qualified topic and source. An ordinary `persist.load` snapshot is validated with a null context and source `load`. A submitted edit uses the writer context and source `client`. Keep the callback pure and do not retain the candidate. Waiting edits from a mount are merged into one candidate update per turn so rapid bursts commit together without dropping frames. Transient `OVERLOADED`, `UNAVAILABLE` or missing-earlier-edits replies trigger a state-vector resync that preserves local edits, while content and size refusals (`VALIDATION`, `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `MALFORMED_UPDATE`) discard optimistic changes, reload the accepted version and expose `lastRefusal`.
+Keep the callback pure and do not retain the candidate. Its third argument identifies the tenant-qualified topic and the source. A `persist.load` snapshot uses a null context and source `load`. An edit uses the writer's context and source `client`.
 
-Validation and incremental store admission reuse an isolated per-document checking replica and commit only the incremental update. On Windows x64, Node 24.13.1 with the next.99 adapter, six alternating rounds of `node bench/doc-admission.mjs --shared` measured median single-key edit latency of 6.73 us (local) / 19.68 us (local + `validate`) on a 4 KiB map, 7.11 us / 21.25 us on a 1 MiB map, and 19.00 us (`admissionStore`) / 22.65 us (`admissionStore` + `validate`) on a 1 MiB map before network or database latency (sending ~25 bytes per edit to the store). Benchmark your actual `validate` callback at your write rate.
+The server combines a mount's waiting edits into one candidate per turn. Rapid bursts can commit together without dropping frames.
+
+| Result | What the writer sees |
+| --- | --- |
+| Unexpected exception | The error stays on the server. The writer receives `INTERNAL`. |
+| Transient admission failures (`OVERLOADED`, `UNAVAILABLE`) or missing earlier edits | A state-vector resync preserves local edits. An application `LiveError` with the same code still refuses the edit. |
+| `VALIDATION`, `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE` or `MALFORMED_UPDATE` | The client discards optimistic changes, reloads the accepted version and exposes `lastRefusal`. |
+
+Validation and incremental store admission reuse a separate checking replica per document. Only the incremental update commits. For a single-key edit the store received about 25 bytes in this benchmark.
+
+| Map size and write path | Median edit time | With `validate` |
+| --- | ---: | ---: |
+| 4 KiB, local | 6.73 us | 19.68 us |
+| 1 MiB, local | 7.11 us | 21.25 us |
+| 1 MiB, `admissionStore` | 19.00 us | 22.65 us |
+
+These are six alternating rounds of `node bench/doc-admission.mjs --shared` in a checkout on Windows x64, Node 24.13.1 and the next.99 adapter. They exclude network and database latency. Measure your own `validate` callback at your expected write rate.
 
 When `platform.crdt` is present, `validate` also needs [atomic storage](crdt-cluster.md#atomic-document-admission) on every worker. Without it the first sync fails with `UNAVAILABLE`, the server reports `deployment.capability.missing` with the declaration's name and `onError` receives the error.
 
@@ -141,11 +170,17 @@ When `platform.crdt` is present, `validate` also needs [atomic storage](crdt-clu
 
 ## Running across a cluster
 
-Each socket can hold up to 128 mounts per document and 1,024 across documents. Up to 1,024 sync requests can wait for admission on a socket. The server rejects excess requests with `RATE_LIMITED`. Destroy a channel when the view closes, even during the first sync, to release the mount.
+The [mount limits](#mount-limits) also apply during the first sync. Destroy the channel as soon as the view closes to free its slot.
 
-Document channels reconcile in the background every 30 seconds so a dropped final update can converge without another edit or reconnect. Configure all generated `live.doc()`, `live.map()`, and `live.array()` channels in `vite.config.js` with `realtime({ crdt: { reconcileIntervalMs: 10000 } })`. Use `0` to disable background reconciliation; invalid values retain the adapter default. Finite intervals are capped at `2147483647` ms before reaching the adapter. Text views acquired from a document use that document's channel and cadence.
+Every 30 seconds, document channels reconcile in the background. This catches a missing final update even if nobody edits again or reconnects. A text view shares its document's channel and interval.
 
-On a single process, documents are correct out of the box. Behind a load balancer, two people editing one document land on different instances - so clustered deployments must wire the CRDT coordinator from the extensions package, or the instances will not converge and each will overwrite the others' persisted snapshot:
+Set `realtime({ crdt: { reconcileIntervalMs: 10000 } })` in `vite.config.js` to check every 10 seconds across generated `live.doc()`, `live.map()` and `live.array()` channels.
+
+- Use `0` to disable background checks.
+- Invalid values keep the adapter default.
+- Finite intervals are capped at `2147483647` ms before reaching the adapter.
+
+One process needs no extra coordination. Behind a load balancer, two people can edit the same document on different instances. Connect the CRDT coordinator from the extensions package so replicas converge. Without it, instances can overwrite each other's persisted snapshots.
 
 ```js
 // hooks.server.js (or wherever you wire the Redis bus)

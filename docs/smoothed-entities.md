@@ -78,29 +78,43 @@ And the component constructs the view with the same `apply` - the generated modu
 {/each}
 ```
 
-For a canvas or WebGL renderer with its own frame loop, pass `mode: 'pull'` in the same options object. For example, create `const view = shape.smooth(boardId, { apply, initial: { x: 0, y: 0 }, mode: 'pull' })`. Each frame, call `const frame = view.sample(drawRemote)` once to advance prediction, flush commands and visit interpolated peers. Reuse a visitor with the signature `drawRemote(key, x, y, state, freshness)`. Draw the local entity from `frame.local`. Use `view.forEachRemote(drawRemote)` to revisit the same sample without advancing time.
+If your canvas or WebGL renderer schedules its own frames, pass `mode: 'pull'`. For example, create `const view = shape.smooth(boardId, { apply, initial: { x: 0, y: 0 }, mode: 'pull' })`.
 
-The adapter reuses the frame and local record. Read them before the next sample or teardown, and copy any data your renderer needs to retain. Stop the loop before `view.destroy()`. The default push mode owns frame scheduling and provides the reactive `local` and `remote` snapshots used above. Choose one mode per view.
+1. Reuse a visitor with the signature `drawRemote(key, x, y, state, freshness)`.
+2. Call `const frame = view.sample(drawRemote)` once per frame. This advances prediction, flushes commands and visits interpolated peers.
+3. Draw your own entity from `frame.local`. To revisit the same sample without advancing time, call `view.forEachRemote(drawRemote)`.
+
+The adapter reuses the frame and local record. Read them before sampling again or tearing down the view. Copy anything you want to keep. Stop your loop before calling `view.destroy()`.
+
+Choose one mode per view. The default push mode schedules frames for you and exposes the reactive `local` and `remote` snapshots shown above.
 
 ## Prediction and delivery
 
 - **The local entity is predicted.** `view.command(cmd)` applies your function immediately, so `view.local` moves this frame, and transmits the command (frame-batched, fire-and-forget - loss is recovered by reconciliation, never retransmission). The server applies the same commands through the same function on its authoritative tick and acknowledges each owner with the resulting state.
 
   When the acknowledged state disagrees with the prediction, the simulation adopts the server's answer immediately and the *rendered* position eases over a short window (`smoothTimeMs`, default 100) - unless the divergence is below `errorThreshold` (default 1), where easing would smear precision for nothing and the correction snaps silently.
-- **Remote entities render slightly in the past.** Their positions interpolate between server updates on a server-synced clock, so a dropped or late frame is invisible. `interpolationMs: 'auto'` (the default) tracks twice the measured update interval and collapses toward its floor when updates arrive at display rate. State fields beyond `x`/`y` are latest-value.
-- **The wire cadence can drop below the tick rate** (`broadcastHz`): the simulation keeps ticking at `tickMs`, but entity updates go out every Nth tick, with the motion of skipped ticks coalesced into the next frame (each entity's *current* state, never a stale one) and the interpolation above covering the widened gap - a 60Hz simulation broadcasting at 20Hz cuts the fan-out bandwidth to a third, which is usually the scaling ceiling long before CPU. Discrete events and removals stay per-tick. By default every tick broadcasts.
+- **Remote motion.** Peers render slightly in the past. A server-synced clock lets the client interpolate `x` and `y` between updates to cover late or missing frames. Other fields use the latest values.
+
+  The default `interpolationMs: 'auto'` tracks twice the measured update interval. As updates approach display rate, the delay approaches its minimum.
+- **Broadcast rate.** By default every tick broadcasts. Lower `broadcastHz` to send motion less often while the simulation keeps ticking at `tickMs`. Each broadcast combines skipped updates and sends the current state. Interpolation covers the gap. Events and removals still go out each tick.
+
+  For example, a 60 Hz simulation broadcasting at 20 Hz sends continuous motion every third tick. This cuts motion traffic to about a third when bandwidth limits the number of viewers.
 - **Spread publication work** with `stagger: true` alongside a lower `broadcastHz` on broadcast or cell rooms. A 60 Hz simulation broadcasting at 20 Hz spreads continuous motion over three ticks, with 50 ms between samples of each entity. Cell arrivals and crossings publish immediately. Set `interpolationMs: 100` on the client for this example, twice the interval between samples. Automatic interpolation measures the shorter gap between frames across all entities and can render too early.
 
   Staggering can increase total CPU time and frames per viewer. Compare tick latency and CPU with `node bench/smooth-phases.mjs --base HEAD` in a checkout before enabling it. The default keeps publications aligned. Per-viewer interest always stays aligned.
 - **Owner acknowledgements** normally go out for every tick that processes input. When one callback catches up several overdue ticks it sends the latest acknowledgement per player. Use `ackHz: 20` with a 60 Hz simulation to confirm continuous inputs every third tick.
 
   The target must be at least 1 Hz and rounds to a whole number of ticks. Discrete events and `world.set` corrections flush that player's pending acknowledgement immediately. The room flushes all remaining acknowledgements when it goes idle. Keep the interval shorter than the client prediction window, allowing for network delay and the number of inputs the window can hold.
-- **Echo suppression is on by default** (`noEcho`): broadcasts of an owner's own commanded updates skip that owner - the acknowledgement already carries the authoritative copy, so the echo would be wasted bytes that fight the prediction. `onMissing` motion produces no acknowledgement and broadcasts to the owner too.
-- **One entity per identity per topic**, keyed like presence rosters (`identify`-style user keys, or per-connection guest keys). A second tab takes ownership by constructing a view (its sync re-binds the entity); it never races commands against the first. Ownership is last-sync-wins: a dispossessed view's commands are silently ignored until its un-acked window overflows, and the overflow recovery resync re-takes ownership - so exactly one view per identity should be commanding at a time.
+- **Echo suppression.** By default `noEcho` skips sending a player's commanded motion back to that player. The acknowledgement already contains the authoritative state. Motion from `onMissing` has no acknowledgement, so the owner receives the broadcast too.
+- **One controller.** Each identity has one entity per topic. Keys follow presence rules, with `identify`-style user keys and per-connection guest keys. The last view to sync owns the entity, so opening a second tab transfers control.
+
+  The server silently ignores commands from the previous view. If that view fills its unacknowledged command window, recovery sync takes control back. Send commands from only one view per identity.
 - **Side effects in `apply` must guard on `ctx.firstTime`** - reconciliation replays commands, and the flag is true only on a command's first application. Randomness inside `apply` must come from `ctx.rng` (reseeded per command id, identical on prediction, replay, and the server); `Math.random()` there is the documented mistake that turns every random command into a misprediction.
 
   `ctx.key` names the entity whose command is being applied - the attribution handle for authoritative side effects (who fired the shot, whose action to log): the server sets it for every application, and the owner's own prediction reports the same key (null until the first sync reply announces the identity).
-- **Discrete one-shot events ride the channel, not state.** A muzzle flash, a hit, a pickup is a fire-once effect, not a position. Call `ctx.emitEvent(type, data, opts?)` inside `apply` and subscribe with `const off = view.onEvent((e) => { if (e.type === 'shot') flash(e.data); })`. The owner draws it the instant its command is read (`origin:'local'`, suppressed on every reconciliation replay by the same `ctx.firstTime` gate), and the authority broadcasts it author-excluded so other clients see it (`origin:'server'`) while the owner never double-draws its own.
+- **One-shot events.** Use `ctx.emitEvent(type, data, opts?)` inside `apply` for a muzzle flash, hit or pickup. Listen with `const off = view.onEvent((e) => { if (e.type === 'shot') flash(e.data); })`.
+
+  The owner draws it immediately (`origin:'local'`). The `ctx.firstTime` check suppresses repeats during reconciliation. The server sends the event to everyone else (`origin:'server'`), so the owner draws it only once.
 
   The optimistic and authoritative copies of one event share a `<commandId>:<ordinal>` key, so a handler that receives both can correlate them.
 
@@ -125,7 +139,7 @@ The adapter reuses the frame and local record. Read them before the next sample 
   Publication errors reach `onError` with the thrown value. Drain failures reach the [standalone handler](error-reporting.md#standalone-onerror) with the topic and `SmoothDrainError`. Its `cause` is the thrown value and its `partial` output has already been delivered.
 
   Without a handler, [`REALTIME-ERR-SMOOTH-DRAIN`](errors.md#realtime-err-smooth-drain) reaches the operational sink at most once a minute per declaration, with phase and suppression count.
-- **Recovery is explicit.** If the server stops acknowledging long enough that the un-acked command window overflows (`windowCap` 256 commands or `windowMaxAgeMs` 3000ms), prediction is killed rather than allowed to run away: the entity renders the last authoritative state, `view.overflowed` reads true, the shared `health` store reads `'degraded'`, and the view resyncs; the next acknowledgement re-engages prediction.
+- **Recovery.** Prediction stops if outstanding commands exceed the window (`windowCap` defaults to 256 commands and `windowMaxAgeMs` to 3000ms). The view shows the last authoritative state and resyncs. During recovery `view.overflowed` is true and the shared `health` store reads `'degraded'`. The next acknowledgement restarts prediction.
 - **The remote world has its own health signal.** `view.overflowed` watches the *local* command window; a blackout where the server stops sending *remote* frames on a still-open socket is invisible to it. `view.stalled` covers that gap - true once no authority frame has arrived for the channel's stall window (`stallMs`, default 1000) while remote entities are tracked, clearing when frames resume, and folding into the same `health` `'degraded'` state so one banner covers both.
 
   Per entity, `view.freshness(key)` reports `'live'`, `'coasting'` (dead-reckoned within the extrapolation cap), or `'stale'` (frozen on stale data), so a renderer can dim a coasting ghost: `<Box ... class:stale={view.freshness(key) === 'stale'} />`. The same tag also rides each `remote` state under the exported `SMOOTH_FRESHNESS` Symbol.
@@ -205,7 +219,9 @@ export const arena = live.smooth({
 
 `budget` puts a hard per-subscriber ceiling on how many entities one tick delivers: past it the due set trims farthest-first (band, then distance - the fringe fades before the duel next to you), and a trimmed entity stays owed, delivering the moment the budget frees, so motion is throttled, never lost.
 
-The ceiling also tightens itself for a subscriber whose socket is backpressured - the server reads each connection's outbound queue as it culls, scaling the budget down smoothly (to a floor of one) as the queue approaches the transport's shedding limit - so a congested client sheds its fringe gracefully instead of having the transport drop arbitrary frames, and a lagging shooter's rewind reach widens automatically with its real delivery cadence. Always-visible entities ride above the ceiling. With `cells: true`, a budget requires `perViewer: true`.
+The server checks each socket's outbound queue during culling. As the queue approaches the transport's shedding limit, the budget shrinks gradually to a minimum of one. Distant entities drop out first, reducing arbitrary frame loss. Always-visible entities stay outside this limit.
+
+Slower delivery also extends a shooter's rewind reach to match the measured cadence. With `cells: true`, a budget requires `perViewer: true`.
 
 ## Choose the center
 
@@ -219,7 +235,9 @@ For a moving camera, pass `center: { minDelta: 4, minIntervalMs: 100 }` to `shap
 
 Centers must resolve to finite safe integer grid endpoints for the configured radius and cell size. Unsupported reports leave the previous center in place. A `centerPolicy` callback can clamp the report.
 
-Ordinary interest uses a bounded flat scan if the index is unsafe or too costly. Cells mode allows 4,096 spatial cells including one cell of hysteresis plus the always-visible cell. Increase `interest.cell` or reduce `interest.radius` if configuration exceeds that bound.
+Ordinary interest falls back to a bounded flat scan when the index is unsafe or too costly. Cells mode allows 4,096 spatial cells including one cell of hysteresis, plus the always-visible cell.
+
+A configuration that exceeds that bound throws at declaration. Increase `interest.cell` or reduce `interest.radius`.
 
 ## Restrict camera reports
 
@@ -229,7 +247,7 @@ Choose `interest.centerPolicy` to control what the client can ask to see. This a
 | --- | --- |
 | `'any'` (default) | Let clients choose a view, for example on a shared canvas. A modified client can request any part of the map. |
 | `'own-entity'` | For authoritative games, keep a positioned player centered on their own entity. Spectators without positions keep the free camera. |
-| `(ctx, center, ownPos) => boolean | { x, y }` | Accept, reject or return a clamped point. Throwing rejects the report. |
+| `(ctx, center, ownPos) => boolean \| { x, y }` | Accept, reject or return a clamped point. Throwing rejects the report. |
 
 Rejection removes a previous override. Clearing is always allowed.
 
@@ -241,7 +259,9 @@ Return a **new object** from `apply` when state changes. In-place mutation looks
 
 The owner filters for local subscribers using the cluster-wide catalog. Receiving workers seed their own catalogs from the owner's cold-join snapshot, including stationary entities, then apply relayed updates. Each filters the final hop for its own subscribers. The relay carries all updates because the owner does not hold remote subscribers' centers.
 
-**Distance and density controls.** With `cells: true`, shared delivery keeps ignoring `lod` unless you add `perViewer: true`. This switches the room to indexed per-viewer delivery, including on receiving workers. The server computes each viewer's set and sends individually. The sync reply omits `cells: 1`. Measure CPU before switching a large room.
+**Distance and density controls.** Shared delivery with `cells: true` ignores `lod`. Set `perViewer: true` to enable it. Each worker, including a receiving worker, then uses the index to compute each viewer's set and sends updates individually.
+
+The sync reply omits `cells: 1` in this mode. Measure CPU before switching a large room.
 
 For example, set `lod: [{ within: 200, rate: 1 }, { within: 500, rate: 2 }]` at radius 500. The outer band gets every second delivery pass during steady motion. Adding `hotspot: { nearest: 50, rate: 4 }` keeps the nearest 50 positioned peers on their normal band cadence and spreads other peers across at least four passes.
 
@@ -249,7 +269,9 @@ First sight, band changes, wakeups and final idle delivery can send more. Use `b
 
 In either mode, `sleepKey: state => state.resting ? state.revision : null` sends the sleeping state once per revision. Use the same string or finite number only while the entire replicated state stays equivalent, including its position. Returning `null` wakes the entity. Simulation and acknowledgements continue, and joins see the current state, including changes made while a subscribe hook still checks the new socket.
 
-When a camera or a moving subscriber enters a shared cell, the server sends that subscriber the sleeping entities it does not have yet, up to 256 per frame. The client keeps the entities of a cell it left, so coming back only brings those that came to rest in the meantime. Existing subscribers receive no extra updates. A cluster edge uses the owner's clock for these frames, as for all others. An entity that leaves the room or jumps to another cell while asleep disappears for every viewer, also for one that only knows it from a join.
+When a subscriber or camera enters a shared cell, the server sends that viewer up to 256 missing sleeping entities per frame. Other subscribers receive no extra traffic. Cluster edges use the owner's clock for these frames.
+
+The client keeps entities when it leaves a cell. On return it needs only those that came to rest in the meantime. If a sleeping entity leaves the room or moves to another cell, every viewer loses it, including viewers who saw it only on join.
 
 ## Cell subscriptions
 
@@ -277,7 +299,10 @@ A subscriber's own entity still rides the self channel (predicted + reconciled);
 
 Choose by population: per-client `interest` (above) for a small-to-mid room where each client's view is individual; `interest: { cells: true }` for an arena of thousands. Both leave the `interest`-off broadcast path byte-identical. `hitTest` composes with `cells`: the shooter's candidate set is then its cell subscription - the exact set replicated to it - instead of the per-client relevancy membership, with the same rewind-instant radius gate on top.
 
-Authorize the logical cell topics `__smoothcell:<topic>#<x>,<y>` and `__smoothcell:<topic>#all` in your subscription hook as well as the base topic. A sync or explicit camera placement waits for all required grants. A refusal rolls back new subscriptions. While following a moving entity, the server drops distant cells immediately, keeps granted cells within the hysteresis margin and retries missing grants on subsequent movement. Camera subscriptions belong to each socket, including spectators that position a camera before sync.
+Authorize the base topic and both logical cell topics in the subscription hook, `__smoothcell:<topic>#<x>,<y>` and `__smoothcell:<topic>#all`. Camera subscriptions belong to each socket, even for spectators who place a camera before sync.
+
+- Sync and explicit camera placement wait for all grants. A refusal rolls back new subscriptions.
+- While following a moving entity, the server drops distant cells immediately. It keeps granted cells within the hysteresis margin and retries missing grants on subsequent movement.
 
 ## Spectators
 
@@ -343,14 +368,20 @@ How it behaves:
 - **The candidate set is the shooter's replicated set, evaluated at the rewind instant.** You cannot rewind or hit an entity that was never replicated to the shooter, so the candidate set is exactly the `interest` membership - the per-client relevancy set, or under `cells: true` the entities in the shooter's subscribed cells - and the client supplies none of it: it cannot widen the set.
 
   Membership is measured geometrically at the rewound instant, not at receipt: a target the shooter had on screen when it fired is a valid hit even if it drifted out of range while the shot was in flight, and one that drifted in only after the shot was fired is not.
-- **Narrowphase is yours to pick.** Give a declarative `hitbox` (`{ shape:'circle', radius }` or `{ shape:'aabb', w, h }`) and the framework runs the ray test, or supply `resolve(shot, target, ctx)` for custom geometry. Either way the framework owns the rewind and the candidate gate, and the rewound `target.state` carries the time-correct stance - a crouch or a raised shield that was up when the shooter fired is honored.
+- **Ray tests.** Choose a `hitbox` of `{ shape:'circle', radius }` or `{ shape:'aabb', w, h }` for a built-in ray test. For custom geometry, supply `resolve(shot, target, ctx)`.
+
+  In both cases the framework rewinds and selects candidates. `target.state` reflects the stance at the time of the shot, including a crouch or raised shield.
 - **`onHit(ctx, target, info)` is the consequence, run nearest-first.** `target` is `{ key, pos, state }` (rewound) and `info` is `{ dist, point, fraction, rewindAt, rewindMs, fallback }`. `rewindMs` is the server-applied rewind duration in milliseconds, after the measured reach and `maxRewindMs` bounds; it is `0` when no rewind is requested or `fallback: true` uses current state because history could not serve the rewind.
 
-  Forward this duration in a hit event to display it; `rewindAt` is on the room's monotonic clock and must not be subtracted from `Date.now()`. Inside it, `ctx.applyTo(victimKey, cmd)` applies an authoritative cross-entity mutation - a hit dropping the victim's health, a server-initiated update the victim still receives, so its own prediction is undisturbed - and `ctx.emitEvent(type, data, opts?)` signals the hit on the `view.onEvent` channel (the shooter's hit marker and the victim alike see it; `opts.key` overrides the event key, default the shooter; under `interest.cells`, non-global events route to `opts.pos`, `opts.entity`, or the shooter's cell unless `{ global: true }` is passed).
+  Forward `rewindMs` in the hit event to display the duration. Never subtract `rewindAt` from `Date.now()`. It uses the room's monotonic clock.
+
+  - Use `ctx.applyTo(victimKey, cmd)` to apply damage. The victim receives the authoritative update without disrupting local prediction.
+  - Use `ctx.emitEvent(type, data, opts?)` to send a hit event through `view.onEvent`. The key defaults to the shooter. Override it with `opts.key`.
+  - With `interest.cells`, events route to `opts.pos`, `opts.entity` or the shooter's cell. Pass `{ global: true }` to reach the whole room.
 
   The ray penetrates by default - `onHit` fires for every body it passes through, nearest first - so return `{ stop: true }` for the common hitscan-blocks-on-the-first-body case. `onHit` may be async.
-- **`view.shoot(cmd)` is fire-and-forget and never predicted.** A shot owns no entity state to predict, so it bypasses the prediction ring entirely; its outcome arrives as a discrete `view.onEvent`, not a reconciliation, and a lost shot is yours to retransmit (the framework never does). Inert on a topic declared without `hitTest`.
-- **Safe by construction.** The rewind never extrapolates; a candidate whose path straddles a death/respawn gap misses rather than resolving against a phantom position between the corpse and the spawn point; and a hostile, out-of-window, or replayed render-time (a captured shot resent to re-resolve an old enemy lineup) fails safe to the current position - every ambiguity favors the defender.
+- **Shooting.** `view.shoot(cmd)` bypasses prediction. A shot changes no local entity state. Listen for the outcome on `view.onEvent`. The framework never retransmits a lost shot, so handle retries yourself. Without `hitTest` the call has no effect.
+- **Ambiguous timing.** Rewind never extrapolates. A path crossing a death and respawn gap misses. An invalid, out-of-window or replayed render time uses the current position. This prevents a repeated shot from targeting an old lineup.
 
 ## Set a rewind limit
 
@@ -362,19 +393,25 @@ Other knobs (all optional): `teleportThreshold` (position units - abort the rewi
 
 The interpolation leg of the reach is **server-measured and never client-trusted** by design - that is the trust boundary the whole rewind window rests on. For application-owned projectiles, see [custom projectile simulation](custom-projectiles.md).
 
-> **Coordinate spaces.** `hitTest.position` defaults to `interest.position` so the rewind gate and the relevancy set share one space. Supplying a *custom* `position` in a different coordinate space makes the framework skip the rewind-instant candidate gate (mixing spaces would be unsound) and fall back to receipt-time membership - still interest-space correct, just not rewind-instant precise. Keep `hitTest.position` and `interest.position` in the same coordinate space unless you have a specific reason not to.
+> **Coordinate spaces.** Leave `hitTest.position` unset or reuse the same function as `interest.position` to check membership at the instant of rewind. A different function, even one returning the same coordinates, uses membership at receipt time. The same fallback applies when the shooter's rewound position is missing.
 
-**`detectionHook`** is optional. When render timing is available it receives `{ identity, minUplink, maxUplink, reach, interpDelay, divergence, ackMissing }`. `ackMissing` means that this sample had no usable echo. The uplink estimates may still reflect earlier samples. These measurements depend on client reports and ordinary network jitter. A throwing hook does not change the result. A quick reconnect under the same identity retains the timing history for up to `maxRewindMs`, with space for 1,024 recently departed players per topic.
+The optional `detectionHook` receives `{ identity, minUplink, maxUplink, reach, interpDelay, divergence, ackMissing }` when render timing is available. If `ackMissing` is true, the current sample lacks a usable echo. Uplink estimates can still reflect earlier samples.
+
+Client reports and network jitter affect these measurements. A throwing hook leaves the result unchanged. To support quick reconnects under the same identity, each topic keeps timing history for up to `maxRewindMs` for 1,024 recently departed players.
 
 **`defenderAllowance`** (opt-in, off by default) leans further toward the holder than the flat `maxRewindMs` cap does, but only for the case that stings most - getting shot after reaching cover.
 
 Because the framework has positions, not occlusion, you supply `defenderAllowance: { exposure(shooterState, targetState), allowanceMs }`: `exposure` is your wall / cover test (do these two see each other), and a candidate visible to the shooter at the rewind instant but occluded by `min(now, rewindAt + allowanceMs)` - it reached cover within the window - is dropped from that shot.
 
-It is **strictly subtractive**: it can only ever turn a hit into a miss, never the reverse, so it can never help a shooter regardless of how your occlusion relates to the shot geometry; a throwing `exposure` fails safe to no grace; and `allowanceMs` only ever relaxes `maxRewindMs` toward the present, never past it. Leave it off to favor the shooter within the cap (the default); turn it on, tuned to your arena, to give a holder who reached cover the benefit of the doubt.
+This option can turn a hit into a miss only. A throwing `exposure` grants no grace. `allowanceMs` can move the `maxRewindMs` bound toward the present but never beyond it.
+
+The default favors the shooter within the cap. To favor a defender who reached cover, enable the option and tune the allowance to your arena.
 
 The client echoes the server-authored stamp the rewind window is computed from. **Off by default and gated end to end on `hitTest`**, so the broadcast hot path and the wire are byte-identical when it is off.
 
-Works single-instance and across the cluster: a shot from an instance that does not own the topic is measured at that edge (the replay defense and the latency picture run against the reconstructed owner clock) and forwarded as bounded durations to the owner, which resolves it on its own ring axis - the inter-instance hop is never folded into the rewind window. Forwarded shots need a coordinator that carries them. Without forwarding, a shot on a non-owner has no effect.
+On a single instance the owner measures and resolves the shot. In a cluster, the receiving edge reconstructs the owner's clock to check for replay and measure latency. It forwards bounded durations so the owner can use its own history without counting the network hop as rewind time.
+
+Choose a coordinator that forwards shots. Without forwarding, a shot received by a non-owner has no effect.
 
 ## Server logic
 
@@ -402,7 +439,19 @@ export const arena = live.smooth({
 });
 ```
 
-The `world` view is the whole surface: `topic` (the resolved room name - one hook serves every room of its topic family, so per-room server state like a projectile world keys off it), `get`/`catalog` (reads), `set(key, state)` (replace + broadcast + wake - teleports, respawns), `applyTo(key, cmd)` (through the shared `apply`, exactly like the shot context's `applyTo`; lands on the next tick, since commands land on drains), `ensure(key, initialState?)` (a server entity - it starts active so `onMissing` drives it from its first tick, is remote to every client like any other peer, is fully hit-testable, and lives until `remove`; omitting `initialState` seeds it like a client entity, including from a warm-handoff snapshot), and `remove(key)` (departure broadcast).
+One hook serves every room in a topic family. Use the `world` members to read the room, update entities and manage server-controlled characters.
+
+| Member | How to use it |
+| --- | --- |
+| `topic` | Key per-room state, such as projectiles, by this resolved room name. |
+| `get` / `catalog` | Call `get(key)` for the current state or `undefined`. Use `catalog()` for a snapshot of all entities after processing commands. |
+| `tickHealth()` | Read the room's tick timing and overrun counters. |
+| `set(key, state)` | Replace the state, wake the entity and broadcast the change. Use this for teleports and respawns. |
+| `applyTo(key, cmd)` | Queue a command for the next tick through the shared `apply`, just like `applyTo` in a shot handler. |
+| `ensure(key, initialState?)` | Create a server entity if absent. It starts active so `onMissing` runs from the first tick. |
+| `remove(key)` | Remove the entity and broadcast its departure. |
+
+Server entities appear as remote peers to every client, participate in hit tests and live until `remove`. Omit `initialState` to use the same initialization as a client entity, including any warm-handoff snapshot.
 
 Everything composes downstream unchanged - interest culls NPCs like players, cells mode routes their updates to cell topics, `hitTest` rewinds them.
 
@@ -420,11 +469,15 @@ Use `tickMs` for fixed simulation steps and the hook's `t` for wall-clock deadli
 
 Three things to know. Ticking stays demand-armed: when every entity rests, ticks - and `onTick` - stop until the next command or sync; return `true` from `onTick` to request the next tick anyway (the heartbeat for time-based logic like respawn timers - return it while timers are pending, and the topic goes fully idle when you stop).
 
-On a cluster, `onTick` runs on the topic's owning instance only (where the authoritative tick runs); server entities live with that tick, and after an ownership handoff the new owner's first `onTick` simply re-ensures them (with `snapshot: true`, their states recover through the same warm-handoff path as everyone else). And server entities share the key space with client identities, so give them their own namespace (an `npc:` prefix) - a client whose identity matched a server key would take the entity over at sync.
+In a cluster only the topic owner runs `onTick`. Server entities live with that tick. After a handoff, call `ensure` again on the new owner's first tick. With `snapshot: true`, server entities recover through the same warm handoff as client entities.
+
+Reserve a key prefix such as `npc:` for server entities. Client identities share the same key space. A matching identity takes control of the entity on sync.
 
 A throwing `onTick` never kills the tick. Off by default.
 
-Use `onEmpty(topic)` to release per-room state when the instance discards a room after its last entity or local subscriber leaves. It runs once, synchronously, after cleanup; an ownership handoff with local subscribers does not count as empty. A later join creates a fresh record. A throwing hook does not interrupt cleanup.
+Free per-room state in `onEmpty(topic)`. The hook runs synchronously once after the instance discards the room when its last entity or local subscriber leaves. A throwing hook cannot interrupt cleanup.
+
+A handoff with local subscribers keeps the room open. After cleanup, a later join creates a fresh record.
 
 ## Compact wire views
 

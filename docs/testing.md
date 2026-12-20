@@ -81,7 +81,7 @@ Pass your `hooks.ws` exports or the result of `realtime(...)` as `createTestEnv(
 | `events` | All pub/sub events received |
 | `hasMore` | Whether more pages are available |
 | `waitFor(predicate, timeout?)` | Wait for a value matching a predicate |
-| `simulatePublish(event, data)` | Publish a server-side event to this stream's topic. Equivalent to `env.platform.publish(stream.topic, event, data)`, but discoverable on the stream return where the test is already focused. Throws if the topic is not yet known (await the initial subscribe first). |
+| `simulatePublish(event, data)` | Send a server event with `env.platform.publish(stream.topic, event, data)`. Await the first subscription. The call throws if the topic is still unknown. |
 
 ## Chaos harness
 
@@ -122,7 +122,11 @@ For genuine concurrent Yjs map, array and text operations over native document R
 
 ## Direct ctx unit tests
 
-`createTestContext({ user })` builds a `ctx`-shaped object suitable for direct unit tests of guards and predicates. Publish helpers do nothing; `now`, `random` and `hlc` use the platform's clock and random sources; `setAlarm`, `deleteAlarm` and `compensate` throw as they do outside an alarm stream or history. The user / cursor / connectionId / requestId / traceContext / rerun can be overridden. A supplied Platform's `trace` surface is mirrored onto the context. Use this when the function under test takes `ctx` and synchronously returns a value; reach for `createTestEnv()` only when you need full publish/subscribe round-trips.
+Use `createTestContext({ user })` to test a synchronous guard or predicate that takes `ctx`. For a full publish/subscribe round trip use `createTestEnv()`.
+
+- Override `user`, `cursor`, `connectionId`, `requestId`, `traceContext` or `rerun` as needed.
+- `now`, `random` and `hlc` use the platform's clock and random sources. A supplied Platform also exposes its `trace` on the context.
+- Publish helpers do nothing. `setAlarm`, `deleteAlarm` and `compensate` throw, just as they do outside an alarm stream or history.
 
 ```js
 import { createTestContext } from 'svelte-realtime/testing';
@@ -159,7 +163,9 @@ Responses must be JSON-serializable (wire responses always are); an unknown ref 
 
 ## Asserting guard rejections
 
-`expectGuardRejects(promise, expectedCode?)` awaits a call, asserts it rejected with a `LiveError` of the expected code (default `'FORBIDDEN'`), and returns the error. An accepted anonymous connection from `env.connect()` or `env.connect(null)` has user data with a loopback `remoteAddress`, like the adapter. Check the user or session ID to decide whether it is authenticated.
+`expectGuardRejects(promise, expectedCode?)` waits for a rejection, checks for a `LiveError` with the expected code and returns that error. The default code is `'FORBIDDEN'`.
+
+Check the user or session ID to determine authentication. As on the adapter, an anonymous connection accepted by `env.connect()` or `env.connect(null)` still has user data with a loopback `remoteAddress`.
 
 ```js
 import { createTestEnv, expectGuardRejects } from 'svelte-realtime/testing';

@@ -126,7 +126,9 @@ export function upgrade({ cookies }) {
 }
 ```
 
-`setBus(bus)` and `configureCron({ bus })` write the same backing state; pick whichever reads better at the call site. `getBus()`, `getPlatform()`, and `publish(topic, event, data)` are exported for diagnostics and for publishing from outside a framework handler (e.g. a `+server.js` HTTP endpoint).
+Both `setBus(bus)` and `configureCron({ bus })` set the same bus. You only need one of them.
+
+For diagnostics, read the current bus and platform with `getBus()` and `getPlatform()`. To send an event from outside a framework handler, such as a `+server.js` HTTP endpoint, call the exported `publish(topic, event, data)`.
 
 No changes needed in your live modules either way. `ctx.publish` delegates to whatever composed platform reached the handler, so cluster relay is transparent to user code.
 
@@ -134,13 +136,15 @@ If you already run Postgres and don't need Redis, you can use the [LISTEN/NOTIFY
 
 ## What the extensions handle
 
-When you add the Redis extensions from [svelte-adapter-uws-extensions](https://github.com/lanteanio/svelte-adapter-uws-extensions), you get:
+The Redis extensions from [svelte-adapter-uws-extensions](https://github.com/lanteanio/svelte-adapter-uws-extensions) handle delivery and recovery across instances.
 
-- **Cross-instance pub/sub** with echo suppression (messages from the same instance are dropped on receive) and microtask-batched Redis pipelines (multiple publishes in one event loop tick become a single Redis roundtrip)
-- **Distributed presence** with heartbeat-based zombie cleanup - dead sockets are detected by probing `getBufferedAmount()`, and stale Redis entries are cleaned server-side by a Lua script after a configurable TTL (default 90s)
-- **Replay buffers** with atomic sequence numbering via Lua `INCR` + sorted sets - per-topic ordering is strict, and gap detection triggers a truncation event before replaying what's available
-- **Cross-instance rate limiting** via atomic Lua scripts that use `redis.call('TIME')` to avoid clock skew between app servers
-- **Circuit breakers** with a three-state machine (healthy / broken / probing) - when Redis goes down, the breaker trips after a configurable failure threshold, local delivery continues, and a single probe request tests recovery before resuming full traffic
+| Feature | Behavior |
+| --- | --- |
+| Cross-instance pub/sub | Drops echoes from the same instance. A microtask groups publishes from one event loop tick into a single Redis pipeline and round trip. |
+| Distributed presence | Heartbeats probe `getBufferedAmount()` to detect dead sockets. A server-side Lua script clears stale Redis entries after a configurable TTL (default 90 seconds). |
+| Replay buffers | Lua `INCR` and sorted sets assign sequence numbers atomically for strict per-topic order. A gap triggers a truncation event before the available history replays. |
+| Cross-instance rate limiting | Atomic Lua scripts use `redis.call('TIME')` so clock skew between app servers doesn't affect the limit. |
+| Circuit breakers | After a configurable number of Redis failures, the breaker moves from healthy to broken. Local delivery continues. In the probing state, one request tests recovery before full traffic resumes. |
 
 ## Combined: Redis + rate limiting
 

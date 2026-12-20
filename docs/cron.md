@@ -18,7 +18,10 @@ export const stats = live.stream('stats', async (ctx) => {
 }, { merge: 'set' });
 ```
 
-The function receives a `ctx` object with `publish`, `throttle`, `debounce`, and `signal` - the same helpers available in RPC handlers (minus `user` and `ws`, since cron runs outside a connection). Use `ctx.publish` for fine-grained control, e.g. publishing individual `created`/`deleted` events on a crud stream:
+Cron jobs run outside a connection. Their `ctx` has no active `user` or `ws` but offers the RPC helpers `publish`, `signal`, `publishThrottled` and `publishDebounced`. The old `throttle` and `debounce` names are deprecated aliases.
+
+Use `ctx.publish` to send individual `created` or `deleted` events to a CRUD stream.
+
 <!-- doc-code: ambient names="live" -->
 ```js
 export const cleanup = live.cron('0 * * * *', 'boards', async (ctx) => {
@@ -31,11 +34,13 @@ export const cleanup = live.cron('0 * * * *', 'boards', async (ctx) => {
 });
 ```
 
-If the function returns a value, it is published as a `set` event. If it returns `undefined`, no automatic publish happens - this lets you use `ctx.publish` exclusively without an unwanted `set` event overwriting your crud updates.
+Return `undefined` when you publish every update yourself. Otherwise the automatic `set` event can overwrite your CRUD updates.
 
-Cron expressions use 5 fields (`minute hour day month weekday`) or 6 with a leading `second`. Supported syntax: `*`, values, ranges (`9-17`), lists (`0,15,30`), and steps (`*/5`). Automatic ticks align to wall-clock minute/second boundaries and evaluate each absolute slot at most once per registration.
+Cron expressions take five fields (`minute hour day month weekday`) or six with a leading `second`. Each field accepts `*`, values, ranges (`9-17`), lists (`0,15,30`) and steps (`*/5`).
 
-After a pause, only the current minute and second are evaluated; missed slots are not replayed. A backward clock adjustment does not repeat already evaluated slots. Jobs already running are skipped, and cluster leadership still requires the configuration below.
+Automatic ticks align with wall-clock minute or second boundaries. Each registration evaluates an absolute time slot at most once.
+
+After a pause, cron checks only the current minute and second. It skips missed slots and jobs already running. A clock adjustment backwards cannot repeat an evaluated slot. Clusters need the leader configuration below.
 
 ## Wiring the platform
 
@@ -58,17 +63,15 @@ export function init({ platform }) {
 }
 ```
 
-If no platform is available when a tick fires, the tick does nothing and logs a warning once.
+If a tick fires before a platform is available, cron skips it. In development it also warns once.
 
 ## Cluster mode
 
-Each worker process runs its own cron tick. In a single-process deployment that's exactly what you want.
+By default, every worker runs every job. That includes Linux workers using `CLUSTER_MODE=reuseport`, internal workers in acceptor mode on Windows or macOS, Docker replicas and combinations of these setups.
 
-In a clustered deployment - whether `CLUSTER_MODE=reuseport` on Linux (N kernel workers per replica), acceptor mode on Windows / macOS (N internal workers per process), or N Docker replicas, or any combination - every worker fires every job in parallel by default.
+For a job such as sending a daily summary at 9 am, elect one worker with `configureCron({ leader, bus })`. If you already use `realtime()`, pass `realtime({ bus, leader })` as described in [Redis multi-instance](redis.md).
 
-For "send the daily summary at 9am" jobs, that's almost certainly wrong.
-
-Wire a cluster-wide leader gate via `configureCron({ leader, bus })` (or via the higher-level `realtime({ bus, leader })` factory described in [Redis multi-instance](redis.md) - same outcome, one fewer wiring step). The canonical leader implementation lives in `svelte-adapter-uws-extensions/redis/leader` (Redis SETNX lease) and the canonical bus is `svelte-adapter-uws-extensions/redis/pubsub`:
+The example uses a Redis SETNX lease from `svelte-adapter-uws-extensions/redis/leader` and a bus from `svelte-adapter-uws-extensions/redis/pubsub`.
 
 ```js
 // src/hooks.ws.js (clustered, with extensions)
@@ -96,21 +99,28 @@ export async function shutdown() {
 }
 ```
 
-Behavior with a leader configured:
-- Only the worker whose `leader()` returns `true` proceeds with the tick. All other workers exit early and increment a `cron{status:'not-leader'}` metric.
-- A throwing `leader()` is fail-closed: this worker skips the tick and logs in dev. Better to miss a tick than to double-fire because the leader-election machinery is broken.
-- Single-flight, single-fire semantics still apply per cron path within the elected worker.
+Only a worker whose `leader()` returns `true` runs the tick. A job on the elected worker still runs at most once per slot and skips a tick if its previous run is active.
+
+- Other workers skip the tick and increment `cron{status:'not-leader'}` when metrics are enabled.
+- If `leader()` throws, that worker skips the tick to avoid duplicate work and reports `cron.leader.failed`.
 
 ### Why also pass `bus`?
 
-With only `leader` configured, the elected worker's cron publishes still go to uWS subscribers on that worker's process only. Subscribers connected to non-leader instances see nothing - because no other worker independently produced the publish. Wiring `bus` routes every cron fire through `bus.wrap(platform)` so the leader's publishes relay over the bus's pubsub channel and reach every cluster instance. This applies to both the `return value` auto-publish and the cron handler's own `ctx.publish(...)`.
+With `leader` alone, subscribers on other instances miss the elected worker's updates. No other worker runs the job to publish a local copy.
 
-`bus` is the extensions-package pubsub bus (`redis/pubsub` for the broadcast channel, `redis/sharded-pubsub` for per-shard channels at scale). Realtime uses `bus.wrap(platform)` for ordinary publications. A bus must expose `relayCoalesced` on its wrapped platform to carry coalesced values across processes. Without that hook, native coalesced relay covers sibling workers of the same adapter cluster.
+Configure `bus` to relay updates to every instance. Both the automatic `set` event for a return value and calls to `ctx.publish(...)` use the shared publish path through `bus.wrap(platform)`.
 
-The native worker adapter queues single publishes with coalesced writes in call order. A later `publishBatched` can arrive first because batched relay uses a separate path. A coalesced value sent through native fallback after a bus refuses it can likewise arrive before older values still queued on that bus.
+The extensions package provides `redis/pubsub` for one broadcast channel and `redis/sharded-pubsub` for per-shard channels.
+
+For coalesced values to cross processes, the wrapped platform must expose `relayCoalesced`. Without that hook, native relay reaches only sibling workers in the same adapter cluster.
+
+The native worker adapter queues single publishes and coalesced writes in call order. Two cases can change the order subscribers see.
+
+- A later `publishBatched` can arrive first because batched relay uses a separate path.
+- If a bus refuses a coalesced value, native fallback can deliver it ahead of older values still queued on that bus.
 
 Coalescing chooses the latest arrival for a key within each subscriber's pending queue. If application state requires an ordering guarantee across relay paths, carry a revision in each update and reconcile from the authoritative snapshot.
 
-Setting `leader` without `bus` emits a single dev warning at `configureCron` time, since cluster intent without cluster fan-out is almost always a misconfig. Production deployments don't see the warning (it's `_IS_DEV`-gated like the rest of the cron diagnostics), so suppress is via fixing the wiring rather than via a config flag.
+In development, `configureCron` warns once when you set `leader` without `bus`. Connect the bus to resolve the warning. There is no flag to silence it. The `_IS_DEV` check excludes this warning from production.
 
-Without a leader configured (the default), every worker fires every job. svelte-realtime stays cluster-agnostic by design; the cluster transport (Redis or otherwise) is the extensions package's domain.
+Without a leader, every worker runs every job. Cluster transports such as Redis come from the extensions package.

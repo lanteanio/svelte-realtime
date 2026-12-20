@@ -26,15 +26,21 @@ const [board, column] = await batch(() => [
 ], { sequential: true });
 ```
 
-Each sent call resolves or rejects independently. Batches are limited to 50 calls, enforced client-side before sending and server-side. Promise-returning RPCs reject with `RpcError` code `INVALID_REQUEST` when arguments cannot be serialized as JSON (including nested `BigInt`, cycles, or a throwing `toJSON`).
+Each sent call resolves or rejects independently. Both the client and the server enforce a limit of 50 calls per batch.
 
-The original error is available as `cause`; no request is sent or queued. This applies to regular calls, `.fresh()`, `.with()`, binary RPC metadata, and offline calls. Object arguments are captured as JSON once at call time. If one collected call cannot serialize, `batch()` rejects all collected calls before sending its frame.
+Promise-returning RPCs reject with `RpcError` code `INVALID_REQUEST` if the arguments cannot be serialized as JSON. Common causes include a nested `BigInt`, a cycle or a throwing `toJSON`.
 
-A `batch()` containing only one call sends a bare RPC frame (no batch envelope) and the server replies through the normal RPC path - so the defensive "always wrap writes in batch() for symmetry" pattern pays no envelope overhead. Batches of 2+ keep the envelope.
+The error's `cause` holds the original exception. Nothing is sent or queued. This applies to regular calls, `.fresh()`, `.with()`, binary RPC metadata and offline calls.
+
+The client captures object arguments as JSON once at call time. If any call fails to serialize, `batch()` rejects all collected calls before sending the frame.
+
+You can wrap writes in `batch()` even when there's only one call. A single call uses an ordinary RPC frame and reply. The client adds a batch envelope only for two or more calls.
 
 ## Batch limits
 
-RPC batches accept at most 50 calls. An oversized incoming batch returns one batch-level `INVALID_REQUEST` reply on `__rpc` / `__batch`, without inspecting or echoing its entries. It takes one RPC admission place and invokes `beforeExecute(ws, '__batch__', [])` once when configured, so the same connection rate gate applies. The malformed connection then ends with policy close `1008`, including when admission or the hook refuses it; outstanding calls on that connection fail promptly.
+An incoming batch with more than 50 calls takes one RPC admission slot. If configured, `beforeExecute(ws, '__batch__', [])` runs once so the connection's rate limit applies.
+
+The server sends one `INVALID_REQUEST` on `__rpc` / `__batch` without inspecting or echoing entries. Even if admission or the hook refuses the batch, the connection closes with policy code `1008`. Outstanding calls fail promptly.
 
 Valid batches retain a result for each call. Stream subscriptions created in one turn split automatically at that shared count and a conservative 64 KiB coalescing budget, preserving order.
 
@@ -42,9 +48,14 @@ Complex arguments travel separately so sizing never invokes application serializ
 
 ## Server-side batching
 
-Use `ctx.batch(messages)` to publish individual events, or `ctx.publishBatched(messages, options?)` for a wire batch. Both accept an array or iterable (non-iterable or array-like values throw `VALIDATION` before anything is published), map logical topics into the handler's tenant scope, and honor every stream declaration (`replay`, `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`, `coalesceBy`, and the dev silent-topic watchdog).
+Use `ctx.batch(messages)` to publish individual events or `ctx.publishBatched(messages, options?)` for a wire batch. Both take an array or other iterable and map logical topics into the handler's tenant scope.
 
-Members targeting `replay`, `coalesceBy`, or `jitterMs` divert through those paths in order while remaining contiguous members share one native batch or wire batch (the adapter sends one frame when all interested local subscribers support batching and receive the same event list). On a custom platform without native `publishBatched`, `ctx.publishBatched` falls back to `ctx.batch` / per-entry publish, dropping batch-level `compress` and per-entry wire-batch `coalesceKey`.
+Both respect `replay`, `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`, `coalesceBy` and the development watchdog for silent topics.
+
+Entries using `replay`, `coalesceBy` or `jitterMs` follow those paths in order. Other consecutive entries share a native or wire batch. The adapter sends one frame if all interested local subscribers support batching and receive the same events.
+
+On platforms without native `publishBatched`, `ctx.publishBatched` falls back to `ctx.batch` or individual publishes. This drops the batch's `compress` option and each entry's wire-batch `coalesceKey`.
+
 <!-- doc-code: ambient names="live" -->
 ```js
 export const resetBoard = live(async (ctx, boardId) => {
@@ -56,11 +67,16 @@ export const resetBoard = live(async (ctx, boardId) => {
 });
 ```
 
-Calling `ctx.batch()` without an argument or passing a malformed list throws `VALIDATION` in both handlers and the testing harness. Validate application callbacks before publishing a list. A later transform can throw after earlier events have already been sent.
+In handlers and the testing harness, `ctx.batch()` throws `VALIDATION` for a missing argument or malformed list. Both list APIs reject non-iterable inputs, including array-like objects, with `VALIDATION` before publishing anything.
+
+Check application callbacks before publishing a list. A transform can throw after earlier events have already gone out.
 
 ## Atomic publishing (`ctx.batch(fn)`)
 
-Pass a function instead of a list and `ctx.batch` becomes an all-or-nothing collector: every `ctx.publish` the function makes - **including after `await`s** - is buffered, published together when the function returns (or its promise resolves), and dropped entirely when it throws (or rejects). A rejected handler never leaves a partial publish trail:
+`ctx.batch(fn)` buffers every `ctx.publish` inside the function, **including calls after an `await`**. When the function returns or its promise resolves, the collector publishes the buffered events together. A throw or rejection discards them all.
+
+In this transfer, a failed database operation discards the pending debit event.
+
 <!-- doc-code: ambient names="live" -->
 ```js
 export const transferFunds = live(async (ctx, from, to, amount) => {
@@ -73,11 +89,18 @@ export const transferFunds = live(async (ctx, from, to, amount) => {
 });
 ```
 
-Two contrasts worth knowing:
+Outside the collector, `ctx.publish` can send before your handler finishes. A single worker groups eligible publishes until the next microtask. With multiple workers, calls reach the adapter immediately so the caller can catch a refusal.
 
-- **Bare `ctx.publish` can send before your handler finishes.** A single worker groups eligible publishes until the next microtask. Multi-worker calls reach the adapter immediately so the caller can catch a refused publish. Inside `ctx.batch(fn)` the publishes are held across awaits precisely so a post-await throw can retract them; atomicity is the point of the collector form.
-- **The client-side `batch(fn)` shares the name and shape but not the failure contract**: it collects RPC calls into one frame and each settles independently. The server collector is deliberately all-or-nothing.
+Client-side `batch(fn)` groups RPC calls in one frame. Once sent, each call settles independently.
 
-`ctx.publish`, `ctx.batch(list)`, and `ctx.publishBatched(list, options)` are all collected in call order (topic and event names, options, and list/wire-batch iterables are validated and snapshotted at call time so an invalid entry rejects before anything commits). `ctx.publishThrottled` / `ctx.publishDebounced` (timer-deferred, unsequenced, bypassing replay), `ctx.signal` (point-to-point), and `ctx.tenant(id).publish` (the explicit cross-tenant escape) pass through immediately. Buffered calls flush through the real publish/batch path, so tenant scoping, redaction, transform, replay routing, coalescing, and wire batching all still apply. Nesting composes: an inner collector flushes into the outer one.
+The collector buffers `ctx.publish`, `ctx.batch(list)` and `ctx.publishBatched(list, options)` in call order. It validates and snapshots topic and event names, options and iterables at call time so invalid entries can fail before the flush.
+
+These calls bypass the collector and take effect on their usual schedule.
+
+- `ctx.publishThrottled` and `ctx.publishDebounced` use timers, publish without sequence numbers and bypass replay.
+- `ctx.signal` sends directly to a peer.
+- `ctx.tenant(id).publish` explicitly publishes across tenants.
+
+Buffered events follow the usual publish and batch paths, including tenant scoping, redaction, transforms, replay routing, coalescing and wire batching. If collectors nest, the inner collector flushes into the outer one.
 
 The collector returns the function's return value.

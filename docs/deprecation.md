@@ -1,6 +1,7 @@
 # Deprecating an endpoint
 
-Mark any live function deprecated with `live.deprecate(fn, options)`. It is additive - wrap a stream, channel, or RPC handler and the marker composes with the function's other markers:
+Use `live.deprecate(fn, options)` to mark a stream, channel or RPC handler for removal. Every field in `options` is optional. This helper does not support `live.upload` handlers.
+
 <!-- doc-code: ambient names="live" -->
 ```js
 // src/live/feed.js
@@ -10,9 +11,11 @@ export const legacyFeed = live.deprecate(
 );
 ```
 
-The marker composes with the handler's other markers in any wrap order (rateLimit / validated / idempotency / lock / breaker, and the stream re-wrappers), and leaves a plain handler unmarked so a replacement export built from the same function does not warn. The server attaches a one-shot `deprecation` signal to the first response each connection receives for the deprecated path; the client surfaces it as a single dev-mode `console.warn` naming the path, the replacement (`use`), and the removal target (`removeBy`).
+Only the wrapped export is deprecated. Reuse the original handler on a new path without a warning. The marker works in any order with `live.rateLimit`, `live.validated`, `live.idempotent`, `live.lock`, `live.breaker` and stream wrappers.
 
-Cost is negligible - one small field, sent once per connection per path, with the warning itself dev-only on the client - and fire-and-forget calls never consume the one-shot. Every `options` field is optional. (Not wired for `live.upload` handlers.)
+The server adds one small `deprecation` field to the first response for that path on each connection. Fire-and-forget calls leave the signal available for the next response.
+
+In development, the client logs one `console.warn` per path per session. It names the path, the replacement (`use`) and the planned removal version (`removeBy`) when supplied.
 
 ## Deprecated package names
 

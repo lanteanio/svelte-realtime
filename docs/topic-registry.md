@@ -1,6 +1,6 @@
 # Topic registry
 
-Centralize topic strings so the SQL trigger and the stream definition reference one source of truth. `defineTopics(map)` validates the map at boot and exposes `__patterns` for tooling.
+Use one topic definition for your SQL trigger and your stream. `defineTopics(map)` checks names at startup and gives tools a list of patterns in `__patterns`.
 
 ```js
 // src/lib/topics.js
@@ -17,7 +17,7 @@ TOPICS.__patterns;
 // => { audit: 'audit:{arg0}', security: 'security:{arg0}', systemNotices: 'system:notices' }
 ```
 
-Import the registry in a live module. Here every connected client can read system notices.
+Import the registry in your live module. In this example, all connected clients can read the system notices.
 
 ```js
 // src/live/notices.js
@@ -27,11 +27,13 @@ import { TOPICS } from '#lib/topics.js';
 export const notices = live.public(live.stream(TOPICS.systemNotices, () => []));
 ```
 
-Map values can be strings (static topics) or `(...args) => string` functions (dynamic topics). The helper validates non-empty strings and rejects reserved names (`__patterns`, `__definedTopics`). Pattern derivation calls each function with sentinel placeholders (`{arg0}`, `{arg1}`, ...) and falls back to `'<dynamic>'` if the function throws on placeholders or returns a non-string.
+Use a non-empty string for a fixed topic or a `(...args) => string` function for a dynamic one. The names `__patterns` and `__definedTopics` are reserved.
+
+To infer the pattern, the helper calls each function with placeholders like `{arg0}` and `{arg1}`. If it throws or returns anything other than a string, the pattern becomes `'<dynamic>'`.
 
 ## Build-time registry check
 
-When the Vite plugin sees a `defineTopics({...})` call anywhere under `src/`, it builds a registry of patterns and validates string-literal topics passed to `live.stream(...)` and `live.channel(...)` against it. A literal that does not match any registered pattern triggers a one-shot warning per `(file, topic)` pair:
+The Vite plugin looks for `defineTopics({...})` under `src/`. It compares literal topic names in `live.stream(...)` and `live.channel(...)` with the patterns it can read. A mismatch produces one warning per `(file, topic)` pair.
 
 ```
 [svelte-realtime] src/live/feed.js: live.stream topic 'mistyped-topic' is not in
@@ -39,4 +41,6 @@ your TOPICS registry. Either add it to defineTopics({...}) or call TOPICS.<name>
 instead of passing a string literal.
 ```
 
-The check covers static-string patterns (`feed: 'feed:notices'`) and arrow-return template literals (`audit: (orgId) => \`audit:${orgId}\``); template interpolations match `.+` so `'audit:org-123'` and `'audit:any-id'` both pass against the `audit` pattern. Function references and other dynamic value shapes are silently skipped at parse time - the warning only fires for literal topics under a confidently parsed registry. If your project does not call `defineTopics` at all, the check is disabled.
+Vite recognizes static entries like `feed: 'feed:notices'` and arrow functions that return template literals, such as the `audit` function above. Template interpolations match `.+`, so both `'audit:org-123'` and `'audit:any-id'` match `audit`.
+
+The parser skips references to functions and other expressions it cannot interpret. Only literal topics checked against a readable registry can trigger a warning. Without a `defineTopics` call the check stays off.

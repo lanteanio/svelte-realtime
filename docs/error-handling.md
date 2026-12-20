@@ -11,7 +11,14 @@ The data store value never changes shape. It is always your data type or `undefi
 
 ## Display loading progress
 
-For a spinner without fast-response flicker, subscribe to `store.pending`. It becomes true only while an initial attach, reconnect, or resume takes longer than `pendingDelay`, and clears immediately on completion, failure, or detachment. Set `pendingDelay` in the `live.stream()` options to another nonnegative integer of milliseconds, or `0` for an immediate indicator; the build reads it, so write it in the options or in a module-level const. Observing this indicator alone does not attach the stream.
+For a spinner that skips fast responses, subscribe to `store.pending`.
+It turns true if the initial attach, reconnect or resume takes longer
+than `pendingDelay`. It clears immediately on completion, failure or
+detachment. Watching `store.pending` alone leaves the stream unattached.
+
+Set `pendingDelay` in the `live.stream()` options to a nonnegative integer
+in milliseconds. Use `0` for immediate feedback. The build reads the delay,
+so specify it inline or in a module-level const.
 
 Connection `status` and page quiescence still report work immediately. RPC promises, pagination and predicted writes do not expose this attach indicator.
 
@@ -74,14 +81,29 @@ await placePiece(x, y);
 board.detach();
 ```
 
-- `attach()` keeps the stream attached with no UI subscriber and automatically reattaches across outages. It resolves on the server's confirmation and rejects if attachment fails. If `detach()` releases the last subscription before confirmation, all waiting `attach()` calls reject with `CANCELLED`. Calling `attach()` again starts a fresh attempt.
-- `detach()` releases the retain and, when no other subscriber remains, tears the subscription down immediately - detach means "done", not "component unmounted, maybe coming back" (that case is the automatic resume-grace window). With live UI subscribers the stream stays attached on their behalf.
-- `attaching` covers every in-flight subscribe (first attach, reconnect, resume); `failed` holds until a retry re-enters `attaching`; the resume-grace release reads as `detached`.
-- While `attaching`, the server names the wire topic before subscribing the socket. The client buffers live frames until the response and applies them over it, preserving changes published during the loader read. Delivery across a loader snapshot is at least once.
+Call `attach()` to keep a stream active even with no UI subscribers.
+It reattaches automatically after outages. The promise resolves when the
+server confirms the subscription and rejects if attachment fails.
 
-  `latest` can append a row already present in that snapshot. Use a keyed merge when rows require identity. `set` replaces the value on each frame.
+Call `detach()` to release that hold. A live UI subscriber keeps the
+stream attached. Otherwise teardown is immediate, without the resume
+grace period used when a component unmounts. If this ends the last
+subscription before confirmation, all waiting `attach()` calls reject
+with `CANCELLED`. Call `attach()` again to start fresh.
 
-  A verified replay lets the client skip buffered frames that the replay already covers. The client requests a fresh snapshot if the buffered sequence cannot continue from the reply.
+The `attaching` phase covers the first subscribe, reconnect and resume.
+After a failure, `failed` lasts until a retry enters `attaching`. Once the
+grace period releases a subscription, its phase is `detached`.
+
+The server names the wire topic before subscribing the socket. While the
+loader reads its snapshot, the client buffers incoming frames and applies
+them over the reply. Delivery across that snapshot is at least once.
+
+- `latest` can append a row that's also in the snapshot. Use a keyed merge
+  when row identity matters.
+- `set` replaces the value with each frame.
+- With verified replay, the client skips buffered frames already covered
+  by the reply. It requests a fresh snapshot if the sequence can't continue.
 
 RPC promises reject with `RpcError` and a `code` field. Unserializable arguments reject with `INVALID_REQUEST` and the original `cause`, retaining no pending request or timer:
 
@@ -101,19 +123,49 @@ try {
 
 ## Connection closed for good
 
-When the connection status turns `'failed'` (an explicit `connect().close()`, a terminal close code 1008, 4401 or 4403, an auth preflight rejected with a 4xx, or exhausted reconnect attempts), the adapter does not reconnect, and svelte-realtime treats the connection as closed for good:
+During a temporary drop (`'disconnected'`), calls already attempted on the
+socket reject with `DISCONNECTED`. Unsent RPCs wait within their timeouts
+while the adapter reconnects. If the drop used the last reconnect attempt,
+the status changes immediately to `'failed'`.
 
-- RPCs, `loadMore()` pages and uploads still pending reject with `RpcError('CONNECTION_CLOSED', ...)`. A drop (`'disconnected'`) rejects calls already attempted on the socket with `DISCONNECTED` instead; unsent RPCs keep waiting within their timeout; the adapter then reconnects, unless that drop used up the last reconnect attempt, in which case `'failed'` follows at once.
-- Every stream store with subscribers shows `CONNECTION_CLOSED` on `.error` and keeps its data; a stream subscribed again later shows the same error.
-- Queued offline mutations depend on [persistence](offline-queue.md#durable-persistence-survive-a-reload). A mutation with a stored copy stays queued: its call stays pending, `pendingMutations` keeps counting it, and it replays on a later page load, since a closed connection may only mean the session expired while offline. A mutation without one (persistence off, no IndexedDB, storage blocked or full) can never be sent, so it rejects with `CONNECTION_CLOSED`.
-- Later RPCs, batches, stream subscriptions and uploads reject with `CONNECTION_CLOSED` at once, and `.fireAndForget()` / `.send()` drop. `configure({ url, auth })` is ignored, with a warning in development.
-- Once the client has seen the close, no call, stream, upload or listener of `svelte-realtime/client` opens a socket: they reach the closed connection, and `status` reports `'failed'`.
+The adapter stops reconnecting at `'failed'`. This happens after an
+explicit `connect().close()`, close code `1008`, `4401` or `4403`, a
+4xx response to the auth preflight, or exhausted reconnect attempts.
 
-To connect again after a terminal close, call `close()` and then `connect(options)` from `svelte-adapter-uws/client` with the renewed credentials. Realtime follows the new connection: new RPCs work, mounted streams reload, and connection stores and handlers rebind.
+| Operation | After a terminal close |
+| --- | --- |
+| Pending RPCs, `loadMore()` pages and uploads | Reject with `RpcError('CONNECTION_CLOSED', ...)`. |
+| Subscribed streams | Keep their data and show `CONNECTION_CLOSED` on `.error`. Subscribing again shows the same error. |
+| New RPCs, batches, stream subscriptions and uploads | Reject immediately with `CONNECTION_CLOSED`. |
+| `.fireAndForget()` and `.send()` | Drop the message. |
+| `configure({ url, auth })` | Has no effect and warns in development. |
 
-The `revoked` store from `svelte-realtime/client` reports `{ code: 4403, reason }` for a revocation token such as `session_revoked`, `user_banned`, `tenant_suspended`, `replaced` or `policy`; it starts at `null` on the new connection. Use `ws.end(4403, token)` on the server. Free-text reasons and other close codes leave `revoked` at `null`. Use `close({ leave: true })` for an intentional departure.
+Offline mutations depend on [persistence](offline-queue.md#durable-persistence-survive-a-reload).
+A stored mutation can survive a session expiring offline. Its call stays
+pending, `pendingMutations` still counts it and a later page load replays
+it. A mutation without a stored copy rejects with `CONNECTION_CLOSED`.
+This can happen when persistence is off, IndexedDB is unavailable or
+storage is blocked or full.
 
-The client's state lives in its module: in the browser for as long as the page, during server rendering for as long as the server process. Call `close()` from browser-only code, such as `onMount` or an event handler, and not from `onDestroy`, which also runs on the server.
+Once `svelte-realtime/client` observes the close, calls, streams, uploads
+and listeners keep using the closed connection. None opens a new socket,
+and `status` stays `'failed'`.
+
+To reconnect, call `close()` and then `connect(options)` from
+`svelte-adapter-uws/client` with renewed credentials. New RPCs use that
+connection, mounted streams reload and connection stores and handlers rebind.
+
+Use `ws.end(4403, token)` on the server to signal revocation. The `revoked`
+store from `svelte-realtime/client` reports `{ code: 4403, reason }` for
+tokens such as `session_revoked`, `user_banned`, `tenant_suspended`,
+`replaced` or `policy`. Free text and other codes leave the store at `null`.
+Each new connection starts at `null`. For an intentional departure, use
+`close({ leave: true })`.
+
+Call `close()` in browser-only code such as `onMount` or an event handler.
+Avoid `onDestroy`, which also runs during server rendering. The client
+module holds state for the lifetime of the page in a browser and for the
+lifetime of the server process during SSR.
 
 ## Reusable error boundary component
 

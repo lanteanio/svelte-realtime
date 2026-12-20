@@ -113,7 +113,10 @@ A plain `Error` thrown from a guard reaches the client as `UNAUTHENTICATED` for 
 
 ## Masking path existence (`maskNotFound`)
 
-Unknown text, batch, binary, and upload paths return the same generic denial as a guard by default: `UNAUTHENTICATED` without an authenticated identity, or `FORBIDDEN` otherwise. Binary/upload handler types and limits are checked after authorization. Apps that require explicit missing-path replies can opt out:
+By default, unknown text, batch, binary and upload paths return the same denial as a guard. Anonymous callers get `UNAUTHENTICATED` and signed-in callers get `FORBIDDEN`. Binary and upload type and limit checks run after authorization.
+
+Set `maskNotFound` to `false` if callers need to recognize missing paths.
+
 <!-- doc-code: ambient names="realtime" -->
 ```js
 realtime({ maskNotFound: false });
@@ -121,9 +124,13 @@ realtime({ maskNotFound: false });
 
 ## What clients see
 
-The opt-out returns `NOT_FOUND` and lets callers distinguish missing paths from guarded endpoints. With masking enabled, calling a stream as a plain RPC also returns the generic denial. Custom `LiveError` guard messages and middleware responses remain application-controlled; keep them generic if path existence is private. Masking covers response contents, not guard timing.
+With masking disabled, `NOT_FOUND` distinguishes a missing path from a protected endpoint. With masking enabled, calling a stream as a plain RPC also returns the generic denial.
 
-Server metrics still record `NOT_FOUND`, and dev-mode unknown-path warnings remain available for all four transports. Each socket may have four uploads awaiting authorization, independently of private handler limits; excess starts receive `TOO_MANY_UPLOADS`. Cancelling frees buffered bytes immediately, while an unfinished guard holds its admission slot until it settles.
+Masking only changes response contents. Guard timing can still vary. Keep your custom `LiveError` guard messages and middleware responses generic if path existence is private.
+
+Server metrics still record `NOT_FOUND`. In development, the server can warn about unknown paths on all four transports.
+
+Each socket has four slots for uploads awaiting authorization, independent of private handler limits. Further attempts receive `TOO_MANY_UPLOADS`. Cancelling frees buffered bytes immediately. A pending guard keeps its slot until it settles.
 
 ## `live.scoped(predicate, fn)`
 
@@ -197,6 +204,10 @@ Custom denial reasons returned from a server-side `subscribe` hook (e.g. `'KYC_P
 
 ## Revoking access to open subscriptions
 
-Guards decide at subscribe time. When a role, assignment or session can be revoked while a stream stays open, add `realtime({ authorizeDelivery: (ctx, delivery) => ... })`: the policy runs for every outbound message to every recipient on every worker (RPC, upload and protocol responses excepted), sees the `kind`, wire `topic`, `event`, `data` and the admitting stream's `rpc` and `args`, and only a literal `true` delivers.
+Guards run at subscription time. If you can revoke a role, assignment or session while the stream stays open, add `realtime({ authorizeDelivery: (ctx, delivery) => ... })`.
 
-A refusal closes that connection with 1013. It requires svelte-adapter-uws 0.6.0-next.99 or newer and fails startup without it. Export `init` from the same `realtime()` call: without it, the policy and the strict wire-subscribe check only take effect once a connection reaches a realtime hook. See [delivery authorization](delivery-authorization.md).
+Each worker checks every outbound message per recipient, except RPC, upload and protocol responses. The policy sees `kind`, wire `topic`, `event`, `data` and the admitting stream's `rpc` and `args`. Only a literal `true` permits delivery.
+
+A refusal closes the connection with code 1013. Startup fails unless you use svelte-adapter-uws 0.6.0-next.99 or newer.
+
+Export `init` from the same `realtime()` call. Otherwise the policy and the strict wire subscription check take effect only after a connection reaches a realtime hook. See [delivery authorization](delivery-authorization.md).

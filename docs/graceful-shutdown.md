@@ -38,4 +38,10 @@ The count covers RPC, SSR, upload, cron, alarm and erasure handlers. A timeout n
 
 Vite calls the exported hook when it retires a hooks instance. Compose per-instance cleanup with that instance's `realtime().shutdown`. This keeps a replacement module from registering callbacks in the retiring drain.
 
-For development reloads, use the Realtime Vite plugin with `svelte-adapter-uws` `0.6.0-next.99` or later. Each hooks evaluation then owns its `onShutdown` callbacks. A failed or superseded edit can leave callbacks pending until a later drain or server close. Older adapters without lifecycle ownership use best-effort ordering. Keep cleanup for per-instance resources in that instance's exported `shutdown` when supporting those adapters.
+With the Realtime Vite plugin and `svelte-adapter-uws` version
+`0.6.0-next.99` or later, each evaluation of the hooks module owns its
+`onShutdown` callbacks. If an edit fails or another save supersedes it,
+those callbacks may wait until a later drain or server close.
+
+Older adapters can only make a best effort to order callbacks. Put cleanup
+for each instance's resources in that instance's exported `shutdown`.

@@ -1,12 +1,11 @@
 # Capacity model
 
-Every internal Map / Set / array with caller-driven growth is bounded by default. Numbers are deliberately generous - far above any healthy single-instance workload - so they catch obvious bugs (subscribe-leak, register-without-deregister) without biting real apps.
+Internal maps, sets and arrays that grow with caller activity have limits or warning thresholds by default. These leave room for large workloads on one instance while helping you find leaked subscriptions and registrations.
 
-Each cap is one of three saturation behaviors:
-
-- **REJECT** - caller gets an explicit error or a documented silent skip.
-- **WARN-ONLY** - logs once per category; structure keeps growing because eviction would corrupt routing.
-- **FIFO-evict** - drops oldest insertion-order entries; safe for dedup state where re-warn or duplicate is acceptable.
+- **REJECT** returns an error. **WARN+skip** warns and skips the new registration.
+- **WARN-only** logs once per category and allows growth where eviction would break routing.
+- **FIFO** and **FIFO-evict** remove the oldest entries first. An evicted warning can appear again.
+- **direct** publishes immediately when no timer slot is free.
 
 | Cap                                  | Default     | Behavior     | Notes                                                               |
 | ------------------------------------ | ----------- | ------------ | ------------------------------------------------------------------- |
@@ -19,19 +18,25 @@ Each cap is one of three saturation behaviors:
 | Rate-limit identities                | 5,000 + 1,000 per pool | REJECT | Separate guest and signed-in pools with a small-tenant reserve. |
 | Throttle/debounce timers             | 5,000       | direct       | At cap, publishes immediately instead of dropping.                  |
 | Exact topic names per registry       | 10,000      | REJECT       | Replay and redaction each allow 1,000 per tenant and 100 per principal by default. Configure `topicMetadata` for each worker. |
-| Idempotency results                  | 10,000      | REJECT       | In-process `live.idempotent()` store; never evicts live results.    |
+| Idempotency results                  | 12,000      | REJECT       | `live.idempotent()` has 10,000 call slots and 1,000 each for cron and alarms. See the replacement rules below. |
 | Per-stream history                   | 50          | FIFO         | `store.history` undo/redo ring; configurable via `enableHistory`.   |
 | Per-stream devtools events           | 20          | FIFO         | Recent-events ring shown in `__devtools`.                           |
 
-The first six are exported as named constants from `svelte-realtime/server` and `svelte-realtime/client` so apps writing tools or dashboards can read them programmatically. The remaining caps are internal; their values are documented here for capacity planning.
+For tools and dashboards, import the first five constants from `svelte-realtime/server` and `MAX_OPTIMISTIC_QUEUE_DEPTH` from `svelte-realtime/client`. Use the remaining internal limits for capacity planning.
 
 ## MAX_PUSH_REGISTRY (10,000,000)
 
-Per-process Map of userId -> { ws, platform } populated by `pushHooks.open` and drained by `pushHooks.close`. When the registry reaches the cap, new userIds are not registered (the connection still works, it just can't be the target of `live.push({ userId })` until existing entries clear). A one-shot warning surfaces the saturation. Hitting this typically means push registrations are not being released on disconnect - check `hooks.ws.js` wires `pushHooks.close`.
+`pushHooks.open` adds the socket, platform and tenant ID to a per-process map keyed by `userId`. `pushHooks.close` removes the entry.
+
+A full push registry warns once and skips new user IDs until space opens up. Skipping a push registration leaves an admitted connection usable, but `live.push({ userId })` cannot target it.
+
+The revocation registry checks the same limit first. If it is full, it closes new connections that require tracking with code `1013`. Check that `hooks.ws.js` calls `pushHooks.close` on disconnect.
 
 ## TOPIC_WS_COUNTS_WARN_THRESHOLD (1,000,000)
 
-Per-process Map<topic, Set<ws>> tracking which sockets hold an active stream subscription per topic. Used by the realtime layer to pass `remainingSubscribers` to `__onUnsubscribe`. Eviction would corrupt subscribe / unsubscribe routing, so this is WARN-ONLY: the map keeps growing past the threshold, but a one-shot warning surfaces. Hitting this typically means runaway dynamic-topic generation (per-request topic strings); prefer aggregating into stable topic names.
+Each process keeps a `Map<topic, Set<ws>>` of sockets subscribed to each topic. Realtime uses it to pass `remainingSubscribers` to `__onUnsubscribe`.
+
+Evicting entries would break subscription routing, so the map keeps growing after a single warning. If you see it, check for code that creates a topic per request. Group events under stable topic names where possible.
 
 ## SILENT_TOPIC_WARN_DEDUP_MAX (1,000,000)
 
@@ -45,11 +50,17 @@ Dev-mode set of topics that have already fired the high-frequency publish-rate w
 
 Per-stream upper bound on concurrent in-flight `store.mutate(asyncOp, change)` calls. When the queue depth equals the cap, the next `mutate()` rejects with `MAX_OPTIMISTIC_QUEUE_DEPTH=1000`.
 
-Hitting this means either the server is unresponsive (mutates are not settling), the call site is firing mutates faster than the server can confirm, or a bulk operation is being submitted as N individual mutates instead of one batch. For bulk actions over 1000 items, prefer `batch()` or a single bulk-RPC handler. The cap protects the worst-case display-recompute cost during slow-server scenarios; recompute walks the full queue on every server event so cost grows linearly.
+Each server event recomputes the display by walking the whole queue. The cost grows linearly with the number of pending mutations.
+
+If you reach the cap, check whether the server has stopped responding or the client is sending mutations faster than the server can confirm them. For bulk actions over 1,000 items, group calls with `batch()` or use one bulk RPC handler.
 
 ## Rate-limit identities (5,000 per pool plus reserve)
 
-Declared limits and `live.rateLimit()` share a worker-local table of sliding windows. Guests and signed-in callers each have 5,000 slots. Each pool also has 1,000 reserve slots shared by tenants with fewer than 50 windows in that pool (unscoped callers count as one tenant). At capacity, new keys get `RATE_LIMITED`. Pressure can trigger one stale-window sweep per second. Existing windows remain available.
+Declared limits and `live.rateLimit()` share a table of sliding windows on each worker. Guests and signed-in callers have separate pools of 5,000 slots each.
+
+Each pool reserves an additional 1,000 slots for tenants with fewer than 50 windows in that pool. All unscoped callers count as one tenant.
+
+Under pressure, a worker can sweep stale windows once per second. When no eligible slots remain, new keys get `RATE_LIMITED`. Existing windows stay available.
 
 Closing a socket releases its default guest windows. Account windows and custom keys survive disconnects. A shared custom key counts once, against the pool of the first caller.
 
@@ -102,9 +113,11 @@ A refused alarm emits `alarm.execution.failed` and skips the effect. In-memory a
 
 ### Handle replacement and refusal
 
-- At its identity limit a caller can replace its own oldest cached envelope result. Retrying that old key can run the handler again. A `keyFrom` result can represent shared work and is never replaced.
-- At any other limit, or with nothing replaceable, a new key gets `IDEMPOTENCY_CAPACITY` before execution. No result is evicted. Other callers cannot evict your results.
-- Refusal at the caller's share includes `retryAfter` in milliseconds until the earliest possible expiry, counting running work as committed now. The hint can be as long as the TTL. It is omitted while a running key of the caller can become replaceable when finished.
+At the identity limit, a caller can replace its own oldest cached envelope result. Retrying that old key can run the handler again. Other callers cannot evict your results. A `keyFrom` result may represent shared work and is never replaced.
+
+At any other limit, or if nothing is replaceable, new keys get `IDEMPOTENCY_CAPACITY` before execution. The store keeps all existing results.
+
+At the caller's own limit, `retryAfter` gives the milliseconds until the earliest possible expiry. It counts running work as committed now and can be as long as the TTL. It is omitted if a running key could become replaceable when it finishes.
 
 ### Release slots
 

@@ -1,10 +1,8 @@
 # Multiplayer
 
-`live.multiplayer()` bundles the collaborative surfaces - live cursors and presence - into a single declaration.
+`live.multiplayer()` adds live cursors and presence to a room in one declaration. It shares the data stream, presence auto-join, scoped actions and lag compensation (`history` and `ctx.compensate()`) with `live.room()`.
 
-It reuses the same data, presence, and cursor machinery a room uses, so the data stream, presence auto-join, scoped actions, and the `history` / `ctx.compensate()` lag-compensation surface behave exactly like `live.room()`.
-
-The difference is on the client: the generated export carries a connection-aware surface alongside the sub-streams - a `status` connection store, the `move` / `reportViewport` cursor methods, `identify(key)`, a `room(...)` factory that joins the room and returns the aggregated roster view, and `watch(...)`, the same view for someone who only looks on.
+On the client, use `room(...)` to join and display the roster or `watch(...)` to observe it. The generated export also provides the underlying streams, a connection `status` store, `identify(key)` and the cursor methods `move` and `reportViewport`.
 
 ```js
 // src/live/collab.js
@@ -65,44 +63,52 @@ export const board = live.multiplayer({
 <button onclick={() => board.addCard(boardId, 'New card')}>Add</button>
 ```
 
-The view has these members:
+The view comes from `svelte-realtime/multiplayer`. Its `others` and `cursors` values update whenever the corresponding stream publishes.
 
-- `others` - the presence roster, deduped by user key (latest wins), each entry stamped with a deterministic color, and with the local user excluded once it is known. It holds joined members, so every entry carries `data`; `typing`, `locks` and `selections` count the same members.
-- `cursors` - deduped by user key and colored. The local user is kept so you can render your own cursor.
-- `me` - the local user's key, or `null` until you name it.
-- `status` - the connection-status passthrough.
-- `move(...)` / `reportViewport(...)` - forward to the cursor send path.
-- `typing` / `selections` / `locks` / `reactions` and their send methods, when the matching field surfaces are declared (see [Field surfaces](#field-surfaces-typing-selections-locks-reactions)).
-- `here()` - the send methods bound to the room the view names now, for a cleanup that undoes what its effect did (below).
+| Member | What it provides |
+| --- | --- |
+| `others` | Joined members with `data` and a stable color. The latest entry for each user key wins. Once identified, the local user disappears from this list. |
+| `cursors` | One colored cursor per user key, including your own. |
+| `me` | Your user key, or `null` until identified. |
+| `status` | The current connection status. |
+| `move(...)`, `reportViewport(...)` | Forward cursor and viewport updates. |
+| `typing`, `selections`, `locks`, `reactions` | Declared [field views](#field-surfaces-typing-selections-locks-reactions) and their send methods. Typing, selections and locks use the same joined roster as `others`. |
+| `here()` | Send methods bound to the current room so a cleanup can undo an earlier change there. |
 
-The aggregated view ships from the `svelte-realtime/multiplayer` subpath and is reactive: `others` and `cursors` refresh whenever the underlying presence or cursor stream pushes. Reactivity uses Svelte 5 runes, and the generated namespace is built on them, so a multiplayer export with presence, cursors, an owner or a field surface requires Svelte 5.7 or later.
+The view and generated namespace use Svelte 5 runes. Exports with presence, cursors, an owner or a field require Svelte 5.7 or later.
 
 Name the current user once with `board.identify(() => data.identityKey)`. For a signed-in user, pass the trusted upgrade user to `getIdentityKey({ user, ws: null })` in the server load and return that key.
 
-The getter keeps the key current when it comes from props; a plain key works too. `ctx.transferOwner(to)` takes the target's key from the room roster. Calling `identify(...)` after `board.room(...)` still enables `me` and self-exclusion. With no identity, `others` is the full deduped roster and `me` reads `null`.
+Pass a getter when the key comes from props, or a plain key when it's fixed. You can call `identify(...)` after `board.room(...)`. Until you do, `others` includes the full deduplicated roster and `me` is `null`. For `ctx.transferOwner(to)`, use the target's key from the roster.
 
-`board.room(...)` joins the room. The view holds the export's data stream, which is where membership comes from: the local user appears in everyone else's `others`, can hold the owner role, and the room's `init` and `onJoin` run for it as they do for `board.data(...)` (a component that renders both shares one subscription).
+`board.room(...)` joins by subscribing to the data stream. Other members see you in `others`, you can become the owner, and the room runs `init` and `onJoin` just as it does for `board.data(...)`. A component that renders both shares one subscription.
 
-How long it stays joined follows where you create it:
+### How long a room stays joined
 
-- **In a component's script** (`const room = board.room(() => boardId)`): until the component unmounts, whether or not anything renders it. A room created in an `$effect` stays until the effect re-runs or ends.
-- **With a getter for its args**, as above: the view follows the getter. When the getter names another room, the view leaves the old room and joins the new one, and its views switch with it. One component keeps one view, and the prop is read inside a closure, so Svelte does not warn.
+| Where you call `board.room(...)` | Lifetime |
+| --- | --- |
+| Component script | Until unmount, even if the component never renders the room. |
+| `$effect` | Until the effect runs again or ends. |
+| Module code or event handler | Until `room.destroy()`. The view follows its getter until then. |
+| Effect cleanup or `onDestroy` | Never joins. The view can only send. This includes cleanups after an outro or `unmount()`. |
 
-  A room with several args returns them as an array: `board.room(() => [orgId, boardId])`. A getter that returns `null` or `undefined` names no room: the view leaves, its views empty, and its send methods do nothing until the getter names a room again, so a layout can hold `board.room(() => page.params.board)` across routes that have no board.
+Use `const room = board.room(() => boardId)` to follow a prop. When the getter changes rooms, the view leaves the old room and joins the new one. The component keeps one view and reads the prop inside a closure, avoiding Svelte's warning.
 
-  With plain args (`board.room(boardId)`) the view stays in that one room. In a component written in Svelte 4 syntax, create the room the same way, at the top of the script: a `$:` statement does not end what it created when it runs again, so a room built in one stays joined until the component unmounts.
-- **Outside Svelte's reactivity** (module code, an event handler): from creation until `room.destroy()`, following its getter until then.
-- **In a cleanup** (an effect's teardown, `onDestroy`, including the ones Svelte runs after an outro or on `unmount()`): never joined. Such a room only sends.
+For multiple arguments, return an array such as `board.room(() => [orgId, boardId])`. A getter returning `null` or `undefined` leaves the room, empties the views and disables sends until it names another room. A layout can therefore use `board.room(() => page.params.board)` even on routes without a board.
+
+Passing a plain argument like `board.room(boardId)` fixes the room for the view's lifetime. In a component using Svelte 4 syntax, create the room at the top of the script. A `$:` statement leaves each room it creates joined until unmount, even when the statement runs again.
 
 ## Release a room
 
-A room is also held while markup or an effect reads one of its views. `room.destroy()` releases the view's streams at once, whoever holds the view; the user leaves the room when nothing else on the page holds its data stream (another view of the same room, or a rendered `board.data(...)`), and drops off the other rosters after the presence grace window.
+Reading a view from markup or an effect also holds the room. Calling `room.destroy()` releases that view's streams immediately, even if something still reads it.
+
+You stay joined while another view or a rendered `board.data(...)` holds the same data stream. After the last reference goes away, other rosters drop you once the presence grace window ends.
 
 Creating a room in a `$derived` (`$derived(board.room(boardId))`) is not recommended: Svelte drops and re-runs a derived on its own schedule, so such a room is only guaranteed to be joined, and in the right room, while something reads it. A getter does the same job with one room per component.
 
-A send method called in an effect ties the effect to the room: when the getter names another room, the effect re-runs and sends to the new room. Any other send - an event handler, a cleanup - goes to the room the view is in at that moment.
+A send from an effect tracks the room. When the getter switches rooms, the effect runs again and sends to the new room. An event handler or cleanup sends to whichever room the view names at the time.
 
-A cleanup that undoes what its effect did (typing, a selection, a lock) must reach the room the effect did it in, and after a room switch or a page transition's outro that is no longer the room the view is in. `room.here()` returns the send methods bound to the room the view names now; take them in the effect and undo through them in its cleanup:
+When undoing a typing flag, selection or lock, a cleanup must target the original room. Call `room.here()` inside the effect to bind the send methods to that room, even if the view switches before cleanup runs.
 
 ```js
 $effect(() => {
@@ -112,7 +118,7 @@ $effect(() => {
 });
 ```
 
-Written as `room.releaseLock('title')`, the cleanup reaches the room the view is in when it runs, which after a switch is usually already the new room: the old room keeps showing the lock until the user's presence there ends, and after a page transition's outro the release can clear the lock the next page has just taken.
+Calling `room.releaseLock('title')` directly in cleanup can release the wrong lock. After a switch, the old room may show the lock until your presence ends there. A delayed cleanup after a page transition's outro can even release a lock the next page just acquired.
 
 Taken outside an effect - an event handler, `onMount`, `untrack` - `here()` is bound to the room the view is in at that moment, and nothing follows the getter.
 
@@ -130,7 +136,9 @@ Cursor samples disappear when the identity releases its last membership and curs
 
 ## Watch without joining
 
-To show a room without entering it - a lobby preview, a moderator's view - use `board.watch(...)`, which takes plain args or a getter the same way (`board.watch(() => boardId)`). It returns the same reactive view, typed as `MultiplayerView`, without the data stream and without the send methods: the viewer is on nobody's roster and cannot become the owner.
+Use `board.watch(...)` for a lobby preview or moderator view. Pass plain arguments or a getter, such as `board.watch(() => boardId)`.
+
+The returned `MultiplayerView` shows the same reactive roster without joining the data stream. A viewer has no send methods in the type, appears on nobody's roster and cannot become the owner.
 
 ## Ordering cursor and field updates
 
@@ -161,7 +169,7 @@ The raw `data` / `presence` / `cursors` factory stores stay on the export for ba
 
 ## Field surfaces: typing, selections, locks, reactions
 
-Declare a collaborative field surface on the export and the room view lights up a reactive projection plus a send method for it. Typing, selections, and locks are published onto the same presence roster `room.others` reads, so they cost no extra subscription; reactions ride a dedicated stream.
+Each field you declare adds a reactive value and a send method to the room view. Typing, selections and locks share the presence subscription behind `room.others`. Reactions use a separate stream.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const board = live.multiplayer({
@@ -177,10 +185,19 @@ export const board = live.multiplayer({
 });
 ```
 
-- **Typing** - `room.typing` is the list of remote collaborators' user keys currently flagged as typing (self excluded). Toggle the local flag with `room.setTyping(true)` / `room.setTyping(false)`. Typing is a transient flag and is never persisted on the roster. An effect that sets the flag and clears it in its cleanup sends both through `room.here()` (see [The roster view](#the-roster-view)).
-- **Selections** - `room.selections` is a `{ userKey: range }` map of remote selection ranges (self excluded). In the default `selections: 'offset'` mode you publish a raw range with `room.setSelection({ start, end, nodePath })` (pass `null` to clear); a selection is stamped on the caller's roster entry, so a late joiner loads the current selections from the roster snapshot.
+### Typing
 
-  Raw offsets are correct only while the document does not change underneath them - the moment another user inserts before a selection, the offsets point at the wrong text. For collaborative editors, declare `selections: 'crdt'` and bind the room to the document the selections index into:
+`room.typing` lists the user keys of other people who are typing. Toggle your own flag with `room.setTyping(true)` and `room.setTyping(false)`. The roster never persists this flag.
+
+If an effect sets the flag and its cleanup clears it, send both calls through `room.here()` as shown in [The roster view](#the-roster-view).
+
+### Selections
+
+`room.selections` maps each remote user's key to a range (`{ userKey: range }`). It excludes your own selection.
+
+With the default `selections: 'offset'`, call `room.setSelection({ start, end, nodePath })` to publish a range or pass `null` to clear it. Your roster entry carries the selection so late joiners see it in the snapshot.
+
+An insertion before a selection makes raw offsets point to the wrong text. For collaborative editing, declare `selections: 'crdt'` and bind the room to the document being edited.
 
   ```svelte
   <script>
@@ -206,15 +223,27 @@ export const board = live.multiplayer({
   {/each}
   ```
 
-  In `'crdt'` mode `setSelection` encodes the range into a position anchor bound to the document, and `room.selections` resolves every collaborator's anchor back to current `{ field, start, end }` offsets - reactively, so a rendered highlight re-resolves onto the right characters as the document is edited. An edit exactly at a selection edge stays outside it, one strictly inside extends it, and a selection whose text is deleted collapses to a caret.
+In `'crdt'` mode, `setSelection` encodes the range as a document anchor. As the document changes, `room.selections` resolves each collaborator's anchor to current `{ field, start, end }` offsets. Highlights follow the selected text.
 
-  The value on the wire stays opaque (the server never interprets it), and an anchor that cannot resolve is dropped rather than rendered wrong. A crdt selection without `bindDoc` is dropped with a dev warning.
-- **Locks** - `room.locks` is a `{ lockKey: holderUserKey }` map. `room.acquireLock('title')` announces an advisory claim on a key and `room.releaseLock('title')` clears it; an effect that releases in its cleanup takes the lock through `room.here()` (see [The roster view](#the-roster-view)).
+- An edit at either edge stays outside the selection.
+- An edit strictly inside extends the selection.
+- Deleting the selected text collapses the range to a caret.
 
-  A holder disconnecting drops its claims on the next roster push. These are soft, collaborative-awareness locks (they tell collaborators who is editing what), not distributed mutual exclusion - a second caller is not blocked. A held lock is stamped on the caller's roster entry, so a late joiner sees who holds what from the roster snapshot.
-- **Reactions.** Send an emote with `room.react('heart', { x, y })`. Each tap sends a separate reaction. While a join is pending, the view keeps the latest 64 taps in order. `room.reactions` holds a bounded list of recent emotes and drops older ones as new ones arrive.
+The server treats anchors as opaque values. The client skips any anchor it cannot resolve. Sending a CRDT selection without `bindDoc` drops the selection and warns in development.
 
-Use a non-empty token of at most 256 UTF-8 bytes. Optional metadata such as `{ x, y, color }` must be a plain JSON object. The client and server limit the serialized `{ token, ...metadata }` to 2,048 UTF-8 bytes after removing reserved fields and before adding the sender's key.
+### Locks
+
+`room.locks` maps lock keys to holders (`{ lockKey: holderUserKey }`). Call `room.acquireLock('title')` to announce that you're editing the title and `room.releaseLock('title')` when you finish. These advisory locks let collaborators see who's editing. They never block another caller.
+
+Claims appear on the holder's roster entry, so late joiners see them in the snapshot. When a holder disconnects, the next roster update removes their claims.
+
+If an effect releases a lock in cleanup, use `room.here()` for both calls. See [The roster view](#the-roster-view).
+
+### Reactions
+
+Send an emote with `room.react('heart', { x, y })`. Use a non-empty token of at most 256 UTF-8 bytes. Optional metadata such as `{ x, y, color }` must be a plain JSON object. The client and server limit the serialized `{ token, ...metadata }` to 2,048 UTF-8 bytes after removing reserved fields and before adding the sender's key.
+
+Each tap sends a separate reaction. While a join is pending, the view keeps the latest 64 taps in order. `room.reactions` holds a bounded list of recent emotes and drops older ones as new ones arrive.
 
 ## Field lifetime
 
@@ -260,7 +289,15 @@ Undeclared values and updates over the applicable bound are neither stored nor b
 
 Calling a field method on the namespace (rather than a `room(...)` instance) is a safe no-op that points you at `room(...)`. On a `watch(...)` view the send methods are no-ops too, and absent from its type.
 
-The client namespace carries these members beside your actions, so an action may not share a name with one of them (`data`, `presence`, `cursors`, `owner`, `status`, `move`, `reportViewport`, `identify`, `room`, `watch`, the field views and their send methods, and the internal `_setField` and `_emitReaction`), whether or not the export declares that surface: `live.multiplayer()` throws at declaration if it does, and renaming the action is the fix.
+Actions share the generated client namespace. `live.multiplayer()` throws at declaration if an action uses a reserved name, even if you haven't enabled the feature. Rename the action to resolve the conflict.
+
+| Reserved for | Names |
+| --- | --- |
+| Streams and status | `data`, `presence`, `cursors`, `owner`, `status` |
+| Cursor and room methods | `move`, `reportViewport`, `identify`, `room`, `watch` |
+| Field views | `typing`, `selections`, `locks`, `reactions` |
+| Field methods | `setTyping`, `setSelection`, `acquireLock`, `releaseLock`, `react` |
+| Internal methods | `_setField`, `_emitReaction` |
 
 ## Deterministic user colors
 

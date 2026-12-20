@@ -17,9 +17,9 @@ The aggregate publishes its state to the output topic on every event. Clients su
 
 ## Time windows
 
-Pass a `windows` option to maintain one state slice per declared window with its own output topic. Three window types:
+Use `windows` to give each named window its own state and output topic. Choose one of three window types.
 
-- **`lifetime`** - never resets. Equivalent to a single-state aggregate, exposed as a named output for symmetry.
+- **`lifetime`** gives a single-state aggregate a named output and never resets on a schedule.
 - **`tumbling`** closes a window at a boundary, publishes its final value, then calls `init()` for the next window.
 
   | Configuration | Boundary |
@@ -30,7 +30,10 @@ Pass a `windows` option to maintain one state slice per declared window with its
   Events check the exact wall clock in the last 50 ms before a boundary. This keeps them in the same window as `Date.now()` even if the timer runs late, unless the event loop was blocked through that interval.
 
   A closing value counts toward the downstream window containing its boundary. Upstream closes first at a shared boundary, whichever timer fires first. An intervening aggregate with `debounce` delays forwarding.
-- **`sliding`** - hop-window. `durationMs + slideMs` partitions state into `ceil(durationMs / slideMs)` hop buckets. Each event reduces into the current hop; on each slide tick, drop the oldest bucket and start a new one. Slides that leave the combined value unchanged publish nothing. Reducers MUST provide a `combine(...buckets)` field so cross-bucket state can be recomputed.
+
+- **`sliding`** divides the window into `ceil(durationMs / slideMs)` buckets. Each event updates the current bucket. Every `slideMs`, the window drops the oldest bucket and starts a new one.
+
+  Every reducer with `reduce()` needs `combine(...buckets)` to merge the active buckets. A slide publishes only when the combined value changes.
 
 ```js
 import { live, combineCounts } from 'svelte-realtime/server';
@@ -95,12 +98,18 @@ Erase durable snapshots and source rows through your store and coordinate all wo
 
 ## Privacy: cohort suppression and keyed noise
 
-The `privacy` option controls publication through a contributor threshold and statistical perturbation. These controls do not establish a differential privacy guarantee. Choose their behavior with `strategy`:
+Use `privacy.strategy` to choose between a contributor threshold, keyed noise or both. These controls do not guarantee differential privacy.
 
-- **k-anonymity** (`'suppress'` / `'hybrid'`) - the aggregate is not published until at least `k` DISTINCT contributors have fed the window, counted via `contributor(data)`. Below the threshold the last published value is held; it is never replaced with `null` or a marker, because "the cohort just dropped below k" is itself the signal k-anonymity exists to hide. A fresh subscribe also sees the held value, never the live below-k aggregate.
-- **keyed noise** (`'perturb'` / `'hybrid'`) adds zero-mean Laplace or Gaussian noise to selected numeric fields. HMAC-SHA256 derives the draws from the operator's `realtime({ privacySecret })` and the topic, window and reset generation; the reserved tenant seed slot is currently empty.
+**k-anonymity** applies to `'suppress'` and `'hybrid'`. Supply `contributor(data)` to identify contributors. A window needs at least `k` distinct contributors before it can publish its current value.
 
-  Replicas sharing that secret and generation emit identical draws, so subscribers cannot average independent replica noise (averaging across releases is covered by the statistical contract below). Public inputs alone cannot reproduce the draws. A noise strategy refuses to publish without the secret; threshold-only (`'suppress'`) aggregates need no secret.
+Below that threshold, even new subscribers see the last published value. Sending `null` or a marker would reveal that the cohort had fallen below `k`.
+
+**Keyed noise** applies to `'perturb'` and `'hybrid'`. Both add zero-mean Laplace or Gaussian noise to selected numeric fields and refuse to publish without `realtime({ privacySecret })`. The threshold-only strategy, `'suppress'`, needs no secret.
+
+HMAC-SHA256 derives each draw from the secret, topic, window and reset generation. The reserved tenant slot stays empty. Public inputs alone cannot reproduce a draw.
+
+Replicas with the same secret and generation produce identical noise for the same topic, window and field. Averaging across replicas cannot cancel that noise. The limits across releases are described below.
+
 <!-- doc-code: ambient names="live" -->
 ```js
 export const salaryByDept = live.aggregate('salary:reported', {
@@ -116,7 +125,21 @@ export const salaryByDept = live.aggregate('salary:reported', {
 });
 ```
 
-Defaults: `k: 5`, `epsilon: 1.0`, `delta: 1e-5` (Gaussian), `sensitivity: 1`, `noise: 'laplace'`, `strategy: 'hybrid'`. `suppress` and `hybrid` require `contributor`; `perturb` is noise-only. Restrict noise to specific fields with `fields: ['avg']` (default: all numeric fields). Works across single-state and `lifetime` / `tumbling` / `sliding` windows (each window has its own cohort; a fresh window draws fresh noise; sliding counts the distinct-contributor union across active buckets). Default off - aggregates without `privacy` are unchanged.
+Privacy controls are off unless you set `privacy`. When enabled, the options have these defaults.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `k` | `5` | Minimum number of distinct contributors for `'suppress'` and `'hybrid'`. |
+| `epsilon` | `1.0` | Smaller values increase the noise scale. |
+| `delta` | `1e-5` | Affects Gaussian noise only. |
+| `sensitivity` | `1` | Larger values increase the noise scale. |
+| `noise` | `'laplace'` | Choose `'gaussian'` for Gaussian noise. |
+| `strategy` | `'hybrid'` | Combine suppression and noise. Use `'suppress'` for the threshold alone or `'perturb'` for noise alone. |
+| `fields` | All numeric fields | Set `fields: ['avg']` to add noise only to `avg`. |
+
+Both `'suppress'` and `'hybrid'` require `contributor`. These controls work with single-state aggregates and `lifetime`, `tumbling` and `sliding` windows.
+
+Each window has its own cohort and fresh noise draw. A sliding window counts each contributor once across all active buckets.
 
 ### What noise protects
 
@@ -167,8 +190,14 @@ Sliding windows are not snapshot-restorable - their bucket boundaries are tied t
 
 ## Cluster mode
 
-Ordinary aggregate outputs relay by default, including to workers that follow only the output. Use `relayOutput: false` only when every serving worker folds the same ordered source events from equivalent starting state. Those workers publish only to local subscribers and watchers. Slides that leave the combined value unchanged publish nothing. See [aggregate cluster delivery](0.6-upgrade.md#aggregate-cluster-delivery) for snapshot and rollout requirements.
+Ordinary aggregate outputs relay by default, even to workers that follow only the output. A slide publishes only when the combined value changes.
+
+Set `relayOutput: false` only if all serving workers start with equivalent state and process the same source events in the same order. Each worker then publishes only to local subscribers and watchers.
+
+See [aggregate cluster delivery](0.6-upgrade.md#aggregate-cluster-delivery) for snapshot and rollout requirements.
 
 ## Capacity bound
 
-`MAX_AGGREGATE_BUCKETS` (default 1000) caps a single sliding window's hop-bucket count. A 10-hour sliding window with 1-minute slides allocates 600 buckets - well under the cap. Misconfigurations like a 1ms slide on a 1s window (1000 buckets) are caught at registration with a clear error pointing at the relevant window name.
+`MAX_AGGREGATE_BUCKETS` limits each sliding window to 1,000 buckets by default. A 10-hour window with 1-minute slides uses 600 buckets. A 1-second window with 1 ms slides uses exactly 1,000 and still fits.
+
+If a window exceeds the limit, registration fails with an error naming the window. Increase `slideMs` or shorten `durationMs`.

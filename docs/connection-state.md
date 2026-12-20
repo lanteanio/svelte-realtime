@@ -1,6 +1,8 @@
 # Connection state stores
 
-Reactive stores from `svelte-realtime/client` render connection state without app-side WebSocket plumbing. `status` and `failure` are the adapter's stores, read from the connection the client is bound to, so after a [close for good](error-handling.md#connection-closed-for-good) they keep reporting it instead of opening a new connection.
+Use the reactive stores from `svelte-realtime/client` to show connection state. The adapter's `status` and `failure` stores follow the connection the client is bound to.
+
+After a [close for good](error-handling.md#connection-closed-for-good), reading these stores reports the final state without opening another connection.
 
 ```svelte
 <script>
@@ -24,15 +26,37 @@ Reactive stores from `svelte-realtime/client` render connection state without ap
 
 | Store | Type | Behavior |
 |---|---|---|
-| `status` | `'connecting' \| 'open' \| 'suspended' \| 'disconnected' \| 'failed'` | Connection state machine. `suspended` = tab in background; `failed` = [closed for good](error-handling.md#connection-closed-for-good) (`close()`, a terminal close code, a rejected auth preflight or exhausted retries) |
-| `failure` | `{ kind, class, code, diagnosticReason } \| null` | Cause of the most recent non-open transition. `class` is `TERMINAL` (auth) / `EXHAUSTED` (max retries) / `THROTTLE` (4429) / `RETRY` / `DRAIN` (server restart advisory) / `AUTH` (HTTP preflight; carries `status` instead of `code`). Cleared on next `'open'`. Not set on intentional `close()` |
-| `quiescent` | `CurrentReadable<boolean>` | `true` when every active stream has settled (initial load + all reconnects). Continuous signal - a `false -> true` transition after a reconnect cycle marks "everything caught up" |
-| `health` | `'healthy' \| 'degraded'` | System-wide health, sourced from `degraded` / `recovered` events on the `__realtime` topic. Stays `'healthy'` until something publishes - typically the extensions package's pub/sub bus circuit breaker |
+| `status` | `'connecting' \| 'open' \| 'suspended' \| 'disconnected' \| 'failed'` | A background tab can be `'suspended'`. A connection [closed for good](error-handling.md#connection-closed-for-good) reports `'failed'`. |
+| `failure` | `Failure \| null` | Cause of the most recent transition to a non-open state. Clears on the next `'open'`. An intentional `close()` sets no failure. |
+| `quiescent` | `CurrentReadable<boolean>` | `true` when all active streams have settled. After a reconnect, the change from `false` to `true` means every stream has caught up. |
+| `health` | `'healthy' \| 'degraded' \| 'outdated' \| 'incompatible'` | Starts healthy. Protocol notices take precedence over temporary problems. |
 | `degradation` | `CurrentReadable<{ active, mitigation, recovery }>` | Server breaker state, optional application message code and parameters, affected operations and retry or recovery hints. |
 
-`failure` and `quiescent` are pure additions; apps that don't use them pay nothing. `health` lazily subscribes to `__realtime` only while observed; plain `.current` reads do not subscribe.
+`failure` and `quiescent` add no overhead when unused. `health` subscribes lazily to `__realtime`. A plain `.current` read does not subscribe.
 
-A `degraded` event makes `degradation.current.active` true even if there is no mitigation. The WebSocket may still be open. Use `mitigation.streams` and `mitigation.rpcs` to identify affected operations. A `recovered` event clears mitigation and ends the outage. Clear the retry deadline and apply any `recovery.clearCache` and `recovery.refetch` hints. A refetch while already healthy is a refresh request. It does not start another outage. The broader `health` store can still reflect flow control, document sync or prediction problems.
+**Why a connection closed**
+
+An intentional `close()`, a terminal close code, a rejected auth preflight or exhausted retries can leave `status` at `'failed'`.
+
+Inspect `failure.current` for details. WebSocket failures include `{ kind, class, code, diagnosticReason }`. HTTP preflight failures carry `status` in place of `code`.
+
+| `class` | Meaning |
+| --- | --- |
+| `TERMINAL` | The server rejected the connection, for example after an authentication failure. |
+| `EXHAUSTED` | The client reached its retry limit. |
+| `THROTTLE` | The server requested slower retries with code 4429. |
+| `RETRY` | The client is reconnecting after a temporary interruption. |
+| `DRAIN` | The server advised clients to reconnect before a drain or restart. |
+| `AUTH` | The HTTP authentication preflight failed. |
+
+**Show a service interruption**
+
+The extensions package's pub/sub bus circuit breaker can publish `degraded` and `recovered` events on `__realtime`. The WebSocket may stay open throughout the outage.
+
+- On `degraded`, `degradation.current.active` becomes `true` even without mitigation. Check `mitigation.streams` and `mitigation.rpcs` for affected operations.
+- On `recovered`, the outage ends and mitigation clears. Clear your retry deadline and apply any `recovery.clearCache` and `recovery.refetch` hints.
+
+A refetch while healthy requests a refresh without starting an outage. The broader `health` store can still report problems with flow control, document synchronization or prediction.
 
 Both events can carry `messageKey` and `messageParams`. The app chooses the language and supplies a generic localized fallback for a missing or unknown key. The component below accepts an application formatter as a prop.
 
@@ -48,15 +72,23 @@ Both events can carry `messageKey` and `messageParams`. The app chooses the lang
 {/if}
 ```
 
-Use ASCII letters, digits, dots, underscores or hyphens for codes and parameter names, up to 128 bytes each. Parameters are a plain object with at most 64 entries and 4096 serialized UTF-8 bytes. Values can be strings of up to 1024 UTF-8 bytes, finite numbers, booleans or null. Invalid fields are omitted independently. When upgrading, replace `bannerCopy` with application codes and parameters on both transitions. The client discards legacy display text.
+When upgrading, replace `bannerCopy` with `messageKey` and `messageParams` on both transitions. The client discards legacy display text and omits invalid fields independently.
 
-Keep the notice region mounted with `role="status"`, `aria-live="polite"`, and `aria-atomic="true"`; update its text only on degradation and recovery transitions. Describe unavailable actions with `aria-describedby`.
+| Field | Limits |
+| --- | --- |
+| Message codes and parameter names | Up to 128 bytes each. Use ASCII letters, digits, dots, underscores or hyphens. |
+| `messageParams` | Plain object with up to 64 entries and 4,096 UTF-8 bytes when serialized. |
+| Each parameter value | A string of up to 1,024 UTF-8 bytes, a finite number, a boolean or `null`. |
 
-A control that may hold focus stays focusable with `aria-disabled="true"`; its action handler must refuse activation, including form submission. Native `disabled` removes focus from a focused control, so reserve it for controls that cannot hold focus at that moment.
+An invalid parameter causes the client to omit the whole `messageParams` object.
+
+Keep the notice region mounted with `role="status"`, `aria-live="polite"` and `aria-atomic="true"`. Update the text only on degradation and recovery transitions. Describe unavailable actions with `aria-describedby`.
+
+For a control that may hold focus, use `aria-disabled="true"` and block activation in the handler, including form submission. Native `disabled` removes focus, so reserve it for controls that cannot hold focus at that moment.
 
 Recovery should restore availability without moving focus. Derive a retry deadline once from the degraded event's receipt time plus `retryAfterMs`, and render its elapsed countdown outside the live region so timer updates are not announced.
 
-Because the degraded event is pushed with the de-herd window, the `degradation` store (and the `health` flip) update after this client's own random delay, so a fleet ramps its reactions across the cooldown instead of retrying in lockstep.
+If the `degraded` event includes a jitter window, each client waits a random time before updating `degradation` and `health`. This spreads retries across the cooldown.
 
 Apps that need richer health detail (reason strings, timestamps) can listen to the topic directly:
 

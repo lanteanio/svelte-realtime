@@ -28,13 +28,20 @@ export const settleInvoice = live.lock(
 );
 ```
 
-The default lock serves waiters in FIFO order. Custom locks control their own ordering. A `null` / `undefined` / empty key bypasses the lock (the handler runs unguarded for that call). A resolved key containing a NUL character is refused with `VALIDATION` before acquisition in both tenant-scoped and unscoped calls. Custom lock implementations need a single method: `withLock(key, fn, opts?) -> Promise<result>`. A lock that can lose its key passes an `AbortSignal` to `fn`.
+A resolved key of `null`, `undefined` or `''` lets the handler run without acquiring a lock. A key containing a NUL character fails with `VALIDATION` before acquisition, with or without tenant scoping.
 
-The default in-process lock allows 1000 queued callers per key. Further callers receive `LOCK_QUEUE_FULL` without running the handler. Set `maxWaitersPerKey` to a non-negative integer to adjust capacity; zero rejects any contention. Custom lock capacity belongs on that instance, so combining `lock` with `maxWaitersPerKey` is rejected. For multi-instance deployments, pass `lock: createDistributedLock(redis)` from the extensions package - any object exposing the `withLock(key, fn, opts?)` contract works.
+The default in-process lock queues up to 1,000 callers per key in FIFO order. When the queue is full, the next caller gets `LOCK_QUEUE_FULL` without running the handler.
+
+Set `maxWaitersPerKey` to a non-negative safe integer to change the limit. Set it to `0` to reject any contention.
+
+For several instances, pass `lock: createDistributedLock(redis)` from the extensions package. Any custom lock providing `withLock(key, fn, opts?) -> Promise<result>` works. A lock that can lose its key passes an `AbortSignal` to `fn`.
+
+Custom locks control their own ordering and capacity. Configure the limit on the instance. `live.lock` rejects a configuration that combines `lock` with `maxWaitersPerKey`.
 
 ## Bounded wait with `maxWaitMs`
 
-Pass `maxWaitMs` (in the config-object form) to bound how long a queued caller will wait before giving up. On timeout the wrapper rejects with `LiveError('LOCK_TIMEOUT', ...)` so the client receives a typed error with `.code === 'LOCK_TIMEOUT'`. The default lock includes `params.key` and `params.maxWaitMs` in the reply. Keep sensitive data out of lock keys. The distributed lock keeps the key on the server and includes only an explicitly configured `maxWaitMs` in the reply parameters.
+Set `maxWaitMs` in the configuration object to limit time spent in the queue. When the wait expires, the wrapper rejects with `LiveError('LOCK_TIMEOUT', ...)`. The client can check `.code === 'LOCK_TIMEOUT'`.
+
 <!-- doc-code: ambient names="live" -->
 ```js
 export const settleInvoice = live.lock(
@@ -43,15 +50,24 @@ export const settleInvoice = live.lock(
 );
 ```
 
-A timeout ends only the wait. The current holder continues running.
+The queue drops timed-out waiters immediately, even if the current holder never finishes. The timeout leaves the holder running.
 
-For custom lock implementations, the option is forwarded as the third argument: `lockInst.withLock(key, fn, { maxWaitMs })`. Both the default lock and `createDistributedLock` honor this limit. Without it, the default lock waits indefinitely. The distributed lock retries with jitter and defaults to a five-second wait. You can override that default on the lock instance.
+Both built-in and distributed locks honor `maxWaitMs`. Custom locks receive it as the third argument in `lockInst.withLock(key, fn, { maxWaitMs })`.
 
-Timed-out waiters are removed immediately, even if the current holder never settles. With `live.metrics(...)`, `svelte_realtime_lock_waiters` reports the queued count and `svelte_realtime_lock_events_total{status}` counts `queued`, `acquired`, `queue_full`, `wait_timeout` and `execution_timeout` events. The `acquired` event counts queued callers that obtain the lock. Neither metric labels lock keys.
+| Lock | Default wait | Timeout reply |
+| --- | --- | --- |
+| In-process | Indefinite | Includes `params.key` and `params.maxWaitMs`. Keep sensitive data out of lock keys. |
+| `createDistributedLock` | Five seconds with jittered retries. Override this on the instance. | Keeps the key on the server. Includes `params.maxWaitMs` only if explicitly configured. |
+
+Enable `live.metrics(...)` to track waiting callers. Neither metric uses lock keys as labels.
+
+- `svelte_realtime_lock_waiters` reports the number currently queued.
+- `svelte_realtime_lock_events_total{status}` counts `queued`, `acquired`, `queue_full`, `wait_timeout` and `execution_timeout` events. Only queued callers that obtain the lock count toward `acquired`.
 
 ## Stop when the lock is lost
 
-A distributed lock is a lease in Redis. When its holder cannot renew it in time, for example during a long pause or a failover, another worker takes the key while the first handler still runs. `ctx.lockSignal` tells the handler:
+A distributed lock is a Redis lease. During a long pause or failover, the holder can miss a renewal and another worker can acquire the same key while the first handler still runs. Use `ctx.lockSignal` to stop work if you lose the lease.
+
 <!-- doc-code: ambient names="live" -->
 ```js
 export const settleInvoice = live.lock(
@@ -64,11 +80,18 @@ export const settleInvoice = live.lock(
 );
 ```
 
-The signal aborts as soon as the lock reports the loss, with the lock's error as its `reason`, or when `maxExecutionMs` elapses. A nested lock's signal also covers the locks around it. Every held lock has one, so the same handler works with the in-process lock, whose key cannot be lost. Without a key, when the lock is bypassed, `ctx.lockSignal` is undefined unless an outer lock is held. `ctx.abortSignal` is separate: it reports that the call timed out or its connection closed, not that the lock is gone.
+`ctx.lockSignal` aborts when the lock reports a loss or `maxExecutionMs` expires. On loss, the lock's error becomes the signal's `reason`. A nested lock's signal also covers its outer locks.
 
-A handler that ignores the signal runs to its end. The caller then gets an error although the work was done, and a second holder may have worked at the same time. So the lock is advisory: it keeps handlers apart that stop on the signal.
+Every held lock provides this signal, even the in-process lock, which cannot lose its key. If a call bypasses the lock, `ctx.lockSignal` is undefined unless the caller holds an outer lock.
 
-The signal cannot close the gap completely. A frozen process resumes in the middle of a write without having checked. When two writers must never overlap, let the destination decide with a fencing token, a number that grows with every holder. `createDistributedLock(redis, { fence: true })` passes one to the callback of `withLock`. Take that lock inside the handler, put the tenant into the key yourself, and write only if the row has not seen a higher number:
+Use `ctx.abortSignal` separately to detect a call timeout or closed connection.
+
+A distributed lock is advisory. If the handler ignores the signal, it can finish its work while a second holder is already running. The caller still receives an error.
+
+A suspended process can resume in the middle of a write, after the last signal check. To prevent a stale write, have the destination check a fencing token, a number that increases with each new holder.
+
+`createDistributedLock(redis, { fence: true })` gives the token to the `withLock` callback. Acquire the lock inside the handler and include the tenant in the key yourself. Here the database accepts the write only if its stored token is lower.
+
 <!-- doc-code: ambient names="live, LiveError" -->
 ```js
 export const settleInvoice = live((ctx, id) =>
@@ -84,4 +107,8 @@ export const settleInvoice = live((ctx, id) =>
 
 ## Limit the running time with `maxExecutionMs`
 
-Set `maxExecutionMs` to give an acquired handler a cooperative deadline. Pass `ctx.lockSignal` to abort-aware work such as `fetch`. The deadline aborts that signal and rejects the caller with `LOCK_EXECUTION_TIMEOUT`; the key stays held until the handler actually settles, preserving mutual exclusion even when the handler ignores cancellation. The deadline starts on acquisition and also works with custom lock instances. Both timer options accept milliseconds from 0 through 2147483647.
+`maxExecutionMs` starts when the handler acquires the lock. It works with custom locks too. Pass `ctx.lockSignal` to operations that support cancellation, such as `fetch`.
+
+When the deadline expires, the signal aborts and the caller receives `LOCK_EXECUTION_TIMEOUT`. The wrapper holds the key until the handler settles, even if the handler ignores cancellation.
+
+Both `maxExecutionMs` and `maxWaitMs` accept values from 0 through 2147483647 milliseconds.

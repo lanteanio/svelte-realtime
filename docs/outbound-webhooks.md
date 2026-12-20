@@ -1,6 +1,6 @@
 # Outbound webhooks
 
-The mirror of inbound: `live.webhooks.outbound(sources, config)` fires an HTTP POST to an external endpoint whenever one of the `sources` topics publishes. Use it to forward your events to other systems - Slack, a partner's API, an internal pipeline.
+Use `live.webhooks.outbound(sources, config)` to forward topic events to Slack, a partner's API or an internal pipeline. Each publish on a topic in `sources` triggers an HTTP POST to the configured endpoint.
 <!-- doc-code: ambient names="live" -->
 ```js
 // src/live/integrations.js
@@ -11,45 +11,68 @@ export const slackAlerts = live.webhooks.outbound(['alerts'], {
 });
 ```
 
-That's the whole wiring - no `+server.js`, no client code. It fires on every `platform.publish('alerts', ...)` (local or cluster-relayed). The body defaults to `{ event, data }`; return `null` from `transform` to skip an event.
+This example forwards every `platform.publish('alerts', ...)`, whether local or relayed across the cluster. You don't need a `+server.js` route or client code. The default body is `{ event, data }`. Return `null` from `transform` to skip an event.
 
 ### Cluster delivery: at-least-once, leader-gated
 
-In a single process every publish fires the webhook once. In a cluster every replica receives the published event, so to fire it **once** wire a leader (the same one cron uses):
+In a single process, each publish starts one delivery. In a cluster, every replica receives the event and every worker sends it unless you configure a leader. Use the same leader as cron to let only the leader send.
 <!-- doc-code: ambient names="configureCron" -->
 ```js
 import { createLeader } from 'svelte-adapter-uws-extensions/redis/leader';
 configureCron({ leader: createLeader(redis).isLeader });
 ```
 
-With a leader configured, only the leader replica POSTs; without one, every worker fires (correct for single-process, the same footgun cron has). Delivery is **at-least-once**, not exactly-once - strict exactly-once over HTTP is unachievable (a dropped *response* is indistinguishable from a dropped *request*, so the only safe action, retry, is also what can duplicate).
+Delivery is **at-least-once**. If the sender loses the response, it cannot tell whether the receiver got the request. Retrying can deliver the same event twice. A leadership change can also cause two replicas to send the same event.
 
-Every POST therefore carries an `idempotency-key` header (stable across retries **and** across a leadership-transition double-fire), so **make your receiver idempotent** and it is effectively-once. When you set a `secret` the default key is **keyed** with it (an outsider who can trigger the same publish still cannot precompute the key to replay or suppress a delivery); without a secret it is a plain content hash (predictable - set a secret or supply your own `idempotencyKey: (event, data) => yourId`).
+**Deduplicate at the receiver** using the `idempotency-key` header. The key stays the same across retries and leadership changes.
+
+- With a `secret`, the sender uses a keyed hash. Someone who can trigger the same publish still cannot predict the key to replay or suppress a delivery.
+- Without a secret, the default is a predictable content hash. Set a secret or supply your own `idempotencyKey: (event, data) => yourId`.
 
 ### SSRF protection
 
-Outbound delivery is a classic server-side request forgery (SSRF) surface, so the guard is **on by default and covers the whole request**, not just the configured URL:
+By default, the server checks the destination for server-side request forgery (SSRF) before connecting and on each redirect. Strict mode blocks private, loopback and metadata addresses.
 
-- **Private/loopback/metadata ranges are blocked** (strict by default) at definition time for a static `url` and at fire time for a dynamic `url: (event, data) => ...`.
-- **DNS rebinding is closed.** A DNS-name target is resolved, **every** resolved address is range-checked, and the connection is **pinned** to the validated address - a public-looking name that resolves to `169.254.169.254` or a private host is rejected, and it cannot rebind between the check and the connection. The `Host` header and TLS certificate validation still use the original hostname.
-- **Redirects are re-checked on every hop** (up to `maxRedirects`, default 5): a `3xx` to a private host, a non-http(s) scheme, or an https->http downgrade is refused, and redirect loops are detected. (A plain `fetch` would silently follow such a redirect - this does not.)
-- A blocked URL throws at definition or calls `onFailure` at fire time; it never reaches the network.
+A blocked static `url` throws at declaration. A blocked dynamic `url: (event, data) => ...` calls `onFailure` at delivery time. No request goes to the blocked address.
 
-To reach an internal endpoint on purpose, set `urlMode: 'allowlist'` + `allow: [...]` for a **public** host, or - for a **private** host - `urlMode: 'off'` (the explicit range opt-out; the http(s) scheme gate still applies) paired with a `validateUrl` that allows exactly that host. `validateUrl` is an **additional** restriction (logical AND): it can only narrow the allowed set, never re-open a blocked host, and it may be `async`. Supply a custom `resolve(hostname)` to use a hardened resolver.
+**DNS rebinding.** The sender checks every resolved address. A single private address or a result such as `169.254.169.254` blocks the request. Pinning the connection to a validated address prevents a DNS change between the check and the connection. The `Host` header and TLS certificate check still use the original hostname.
 
-Validated DNS pins are cached per host for `pinCacheMs` milliseconds: the default is 30000 with the built-in resolver, or 0 with a custom `resolve`. Set `pinCacheMs: 0` to disable caching; an explicit positive value enables it for a custom resolver. Cached addresses remain validated and pinned, with DNS changes observed after the cache expires.
+**Redirects.** A plain `fetch` can follow a redirect automatically. The webhook sender checks each `3xx` hop, up to `maxRedirects` (default 5). It refuses private destinations, schemes outside HTTP and HTTPS, HTTPS to HTTP downgrades and redirect loops.
+
+To restrict delivery to particular public hosts, set `urlMode: 'allowlist'` and `allow: [...]`. If you need a private endpoint, pair `urlMode: 'off'` with a `validateUrl` that accepts only that host. This disables range checks and pinning. The HTTP and HTTPS scheme restriction still applies.
+
+`validateUrl` can be `async`. It only narrows the allowed set and cannot override a built-in refusal.
+
+Use `resolve(hostname)` to supply a hardened DNS resolver. Validated addresses stay pinned per host until the cache expires. Only then can DNS changes take effect.
+
+| Resolver | Default `pinCacheMs` |
+| --- | --- |
+| Built-in | `30000` |
+| Custom `resolve` | `0` |
+
+Set `pinCacheMs: 0` to disable caching. A positive duration in milliseconds enables caching even with a custom resolver.
+
+On NAT64 networks, set `nat64Prefix` to the exact prefix your translator uses, for example `'64:ff9b::/96'`. This lets the guard extract the embedded IPv4 address without trying every prefix length. A wrong length can admit an otherwise blocked address.
+
+The prefix applies at registration. Delivery and redirect checks also use it with `svelte-adapter-uws` versions later than 0.6.0-next.99.
 
 ### Delivery
 
-Delivery runs over `node:http`/`node:https` (no extra dependency). Each POST is retried with **jittered** exponential backoff (default 3 attempts, 100ms - 5s) on a 5xx / 429 / network error / timeout; a 4xx (other than 429) is a permanent client error and is not retried.
+Delivery uses `node:http` and `node:https` without extra dependencies. The sender retries 5xx responses, 429, network errors and timeouts with jittered exponential backoff. The default is three attempts with delays from 100 ms to 5 s. Other 4xx responses end delivery immediately.
 
-When `secret` is set the delivery is signed Stripe/GitHub style: the HMAC binds `<unix-seconds>.<body>`, sent as `x-webhook-signature: sha256=<hex>` with the timestamp alongside as `x-webhook-timestamp`, so a captured (body, signature) pair stops verifying once it is stale instead of replaying forever.
+`timeoutMs` covers DNS, connection, time to first byte and body for each attempt. `callbackTimeoutMs` limits each user callback.
 
-During a rotation (`previousSecret` set) the signature header carries two comma-separated entries, current key first, so a receiver should split on commas and accept when **any** entry matches - that convention makes it rotation-proof with either a single or a dual header.
+After retries run out, or if a URL, payload or redirect is refused, the sender calls `onFailure(err, event, data, attempts)`. Failure messages include only the URL's origin. The error omits credentials, the signature and the `secret`.
 
-The per-attempt `timeoutMs` covers DNS, connect, TTFB and body; user callbacks are bounded by `callbackTimeoutMs`. Exhausted retries (and blocked URLs / bad payloads / blocked redirects) call `onFailure(err, event, data, attempts)` - the error never contains the `secret`, the signature, or URL credentials (failure messages carry only the URL's origin).
+### Verify signatures
 
-Receiver verification contract (implement exactly this on your endpoint):
+With a `secret`, the sender signs `<unix-seconds>.<body>` with HMAC-SHA256. Read the signature from `x-webhook-signature: sha256=<hex>` and the timestamp from `x-webhook-timestamp`.
+
+During rotation, set `previousSecret` alongside `secret`. The `x-webhook-signature` header then contains two comma-separated entries, current key first. Remove `previousSecret` once every receiver has the new key.
+
+Split the header on commas and accept a match against either entry. This works with both single and dual signatures.
+
+Use the raw request body and verify freshness before checking the signature on your endpoint.
 
 ```js
 import { createHmac, timingSafeEqual } from 'node:crypto';
@@ -80,9 +103,9 @@ function verifyWebhook(headers, rawBody, secrets) {
 }
 ```
 
-The freshness check is what closes capture-replay: without it any observed (body, signature) pair re-verifies indefinitely. Keep `TOLERANCE_S` small (5 minutes is the sender's contract) and prefer `https` webhook URLs so the signed material is not observable on the wire in the first place.
+Without a freshness check, a captured body and signature could verify indefinitely. Keep `TOLERANCE_S` small. The sender expects a five-minute window. Prefer `https` webhook URLs to protect signed data in transit.
 
-Note also that the signature, timestamp, and `idempotency-key` headers are **not** forwarded across a redirect to a different origin - a cross-origin redirect target receives the body and `content-type` only, so a validly-signed payload can never be smuggled to a third host through an open redirect (set `maxRedirects: 0` to refuse redirects entirely).
+A redirect to another origin forwards only the body and `content-type`. The sender strips the signature, timestamp and `idempotency-key` headers so the next host cannot reuse a signed request. Set `maxRedirects: 0` to refuse all redirects.
 
 ### Options
 
@@ -90,21 +113,31 @@ Note also that the signature, timestamp, and `idempotency-key` headers are **not
 |---|---|---|
 | `url` | (required) | Destination URL, or `(event, data) => string \| Promise<string>` for a per-event URL. SSRF-checked. |
 | `transform` | `{ event, data }` | Build the POST body. Return `null` to skip the event. |
-| `secret` | - | HMAC-SHA256 signing secret; signs `<timestamp>.<body>` (`x-webhook-signature` + `x-webhook-timestamp`) and keys the default idempotency key. |
-| `previousSecret` | - | The retiring secret during a key rotation. While set, the signature header carries two comma-separated entries (current key first), so receivers holding either key keep accepting while the fleet converges; drop it once every receiver has the new key. Requires `secret`. |
+| `secret` | - | Signs `<timestamp>.<body>` with HMAC-SHA256 and keys the default idempotency hash. |
+| `previousSecret` | - | Adds a second signature during rotation. Requires `secret`. Remove once all receivers use the new key. |
 | `idempotencyKey` | keyed/content hash | Override the `idempotency-key` header value. |
 | `retry` | `{ attempts: 3, initialDelayMs: 100, maxDelayMs: 5000, backoffMultiplier: 2 }` | Retry policy (jittered). |
 | `timeoutMs` | `10000` | Per-attempt timeout (DNS + connect + TTFB + body). |
 | `callbackTimeoutMs` | `10000` | Timeout for each user callback (`transform` / `url` / `validateUrl` / `resolve` / `idempotencyKey`). |
-| `maxRedirects` | `5` | Redirect hops to follow; every hop is re-gated. `0` refuses all redirects. |
-| `urlMode` | `'strict'` | SSRF posture: `strict` (range-check + DNS pin), `allowlist` (+ host in `allow`), or `off` (no range check / no pin; scheme gate stays on). |
+| `maxRedirects` | `5` | Checks each redirect before following it. Set to `0` to refuse all redirects. |
+| `urlMode` | `'strict'` | `strict` checks ranges and pins DNS. `allowlist` also requires a host in `allow`. `off` skips range checks and pins but still restricts schemes. |
 | `allow` | - | Allowlisted hostnames for `urlMode: 'allowlist'`. |
-| `nat64Prefix` | - | Your network's NAT64 prefix, for example `'64:ff9b::/96'`. The URL check reads the IPv4 embedded in that prefix exactly instead of trying every length (at registration; on deliveries and redirect hops with `svelte-adapter-uws` later than 0.6.0-next.99). Only for NAT64 networks; declare the exact prefix your translator uses, because a wrong length can admit an address the check would refuse. |
+| `nat64Prefix` | - | Exact NAT64 translator prefix for embedded IPv4 checks. Only set this on NAT64 networks. |
 | `validateUrl` | - | Additional restriction `(url) => boolean \| Promise<boolean>`, ANDed with the built-in guard on every hop. Narrows only. |
 | `resolve` | `node:dns` | Custom DNS resolver `(hostname) => address \| address[] \| Promise<...>` for the pin. |
 | `onFailure` | - | Called on delivery failure after retries (or on a blocked URL / payload / redirect, or an event past the limits below). |
-| `maxConcurrent` | `64` | Deliveries in flight at once for this webhook. A delivery keeps its slot through its retries, backoff and timeouts, so the webhook carries at most `maxConcurrent` events per delivery time: 128 events/s to a 500 ms endpoint, about 2 events/s to one that times out on all 3 default attempts. With a leader only the leader delivers, so this is the cluster's ceiling. `Infinity` lifts the limit. |
-| `maxQueued` | `10000` | Events waiting for a delivery slot. An event past both limits is not sent: `onFailure(err, event, data, 0)` receives a `LiveError` with code `OVERLOADED` (without `onFailure`, the first rejection of an episode reaches `onError('webhook', err)`). The dead-letter queue does not keep it, so an overflow burst never evicts failed deliveries; keep it from `onFailure` if it must be replayed. |
+| `maxConcurrent` | `64` | Simultaneous deliveries for this webhook. Use `Infinity` to remove the cap. |
+| `maxQueued` | `10000` | Events that can wait for a delivery slot. |
+
+### When the receiver slows down
+
+A delivery holds its slot through retries, backoff and timeouts. With a leader, only one replica sends, so `maxConcurrent` limits the whole cluster for that webhook.
+
+For example, 64 slots allow at most 128 events per second if each delivery takes 500 ms. If all three default attempts time out, that falls to about two events per second.
+
+Once both limits are full, the sender drops new events without attempting delivery. Each drop calls `onFailure(err, event, data, 0)` with a `LiveError` whose code is `OVERLOADED`. Without that callback, the first rejection in each overload episode reaches `onError('webhook', err)`.
+
+The dead-letter queue excludes overflow events so a burst cannot evict failed deliveries. Save overflow events in `onFailure` if you need to replay them.
 
 ## Dead-letter queue
 
@@ -120,24 +153,64 @@ export const { open, close, message, unsubscribe, init, shutdown, admin } = real
 
 ## Delivery admission
 
-`configureWebhooks({ admission })` and `realtime({ webhooks: { admission } })` gate first attempts. Pass `true` for the adapter's in-process `createWebhookAdmission()`, a gate with `take(destination)` for shared admission, or `false` or `null` to disable it (the default). The adapter awaits `take(destination)` and charges one unit per pinned address on the initial hop. See `createWebhookAdmission` in `svelte-adapter-uws/plugins/webhooks` for its address and redirect rules.
+Configure admission for first attempts with `configureWebhooks({ admission })` or `realtime({ webhooks: { admission } })`.
 
-Redirects cost no additional units. A definite refusal (`false`, including the integer `0` from a shared backend) sends no request. A throwing gate admits.
-
-An initial delivery refusal calls `onFailure` with `WEBHOOK_ADMISSION_DENIED` and zero attempts. Both initial and replay refusals emit `webhook.admission.denied` and increment `svelte_realtime_webhook_admission_denied_total`. Enable a dead-letter store to keep refused events. The store retains application payloads and is opt-in. Inspect or replay these records through the authenticated admin routes below or with `getDeadLetter()` and `replayDeadLetter()`.
-
-| Command | Does |
+| `admission` | Behavior |
 | --- | --- |
-| `GET /__realtime/dlq` | Counts-only summary: `{ total, byTopic, oldest, newest }`. |
-| `GET /__realtime/dlq/<topic>` | The retained records for a topic, including the event data. With a store that pages, which the built-in store does: one page, newest failure first, selected by `?limit=` (1 to 1000, default 100), `?maxBytes=` (1 to 67108864, default 1 MiB of event data; a larger record comes alone) and `?after=<next>`; the answer carries `next`, continue while it is a string, and a value out of range or a cursor the store refuses answers 400. A store without `page` answers its first `limit` records (default 100) and no `next`. A record that cannot be serialized (a BigInt, a cycle) is listed with `data: null` and `unserializable: true`. With the built-in store every worker has its own queue and its own cursors, so page through one worker or use a shared store. |
-| `POST /__realtime/dlq/<topic>/replay` | Replay. Body `{ dryRun?: boolean, ids?: string[], limit?: number }` - a dry-run reports what would replay; a confirm re-fires each event and removes it on success. One call handles the first `limit` records in store list order (default 100, max 1000; the in-memory store lists newest first), or up to 1000 named `ids`, in which case `limit` is validated but not applied. Replayed records leave the queue. Records with `failed`, `admission-denied` or `webhook-unregistered` status stay in place, so stop when a call replays nothing. Reach records behind them by passing their `ids`, which `GET /__realtime/dlq/<topic>` lists page by page. Invalid input answers 400. |
+| `false` or `null` | Disabled by default. |
+| `true` | Uses the adapter's in-process `createWebhookAdmission()`. |
+| Object with `take(destination)` | Uses your shared admission policy. |
 
-Replay rechecks admission and re-runs the **complete** delivery path, so the SSRF gate is re-applied at fire time (re-resolving and re-pinning the host) - a dead-lettered event can never be replayed to a host that has since become internal or started rebinding. A record whose webhook was removed from your code since it failed reports `webhook-unregistered` rather than firing.
+The adapter awaits `take(destination)` and charges one unit per pinned address on the initial hop. Redirects cost no additional units. See `createWebhookAdmission` in `svelte-adapter-uws/plugins/webhooks` for the address and redirect rules.
+
+A refusal (`false` or integer `0` from a shared backend) prevents the request. If the gate throws, delivery proceeds.
+
+An initial refusal calls `onFailure` with `WEBHOOK_ADMISSION_DENIED` and zero attempts. Refusals during initial delivery or replay emit `webhook.admission.denied` and increment `svelte_realtime_webhook_admission_denied_total`.
+
+### Inspect retained events
+
+Enable a dead-letter store to keep refused events. The store is opt-in because it retains application payloads. Use `getDeadLetter()` and `replayDeadLetter()` from code or the authenticated admin routes.
+
+| Command | Result |
+| --- | --- |
+| `GET /__realtime/dlq` | Summary without event data, including `{ total, byTopic, oldest, newest }`. |
+| `GET /__realtime/dlq/<topic>` | Records for one topic, including event data. |
+| `POST /__realtime/dlq/<topic>/replay` | Preview or retry deliveries for that topic. |
+
+The built-in store returns one page at a time, newest failure first. Each worker has its own queue and cursors. Send every page request to the same worker or use a shared store.
+
+| Query parameter | Default | How to use it |
+| --- | --- | --- |
+| `?limit=` | 100 | Examine 1 to 1000 candidates per page. |
+| `?maxBytes=` | 1 MiB | Allow 1 to 67108864 bytes of event data. A record larger than the limit comes alone. |
+| `?after=<next>` | First page | Pass the previous response's `next` while it is a string, even after an empty page. |
+
+A value outside the allowed range or a cursor the store refuses returns HTTP 400. A custom store without `page` returns the first `limit` records (default 100) and omits `next`.
+
+If a record contains a BigInt or a cycle that prevents serialization, the response lists it with `data: null` and `unserializable: true`.
+
+### Replay a topic
+
+Send a JSON body shaped like `{ dryRun?: boolean, ids?: string[], limit?: number }`. Invalid input returns HTTP 400.
+
+- Set `dryRun: true` to preview which records would replay without sending them.
+- By default a call takes the first `limit` records in store list order, newest first in memory. The default is 100 and the maximum is 1000.
+- To target specific records, supply up to 1000 non-empty strings in `ids`. With named IDs, the server validates `limit` but doesn't use it to truncate the list.
+
+A live replay repeats admission and the full delivery path, including the configured SSRF checks. With strict mode, the sender checks and pins the destination again under the DNS cache policy. If the webhook has been removed, the result is `webhook-unregistered` and nothing is sent.
+
+Successful deliveries leave the queue. Records with status `failed`, `admission-denied` or `webhook-unregistered` stay in place. Stop iterating when a call replays nothing. To reach later records, page through `GET /__realtime/dlq/<topic>` and pass their `ids`.
 
 Every replay call emits a `webhook.dead-letter.replayed` operational event with its initiator (`'admin'` for the route, `replayDeadLetter({ initiator })` from code, default `'api'`) and its counts. When admission refuses a replay, the event includes the `admissionDenied` count.
 
 ## Choose a dead-letter store
 
-`configureWebhooks({ deadLetter })` is the imperative equivalent of the `webhooks` config; `createDeadLetterStore({ max, ttlMs })` builds the synchronous default store. Its `page({ topic?, limit?, maxBytes?, after? })` returns `{ records, next }` in descending `(failedAt, id)` order, examining at most `limit` candidates (default 100, max 1000) and returning at most `maxBytes` of payload (default 1 MiB; a larger record is returned alone); continue while `next !== null`, including after an empty page. Custom stores may omit `page`.
+Use `configureWebhooks({ deadLetter })` to set the same option as the `webhooks` configuration. `createDeadLetterStore({ max, ttlMs })` builds the default synchronous store.
 
-A cluster substitutes a durable Redis/Postgres store that meets the [dead-letter store contract](dead-letter-store.md), which covers continuation, capture keys and receipts. When a capture cannot be persisted, the event is lost, the `webhook.dead-letter.persist-failed` operational event fires with the webhook id (never the payload), and `svelte_realtime_webhook_dead_letter_failures_total` counts it. Alert on that counter, because an empty queue alone does not prove nothing failed.
+Its `page({ topic?, limit?, maxBytes?, after? })` method returns `{ records, next }` in descending `(failedAt, id)` order. Continue while `next !== null`, even if the page is empty.
+
+Each page examines up to `limit` candidates (default 100, maximum 1000) and returns up to `maxBytes` of payload (default 1 MiB). A larger record comes alone. Custom stores may omit `page`.
+
+For a cluster, supply a durable Redis or Postgres store that meets the [dead-letter store contract](dead-letter-store.md) for continuation, capture keys and receipts.
+
+**Alert on `svelte_realtime_webhook_dead_letter_failures_total`.** If the store cannot save an event, the event is lost even if the queue looks empty. Realtime increments that counter and emits `webhook.dead-letter.persist-failed` with the webhook ID and no payload.

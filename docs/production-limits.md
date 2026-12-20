@@ -24,4 +24,6 @@ The adapter rejects topic names longer than 256 characters or containing control
 
 ## Stream subscription authorization
 
-`live.stream()` applies its realtime access guards, then awaits `platform.subscribe(ws, topic)` so the adapter's subscription hooks and per-connection limits also apply before the loader or room join runs. Older custom platforms without `platform.subscribe` fall back to `ws.subscribe`; only the realtime guards apply on that fallback.
+Before a loader runs or a user joins a room, `live.stream()` checks its realtime access guards and awaits `platform.subscribe(ws, topic)`. This lets the adapter run its subscription hooks and enforce per-connection limits.
+
+On older custom platforms without `platform.subscribe`, Realtime calls `ws.subscribe` directly. Only the realtime guards apply in that case.

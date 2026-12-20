@@ -2,7 +2,7 @@
 
 svelte-realtime works with Tauri and Capacitor without any static build or architectural changes.
 
-Both runtimes let you point their webview at a live URL instead of local files. Your SvelteKit app runs on the server as normal - SSR, WebSocket hydration, live stores, RPC - and the native wrapper adds platform APIs (camera, push notifications, filesystem, etc.) on top.
+Point the webview at your live SvelteKit URL. The server still handles SSR, and the app keeps its WebSocket hydration, live stores and RPCs. The native wrapper gives you access to the camera, push notifications, filesystem and other platform APIs.
 
 **Capacitor** - `capacitor.config.ts`:
 

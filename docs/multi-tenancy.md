@@ -1,6 +1,9 @@
 # Multi-tenancy (`live.tenant`)
 
-A tenant resolver assigns a trusted tenant to each connection. Streams, documents, worlds and rooms are isolated by default. To share a surface while retaining caller authorization, opt in on its server declaration. Rate limits, locks and idempotency keys still use the caller's own tenant.
+Resolve the tenant from trusted connection data. By default, each tenant
+has its own streams, documents, worlds and rooms. You can share individual
+resources in their server declarations and still authorize each caller.
+Rate limits, locks and idempotency keys stay with the caller's tenant.
 
 ```js
 // src/hooks.ws.js
@@ -17,9 +20,25 @@ The tenant id must be a delimiter-safe slug (`[a-zA-Z0-9_-]`, at most 64 chars -
 
 See [tenant cleanup](tenant-cleanup.md) for admitted subscription scope and connection cleanup, and [shared surfaces](shared-surfaces.md) for opting specific surfaces into cross-tenant sharing with `scope: 'shared'`, `ctx.shared`, and `live.shared`.
 
-Export `init` so Realtime registers and verifies the adapter's subscription gates before accepting connections. On adapters with native prefix gates, a foreign tenant name or a tenant name on an unscoped connection is rejected before an application hook runs. Direct adapter hooks see the logical name for ordinary tenant topics. Shared, reserved and framework names retain their wire form. A batch that maps two wire names to the same decision key cannot grant them separately.
+Export `init` so Realtime registers and verifies the adapter's subscription
+gates before accepting connections. On adapters with native prefix gates,
+the adapter rejects a foreign tenant name before calling an application
+hook. It also rejects tenant names on unscoped connections.
 
-Keep exporting the returned `subscribe` and `subscribeBatch` wrappers when you pass a policy to `realtime()`. They pass logical names, including inside document and smooth channels, with `ctx.tenantId`, `ctx.scope` and `ctx.wireTopic` or `ctx.wireTopics`. Use the wire name for plugin state such as presence. The wrappers split mixed tenant and shared batches by scope. An unverified scoped membership fails with `TENANT_GUARD_REQUIRED`.
+Direct adapter hooks receive logical names for ordinary tenant topics.
+Shared, reserved and framework topics keep their wire names. If two wire
+names in a batch map to the same decision key, the hook can't grant them
+separately.
+
+If you pass a subscription policy to `realtime()`, export the returned
+`subscribe` and `subscribeBatch` wrappers.
+
+- Your policy sees logical names, including inside document and Smooth
+  channels. Read `ctx.tenantId` and `ctx.scope` to check the scope.
+- For plugin state such as presence, use the wire names in `ctx.wireTopic`
+  or `ctx.wireTopics`.
+- The wrappers split mixed tenant and shared batches by scope. If Realtime
+  can't verify a scoped membership, it fails with `TENANT_GUARD_REQUIRED`.
 
 ## Bare topic names
 
@@ -29,10 +48,24 @@ If existing clients must keep bare names, set `allowUnscopedTopics: true` in `re
 
 ## What you get
 
-- **`ctx.tenantId`** - the connection's server-trusted tenant (or `null`). Available on every handler ctx; use it to scope your own database reads.
-- **Automatic scoping** - inside a handler, `ctx.publish`, every `live.stream` / `live.room` subscribe, presence, cursors, `<export>.rooms()` enumeration, `live.multiplayer`, `live.smooth`, `live.doc` / `live.map` / `live.array`, `live.idempotent`, `live.lock`, `live.rateLimit`, and dynamic `live.derived` are all keyed by the tenant. You write your handlers exactly as before.
-- **`ctx.tenant(otherId).publish(topic, event, data)`** - the explicit cross-tenant escape, for an admin or system handler that must publish into another tenant.
-- **`live.tenant(id, config)`** - a server-side handle for code OUTSIDE a request handler. It validates the id, records optional application metadata, and its `.publish(topic, event, data)` targets that tenant's scope using the active server platform. Namespace isolation does not enforce fair-share budgets. The unsupported `quota` option throws `VALIDATION`; no adapter or extension automatically consumes this metadata. Configure real admission limits in the owning adapter, extension or application.
+Every handler receives the server-trusted tenant ID or `null` in
+`ctx.tenantId`. Use it to scope your database reads. Realtime automatically
+uses the tenant for the following operations.
+
+| Operation | Tenant-scoped APIs |
+| --- | --- |
+| Publishing and subscribing | `ctx.publish`, `live.stream`, `live.room`, dynamic `live.derived` |
+| Rooms and players | Presence, cursors, `<export>.rooms()`, `live.multiplayer`, `live.smooth` |
+| Documents | `live.doc`, `live.map`, `live.array` |
+| Request controls | `live.idempotent`, `live.lock`, `live.rateLimit` |
+
+An admin or system handler can explicitly publish to another tenant with
+`ctx.tenant(otherId).publish(topic, event, data)`.
+
+Outside a request, use `live.tenant(id, config)`. It validates the ID,
+records optional application metadata and returns a server-side handle.
+Its `.publish(topic, event, data)` uses the active server platform to
+reach that tenant.
 
 ```js
 // Inside a handler - automatic, plus the explicit cross-tenant escape:
@@ -48,33 +81,104 @@ const acme = live.tenant('acme', { metadata: { entitlement: 'pro', caps: { windo
 acme.publish('maintenance', 'scheduled', { at: '02:00' });
 ```
 
-`TenantConfig` accepts only optional `metadata`, with optional `entitlement` (a 1-64 character `[a-zA-Z0-9_-]` attribution label) and `caps`. When `caps` is present, `windowMs` must be a positive safe integer in milliseconds. Optional `actions`, `bytes` (payload bytes), and `recipientDeliveries` (each fan-out recipient counts) declare per-window ceilings; `storedBytes` declares retained bytes independently of the window reset. Every ceiling is a non-negative safe integer: zero declares no allowance, omission declares no ceiling.
+### Tenant metadata
 
-These are application policy metadata, not enforced limits: connect them explicitly to an admission implementation in your application or owning adapter/extensions configuration. No adapter or extension reads this registry automatically.
+`TenantConfig` accepts only the optional `metadata` field. Use its
+`entitlement` label for attribution (1 to 64 characters from
+`[a-zA-Z0-9_-]`). The optional `caps` object describes your policy.
 
-Registration rejects unknown fields, invalid values, non-plain objects, and accessor properties with `LiveError('VALIDATION', ...)`; a rejected update keeps the previous config. It copies and deeply freezes accepted metadata, so mutate neither the input nor `handle.config` to update a policy: call `live.tenant(id, newConfig)` again. Omit `config` to retrieve the existing handle state; `{}` replaces it with empty metadata. `null` and the removed `quota` field are invalid.
+Tenant isolation alone doesn't enforce a fair share. No adapter or
+extension reads these settings automatically. Configure admission limits
+in your application, adapter or extension.
+
+| Field in `caps` | Meaning |
+| --- | --- |
+| `windowMs` | Required if you set `caps`. Use a positive safe integer in milliseconds. |
+| `actions` | Actions per window. |
+| `bytes` | Payload bytes per window. |
+| `recipientDeliveries` | Deliveries per window. Each recipient counts separately. |
+| `storedBytes` | Retained bytes, independent of the window reset. |
+
+Each ceiling is optional. Use a nonnegative safe integer. Zero allows
+nothing, and omitting a ceiling leaves it unlimited.
+
+Realtime copies and deeply freezes accepted metadata. To update it,
+call `live.tenant(id, newConfig)` again. Changing the original object
+has no effect and `handle.config` is frozen. Omit `config` to read the
+existing state or pass `{}` to clear the metadata.
+
+Invalid values, unknown fields, non-plain objects and accessor properties
+raise `LiveError('VALIDATION', ...)` and leave the previous configuration
+intact. Passing `null` or the removed `quota` option also raises `VALIDATION`.
 
 ## What is NOT auto-scoped (by design)
 
-A few surfaces have no per-connection tenant, so the framework cannot scope them for you - encode the tenant explicitly:
+### Scheduled work and static watchers
 
-- **`live.cron`** fires on a schedule with no connection, so a cron handler has no `ctx.tenantId`. A cron that should target one tenant must publish to a tenant-scoped literal topic itself (e.g. `ctx.tenant(orgId).publish(...)` with the org you are iterating).
-- **Static `live.derived` / `live.effect` / `live.aggregate`** (declared with a fixed source list, no args) are global watchers: they watch the source topics you name verbatim. Under tenancy a tenant's writes land on its own scoped wire topic, so a global static watcher does not fire on them. For per-tenant reactivity use a **dynamic** `live.derived((tenantId) => ['orders:' + tenantId], ...)` - the dynamic form resolves its sources per subscriber and is auto-scoped to the subscriber's tenant.
-- **`ctx.signal(userId, ...)`**, **`live.push(...)`**, and **`live.notify(...)`** are NOT tenant-scoped (`ctx.signal` delivers under logical `__signal:<userId>`; `live.push` and `live.notify` are connection-less and key routes by bare `userId`, `sessionId`, or verbatim `topic`). Under tenancy, use **globally unique user and session ids** or encode each tenant and id as one string, for example `encodeURIComponent(JSON.stringify([tenantId, String(id)]))`. Keep encoded ids within the 256-character id limit and your wire topic budget.
+A `live.cron` handler has no connection to supply a `ctx.tenantId`.
+When looping over organizations, target each one explicitly with
+`ctx.tenant(orgId).publish(...)`.
 
-  Use the same key for `ctx.signal` / `enableSignals`, `live.configurePush({ identify, sessionIdentify })`, [cluster registration](push.md#cluster-routing), and point-to-point targets. To erase encoded user routes, store the key as the upgrade user id or erase the encoded user id with the corresponding `tenantId` alongside the application's ordinary erasure. Pass an already-tenant-qualified wire topic for `{ topic }`.
+Static `live.derived`, `live.effect` and `live.aggregate` declarations
+with fixed sources and no arguments watch the exact topic names you
+supply. A publish from a tenant goes to its scoped wire topic, so a
+global watcher on the unscoped name won't see it.
 
-> Length note: a tenant-scoped wire topic is `@t/<tenantId>/<your topic>`. The tenant id is capped at 64 chars to leave headroom, but app topics are not length-capped - a topic already near the adapter/bus 256-char limit plus the tenant prefix can exceed it and have that one tenant's cross-instance deltas dropped (no cross-tenant exposure; the single-tenant path is unaffected). Keep topic names well under ~180 chars if you use long tenant ids.
+For per-tenant updates, use a dynamic stream such as
+`live.derived((tenantId) => ['orders:' + tenantId], ...)`. Realtime
+resolves the sources for each subscriber and scopes them to that
+subscriber's tenant.
+
+### Signals and push notifications
+
+`ctx.signal(userId, ...)` uses the logical topic `__signal:<userId>`.
+`live.push(...)` and `live.notify(...)` run without a connection and use
+the supplied `userId`, `sessionId` or `topic` directly. None of these
+APIs adds the tenant for you.
+
+Use globally unique user and session IDs or encode the tenant and ID
+together, for example `encodeURIComponent(JSON.stringify([tenantId, String(id)]))`.
+Keep the result within both the 256-character ID limit and your wire
+topic budget.
+
+- Use the same key for `live.push`, `live.notify`, `ctx.signal`,
+  `enableSignals`, `live.configurePush({ identify, sessionIdentify })`,
+  [cluster registration](push.md#cluster-routing) and point-to-point targets.
+- To erase encoded user routes, use the encoded key as the upgrade user
+  ID or erase it with the corresponding `tenantId` alongside the application's
+  ordinary erasure.
+- For `{ topic }`, pass a wire topic that already includes the tenant.
+
+> A wire name such as `@t/<tenantId>/<your topic>` must fit the adapter
+> and bus limit of 256 characters. Tenant IDs stop at 64 characters,
+> but application topics have no such cap. With long tenant IDs, keep
+> topics well under 180 characters.
+>
+> An oversized name can lose that tenant's cross-instance deltas. It
+> doesn't expose data to other tenants or affect the single-tenant path.
 
 ## Wire-subscribe authorization (why a guessable prefix is still safe)
 
-Document, Smooth room and cell subscriptions keep the protocol prefix when passed to the gate. For example, the gate receives `__crdt:board` and `ctx.wireTopic` carries `__crdt:@t/acme/board`. Update any gate that compared the first argument after the socket to the complete wire name. Use `ctx.wireTopic` for that comparison or match the logical name.
+For documents, Smooth rooms and cells, the gate receives a logical name
+with its protocol prefix. For example, the topic argument after the
+socket is `__crdt:board`, while `ctx.wireTopic` is `__crdt:@t/acme/board`.
+If your gate compared that argument with a full wire name, compare
+`ctx.wireTopic` instead or match the logical name.
 
-A tenant-scoped stream topic is `@t/<tenantId>/<topic>`, and the tenant id is a plain slug - so the wire topic is guessable. That is safe because realtime authorizes subscriptions in the **stream RPC** (the guard, the tenant scoping, `enumerable` predicates - all run there, and only then is the socket subscribed), and it requires the adapter's **strict** wire policy.
+Anyone can guess a topic like `@t/<tenantId>/<topic>`. The stream RPC
+checks the guard, tenant scope and `enumerable` predicates before subscribing
+the socket. Realtime also requires the adapter's **strict** wire policy.
 
-A client's raw WebSocket subscribe frame is honored only when the server already granted that exact topic **and** any application `subscribe` / `subscribeBatch` hook allows it. A permissive hybrid hook therefore cannot replace realtime's tenant or room grant. Once armed, a client cannot subscribe directly to `@t/<otherTenant>/<topic>` (or a private room's data topic it never joined through a guarded RPC) and receive its fan-out - the raw frame is denied.
+For a raw WebSocket subscribe frame to succeed, the server must already
+have granted that exact topic. Any application `subscribe` or
+`subscribeBatch` hook must allow it too. Even a permissive hook can't
+grant access to `@t/<otherTenant>/<topic>` or a private room the caller
+hasn't joined through a guarded RPC.
 
-This is on by default when you export `realtime()` (or a room's `.hooks`) and needs no configuration. realtime's own client never sends a raw subscribe frame for a stream topic (it attaches server-resolved topics without one), so there is no behavior change and no extra wire traffic. The same gate protects **room guards** and any per-topic authorization, not just tenancy.
+Exporting the hooks from `realtime()` or a room's `.hooks` enables these
+checks by default. They protect room guards and other per-topic rules
+as well as tenant boundaries. Realtime's client attaches server-resolved
+stream topics without raw subscribe frames, so the checks add no wire traffic.
 
 ## Arm strict mode before accepting connections
 

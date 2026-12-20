@@ -24,13 +24,15 @@ import { realtime } from 'svelte-realtime/server';
 export const { open, close, message, unsubscribe, init, shutdown } = realtime();
 ```
 
-`onUnsubscribe` fires for both static and dynamic topics. For dynamic topics, the server tracks which stream produced each subscription and fires the correct hook. The `unsubscribe` hook fires as soon as the client drops a topic; `close` only fires for topics still active at disconnect time. There is no double-firing.
+`onUnsubscribe` works for static and dynamic topics. For each dynamic subscription the server remembers which stream to notify. `unsubscribe` handles a topic as soon as the client drops it. At disconnect, `close` handles only the topics still active, so the hook runs once.
 
 `live.aggregate` and `live.derived` accept the same hooks, including per-window aggregate outputs. Their `onSubscribe` runs after the initial snapshot or replay succeeds. Authorization probes and failed loads do not announce an observer. The subscribe reply and any pending release wait for this hook, so keep its work bounded.
 
 A rejected observer hook emits `stream.observer.failed`. The subscription keeps its outcome and the hook is not retried.
 
-Each logical attachment gets its own release, including a successful entry rolled back when the registry changes before the whole batch completes. `remainingSubscribers` counts other sockets on this worker. Track repeated attachments on the same socket separately. For demand-driven work, maintain an expiring lease per worker and resolved topic while any local attachment remains. This includes observers on nonleader replicas.
+Each attachment gets a release. This includes a successful entry rolled back when the registry changes before the batch finishes. Track repeated attachments on one socket separately, since `remainingSubscribers` counts other sockets on this worker.
+
+For demand-driven work, keep an expiring lease per worker and resolved topic while any local attachment remains. Include observers on replicas that do not hold leadership.
 
 ## Write your own unsubscribe hook
 
@@ -52,11 +54,15 @@ The same applies to a custom `close` hook. Call `pushHooks.close(ws, ctx)` or th
 
 ## Count remaining subscribers
 
-The third argument `remainingSubscribers` counts OTHER WebSockets still holding a realtime-stream subscription to the topic after the current one drops. Use it to tear down upstream feeds (CDC connections, polling loops, external pub/sub follows) when the count reaches zero. Existing 2-argument `(ctx, topic) => ...` handlers continue to work; the third arg is silently ignored.
+The third argument, `remainingSubscribers`, counts the other WebSockets still subscribed to the stream topic on this worker. When the count reaches zero you can stop upstream work such as CDC, polling or external pub/sub feeds, subject to the attachment rules above.
+
+Existing `(ctx, topic) => ...` handlers ignore the extra argument.
 
 ## Staleness watchdog and per-stream `onError`
 
-Streams whose underlying source can quietly stop emitting (CDC drops, polling stalls, upstream cache evicts the key) declare `staleAfterMs` to arm a per-topic watchdog. Every `ctx.publish` to the topic resets the timer; if no events arrive for the configured duration, the realtime layer re-runs the loader and broadcasts the result as a `refreshed` event. The client merges `refreshed` as a full-state replacement across every merge strategy.
+Set `staleAfterMs` when a source might go quiet, for example after a CDC disconnect, a stalled poll or a cache eviction. Each `ctx.publish` resets the topic's timer.
+
+If the timer expires, the loader runs again and broadcasts a `refreshed` event. All client merge strategies replace the entire state with the result.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const auditFeed = live.stream(
@@ -77,7 +83,9 @@ The reload runs once under one current subscriber's `ctx` and `args` (skipping s
 
 Because the broadcast is shared, `staleAfterMs` and `invalidateOn` require topic-identical loader output: scope the topic per viewer (for example `(ctx) => 'inbox:' + ctx.user.id`) for viewer-specific data, and do not combine them with per-subscriber pipe transforms such as `pipe.filter` (refused at declaration; a dev heuristic also warns on direct `ctx.user`/`ctx.ws` reads).
 
-`onError(err, ctx, topic)` is observer-only. It fires on loader throws across three paths - the initial subscribe, the staleness-driven reload, and the `.load()` SSR path. Errors thrown inside `onError` are silently swallowed so a buggy logger never breaks the original error path. Apps that want a topic-scoped degraded signal can publish a system event from inside the handler:
+`onError(err, ctx, topic)` observes loader failures on initial subscribe, staleness reload and `.load()` during SSR. If the handler itself throws, the server ignores that exception and preserves the original error.
+
+To signal degraded service for a topic, publish a system event from the handler.
 
 ```js
 onError: (err, ctx, topic) => {
@@ -105,8 +113,10 @@ ctx.publish('todos:bulk-imported', 'created', { count: 42 });
 
 Matching several patterns triggers one reload on the publishing worker, even when the source topic has no subscribers. Raw adapter publishes, incoming cluster relay events, and the deferred `ctx.publishThrottled` and `ctx.publishDebounced` helpers bypass invalidation.
 
-The reload reuses the staleness machinery: it runs under a current subscriber's `ctx` + args (skipping subscribers refused with `UNAUTHENTICATED` or `FORBIDDEN`), applies any configured init `transform`, and publishes a `refreshed` event to the stream's own topic. The client merges `refreshed` as a full-state replacement.
+Reloads use a current subscriber's `ctx` and arguments. As with the staleness watchdog, the server skips subscribers refused with `UNAUTHENTICATED` or `FORBIDDEN`. It applies the configured initial `transform` and publishes `refreshed` on the stream's topic. The client replaces its entire state.
 
-Each publication counts once per stream and topic, even when it matches several patterns. Matches during a reload trigger one more read after it finishes, even if it failed. No events are queued. The extra read is skipped during shutdown or after the last subscriber leaves. A reload cannot trigger itself through its own publications or a chain of reloads. The `refreshed` events themselves never trigger invalidation.
+Several matching patterns still count as one publication per stream and topic. Matches during a reload schedule a single extra read, even if the reload fails. The server queues no events and skips the extra read during shutdown or after the last subscriber leaves.
+
+A reload cannot trigger itself, directly or through other reloads. A `refreshed` event never triggers invalidation.
 
 Errors thrown by the loader during an `invalidateOn` reload route through the same `onError(err, ctx, topic)` observer as staleness-driven reloads.

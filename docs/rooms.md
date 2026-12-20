@@ -143,23 +143,35 @@ export const game = live.room({
 game.shoot(gameId, targetId, Date.now());
 ```
 
-How it behaves:
+After each successful action, the server calls `capture` to record a snapshot in the room topic's history. Return the snapshot synchronously. If capture throws or returns a promise, the server skips recording and preserves the action result. A failed action records nothing.
 
-- **Recording.** After every successful action, `capture` runs and the snapshot joins a per-room-topic ring (`maxEntries`, default 300; `maxAgeMs` rewind window, default 2000ms; topics LRU-capped via `maxTopics`, default 100). A failed action records nothing. Snapshots are frozen - return plain data from `capture`, not live references. Worst-case retention is `maxTopics * maxEntries` snapshots per room export (a quiet topic keeps its ring until it is touched again or LRU-evicted), so size your `capture` output with that envelope in mind.
-- **Capture is room-global by design.** It receives only the room-identifying arguments, never the acting user's `ctx`: a snapshot recorded during one player's action is served to *every* room member's later evaluations, so an API that cannot see the acting user cannot accidentally record one user's private view into state another user will read.
-- **Trust model.** The client stamps when it acted; the server only honors stamps inside the window it recorded itself. A stamp older than the history window, an empty ring, or a nested `compensate` call all fail safe to *current* state - never the oldest marker - and report `meta.fallback: true`.
+| History option | Default | What it limits |
+| --- | ---: | --- |
+| `maxEntries` | 300 | Snapshots in each topic's ring buffer |
+| `maxAgeMs` | 2000 | How far the server can rewind, in milliseconds |
+| `maxTopics` | 100 | Topics per room export. The least recently used topic is evicted first. |
 
-  Production game servers run windows of 500-2000ms; longer windows widen the peek advantage a high-latency client gets, so tune `maxAgeMs` to your tolerance. The ring's topic cap is per room export: if your action guard lets a user act on arbitrarily many room ids, that user can cycle honest rooms' history out of the cap - the guard is the mitigation.
-- **Clock skew matters.** The stamp is compared against the *server's* wall clock. A client clock running ahead makes every stamp look fresh (no rewind, reported as `fallback: false`); one running behind by more than the window gets permanent `fallback: true`. Both degrade safely but silently - so derive the stamp from a server-synced clock instead of raw `Date.now()`. A [smoothed-entity view](smoothed-entities.md) maintains exactly that clock: stamp with `view.now()` and the compensation window and the prediction loop share one time axis.
-- **Publishes during evaluation** are ordinary room publishes, delivered immediately - the same semantics as a publish anywhere else in an action (a publish followed by a throw is delivered there too). The recommended pattern is evaluate first, publish from the result, as in the example above.
-- **Cost.** Without `history`, actions are unchanged. With it, recording adds roughly the cost of your `capture` (a 32-player snapshot measures ~2-4us per action with `NODE_ENV=production node bench/compensate.mjs` in a checkout; plain dev mode reads several times that because dev deep-freezes each snapshot to catch mutations), and a ring-hit rewind is a clock read plus a binary search - the cheapest compensate path, since it reuses an already-frozen snapshot.
+A quiet topic keeps its ring until the next access or eviction. Allow space for `maxTopics * maxEntries` snapshots per room export.
+
+Every member can evaluate an action against the same snapshot. To keep private views out of history, `capture` receives only the room arguments. It never sees the acting user's `ctx`. Return plain data with no live references. The server freezes the snapshots.
+
+- **Rewind window.** The client stamps the action. The server can rewind only within its own history. An expired stamp, an empty ring or a nested `compensate` call uses the current state and reports `meta.fallback: true`. The server never substitutes the oldest snapshot.
+
+  A common window for games is 500-2000ms. A longer `maxAgeMs` gives high-latency players more time to peek. Guard the room ids a user can act on, too. Otherwise a single user can fill the topic limit and evict other rooms' histories.
+- **Clock skew.** The server compares stamps with its wall clock. A fast client clock can skip the rewind with `fallback: false`. A clock behind by more than the window always gets `fallback: true`.
+
+  Both cases are silent. Use a server-synced clock instead of raw `Date.now()`. With a [smoothed-entity view](smoothed-entities.md), use `view.now()` for both prediction and compensation.
+- **Publishing.** Evaluate first, then publish the result. A room publish inside the evaluation goes out immediately, even if the action later throws.
+- **Cost.** Without `history`, actions skip recording. With it, most of the cost is `capture`. A 32-player snapshot takes about 2-4us per action in a checkout with `NODE_ENV=production node bench/compensate.mjs`. Development mode takes several times longer because it deep-freezes snapshots to catch mutations.
+
+  A rewind that finds a snapshot in the ring costs a clock read and a binary search. It reuses the frozen data.
 - **With client prediction.** If clients predict and reconcile, capture every field the reconciliation compares (position-only snapshots suffice for hitscan, not for replaying movement), and stamp commands with the same clock the prediction loop uses - `view.now()` on a [smoothed-entity view](smoothed-entities.md).
 
 `tolerance` (per call: `ctx.compensate(t, fn, { tolerance: 20 })`) skips the rewind when the stamp is within that many milliseconds of now - the low-latency common case.
 
 ## Room enumeration (lobby browser)
 
-The generated client imports `RoomsList` from `svelte-realtime/rooms` for the lobby. In a component, list active rooms and player counts through the generated room export. Opt in with a `meta` function (or `enumerable: true` for a count-only list) and the export gains a `rooms()` view:
+To show a lobby, supply `meta` on the room or use `enumerable: true` for counts alone. This adds `rooms()` to the generated room export. The client imports `RoomsList` from `svelte-realtime/rooms` for you.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const game = live.room({
@@ -183,20 +195,31 @@ export const game = live.room({
 
 How it behaves:
 
-- **A room is "active" while it has a subscriber.** The first client to subscribe to a topic (`game:7`) opens that room in the enumeration; the last to leave closes it. `count` is the live subscriber count and moves as players join and leave. The view is a snapshot on subscribe, then live deltas - no polling.
+- **Active rooms.** The first subscriber to `game:7` opens the room. The last to leave closes it. The lobby gets a snapshot on subscribe, then live updates to `count` as players join or leave. There is no polling.
 - **`lobby.rooms` is a reactive `Map` keyed by the room args** - the single arg (a `gameId`) when the room takes one, else a JSON-encoded arg tuple. Each value is `{ args, count, meta }`. `lobby.list()` returns a one-shot snapshot array without opening a live subscription (a refresh button, a one-off fetch).
-- **Both are browser reads.** The server render gets an empty view: `rooms` is an empty `Map` and `list()` resolves to `[]`, and the client takes over on hydration. A `+page.server` load has no roster read, and a universal `+page.js` load that calls `list()` gets `[]` on the server render, so call it in the browser (`$effect`, an event handler, or behind `browser` from `$app/environment`).
+- **Browser reads.** Call `list()` in an event handler, in `$effect` or behind `browser` from `$app/environment`. A `+page.server` load cannot read the roster.
+
+  During server rendering, `rooms` is an empty `Map` and `list()` resolves to `[]`, even in a universal `+page.js` load. The client takes over on hydration.
 - **This is the lobby occupancy read.** A room that is missing from the view has no subscribers (or, with a predicate, is hidden from this caller), so show it as 0. `count` counts connections subscribed to the room's data stream, so two tabs of one user count twice.
 
   It carries no identities, which makes it safe to show to anyone who can see the room; to see who is in a room, join it and read its `presence`. The extensions `createPresence()` store is a separate registry: its `count(topic)` and `list(topic)` do not see `live.room` presence or membership and report 0 for a room with players in it.
-- **`meta(args)` is resolved once, when the room opens** (its first subscriber), and frozen - it is the room's display card (name, map, cap). A throwing `meta` never blocks the room; the room appears with an empty meta. Mutable per-room state belongs in the room's own data stream, not in `meta`.
-- **Off by default.** A room without `meta` or `enumerable` installs no registry and no enumeration stream, so it is byte-identical to a plain room - you pay only when you browse.
+- **Room details.** Opening the room runs `meta(args)`. The result is frozen, so use it for details like name, map and cap. If `meta` throws, the room still opens with empty metadata. Put changing values in the room's data stream.
+- **Off by default.** Omitting both `meta` and `enumerable` skips the registry and enumeration stream.
 
-- **Cluster-wide when `platform.redis` is wired.** With the same Redis client presence uses, `rooms()` aggregates across every instance: a room opens on the first subscriber anywhere, `count` is the live subscriber total summed across the cluster, and the room closes only when its last subscriber leaves anywhere. The snapshot is a shared Redis roster (one hash per room export) and the live deltas ride the publish bus to every instance, so a lobby browser works behind a load balancer.
 
-  `meta(args)` is resolved once per open (by the instance that opens the room) and crosses the wire as JSON, so it must be a pure, JSON-serializable function of the room args.
+With `platform.redis`, `rooms()` uses the same Redis client as presence. The first subscriber anywhere opens the room. `count` sums subscribers across instances, and the room closes when the last one leaves.
 
-  Each server instance tracks its own room memberships under a short-lived Redis lease that refreshes in the background. On graceful shutdown, the lease switches to the five-second reconnect grace window so visitors reconnecting to another instance keep their place without immediately tearing down the room, while visitors who do not return drop off after five seconds. If an instance crashes hard, its lease expires within about a minute and surviving instances clean up its entries automatically, even in active rooms. Stream reloads on an open socket do not double-count in `rooms()`, and after a Redis outage each instance re-syncs its live memberships and pushes the updated list once Redis answers again - keeping what connected clients already show while Redis is unreachable, while still letting new visitors load the page. Without `platform.redis` (zero-config dev, or a single instance) `rooms()` lists the rooms active on the connected instance, byte-identical to before.
+Redis holds one roster hash per room export. The publish bus carries updates to every instance, so the lobby works behind a load balancer.
+
+Normally only the opening instance runs `meta(args)`. If two instances open the same room concurrently, both can run it. Make it a pure function of the room arguments and return a JSON-serializable value.
+
+Each instance renews a short Redis lease for its memberships. Reloading a stream on an open socket keeps a single entry in `rooms()`.
+
+- **Graceful shutdown.** Visitors have five seconds to reconnect elsewhere and keep their place. Anyone who does not return drops off after that grace period.
+- **Crash.** The lease expires within about a minute. Surviving instances remove stale entries even in active rooms.
+- **Redis outage.** Connected clients keep their current list and new visitors can still load the page. When Redis responds again, each instance syncs its live memberships and sends the updated list.
+
+Without `platform.redis`, `rooms()` lists the rooms active on the connected instance.
 
 ### Per-caller visibility (`enumerable` as a predicate)
 
@@ -214,14 +237,14 @@ export const game = live.room({
 
 The predicate receives the requesting connection's `ctx` and the room's card (`{ topic, args, count, meta }`) and returns a boolean (or a promise of one). What it guarantees:
 
-- **A denied room never crosses the wire to that caller.** Not in the `rooms()` snapshot, not in `list()` - and not in the live deltas either: the enumeration channel stops broadcasting and delivers each delta per subscriber, so a caller cannot learn a hidden room's existence, its player count, or its meta by simply staying subscribed.
-- **Visibility is live.** The predicate runs on every delta, so an answer that changes later converges the lobby in place: a room the caller could not see arrives as a fresh entry the moment access is granted, and a room it could see disappears the moment access is revoked - carrying nothing but the key the caller already knew.
+- **Hidden rooms.** A denied room stays out of both the `rooms()` snapshot and `list()`. The server sends deltas individually to subscribers, so a hidden room's existence, player count and metadata stay private.
+- **Changes to access.** The predicate runs on each delta. A newly visible room arrives as a fresh entry. If access ends, the client gets a removal with only the key it already knew.
 - **Fail closed.** A predicate that throws or rejects denies. There is no configuration in which a hidden room degrades to visible.
 - **Across instances.** The receiving server checks each lobby update for each local viewer, including updates delivered together over Redis. Server-side effects, derived streams and aggregates see the original events. Apply the same visibility rules to any data you expose through those handlers.
 - **Cost is opt-in and local to the export.** `enumerable: true` (and every other stream in the app) keeps the shared single-frame fan-out. With a predicate, each of this export's lobby deltas walks that channel's local subscribers and evaluates the predicate per subscriber - fine for lobby-scale channels; keep the predicate cheap and synchronous when you can. Async predicates can use the callback's abortSignal for cancellation.
 
   They have a five-second decision budget and live deltas stay ordered per channel. If bounded work must be skipped, the affected lobby requests a fresh, per-caller snapshot without closing the connection.
-- **Cluster and multi-worker deploys need the pub/sub bus** (the standard cluster wiring): filtered deltas are evaluated on the instance that holds each subscriber, which the bus already delivers to. The Redis roster snapshot is filtered per caller the same way the local one is.
+- **Multiple workers.** Connect the usual cluster pub/sub bus so the instance holding each subscriber can filter incoming deltas. Each caller also gets a filtered snapshot, whether the roster lives in Redis or in memory.
 
 **Limits for filtered lobbies.** One worker admits 16 snapshots at once, up to
 four per socket and eight per tenant when tenancy is configured. A snapshot
@@ -245,7 +268,7 @@ the underlying store or predicate recovers.
 
 ### Unguessable join / share codes (`shortCodes`)
 
-Per-caller visibility hides a room's *existence*, but a room a user joins by a **code or share link** has a second exposure: if the code is the room's sequential id (`?game=1`, `?game=2`, ...), anyone can scan the id space to find and address rooms. `shortCodes()` turns a monotonic counter into an unguessable, non-sequential code and back:
+A lobby can hide a room while its share link still exposes a sequential id like `?game=1` or `?game=2`. Use `shortCodes()` to turn a counter into a hard-to-guess, non-sequential code and back.
 
 ```js
 import { shortCodes } from 'svelte-realtime/server';
@@ -258,10 +281,12 @@ const id   = codes.decode('7Qm2xK'); // "7Qm2xK"  -> 42        (or null if malfo
 
 - **Bijective and reversible.** Built on a keyed Feistel network, so the mapping is collision-free with no lookup table, and `decode` recovers the id with your secret - no database round-trip to resolve a code.
 - **Unguessable, not sequential.** Adjacent ids map to unrelated codes, so a code cannot be incremented to reach the next room. Keyed by your `secret`, which is what makes the scrambling unpredictable.
-- **Deterministic.** The same `secret` yields the same codes on every instance and across restarts, so a code minted anywhere resolves everywhere. Set a stable `secret` (an env var); without one a per-process random key is used and a dev warning fires - fine for a single dev instance, but codes then change on restart and differ per instance.
-- **Not a substitute for a guard.** A code is a hard-to-guess *handle*, not proof of authorization: `decode` is total over the code space, so validate the decoded id against your store and keep your room `guard` - exactly as you would treat any id a client sends. Pair the two and a private room is hidden from enumeration *and* unaddressable by a guessed code.
+- **Keep codes stable.** Set the same `secret` on every instance, for example through an environment variable. Codes then survive restarts and resolve across instances. Omitting it generates a random key per process and triggers a development warning. Use that only for local development.
+- **Keep the room `guard`.** A code identifies a room. It grants no permissions. Because `decode` covers the whole code space, check that the decoded id exists in your store and that the caller may join. Use the visibility predicate to hide the room from the lobby as well.
 
-`length` (default 6, `62^6` ~ 56.8 billion codes; max 8) and `rounds` (minimum and default 4) are configurable. Each Feistel round mixes one 32-bit round key, so a low round count caps the effective key space no matter how strong your `secret` is - values below 4 are rejected for that reason. The codec is pure and deterministic (safe under the DST simulator).
+The default `length` of 6 gives `62^6` possible codes (about 56.8 billion). The maximum length is 8.
+
+`rounds` defaults to 4. Each Feistel round mixes one 32-bit round key. Too few rounds limit the effective key space even with a strong `secret`, so values below 4 are rejected. The codec is pure and deterministic and works in the DST simulator.
 
 > **Upgrading from 0.6.0-next.89 or earlier: existing codes change.** The key is now derived by HMAC-SHA256 over your `secret` instead of being squashed into a 32-bit seed (which one known `(id, code)` pair could recover offline in about 30 seconds).
 >
@@ -307,8 +332,10 @@ How it behaves:
 - **Join-order succession:** Each member receives a monotonic join sequence; the first member claims ownership, and when the owner leaves, the earliest remaining member inherits (computed from tracked state, not arrival order). Leaving and rejoining moves a member to the back.
 - **Client and server handoff:** `owner(...roomArgs)` snapshots `{ key, reason: null }` and replaces in place on changes (`'claimed'`, `'succeeded'`, `'transferred'`, `'vacated'`). `onOwnerChange` runs once cluster-wide on the deciding instance.
 - **Owner-gated actions:** `ownerOnly` rejects non-owners and ownerless rooms with `FORBIDDEN` before the handler runs; naming a missing action throws at declaration time.
-- **Action helpers:** Inside actions, use `ctx.owner()`, `ctx.isOwner()`, and compare-and-set `ctx.transferOwner(to)` (succeeds only if the caller still owns the room and `to` is a member; returns `false` otherwise). `live.multiplayer()` exposes `room.owner` and `room.isOwner`.
-- **Reconnect grace:** Authenticated user IDs and per-connection guest keys hold presence, ownership, and cursor state for five seconds across unsubscribe or reconnect-eligible closes (1000, 1001, 1005, 1006, 1011, 1012, 1014 without `leave: true`), so an authenticated owner who reconnects keeps the role. Leave (`4410`), revocation (`4403`), other close codes, or a codeless close release immediately.
+- **Action helpers.** Read `ctx.owner()` and `ctx.isOwner()` inside an action. `ctx.transferOwner(to)` uses compare-and-set. It returns `false` unless the caller still owns the room and `to` is a member. On the client, `live.multiplayer()` exposes `room.owner` and `room.isOwner`.
+- **Reconnect grace.** The server holds presence, ownership and cursor state for five seconds on unsubscribe or an eligible close. It uses authenticated user IDs and per-connection guest keys. An authenticated owner who returns in time keeps the role.
+
+  Codes 1000, 1001, 1005, 1006, 1011, 1012 and 1014 qualify without `leave: true`. Leave (`4410`), revocation (`4403`), other close codes or a close hook called without a code release state immediately.
 - **Standalone or with presence:** `owner: true` tracks membership on its own and shares join/leave transitions when paired with `presence`.
 - **Cluster coordination:** With `platform.redis`, join order and ownership live in a shared per-room hash updated atomically via one script so concurrent joins and leaves serialize cleanly and broadcast handoffs over the bus. Per-instance leases hold ownership across the five-second graceful-shutdown window, trigger succession within about a minute after a hard crash, and keep connected clients' current host view during Redis read outages until recovery pushes authoritative state. Without `platform.redis`, ownership is per instance.
 - **Role, not authorization:** Pair ownership with your room `guard` for access control, and with [per-caller visibility](#per-caller-visibility-enumerable-as-a-predicate) and [`shortCodes`](#unguessable-join--share-codes-shortcodes) for discovery. Room ownership is separate from instance-level cron leadership (`configureCron({ leader })`).

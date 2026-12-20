@@ -28,4 +28,6 @@ export const transport = realtimeTransport({
 });
 ```
 
-Wire from `src/hooks.js`, NOT `hooks.server.js`. SvelteKit's transport primitive needs both encode (server-side) and decode (client-side hydration) visible at build time - the wrong file silently half-works (encode runs but decode never reaches the client). `RpcError`'s optional `issues` field and explicit `params`/`details` on either error survive the round-trip. Validation runs at registration: malformed extras throw immediately so misconfiguration fails fast at app boot.
+Use `src/hooks.js`. SvelteKit needs both the server encoder and the hydration decoder at build time. In `hooks.server.js` encoding still works, but the browser never gets the decoder.
+
+The round trip preserves `RpcError`'s optional `issues` and explicit `params` and `details` on either error. Invalid extras throw at registration, so you see the problem at startup.

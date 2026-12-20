@@ -1,6 +1,16 @@
 # Disconnecting live connections
 
-`await live.revoke({ userId: 'alice', tenantId: 'acme' }, { reason: 'replaced', excludeSessionId: 'current' })` closes every matching tab and device except the specified session. Target a single session with `{ sessionId, tenantId }` or everyone in a tenant with `{ tenantId }`. **Omitting the tenant on a user or session target matches across tenants.** Authorize this operation on the server.
+Authorize `live.revoke` on the server and choose the connections to close.
+
+| Target | Connections |
+| --- | --- |
+| `{ userId, tenantId }` | All tabs and devices for that user in the tenant |
+| `{ sessionId, tenantId }` | One session in the tenant |
+| `{ tenantId }` | Everyone in the tenant |
+
+**Leaving out `tenantId` on a user or session target matches across tenants.**
+
+To close Alice's other sessions in Acme and keep the current one open, call `await live.revoke({ userId: 'alice', tenantId: 'acme' }, { reason: 'replaced', excludeSessionId: 'current' })`.
 
 The client receives close code 4403 and one of `session_revoked`, `user_banned`, `tenant_suspended`, `replaced` or `policy`. The default is `tenant_suspended` for a tenant target and `session_revoked` otherwise. The adapter stops automatic reconnects and the client `revoked` store reports the code and reason.
 
@@ -18,4 +28,6 @@ The application topic bus does not carry these private commands. Use a trusted, 
 
 Initialization waits for that promise. Calling `live.configureRevocation({ transport })` directly replaces the listener immediately, and passing `null` clears it.
 
-The result reports `{ closed, relayed, reason }`. The count covers local closes only. A successful transport publish sets `relayed` to true without confirming peer delivery. If publishing fails, the call rejects after the local closes. Each worker remembers the last 4,096 command IDs. There is no durable delivery or protection against replay after eviction.
+The result is `{ closed, relayed, reason }`. Only local closes count toward `closed`. A successful transport publish sets `relayed` to `true` even if a peer never receives the command. If the publish fails, the call rejects after the local closes.
+
+Delivery is not durable. Each worker remembers the last 4,096 command IDs and can no longer detect a replay once it evicts an ID.

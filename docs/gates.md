@@ -31,4 +31,17 @@ export const betaFeed = live.gate(
 {/if}
 ```
 
-When the predicate returns false, the server responds with a graceful no-op (no error, no subscription). The client store holds `null`. `.when()` accepts a boolean, a Svelte store, or a getter function. When given a store, it subscribes/unsubscribes reactively as the value changes. Getter functions are evaluated once at subscribe time; for reactivity with Svelte 5 `$state`, wrap in `$derived` or pass a store.
+When a server gate returns false, the client store holds `null`. The
+server creates no subscription and sends no error.
+
+On the client, `.when()` leaves the value `undefined` while inactive.
+Choose the condition based on when you want it checked.
+
+| Condition | When the stream subscribes |
+| --- | --- |
+| Boolean | Only if the value is true. |
+| Svelte store | Subscribes and unsubscribes as the value changes. |
+| Getter function | Evaluates once at subscription time. |
+
+For a reactive Svelte 5 `$state` condition, wrap the `.when()` call in
+`$derived` or pass a store.

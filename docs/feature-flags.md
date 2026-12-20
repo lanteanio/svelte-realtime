@@ -1,6 +1,8 @@
 # Feature flags
 
-Use `live.flag()` to declare a server-controlled value that every client reads as a readable store. A flag is a thin wrapper over `live.stream`: it declares a `merge: 'set'` topic carrying the value, and `.set(value)` pushes a new value to every subscriber.
+Declare a server-controlled value with `live.flag()`. Clients read it as
+a store. Each flag wraps a `live.stream` topic with `merge: 'set'`, so
+`.set(value)` replaces the value for every subscriber.
 
 ```js
 // src/live/flags.js
@@ -9,7 +11,9 @@ import { live } from 'svelte-realtime/server';
 export const maintenance = live.flag('flag:maintenance', false);
 ```
 
-Flip it from any handler - the `.set(value)` call publishes through the framework-owned platform, so the new value reaches every local subscriber and relays across the cluster when a bus is wired:
+Any handler can change the flag. Realtime publishes the update through
+the server platform to all local subscribers. A configured bus relays it
+to the other replicas.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const toggleMaintenance = live(async (ctx, on) => {
@@ -29,7 +33,11 @@ On the client, the flag is a readable store carrying the current value:
 {/if}
 ```
 
-`.set(value)` requires that the platform has been captured (`realtime().init`, `setCronPlatform`, or `_activateDerived` from your `hooks.ws.js` `init({ platform })` hook) - the same wiring cron and the top-level `publish()` helper need. Read the current value on the server with `.get()`.
+Read the flag on the server with `.get()`. Before calling `.set(value)`,
+make the platform available through `realtime().init`. With custom
+`hooks.ws.js` hooks, call `setCronPlatform` or `_activateDerived` from
+`init({ platform })`. Cron and the top-level `publish()` helper use the
+same setup.
 
 ## Share a flag across workers
 

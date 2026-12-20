@@ -1,15 +1,20 @@
 # Request correlation
 
-Every live function receives `ctx.requestId` - a correlation label for the originating operation. WebSocket labels are client-chosen, can collide across connections, and can be reused on one connection; they are not authentication, authorization, or idempotency keys.
+Every live function gets a `ctx.requestId` for tracing the operation. A WebSocket handler also gets `ctx.connectionId`, which stays the same for the life of the socket. Concurrent RPCs each have a request ID, but clients can reuse IDs on the same connection or across connections.
 
-Pair them with `ctx.connectionId` in logs and joins, and mint a separate server-generated identifier when uniqueness is required.
+Use these labels for logs and joins. They cannot establish identity or permissions and make poor idempotency keys. Generate a separate ID on the server when you need uniqueness.
 
-WebSocket handlers also receive `ctx.connectionId`, which stays fixed for the life of the socket while concurrent RPCs each get their own request id. The id flows in three directions automatically:
+**Incoming requests**
 
-- **From clients**: WebSocket clients tag every RPC envelope with a generated id. The realtime layer validates it as 1-128 printable ASCII characters, uses a fresh safe id if it is unusable, and exposes it on both `ctx.requestId` and the operation-scoped `ctx.platform.requestId`. HTTP request handlers honor `X-Request-ID` headers (and generate one if absent).
-- **Through your handlers**: pass both connection and request ids downstream; an unambiguous tuple such as `JSON.stringify([ctx.connectionId, ctx.requestId])` keeps different connections separate.
-- **Into background work**: the `svelte-adapter-uws-extensions` postgres tasks/jobs APIs persist `request_id` on every row. Pass it explicitly or pipe `ctx.platform` and the helpers extract it for you.
-- **Back to clients on failure**: RPC error payloads echo the operation id as `requestId`, including errors inside batch responses.
+The WebSocket client generates an ID for each RPC envelope. Realtime accepts 1-128 printable ASCII characters and replaces an unusable ID with a fresh one. Both `ctx.requestId` and the operation's `ctx.platform.requestId` expose the result.
+
+HTTP handlers use the `X-Request-ID` header or generate an ID if the header is absent.
+
+**Following a request**
+
+- Pass both IDs downstream. A tuple such as `JSON.stringify([ctx.connectionId, ctx.requestId])` keeps connections separate.
+- The Postgres tasks and jobs APIs in `svelte-adapter-uws-extensions` save `request_id` on each row. Pass it explicitly or supply `ctx.platform` so the helpers can read it.
+- When an RPC fails, the error payload includes the operation ID as `requestId`. This also applies to errors in batch responses.
 
 ```js
 import { live } from 'svelte-realtime/server';
@@ -36,7 +41,7 @@ export const submitOrder = live(async (ctx, input) => {
 });
 ```
 
-With the connection-qualified tuple persisted in both tables, this query correlates rows for debugging. It can still match multiple operations if a client reused an id; use a server-generated operation key for audit-grade uniqueness. Bind the same tuple as `$1`:
+To find the related tasks and jobs, save the tuple in both tables and bind it as `$1`. Reusing an ID on one connection can still match multiple operations. For an audit trail, use a unique operation key generated on the server.
 
 ```sql
 -- Trace one user request across the websocket -> task -> job pipeline
@@ -50,7 +55,7 @@ WHERE t.request_id = $1
 ORDER BY task_created;
 ```
 
-Valid envelope ids pass opaquely after the printable-ASCII and 128-character bound. The bound prevents oversized or control-character labels; it does not establish who chose the label or make it unique. HTTP `X-Request-ID` headers are also caller input and need the same trust treatment.
+Realtime passes valid envelope IDs through unchanged. The length and ASCII checks exclude oversized labels and control characters. Even a valid ID can come from any caller and need not be unique. Treat HTTP `X-Request-ID` headers as caller input too.
 
 If you also instrument with [Prometheus metrics](metrics.md), include `requestId` in your log fields rather than as a metric label - it's high-cardinality and would blow up your label space.
 
