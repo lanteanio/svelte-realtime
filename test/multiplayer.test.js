@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { describe, it, expect, afterEach, onTestFinished, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, readdirSync } from 'fs';
 import { resolve } from 'path';
 import { pathToFileURL } from 'url';
@@ -6,6 +6,7 @@ import { flushSync } from 'svelte';
 import { readable } from 'svelte/store';
 import { compileModule } from 'svelte/compiler';
 import svelteRealtime from '../src/vite.js';
+import { _generateClientStubs } from '../src/vite/codegen-client.js';
 import { _generateTypeDeclarations } from '../src/vite/codegen-types.js';
 import { live } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
@@ -255,10 +256,11 @@ export const game = live.room({
 		const code = createPlugin().load('\0live:collab', {});
 
 		const room = factoryDeps(code, 'room', 'room', 'b1');
-		expect(Object.keys(room).sort()).toEqual(['cursors', 'me', 'membership', 'membershipFactory', 'move', 'presence', 'reportViewport', 'status']);
+		expect(Object.keys(room).sort()).toEqual(['cursors', 'me', 'membership', 'membershipFactory', 'move', 'oneWayCursors', 'presence', 'reportViewport', 'status']);
 		expect(room.membership).toMatchObject({ tag: 'data', args: ['b1'] });
 		expect(room.presence).toMatchObject({ tag: 'presence', args: ['b1'] });
-		expect(room.move({ x: 1 })).toEqual(['move', 'b1', { x: 1 }]);
+		expect(room.move({ x: 1 })).toEqual(['move.fireAndForget', 'b1', { x: 1 }]);
+		expect(room.reportViewport({ w: 2 })).toEqual(['reportViewport.fireAndForget', 'b1', { w: 2 }]);
 
 		const view = factoryDeps(code, 'room', 'watch', 'b1');
 		expect(Object.keys(view).sort()).toEqual(['cursors', 'me', 'presence', 'status']);
@@ -277,7 +279,7 @@ export const game = live.room({
 
 		const room = factoryDeps(code, 'board', 'room', 'b1');
 		expect(Object.keys(room).sort()).toEqual([
-			'acquireLock', 'cursors', 'me', 'membership', 'membershipFactory', 'move', 'owner', 'presence', 'react',
+			'acquireLock', 'cursors', 'me', 'membership', 'membershipFactory', 'move', 'oneWayCursors', 'owner', 'presence', 'react',
 			'reactions', 'releaseLock', 'reportViewport', 'restorePresence', 'selections', 'setSelection', 'setTyping', 'status'
 		]);
 		expect(room.setTyping({ typing: true })).toEqual(['_setField', 'b1', { typing: true }]);
@@ -2854,6 +2856,93 @@ describe('MultiplayerRoom roster aggregation', () => {
 		}
 	});
 
+	async function cursorBoard() {
+		// Earlier views in this file can already have opened the default connection.
+		vi.resetModules();
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const { connect } = await import('svelte-adapter-uws/client');
+		const { createTestEnv } = await import('../src/testing.js');
+		const { realtime } = await import('../src/server.js');
+		const { pending } = await import('../src/client/internal-state.js');
+		const { installLossyWebSocket } = await import('./helpers/lossy-websocket.js');
+		const dir = await loadShippedRuneModule();
+		const source = resolve(dir, 'collab.js');
+		const stub = resolve(dir, 'board.js');
+		writeFileSync(source, MULTIPLAYER_SOURCE);
+		writeFileSync(stub, _generateClientStubs(source, 'collab', 'src/live')
+			.replace("'svelte-realtime/multiplayer'", "'./client-multiplayer.js'"));
+		const env = createTestEnv();
+		onTestFinished(() => env.cleanup());
+		env.register('collab', await import(pathToFileURL(source).href));
+		const { room: board } = await import(pathToFileURL(stub).href);
+		const server = await createTestServer({ handler: { ...realtime(), upgrade: () => ({ id: 'alice' }) } });
+		onTestFinished(() => server.close());
+		const { link, restore } = installLossyWebSocket();
+		onTestFinished(restore);
+		const connection = connect({ url: server.wsUrl });
+		onTestFinished(() => connection.close());
+		const room = board.room('r');
+		onTestFinished(() => room.destroy());
+		const frames = () => link.sent.filter(f => f.rpc?.includes('/__cursor/'));
+		return { board, room, frames, link, pending, connection };
+	}
+
+	it('keeps generated cursor sends out of the pending RPCs even when the socket stalls', async () => {
+		const { board, room, frames, link, pending } = await cursorBoard();
+		const here = room.here();
+		room.move({ x: 1 });
+		const moved = here.move({ x: 2 });
+		here.reportViewport({ width: 10 });
+		expect(frames()).toHaveLength(0);
+		await vi.waitFor(() => expect(room.cursors[0]?.width).toBe(10));
+		expect(frames().map(f => f.args)).toEqual([['r', { x: 2 }], ['r', { width: 10 }]]);
+
+		// Stall inbound frames while the server processes this burst.
+		const unhandled = [];
+		const onUnhandled = error => unhandled.push(error);
+		process.on('unhandledRejection', onUnhandled);
+		onTestFinished(() => { process.off('unhandledRejection', onUnhandled); });
+		const paused = [];
+		link.inbound = (event, deliver) => paused.push(deliver);
+		for (let x = 0; x < 300; x++) room.move({ x });
+		const open = pending.size;
+		const next = board.addCard('r', 'new').catch(error => error.code);
+		await vi.waitFor(() => expect(paused.length).toBeGreaterThan(0));
+		link.inbound = null;
+		for (const deliver of paused) deliver();
+		expect({ result: await next, open, rejected: unhandled.length })
+			.toEqual({ result: { id: 1, title: 'new' }, open: 0, rejected: 0 });
+		expect(room.reportViewport({ width: 20 })).toBe(moved);
+		await expect(moved.catch(() => 'failed')).resolves.toBeUndefined();
+		expect(frames()).toHaveLength(303);
+		expect(frames().some(f => 'id' in f)).toBe(false);
+	});
+
+	it('preserves namespace replies when a view updates the cursor or the connection closes during a join', async () => {
+		const { board, room, frames, pending, connection } = await cursorBoard();
+		const held = board.move('r', { x: 1 });
+		const moved = room.move({ x: 2 });
+		await expect(held).resolves.toBeUndefined();
+		expect(frames()).toHaveLength(1);
+		expect(frames()[0].args).toEqual(['r', { x: 2 }]);
+		expect(frames()[0].id).toBeDefined();
+
+		const reply = board.move('r', { x: 3 });
+		expect(pending.size).toBe(1);
+		await expect(reply).resolves.toBeUndefined();
+
+		const joining = board.room('other');
+		onTestFinished(() => joining.destroy());
+		const viewport = board.reportViewport('other', { width: 10 });
+		expect(joining.move({ x: 4 })).toBe(moved);
+		connection.close();
+		await expect(viewport).rejects.toMatchObject({ code: 'CONNECTION_CLOSED' });
+		expect(joining.here().reportViewport({ width: 20 })).toBe(moved);
+		await expect(moved).resolves.toBeUndefined();
+		joining.destroy();
+		expect(joining.move({ x: 5 })).toBe(moved);
+	});
+
 	it('derives others from the presence store and refreshes on a store push', async () => {
 		await loadShippedRuneModule();
 		const presence = fakeStore([{ key: 'alice', data: { name: 'Alice' } }]);
@@ -3479,6 +3568,19 @@ describe('MultiplayerRoom roster aggregation', () => {
 		return { deps: { ...fixed, bind: ([id]) => roomDeps(id) }, room: (id) => ({ ...fixed, ...roomDeps(id) }), sent, answer };
 	}
 
+	it('preserves the results of custom cursor callbacks before and after the join', async () => {
+		await loadShippedRuneModule();
+		const { room, answer } = joiningRooms();
+		const view = new MultiplayerRoom({ ...room('a'), move: () => null, reportViewport: () => undefined });
+		try {
+			const held = view.move({ x: 1 });
+			answer('a');
+			await expect(held).resolves.toBeNull();
+			expect(view.move({ x: 2 })).toBeNull();
+			expect(view.here().reportViewport({ width: 3 })).toBeUndefined();
+		} finally { view.destroy(); }
+	});
+
 	it.each(['open', 'suspended'])('keeps sends live across background suspension from %s', async initial => {
 		await loadShippedRuneModule();
 		const { room, sent, answer } = joiningRooms();
@@ -3492,23 +3594,27 @@ describe('MultiplayerRoom roster aggregation', () => {
 		r.setSelection({ start: 1, end: 2 });
 		deps.status.set('open');
 		await expect(Promise.resolve(r.releaseLock('title'))).resolves.toBe('releaseLock-ack');
-		await expect(Promise.resolve(r.move({ x: 2 }))).resolves.toBe('move-ack');
+		r.move({ x: 2 });
 		expect(sent.map(call => call[1])).toEqual(['acquireLock', 'setTyping', 'setSelection', 'releaseLock', 'move']);
 		r.destroy();
 	});
 
-	it('rejects every held caller at terminal failure and starts clean after an explicit reopen', async () => {
+	it('rejects only awaitable sends at terminal failure and starts clean after an explicit reopen', async () => {
 		await loadShippedRuneModule();
 		const { room, sent, answer } = joiningRooms();
-		const deps = room('a');
+		const deps = { ...room('a'), oneWayCursors: true };
 		const r = new MultiplayerRoom(deps);
-		const held = [r.acquireLock('title'), r.releaseLock('title'), r.setTyping(true), r.move({ x: 1 }), r.move({ x: 2 }), r.reportViewport({ width: 10 })];
+		const held = [r.acquireLock('title'), r.releaseLock('title'), r.setTyping(true)];
 		const outcomes = held.map(promise => promise.then(() => 'sent', error => error.code));
+		const moved = r.move({ x: 1 });
+		const viewport = r.here().reportViewport({ width: 10 });
 		r.setSelection({ start: 1, end: 3 });
 		r.react('heart');
 		expect(sent).toEqual([]);
 		deps.status.set('failed');
 		expect(await Promise.all(outcomes)).toEqual(held.map(() => 'CONNECTION_CLOSED'));
+		await expect(moved).resolves.toBeUndefined();
+		expect(viewport).toBe(moved);
 		const { RpcError } = await import(pathToFileURL(resolve(SHIPPED_RUNE_PATH, '..', 'client.js')).href);
 		const error = await r.acquireLock('later').catch(error => error);
 		expect(error).toMatchObject({ code: 'CONNECTION_CLOSED' });
@@ -3516,7 +3622,8 @@ describe('MultiplayerRoom roster aggregation', () => {
 		expect(r.setSelection({ start: 2, end: 4 })).toBeUndefined();
 		expect(r.react('heart')).toBeUndefined();
 		deps.status.set('connecting');
-		await expect(r.move({ x: 3 })).rejects.toMatchObject({ code: 'CONNECTION_CLOSED' });
+		expect(r.move({ x: 3 })).toBe(moved);
+		expect(r.reportViewport({ width: 20 })).toBe(moved);
 		expect(sent).toEqual([]);
 		deps.status.set('open');
 		const fresh = r.acquireLock('fresh');
@@ -3734,15 +3841,16 @@ describe('MultiplayerRoom roster aggregation', () => {
 	it('sends held for a join go out once each, the fields through the method that wrote them last, the newest cursor sample and viewport, and every reaction', async () => {
 		await loadShippedRuneModule();
 		const { room, sent, answer } = joiningRooms();
-		const r = new MultiplayerRoom(room('a'));
+		const r = new MultiplayerRoom({ ...room('a'), oneWayCursors: true });
 		const take = r.acquireLock('title');
 		r.setTyping(true);
 		r.setSelection({ start: 0, end: 1 });
 		const release = r.releaseLock('title');
 		r.setTyping(false);
-		r.move({ x: 1 });
-		const moved = r.move({ x: 2 });
-		r.reportViewport({ w: 1 });
+		const moved = r.move({ x: 1 });
+		expect(r.here().move({ x: 2 })).toBe(moved);
+		expect(r.reportViewport({ w: 1 })).toBe(moved);
+		await expect(moved.catch(() => 'failed')).resolves.toBeUndefined();
 		r.react('heart');
 		r.react('wave', { x: 1 });
 		expect(sent).toEqual([]);
@@ -3762,7 +3870,6 @@ describe('MultiplayerRoom roster aggregation', () => {
 		// The take was overtaken before anything was sent for it.
 		await expect(take).resolves.toBe(undefined);
 		await expect(release).resolves.toBe('releaseLock-ack');
-		await expect(moved).resolves.toBe('move-ack');
 
 		// Answered, the room sends straight away.
 		sent.length = 0;

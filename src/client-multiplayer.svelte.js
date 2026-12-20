@@ -122,6 +122,8 @@ function joinedMembers(list) {
 // kept per data store, which every view of one room shares, so their sends
 // wait together and keep their order.
 
+// Keep .catch() usable on a view's one-way cursor sends without a promise per sample.
+const _CURSOR_DONE = Promise.resolve();
 const _HELD_REACTIONS_MAX = 64;
 // The most sticky fields the server keeps from one delta.
 const _HELD_DELTA_KEYS = 64;
@@ -272,18 +274,23 @@ class JoinHold {
 	 * @param {string} name the send method
 	 * @param {Function} send
 	 * @param {any[]} args
+	 * @param {boolean} oneWay
 	 */
-	add(name, send, args) {
+	add(name, send, args, oneWay) {
 		if (name === 'move' || name === 'reportViewport') {
 			const prev = this.cursor.get(name);
 			const waiters = prev ? prev.waiters : [];
+			// A newer sample replaces the payload. Keep an awaited namespace
+			// call's send method so its callers still get the server's reply.
+			if (oneWay && prev?.waiters.length) send = prev.send;
 			// Moved to the end: a pointer sample and a viewport report land on
 			// the same cursor entry, so the one written last goes out last.
 			this.cursor.delete(name);
 			this.cursor.set(name, { send, args, waiters });
+			if (oneWay) return;
 			return new Promise((resolve, reject) => { waiters.push({ resolve, reject }); });
 		}
-		if (name === 'react' || name === 'reactAwaited') {
+		if (name === 'react') {
 			// Reactions are ephemeral: one pushed out of the ring answers an
 			// awaiting caller as sent and gone.
 			if (this.reactions.length >= _HELD_REACTIONS_MAX) {
@@ -292,14 +299,14 @@ class JoinHold {
 			/** @type {any[]} */
 			const waiters = [];
 			this.reactions.push({ send, args, waiters });
-			return name === 'react' ? undefined : new Promise((resolve, reject) => { waiters.push({ resolve, reject }); });
+			return oneWay ? undefined : new Promise((resolve, reject) => { waiters.push({ resolve, reject }); });
 		}
 		const delta = args[0];
 		const fields = (this.fields ??= new Map());
 		for (const k of Object.keys(delta)) fields.set(k, { value: delta[k], send });
 		// A selection drag is fire-and-forget; the other fields answer their
 		// caller once their method has sent.
-		if (name === 'setSelection') return undefined;
+		if (oneWay) return undefined;
 		let waiters = this.fieldWaiters.get(send);
 		if (!waiters) this.fieldWaiters.set(send, (waiters = []));
 		return new Promise((resolve, reject) => { /** @type {any[]} */ (waiters).push({ resolve, reject }); });
@@ -365,19 +372,20 @@ class JoinHold {
  * view has moved there. A held field send goes out through the room's field
  * method, merged with the other held fields, unless `own` marks a send bound
  * to its own call options, which keeps its fields in a request of its own.
- * @param {any} b @param {string} name @param {Function} send @param {any[]} args @param {boolean} ahead @param {boolean} [own]
+ * @param {any} b @param {string} name @param {Function} send @param {any[]} args @param {boolean} ahead @param {boolean} oneWay @param {boolean} [own]
  */
-function _out(b, name, send, args, ahead, own = false) {
+function _out(b, name, send, args, ahead, oneWay, own = false) {
 	const m = b.membership;
 	if (!m) return send(...args);
 	const join = _joinOf(m);
 	const detached = join.refs === 0;
 	if (detached) _watchJoinStatus(join, b.status);
-	if (name === 'setTyping' || name === 'setSelection' || name === 'acquireLock' || name === 'releaseLock') {
-		if (join.error !== null) {
-			if (detached) _releaseJoinStatus(join);
-			return name === 'setSelection' ? undefined : Promise.reject(join.error);
-		}
+	if (join.error !== null) {
+		if (detached) _releaseJoinStatus(join);
+		return oneWay ? undefined : Promise.reject(join.error);
+	}
+	const field = name === 'setTyping' || name === 'setSelection' || name === 'acquireLock' || name === 'releaseLock';
+	if (field) {
 		for (const [key, value] of Object.entries(args[0])) {
 			_rememberField(join, key, value, join.fieldSend || send);
 		}
@@ -401,15 +409,10 @@ function _out(b, name, send, args, ahead, own = false) {
 			});
 			join.hold = hold;
 		} else {
-			if (join.error !== null) {
-				if (detached) _releaseJoinStatus(join);
-				return name === 'react' ? undefined : Promise.reject(join.error);
-			}
 			join.hold = new JoinHold();
 		}
 	}
-	const field = name === 'setTyping' || name === 'setSelection' || name === 'acquireLock' || name === 'releaseLock';
-	return join.hold.add(name, field && join.fieldSend && !own ? join.fieldSend : send, args);
+	return join.hold.add(name, field && join.fieldSend && !own ? join.fieldSend : send, args, oneWay);
 }
 
 // A generated namespace's own send members (board.move(id, ...),
@@ -470,8 +473,8 @@ function _namespaceOut(entry, kind, send, args, oneWay, own = false) {
 	// A field send whose delta is no object is the server's to refuse.
 	if (kind === 'field' && (payload[0] === null || typeof payload[0] !== 'object')) return send(...args);
 	const prefix = args.slice(0, n);
-	const name = kind === 'field' ? (oneWay ? 'setSelection' : 'setTyping') : kind === 'react' ? (oneWay ? 'react' : 'reactAwaited') : kind;
-	const result = _out(entry, name, (/** @type {any[]} */ ...rest) => send(...prefix, ...rest), payload, false, own);
+	const name = kind === 'field' ? (oneWay ? 'setSelection' : 'setTyping') : kind;
+	const result = _out(entry, name, (/** @type {any[]} */ ...rest) => send(...prefix, ...rest), payload, false, oneWay, own);
 	if (!oneWay) return result;
 	if (result && typeof result.then === 'function') result.then(undefined, () => {});
 	return undefined;
@@ -924,18 +927,23 @@ export class MultiplayerRoom {
 	// (see JoinHold). A binding with no data stream has no join to wait for.
 	/** @param {any} b @param {string} name @param {Function} send @param {any[]} args */
 	#out(b, name, send, args) {
-		return _out(b, name, send, args, this.#ahead !== null && b === this.#ahead.bound);
+		const oneWay = name === 'react' || name === 'setSelection' ||
+			(this.#deps.oneWayCursors === true && (name === 'move' || name === 'reportViewport'));
+		return _out(b, name, send, args, this.#ahead !== null && b === this.#ahead.bound, oneWay);
 	}
 
 	/** @param {any} b @param {'move' | 'reportViewport'} name @param {any[]} args */
 	#cursor(b, name, args) {
 		const send = this.#path(b, name);
-		if (!send) return this.#noSend(name);
-		// Directly injected callbacks also accept a leading room id.
-		const prefixed = !this.#deps.bind && args.length > 1 &&
-			(typeof args[0] === 'string' || (Number.isFinite(args[0]) && args[1] !== null && typeof args[1] === 'object'));
-		if (!checkCursor(args, prefixed ? 1 : 0, name)) return undefined;
-		return this.#out(b, name, send, args);
+		let result;
+		if (!send) result = this.#noSend(name);
+		else {
+			// Directly injected callbacks also accept a leading room id.
+			const prefixed = !this.#deps.bind && args.length > 1 &&
+				(typeof args[0] === 'string' || (Number.isFinite(args[0]) && args[1] !== null && typeof args[1] === 'object'));
+			if (checkCursor(args, prefixed ? 1 : 0, name)) result = this.#out(b, name, send, args);
+		}
+		return this.#deps.oneWayCursors ? _CURSOR_DONE : result;
 	}
 
 	/** @param {any} b @param {any} on */

@@ -155,6 +155,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - After a user or session closes its newest tab, `live.push()` and `live.notify()` reach the next newest open tab. They used to report `NOT_FOUND` or drop the event. `live.forget()` counts the user id and every session id it removes, even if another tenant uses the same user id.
 - Durable alarms of a stopped or restarted worker fire on time in a built app, even if no browser has opened that stream or room on the leader. The leader loads the unused live modules when it finds such an alarm, and reports two declarations with the same `alarm.id`. See [keeping alarms across restarts](docs/room-alarms.md#keep-alarms-across-restarts).
 - Alarms set by a room action store the `alarm.id` of the room. [Before you rename such a room](docs/durable-alarms.md#renaming-an-alarmed-stream), wait for the alarms that an older release wrote without it.
+- `room.move()` and `room.reportViewport()` now send without waiting for a reply, including through `room.here()`. A stalled connection no longer lets cursor traffic fill the pending RPC limit or cause unhandled rejections. For a server reply, call `board.move(id, pos)` or `board.reportViewport(id, bounds)` on the [multiplayer export](docs/multiplayer.md#who-can-send).
+
 - The first `onConnect` callback waits for a hidden tab to become visible. A later disconnect and reconnect still drains queued calls in the background without repeating the callback on visibility changes.
 
 - Vite keeps the offline queue when a browser alias hides the client import. An explicit `offline: false` still leaves it out.

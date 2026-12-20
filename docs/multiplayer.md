@@ -71,7 +71,7 @@ The view comes from `svelte-realtime/multiplayer`. Its `others` and `cursors` va
 | `cursors` | One colored cursor per user key, including your own. |
 | `me` | Your user key, or `null` until identified. |
 | `status` | The current connection status. |
-| `move(...)`, `reportViewport(...)` | Forward cursor and viewport updates. |
+| `move(...)`, `reportViewport(...)` | Send cursor and viewport updates without waiting for a reply. |
 | `typing`, `selections`, `locks`, `reactions` | Declared [field views](#field-surfaces-typing-selections-locks-reactions) and their send methods. Typing, selections and locks use the same joined roster as `others`. |
 | `here()` | Send methods bound to the current room so a cleanup can undo an earlier change there. |
 
@@ -128,7 +128,9 @@ Rooms with presence or an owner accept cursor samples, field changes and reactio
 
 When Vite can see that `cursors` is missing or `false`, the generated `move` and `reportViewport` methods send nothing. If an imported configuration could enable cursors, Vite keeps the send methods active. Put `cursors: false` after the spread to disable them explicitly.
 
-While a view holds the room, both view and namespace sends such as `board.move(id, ...)` wait for the join to complete with the room data. This includes locks on mount or after a switch and keystrokes while loading. The client keeps the latest value per field, the newest cursor position and the latest 64 reactions in order.
+The view's `room.move(pos)` and `room.reportViewport(bounds)` are fire-and-forget, including through `room.here()`. They return an already fulfilled promise so existing `.catch()` calls still work. A dropped sample does not reject it. Keep these sends outside `batch()`. For a server reply, use `await board.move(id, pos)` or `await board.reportViewport(id, bounds)`.
+
+While a view holds the room, both view and namespace sends such as `board.move(id, ...)` wait for the join to complete with the room data. This includes locks on mount or after a switch and keystrokes while loading. The client keeps the latest value per field, the newest cursor position, the newest viewport and the latest 64 reactions in order.
 
 Rooms without presence or ownership accept every send. Cursor-only publishers join neither the roster nor the owner rotation.
 

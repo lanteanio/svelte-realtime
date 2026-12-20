@@ -372,8 +372,8 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 				// wait for the same join.
 				const sends = mpInfo.joins || mpInfo.canSendCursors ? `_${name}_sends` : name;
 				const sendDeps = mpInfo.canSendCursors ? [
-					`move: (...a) => ${sends}.move(...args, ...a)`,
-					`reportViewport: (...a) => ${sends}.reportViewport(...args, ...a)`
+					`move: (...a) => ${sends}.move.fireAndForget(...args, ...a)`,
+					`reportViewport: (...a) => ${sends}.reportViewport.fireAndForget(...args, ...a)`
 				] : [];
 				if (mpInfo.typing || mpInfo.selections || mpInfo.hasLocks) {
 					sendDeps.push(`restorePresence: (...a) => ${sends}._setField(...args, ...a)`);
@@ -410,9 +410,9 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 				const joinDeps = mpInfo.joins
 					? [`membership: ${name}.data(...args)`, `membershipFactory: ${name}.data`]
 					: [];
-				const build = (bound) => `new MultiplayerRoom({ ${staticDeps.join(', ')}, args, bind: (args) => ({ ${bound.join(', ')} }) })`;
+				const build = (bound, flags = '') => `new MultiplayerRoom({ ${staticDeps.join(', ')}, ${flags}args, bind: (args) => ({ ${bound.join(', ')} }) })`;
 				mpLines.push(`  identify(key) { _${name}_me.set(key); },`);
-				mpLines.push(`  room(...args) { return ${build([...viewDeps, ...joinDeps, ...sendDeps])}; },`);
+				mpLines.push(`  room(...args) { return ${build([...viewDeps, ...joinDeps, ...sendDeps], 'oneWayCursors: true, ')}; },`);
 				mpLines.push(`  watch(...args) { return ${build(viewDeps)}; },`);
 			}
 			mpLines.push(`};`);
