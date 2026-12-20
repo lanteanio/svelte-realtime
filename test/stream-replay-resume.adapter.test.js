@@ -11,8 +11,8 @@ import { get } from 'svelte/store';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { connect } from 'svelte-adapter-uws/client';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
-import { live, realtime, __register, _prepareHmr, _resetLifecycle } from '../src/server.js';
-import { __stream, simulateOffline, resumeOnline } from '../src/client.js';
+import { live, realtime, __directCall, __register, _prepareHmr, _resetLifecycle } from '../src/server.js';
+import { __stream, quiescent, simulateOffline, resumeOnline } from '../src/client.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(check, what) {
@@ -43,15 +43,18 @@ afterAll(async () => {
 });
 
 /**
- * A crud stream over `rows`, published through a replay buffer of `size`.
+ * A stream over `rows`, published through a replay buffer of `size`.
  * `write` changes the rows and publishes the change the way the app would.
  */
-function declare(size) {
+function declare(size, merge = 'crud') {
 	const topic = 'resume-items-' + ++n;
 	const path = 'resume' + n + '/items';
 	const rows = new Map();
-	const d = { topic, path, rows, write: null };
-	__register(path, live.public(live.stream(topic, async () => [...rows.values()], { merge: 'crud', key: 'id', replay: true })));
+	const d = { topic, path, rows, write: null, loads: 0 };
+	__register(path, live.public(live.stream(topic, async () => {
+		d.loads++;
+		return [...rows.values()];
+	}, { merge, key: 'id', replay: true })));
 	server.platform.replay = createReplay({ size });
 	d.write = (event, row) => {
 		if (event === 'deleted') rows.delete(row.id);
@@ -60,6 +63,209 @@ function declare(size) {
 	};
 	return d;
 }
+
+describe('hydrate on a stream with rows', () => {
+	it.each([[new Date('2024-01-02'), {}], [new Map(), {}], [Array(2), []]])('distinguishes an opaque or sparse page value %j from a live value', async (old, value) => {
+		const d = declare(10);
+		d.write('created', { id: 1, payload: old });
+		const store = __stream(d.path);
+		try {
+			await store.attach();
+			const stale = await __directCall(d.path, [], server.platform);
+			d.write('updated', { id: 1, payload: value, live: true });
+			await until(() => store.current[0]?.live, 'the live write');
+			d.write('updated', { id: 1, payload: value });
+			await until(() => !store.current[0]?.live, 'the replacement');
+			await store.hydrate(stale).attach();
+			expect(d.loads).toBe(3);
+			expect(store.current[0].payload).toStrictEqual(value);
+		} finally { store.detach(); }
+	});
+
+	it('recovers live creates and deletes with one snapshot, and skips it for equal rows', async () => {
+		const d = declare(10);
+		d.write('created', { id: 1 });
+		const store = __stream(d.path);
+		try {
+			await store.attach();
+			const stale = await __directCall(d.path, [], server.platform);
+			d.write('created', { id: 2, tags: ['new'] });
+			d.write('deleted', { id: 1 });
+			await until(() => store.current.length === 1 && store.current[0].id === 2, 'both live writes');
+
+			store.hydrate([{ __proto__: null, tags: ['new'], id: 2 }]);
+			expect(quiescent.current).toBe(true);
+			await store.attach();
+			expect(d.loads).toBe(2);
+
+			store.hydrate([]);
+			store.hydrate(stale);
+			expect(store.current).toEqual([{ id: 1 }]);
+			expect(quiescent.current).toBe(false);
+			await store.attach();
+			expect(quiescent.current).toBe(true);
+			expect(store.current).toEqual([{ id: 2, tags: ['new'] }]);
+			expect(d.loads).toBe(3);
+		} finally { store.detach(); }
+	});
+
+	it.each([false, true])('settles page quiescence on release before the request leaves (hydrate on connect: %s)', async onConnect => {
+		const d = declare(10);
+		const store = __stream(d.path);
+		const connected = Promise.withResolvers();
+		const stop = store.status.subscribe(status => {
+			if (status !== 'connected') return;
+			if (onConnect) store.hydrate([{ id: 1 }]);
+			connected.resolve();
+		});
+		const off = store.subscribe(() => {});
+		try {
+			await connected.promise;
+			if (!onConnect) store.hydrate([{ id: 1 }]);
+			await Promise.resolve();
+			expect(quiescent.current).toBe(false);
+			off();
+			await until(() => server.platform.subscribers(d.topic) === 0, 'the wire release');
+			expect(quiescent.current).toBe(true);
+			expect(d.loads).toBe(1);
+		} finally { stop(); off(); }
+	});
+
+	it.each(['optimistic', 'mutate'])('compares the server rows under a pending %s deletion', async kind => {
+		const d = declare(10);
+		d.write('created', { id: 1 });
+		const store = __stream(d.path);
+		const op = Promise.withResolvers();
+		try {
+			await store.attach();
+			const stale = await __directCall(d.path, [], server.platform);
+			d.write('created', { id: 2 });
+			await until(() => store.current.length === 2, 'the live create');
+			const edit = kind === 'optimistic'
+				? store.optimistic('deleted', { id: 2 })
+				: store.mutate(() => op.promise, { event: 'deleted', data: { id: 2 } });
+			expect(store.current).toEqual(stale);
+			await store.hydrate(stale).attach();
+			if (kind === 'mutate') {
+				expect(store.current).toEqual(stale);
+				op.reject(new Error('cancelled'));
+				await expect(edit).rejects.toThrow('cancelled');
+			} else edit();
+			expect(store.current).toEqual([{ id: 1 }, { id: 2 }]);
+			expect(d.loads).toBe(3);
+		} finally { op.resolve(); store.detach(); }
+	});
+
+	it.each(['crud', 'latest'])('replaces the retained %s cursor when the page reopens', async merge => {
+		const d = declare(10, merge);
+		const event = merge === 'crud' ? 'created' : 'push';
+		for (const id of [1, 2, 3]) d.write(event, { id });
+		let data = await __directCall(d.path, [], server.platform);
+		const store = __stream(d.path, { merge }).hydrate(data);
+		const off = store.subscribe(() => {});
+		try {
+			await until(() => store.phase.current === 'attached', 'the original snapshot');
+			if (merge === 'crud') {
+				d.write(event, { id: 4 });
+				await until(() => store.current.length === 4, 'the live create');
+			}
+			off();
+			await until(() => server.platform.subscribers(d.topic) === 0, 'the wire release');
+			if (merge === 'latest') {
+				for (const id of [4, 5, 6]) d.write(event, { id });
+				data = await __directCall(d.path, [], server.platform);
+			}
+			const before = d.loads;
+			await store.hydrate(data).attach();
+			expect(store.current).toEqual([...d.rows.values()]);
+			expect(d.loads).toBe(before + 1);
+		} finally { off(); store.detach(); }
+	});
+
+	it('ignores an incremental answer already on its way when the page replaces its baseline', async () => {
+		const gate = Promise.withResolvers();
+		let versions = 0;
+		const path = 'hydration/items';
+		__register(path, live.public(live.stream('hydration-items', () => [{ id: 2 }], {
+			delta: { version: async () => {
+				if (++versions === 2) await gate.promise;
+				return 1;
+			}, diff: () => [] }
+		})));
+		const store = __stream(path);
+		const off = store.subscribe(() => {});
+		try {
+			await until(() => store.phase.current === 'attached', 'the versioned snapshot');
+			off();
+			await until(() => store.phase.current === 'detached', 'the release');
+			const resumed = store.attach();
+			await until(() => versions === 2, 'the pending version check');
+			store.hydrate([{ id: 1 }]);
+			gate.resolve();
+			await resumed;
+			expect(store.current).toEqual([{ id: 2 }]);
+		} finally { gate.resolve(); off(); store.detach(); }
+	});
+
+	it.each([[false, false], [false, true], [true, false], [true, true]])('loads the second page again (gap: %s, third page pending: %s)', async (gap, pending) => {
+		const path = 'hydration/pages' + ++n;
+		const topic = 'hydration-pages-' + n;
+		const gate = Promise.withResolvers();
+		const reload = Promise.withResolvers();
+		const cursors = [];
+		let socket;
+		__register(path, live.public(live.stream(topic, async ({ cursor, ws }) => {
+			socket = ws;
+			cursors.push(cursor);
+			if (pending && cursor === 6) await gate.promise;
+			if (gap && cursor === null && cursors.length > 1) await reload.promise;
+			const data = [1, 2, 3].map(id => ({ id: id + (cursor ?? 0) }));
+			return { data, hasMore: cursor !== 6, cursor: data.at(-1).id };
+		})));
+		const store = __stream(path);
+		try {
+			await store.attach();
+			const first = store.current;
+			await store.loadMore();
+			const third = pending && store.loadMore();
+			if (pending) await until(() => cursors.includes(6), 'the third page request');
+			if (gap) {
+				server.platform.send(socket, '__replay:' + topic, 'gap', {});
+				await until(() => cursors.at(-1) === null, 'the replacement snapshot');
+			}
+			store.hydrate(first);
+			expect(store.cursor).toBeNull();
+			expect(store.hasMore).toBe(false);
+			const second = store.loadMore();
+			reload.resolve();
+			await store.attach();
+			const more = await second;
+			gate.resolve();
+			if (pending) expect(await third).toBe(false);
+			expect(store.current.map(row => row.id)).toEqual([1, 2, 3, 4, 5, 6]);
+			expect(more).toBe(true);
+			expect(cursors).toEqual(pending ? [null, 3, 6, null, 3] : [null, 3, null, 3]);
+			expect(store.cursor).toBe(6);
+		} finally { gate.resolve(); reload.resolve(); store.detach(); }
+	});
+
+	it('keeps listening to a channel without resubscribing for an empty answer', async () => {
+		let checks = 0;
+		const path = 'hydration/channel';
+		const topic = 'hydration-channel';
+		__register(path, live.scoped(() => { checks++; return true; }, live.channel(topic, { merge: 'latest' })));
+		const store = __stream(path, { merge: 'latest' });
+		try {
+			await store.attach();
+			store.hydrate([1]);
+			await store.attach();
+			server.platform.publish(topic, 'push', 2);
+			await until(() => store.current.length === 2, 'the live event');
+			expect(store.current).toEqual([1, 2]);
+			expect(checks).toBe(1);
+		} finally { store.detach(); }
+	});
+});
 
 /** Start with a snapshot that confirms the buffer head, then take the client offline. */
 async function loadedThenOffline(d, frames = 1) {

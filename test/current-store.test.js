@@ -1089,6 +1089,35 @@ it('scaffolds the Svelte 5 example template using .current without $store prefix
 	const compiled = compile(source, { filename: 'example/+page.svelte', generate: 'client', dev: true });
 	expect(compiled.warnings.filter(w => w.code.startsWith('a11y'))).toEqual([]);
 });
+it('hydrates a subscribed $store inside $derived on the first turn of a direct ESM import', () => {
+	const result = spawnSync(process.execPath, ['--conditions=browser', '--input-type=module'], {
+		encoding: 'utf8', windowsHide: true, timeout: 5000,
+		input: `
+			import assert from 'node:assert/strict';
+			import * as $ from 'svelte/internal/client';
+			import { __stream, configure } from './src/client.js';
+			import { connect } from 'svelte-adapter-uws/client';
+			configure({ resumeGraceMs: 0 });
+			const stream = __stream('direct/value', { merge: 'set' });
+			const stop = $.effect_root(() => {
+				const page = $.mutable_source({ n: 1 });
+				const rows = $.derived(() => stream.hydrate($.get(page)));
+				const [stores, cleanup] = $.setup_stores();
+				const read = () => $.store_get($.get(rows), '$value', stores);
+				assert.equal(read().n, 1);
+				$.set(page, { n: 2 });
+				assert.equal(read().n, 2);
+				cleanup();
+			});
+			stop();
+			await Promise.resolve();
+			connect().close();
+		`
+	});
+	expect(result.error).toBeUndefined();
+	expect(result.status, result.stderr).toBe(0);
+});
+
 it('avoids opening a socket on a tick-0 disconnected $derived read before internals finish loading', compilerTimeout, () => {
 	const dir = mkdtempSync(resolve('test/__current_rune__'));
 	try {

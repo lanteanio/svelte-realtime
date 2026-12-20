@@ -1,7 +1,7 @@
 // @ts-check
 import * as _adapterClient from 'svelte-adapter-uws/client';
 import { MAX_RPC_BATCH_CALLS, STREAM_BATCH_BYTES } from '../shared/rpc-limits.js';
-import { isValidSourceGapNotice } from '../shared/source-gap.js';
+import { isPlainObject, isValidSourceGapNotice } from '../shared/source-gap.js';
 const _NO_OPTIMISTIC_KEY = /* @__PURE__ */ Symbol('no optimistic key');
 
 // The adapter sends the wire unsubscribe when its final local subscription
@@ -249,7 +249,7 @@ function _orphanSubscribe(id, ticket, heldTopic, parked, timeout) {
 	if (clientState.socketUp) arm();
 }
 import { derived, writable } from 'svelte/store';
-import { _withCurrent, _peekCurrent, _hasCurrent, _currentVersion, _fromStore, _sampleCurrent, _notifyCurrent } from './current.js';
+import { _withCurrent, _peekCurrent, _hasCurrent, _currentVersion, _fromStore, _sampleCurrent, _notifyCurrent, _untrack } from './current.js';
 import { assert } from '../shared/assert.js';
 import { mergeKeyField, rebuildIndex, dedupeRows, isPage, isStaleRow, limitRows, prepareRows } from '../shared/merge.js';
 import { sanitizeRowData, hasReservedKey } from '../shared/safe-assign.js';
@@ -605,11 +605,14 @@ const _PRE_ANSWER_MAX = 1024;
 const _HOLE_WAIT_MS = 150;
 const _HOLE_WAIT_MAX_MS = 2400;
 
-// Compare decoded JSON values only when the sequence and event match.
+// Compare decoded JSON values for hydration and repeated numbered events.
 // Object member order does not affect the payload.
 function sameData(a, b, depth = 0) {
 	if (a === b) return true;
-	if (depth > 100 || !a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
+	if (depth > 100 || Array.isArray(a) !== Array.isArray(b)) return false;
+	if (Array.isArray(a)) {
+		if (a.length !== b.length) return false;
+	} else if (!isPlainObject(a) || !isPlainObject(b)) return false;
 	const keys = Object.keys(a);
 	if (keys.length !== Object.keys(b).length) return false;
 	for (const name of keys) {
@@ -1157,6 +1160,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_pending = pendingDelay === 0 && typeof window !== 'undefined';
 		} else {
 			_pending = false;
+			_hydratingPage = false;
 		}
 		_phaseStore.set(p);
 	}
@@ -1678,7 +1682,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let _gapTopic = null;
 	/** @type {any} Pending re-snapshot after a gap marker, rolled inside its de-herd window */
 	let _gapTimer = null;
-	/** @type {boolean} A gap marker arrived and no subscribe has been sent since: the next one must be a full snapshot */
+	/** @type {boolean} A gap or a replacement of the displayed rows requires a full snapshot. */
 	let _resnapshotOwed = false;
 	// Remaining targeted lobby retries. Ordinary relay gaps have no retries.
 	let _lobbyRetries = 0;
@@ -1839,6 +1843,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 	/** @type {string | null} Id of the loadMore request in flight */
 	let _loadingMore = null;
+	let _hydratingPage = false;
 	let _pageGeneration = 0;
 
 	// A replacement invalidates pending pages even if its cursor is identical.
@@ -3740,7 +3745,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	function _finishSubscribe() {
-		if (fetching || (_resnapshotOwed && _gapTimer !== null) || _closedForGoodNow()) return;
+		if (fetching || _resnapshotOwed || _closedForGoodNow()) return;
 		// Once the baseline and its queued frames are applied, an earlier
 		// outage no longer ages its cursor. A hidden outage starts from here.
 		_downAt = _listenerDown ? now() : null;
@@ -3888,9 +3893,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						/** @type {number} */ (firstBufferedSeq) <= request.seq) _loseBuffer();
 				}
 				if (bufferWeight < 0) { _recoverAnswerOverflow(); return; }
-				// A gap received after this request started can invalidate its
-				// answer before the jittered replacement has been sent.
-				if (_resnapshotOwed && _gapTimer !== null) return;
+				// A gap or hydrate() can invalidate this answer before the
+				// replacement request leaves.
+				if (_resnapshotOwed) {
+					if (_gapTimer === null) retryFullSubscribe();
+					return;
+				}
 				// A buffer replay that cannot fill the gap is not applied: the
 				// stream subscribes again without a cursor and takes the full
 				// snapshot. A `delta.fromSeq` answer carries the application's own
@@ -4328,6 +4336,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_schemaVersion = initialSchemaVersion;
 		_setPage(false, null);
 		_loadingMore = null;
+		_hydratingPage = false;
 		max = _configuredMax;
 		_downAt = null;
 		_graceStartAt = null;
@@ -4372,6 +4381,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_countedInFlight = true;
 			_addInFlight();
 		} else if (!inFlight && _countedInFlight) {
+			// A connected status subscriber can hydrate again before the
+			// previous attach finishes notifying its observers.
+			if (_status === 'connected' && _resnapshotOwed) return;
 			_countedInFlight = false;
 			_removeInFlight();
 		}
@@ -4536,6 +4548,30 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_devtoolsStreamError(path, _error);
 	}
 
+	function _waitForAttach() {
+		if (_phase === 'attached') return Promise.resolve();
+		// Already failed with no retry in flight (e.g. a FORBIDDEN denial):
+		// reject now instead of hanging - the caller decides whether to
+		// detach() and re-attach().
+		if (_phase === 'failed' && _error !== null) return Promise.reject(_error);
+		return new Promise((resolve, reject) => {
+			let settled = false;
+			const un = _phaseStore.subscribe((p) => {
+				if (settled) return;
+				if (p === 'attached') {
+					settled = true;
+					microtask(() => un());
+					resolve();
+				} else if (p === 'detached' || p === 'failed') {
+					settled = true;
+					microtask(() => un());
+					if (p === 'detached') reject(new RpcError('CANCELLED', `Stream '${path}' detached during attach`));
+					else reject(_error || new RpcError('STREAM_ERROR', `Stream '${path}' failed to attach`));
+				}
+			});
+		});
+	}
+
 	const stream = _withCurrent({
 		// Stamped metadata so test-affordances like `subscribeAt`
 		// (`svelte-realtime/testing/client`) can construct a parallel store
@@ -4572,27 +4608,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (_attachHold === null) {
 				_attachHold = this.subscribe(() => {});
 			}
-			if (_phase === 'attached') return Promise.resolve();
-			// Already failed with no retry in flight (e.g. a FORBIDDEN denial):
-			// reject now instead of hanging - the caller decides whether to
-			// detach() and re-attach().
-			if (_phase === 'failed' && _error !== null) return Promise.reject(_error);
-			return new Promise((resolve, reject) => {
-				let settled = false;
-				const un = _phaseStore.subscribe((p) => {
-					if (settled) return;
-					if (p === 'attached') {
-						settled = true;
-						microtask(() => un());
-						resolve();
-					} else if (p === 'detached' || p === 'failed') {
-						settled = true;
-						microtask(() => un());
-						if (p === 'detached') reject(new RpcError('CANCELLED', `Stream '${path}' detached during attach`));
-						else reject(_error || new RpcError('STREAM_ERROR', `Stream '${path}' failed to attach`));
-					}
-				});
-			});
+			return _waitForAttach();
 		},
 
 		/**
@@ -5032,6 +5048,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @returns {Promise<boolean>} Whether more pages are available after this load
 		 */
 		async loadMore(...extraArgs) {
+			if (_hydratingPage && subCount > 0) await _waitForAttach();
 			if (_loadingMore || !_hasMore || _cursor == null) return false;
 			if (clientState.terminated) {
 				throw new RpcError('CONNECTION_CLOSED', 'Connection permanently closed');
@@ -5208,9 +5225,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @returns {{ subscribe: Function, optimistic: Function, hydrate: Function }}
 		 */
 		hydrate(initialData) {
-			_drainReceivedFrames();
-			_loadingMore = null;
-			_replaceManualSnapshot();
 			// Dev-only shape check: keyed and array-shaped merge strategies
 			// (crud, latest, presence, cursor) hand later code an array; if a
 			// load() callsite returns the wrong shape (a forgotten `.data`
@@ -5226,17 +5240,48 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					);
 				}
 			}
-			if (_optimisticQueue.length > 0) {
-				// Hydrated rows are server state: the queue drain promotes
-				// `_serverValue`, so writing only the display would lose them.
-				_serverValue = _prepareAndIndex(initialData, /** @type {Map<any, number>} */ (_serverIndex));
-				_serverChangedInQueue = true;
-				currentValue = _replayQueue().value;
+			// A $derived can hydrate a store that $store already subscribes to.
+			// Both draining earlier frames and replacing the rows notify Svelte.
+			_untrack(() => {
+				_drainReceivedFrames();
+				// An optimistic delete can hide a row the server has already sent.
+				const baseline = _manualRollbacks ? _manualRollbacks.base.value
+					: _optimisticQueue.length ? _serverValue : currentValue;
+				_replaceManualSnapshot();
+				const rows = _prepareRows(initialData);
+				// A gap can clear the cursors before its replacement loader answers.
+				const hasBaseline = initialLoaded || _lastSeq !== null || _lastVersion !== undefined
+					|| _hasMore || _cursor != null || _loadingMore !== null
+					|| ((fetching || _resnapshotOwed) && currentValue !== undefined);
+				if (_inGracePeriod || (!_channel && hasBaseline && !sameData(baseline, rows))) {
+					// Page data carries no replay position. A full load in flight
+					// already covers the change, but a pending resume cannot.
+					_loadingMore = null;
+					_hydratingPage = true;
+					const fullLoad = fetching && _ticket?.request.seq === undefined && _ticket?.request.version === undefined;
+					if ((!subCount && !_pendingCleanup) || fullLoad || _phase === 'failed' || _closedForGoodNow()) {
+						_dropResumeCursors();
+					} else {
+						// Coalesce the reload with any gap and let same-turn
+						// optimistic edits settle before the subscribe goes out.
+						_onGapMarker({});
+						_trackInFlight(true);
+						_setPhase('attaching');
+					}
+				}
+				if (_optimisticQueue.length > 0) {
+					// The queue drain promotes _serverValue. Preserve the hydrated
+					// rows under the optimistic changes until then.
+					_serverValue = rows;
+					_rebuildIndexFn(_serverValue, /** @type {Map<any, number>} */ (_serverIndex));
+					_serverChangedInQueue = true;
+					currentValue = _replayQueue().value;
+				} else {
+					currentValue = rows;
+				}
 				_rebuildIndex();
-			} else {
-				currentValue = _prepareAndIndex(initialData, _index);
-			}
-			store.set(currentValue);
+				store.set(currentValue);
+			});
 			return this;
 		},
 

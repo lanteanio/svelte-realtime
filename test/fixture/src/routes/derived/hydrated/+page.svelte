@@ -1,11 +1,12 @@
 <script>
 	import { onMount } from 'svelte';
 	import { get } from 'svelte/store';
+	import { refreshAll } from '$app/navigation';
 	import { hydratedStats, bumpHydrated } from '$live/derived';
 
 	let { data } = $props();
 
-	const stats = hydratedStats.hydrate(data.stats);
+	const stats = $derived(hydratedStats.hydrate(data.stats));
 
 	function waitForStore(store, predicate, timeoutMs = 5000) {
 		return new Promise((resolve, reject) => {
@@ -25,6 +26,7 @@
 	onMount(() => {
 		// @ts-ignore -- test-only API
 		window.__test = {
+			refresh: () => refreshAll(),
 			ssrValue: () => data.stats.value,
 			read: () => get(stats),
 			// Resolves once the subscribe response has been applied, so the

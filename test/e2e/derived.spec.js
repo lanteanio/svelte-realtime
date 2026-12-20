@@ -217,3 +217,19 @@ test('hydrated: a change between SSR and subscribe reaches the client', async ({
 		await bCtx.close();
 	}
 });
+
+test('hydrated: $store keeps updating when load reruns inside $derived', async ({ page }) => {
+	const errors = [];
+	page.on('pageerror', err => errors.push(err.message));
+	await page.goto('/derived/hydrated');
+	await page.waitForFunction(() => window.__test);
+	await page.evaluate(() => window.__test.subscribed());
+	const output = page.getByTestId('hydrated');
+	const first = await page.evaluate(() => window.__test.bump());
+	await expect(output).toContainText('"value":' + first.value);
+	await page.evaluate(() => window.__test.refresh());
+	expect(await page.evaluate(() => window.__test.ssrValue())).toBe(first.value);
+	const next = await page.evaluate(() => window.__test.bump());
+	await expect(output).toContainText('"value":' + next.value);
+	expect(errors).toEqual([]);
+});

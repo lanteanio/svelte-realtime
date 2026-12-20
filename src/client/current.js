@@ -1,4 +1,5 @@
 // @ts-check
+import * as Svelte from 'svelte';
 import * as stores from 'svelte/store';
 import { microtask } from '../client-runtime.js';
 
@@ -60,6 +61,10 @@ const toStore = /* @__PURE__ */ optionalStore('toStore');
 // The Vite plugin supplies the client primitives synchronously for Svelte 5.
 // Svelte 4 and SSR must never resolve the client runtime.
 const _SVELTE5_CLIENT = null;
+// A direct ESM import can hydrate inside $derived before the lifecycle
+// probe loads. Keep this a namespace lookup since Svelte 4 lacks untrack.
+const client = _SVELTE5_CLIENT ?? Svelte;
+export const _untrack = client.untrack ?? (fn => fn());
 /** @type {any} */
 let runtime;
 let fallback = false;
