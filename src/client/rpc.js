@@ -7,6 +7,9 @@ import { formatTimeout } from './rpc-error.js';
 import { clientState, RpcError, _connectionLost, PendingEntry, pending, DEFAULT_MAX_PENDING_CALLS, _clientOverloaded, _nextId, _dedupMap, _dedupCoalesceWarned, _IS_DEV, _textEncoder, _offlineQueue, _publishRateHintWarned, _publishRateWindows, _PUBLISH_RATE_HINT_THRESHOLD, _PUBLISH_RATE_HINT_WINDOW_MS, _PUBLISH_RATE_HINT_DEDUP_MAX } from './internal-state.js';
 import { _enqueuePersist, _trimQueue, _queueLimit, _settleDropped } from './offline.js';
 
+// A local flag lets bundlers drop recording hooks before minification.
+const devtools = import.meta.env?.DEV === true && __devtools;
+
 // The plugin inlines this guard before bundling so dependency prebundles
 // and production builds agree. Direct imports keep the default queue.
 // @ts-ignore defined by the build or absent from an untransformed client
@@ -218,14 +221,9 @@ function _serializeArgs(args, path) {
 	 */
 	rpcCall.fireAndForget = function fireAndForget(...args) {
 		ensureDisconnectListener();
-		// Mirror to devtools here too, not only on the backpressure branch below.
-		// The panel assigns the WHOLE counter rather than incrementing, so an offline
-		// drop that bumped `_volatileDropped` silently was invisible until the next
-		// backpressure drop, at which point the field jumped by every offline drop
-		// accumulated since. The counter covers all drop reasons; so must the mirror.
+		// Count both offline and backpressure drops as soon as they happen.
 		if (clientState.terminated || clientState.isOffline) {
-			_volatileDropped++;
-			if (__devtools) __devtools.volatileDropped = _volatileDropped;
+			if (devtools) devtools.volatileDropped = ++_volatileDropped;
 			return;
 		}
 		if (clientState.batchCollector) {
@@ -240,8 +238,7 @@ function _serializeArgs(args, path) {
 		const conn = _conn();
 		const cap = clientState.config.volatileBackpressureBytes || _DEFAULT_VOLATILE_BACKPRESSURE_BYTES;
 		if (typeof conn.bufferedAmount === 'number' && conn.bufferedAmount > cap) {
-			_volatileDropped++;
-			if (__devtools) __devtools.volatileDropped = _volatileDropped;
+			if (devtools) devtools.volatileDropped = ++_volatileDropped;
 			if (_IS_DEV && !_volatileBackpressureWarned) {
 				_volatileBackpressureWarned = true;
 				console.warn(
@@ -252,7 +249,7 @@ function _serializeArgs(args, path) {
 			}
 			return;
 		}
-		_devtoolsVolatileSent(path, args);
+		if (devtools) _devtoolsVolatileSent(path, args);
 		conn.sendQueued({ rpc: path, args });
 	};
 
@@ -285,7 +282,7 @@ function _serializeArgs(args, path) {
 			return;
 		}
 		ensureListener();
-		_devtoolsVolatileSent(path, args);
+		if (devtools) _devtoolsVolatileSent(path, args);
 		_conn().sendQueued({ rpc: path, args });
 	};
 
@@ -497,9 +494,11 @@ function _observeInBatch(promise) {
 function _invalidArgs(path, args, cause) {
 	const error = _serializationError(cause);
 	if (clientState.batchCollector) clientState.batchCollector.error ??= error;
-	const id = _nextId();
-	_devtoolsStart(path, id, args);
-	_devtoolsEnd(id, false, error);
+	if (devtools) {
+		const id = _nextId();
+		_devtoolsStart(path, id, args);
+		_devtoolsEnd(id, false, error);
+	}
 	return _observeInBatch(Promise.reject(error));
 }
 
@@ -531,10 +530,12 @@ function _atPendingCap() {
  * @param {any} args
  */
 function _refuseAtCap(path, args) {
-	const id = _nextId();
 	const error = _clientOverloaded();
-	_devtoolsStart(path, id, args);
-	_devtoolsEnd(id, false, error);
+	if (devtools) {
+		const id = _nextId();
+		_devtoolsStart(path, id, args);
+		_devtoolsEnd(id, false, error);
+	}
 	return _observeInBatch(Promise.reject(error));
 }
 
@@ -602,7 +603,7 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 		collector.remaining++;
 		// This branch returns before the normal DevTools hooks. Track each
 		// call separately so the panel shows its duration and outcome.
-		_devtoolsStart(path, id, args);
+		if (devtools) _devtoolsStart(path, id, args);
 		const promise = new Promise((resolve, reject) => {
 			pending.set(id, new PendingEntry(
 				(v) => { _endBatchCall(collector, id, true, v); resolve(v); },
@@ -630,7 +631,7 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 				+ (idempotencyKey ? ',"idempotencyKey":' + JSON.stringify(idempotencyKey) : '') + '}';
 		} else args = JSON.parse(serialized);
 	}
-	_devtoolsStart(path, id, args);
+	if (devtools) _devtoolsStart(path, id, args);
 	const effectiveTimeout = timeout || _getTimeout();
 	// Sleep-detect threshold scales with the effective timeout so longer
 	// timeouts don't misfire as SLEEP_TIMEOUT. Floor at 90s preserves the
@@ -644,18 +645,18 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 				// Device was sleeping. Clean up the pending entry so it doesn't hang
 				// forever - the disconnect listener or reconnect will handle the actual error.
 				pending.delete(id);
-				_devtoolsEnd(id, false, 'SLEEP_TIMEOUT');
+				if (devtools) _devtoolsEnd(id, false, 'SLEEP_TIMEOUT');
 				reject(_connectionLost('DISCONNECTED', 'Connection interrupted (device sleep)'));
 				return;
 			}
 			pending.delete(id);
-			_devtoolsEnd(id, false, 'TIMEOUT');
+			if (devtools) _devtoolsEnd(id, false, 'TIMEOUT');
 			reject(new RpcError('TIMEOUT', `RPC '${path}' timed out after ${formatTimeout(effectiveTimeout)}`));
 		}, effectiveTimeout);
 
 		pending.set(id, new PendingEntry(
-			(v) => { _devtoolsEnd(id, true, v); resolve(v); },
-			(e) => { _devtoolsEnd(id, false, e); reject(e); },
+			devtools ? (v) => { _devtoolsEnd(id, true, v); resolve(v); } : resolve,
+			devtools ? (e) => { _devtoolsEnd(id, false, e); reject(e); } : reject,
 			timer,
 			// An offline replay is bounded by the offline queue, not rpc.maxPending.
 			replay !== true,
@@ -702,7 +703,7 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 
 		// Devtools registers after binding, as in `_sendRpc`.
 		const conn = _conn();
-		_devtoolsStart(path, id, args);
+		if (devtools) _devtoolsStart(path, id, args);
 
 		return new Promise((resolve, reject) => {
 			const _startTime = now();
@@ -710,18 +711,18 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 			const timer = setTimer(() => {
 				if (now() - _startTime > Math.max(timeout * 3, 90000)) {
 					pending.delete(id);
-					_devtoolsEnd(id, false, 'SLEEP_TIMEOUT');
+					if (devtools) _devtoolsEnd(id, false, 'SLEEP_TIMEOUT');
 					reject(new RpcError('DISCONNECTED', 'Connection interrupted (device sleep)'));
 					return;
 				}
 				pending.delete(id);
-				_devtoolsEnd(id, false, 'TIMEOUT');
+				if (devtools) _devtoolsEnd(id, false, 'TIMEOUT');
 				reject(new RpcError('TIMEOUT', `Binary RPC '${path}' timed out after ${formatTimeout(timeout)}`));
 			}, timeout);
 
 			pending.set(id, new PendingEntry(
-				(v) => { _devtoolsEnd(id, true, v); resolve(v); },
-				(e) => { _devtoolsEnd(id, false, e); reject(e); },
+				devtools ? (v) => { _devtoolsEnd(id, true, v); resolve(v); } : resolve,
+				devtools ? (e) => { _devtoolsEnd(id, false, e); reject(e); } : reject,
 				timer,
 				true,
 				false,
@@ -746,7 +747,7 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 				// stay correct the same way: by calling `_devtoolsEnd` explicitly, NOT
 				// by going through the wrapper. Any new bail-out here owes one too.
 				const err = new RpcError('PAYLOAD_TOO_LARGE', 'Binary RPC header exceeds 65535 bytes');
-				_devtoolsEnd(id, false, err);
+				if (devtools) _devtoolsEnd(id, false, err);
 				reject(err);
 				return;
 			}
@@ -764,7 +765,7 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 				pending.delete(id);
 				clearTimer(timer);
 				const err = new RpcError('INVALID_REQUEST', 'Binary RPC payload is detached (transferred) and cannot be sent');
-				_devtoolsEnd(id, false, err);
+				if (devtools) _devtoolsEnd(id, false, err);
 				reject(err);
 				return;
 			}
@@ -924,7 +925,7 @@ function _runBatch(fn, options) {
 function _endBatchCall(collector, id, ok, value) {
 	// A nested result can reject before this frame receives any replies.
 	if (--collector.remaining === 0 && collector.timer !== null) clearTimer(collector.timer);
-	_devtoolsEnd(id, ok, value);
+	if (devtools) _devtoolsEnd(id, ok, value);
 }
 
 function _rejectBatch(calls, error) {

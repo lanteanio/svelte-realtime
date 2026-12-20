@@ -209,6 +209,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Publish helpers (`ctx.publish`, `ctx.batch`, `ctx.publishBatched`, `ctx.publishThrottled`, `ctx.publishDebounced`, `ctx.signal` and `publish`) validate topic and event names at call time (`INVALID_TOPIC` and `INVALID_EVENT`) and contain post-call delivery failures without interrupting sibling events. Names they have already checked no longer keep a large request text in memory.
 - The WebSocket client benchmark now checks single updates and bursts of ten against a 1,000-row list.
+- Production builds can drop the [DevTools](docs/devtools.md) recording hooks for streams, RPCs and smoothed entities. Unbatched RPCs skip two extra callbacks per pending call when recording is unavailable.
 - `live.metrics` accepts the `createMetrics()` registry from `svelte-adapter-uws-extensions/prometheus` directly, including with `{ lifeline: true }`.
 - `TestEnv.cleanup()` also releases the server state of its connections: topic counts, stale-stream timers, room presence, upload slots and push entries. Uploads in flight end with `DISCONNECTED`; calls in flight and the client handles stay usable.
 - `runLiveSim()` and `runSmoothSim()` throw when a second run starts before the first has finished. `runCrdtConvergence()` loads the test server of the configured adapter and accepts a `createTestServer` override.

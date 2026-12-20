@@ -842,7 +842,7 @@ export function createEdits(core) {
 		optimistic(event, data) {
 			core.enterSession();
 			drainReceivedFrames();
-			_devtoolsStreamEvent(path, event, data);
+			if (import.meta.env?.DEV === true && !import.meta.env?.PROD) _devtoolsStreamEvent(path, event, data);
 			const manual = { snapshot: manualSnapshot, cancelled: false, owner: null, entry: null, discarded: false };
 			core.hydration?.remember({ event, data }, manual);
 			applyNow({ event, data }, manual);

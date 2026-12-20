@@ -83,6 +83,9 @@ describe('browser bundle composition', () => {
 		}
 		expect(kept.hasReplay).toBe(true);
 		expect(leftOut.hasReplay).toBe(false);
+		for (const result of [kept, leftOut]) {
+			expect(result.modules).not.toContain('src/client/devtools-instrument.js');
+		}
 		expect(leftOut.lazyChunks).toBe(0);
 	});
 
@@ -195,6 +198,13 @@ export const view = live.smooth({ topic: 'view', apply, initial: { x: 0 } });`;
 		const result = await measure("import { __rpc } from '#/client.js'; export const ping = __rpc('chat/ping');", true);
 		expect(result.modules).toContain('src/client/rpc.js');
 		expect(result.modules).not.toContain('src/client/current.js');
+		expect(result.modules).not.toContain('src/client/devtools-instrument.js');
+	});
+
+	it('drops development recording for binary RPCs and batches', async () => {
+		const result = await measure("import { __binaryRpc, batch } from '#/client.js'; console.log(__binaryRpc, batch);", true);
+		expect(result.modules).toContain('src/client/rpc.js');
+		expect(result.modules).not.toContain('src/client/devtools-instrument.js');
 	});
 
 	it('imports the whole of svelte only without the client runtime from the plugin', async () => {
@@ -252,6 +262,7 @@ export const view = live.smooth({ topic: 'view', apply, initial: { x: 0 } });`;
 	])('keeps the compiled %s entry connected to shared health without loading the general client', async (entry, name) => {
 		const result = await measure('import { ' + name + ' } from "svelte-realtime/' + entry + '"; console.log(' + name + ');');
 		expect(result.modules).toContain('src/client-' + entry + '.svelte.js');
+		if (entry === 'smooth') expect(result.modules).not.toContain('src/client/devtools-instrument.js');
 		expect(result.modules).toContain('src/client/health.js');
 		expect(result.modules).not.toContain('src/client.js');
 		expect(result.modules).not.toContain('src/client/misc.js');

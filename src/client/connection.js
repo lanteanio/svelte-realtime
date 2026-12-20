@@ -6,6 +6,9 @@ import { now, clearTimer } from '../client-runtime.js';
 import { clientState, RpcError, pending, pendingUploads, _IS_DEV, _connectionLost } from './internal-state.js';
 import { _closeOfflineQueue } from './offline.js';
 
+// A local flag lets bundlers drop recording hooks before minification.
+const devtools = import.meta.env?.DEV === true && __devtools;
+
 // The plugin inlines this guard before bundling so dependency prebundles
 // and production builds agree. Direct imports keep the default queue.
 // @ts-ignore defined by the build or absent from an untransformed client
@@ -124,7 +127,7 @@ const _deprecationWarned = new Set();
  * @param {{ path: string, message?: string, since?: string, use?: string, removeBy?: string } | undefined} dep
  */
 function _warnDeprecation(dep) {
-	if (!_IS_DEV || !dep || !dep.path || _deprecationWarned.has(dep.path)) return;
+	if (!dep || !dep.path || _deprecationWarned.has(dep.path)) return;
 	_deprecationWarned.add(dep.path);
 	let msg = `'${dep.path}' is deprecated`;
 	if (dep.since) msg += ` (since ${dep.since})`;
@@ -281,7 +284,7 @@ export function ensureListener() {
 				if (entry.timer) clearTimer(entry.timer);
 				if (result.ok) {
 					entry.resolve(entry.stream ? result : result.data);
-					_warnDeprecation(result.deprecation);
+					if (_IS_DEV) _warnDeprecation(result.deprecation);
 				} else {
 					entry.reject(new RpcError(result.code || 'UNKNOWN', result.error || 'Unknown error', result));
 				}
@@ -307,7 +310,7 @@ export function ensureListener() {
 
 		if (data && data.ok) {
 			entry.resolve(entry.stream ? data : data.data);
-			_warnDeprecation(data.deprecation);
+			if (_IS_DEV) _warnDeprecation(data.deprecation);
 		} else if (data) {
 			entry.reject(new RpcError(data.code || 'UNKNOWN', data.error || 'Unknown error', data));
 		}
@@ -363,7 +366,7 @@ export function ensureDisconnectListener() {
 	clientState.bindEpoch = false;
 	let restartingServer = false;
 	_following.failure.subscribe((failure) => {
-		if (__devtools) _devtoolsConnectionFailure(failure);
+		if (devtools) _devtoolsConnectionFailure(failure);
 		// Going away and service restart are expected during dev-server reloads.
 		// The adapter emits the failure before the corresponding status change.
 		restartingServer = failure?.kind === 'ws-close' && (failure.code === 1001 || failure.code === 1012);
@@ -392,7 +395,7 @@ export function ensureDisconnectListener() {
 			clientState.socketUp = false;
 		}
 		notifyStatus?.();
-		if (__devtools) _devtoolsConnectionStatus(s);
+		if (devtools) _devtoolsConnectionStatus(s);
 		if (s === 'failed') {
 			// Before anything that can run app code: a call it makes must see it.
 			if (!clientState.terminated) clientState.closedEpoch++;

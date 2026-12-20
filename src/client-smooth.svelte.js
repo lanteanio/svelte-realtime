@@ -146,10 +146,10 @@ class SmoothView {
 				}
 			}));
 		}
-		// Expose this channel's telemetry to the devtools "smooth" tab (dev only -
-		// the register is a no-op in production). The unregister rides #unsubs, so destroy() drops it before
-		// tearing the channel down.
-		this.#unsubs.push(_devtoolsSmoothRegister(() => this.#channel.stats()));
+		// Unregister telemetry before destroying the channel.
+		if (import.meta.env?.DEV === true && !import.meta.env?.PROD) {
+			this.#unsubs.push(_devtoolsSmoothRegister(() => this.#channel.stats()));
+		}
 	}
 
 	/** Fold overflow OR stall into the shared degraded-health flag, transitioning

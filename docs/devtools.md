@@ -4,6 +4,10 @@ In Vite dev mode the plugin adds an overlay that shows active streams, RPC histo
 
 Production builds contain no overlay and no keyboard listener, and `__devtools` is `null`. The instrumentation needs `import.meta.env.DEV === true` and a falsy `import.meta.env.PROD`, so importing `configureDevtools` without a bundler has no effect either.
 
+Vite production builds can also remove recording hooks for streams, RPCs and smoothed entities.
+In these builds, unbatched RPC replies settle the original promise directly. Runtime
+errors and invariant checks still work with DevTools disabled.
+
 ## Theme and language
 
 The overlay uses a fixed dark theme for contrast. In forced-color mode it

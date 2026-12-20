@@ -11,7 +11,7 @@ import { createJitterDispatch } from './jitter-dispatch.js';
 import { pageParts } from './stream-page-parts.js';
 import { _managedRefAcquire, _listenToTopic, _sendManagedRelease, _subscribeSent, _subscribeNamed, _subscribeDone, _orphanSubscribe } from './subscribe-release.js';
 import { envelopeWeight, WAITING_WEIGHT_MAX } from './payload-weight.js';
-import { _devtoolsStream, _devtoolsStreamEvent, _devtoolsStreamError } from './devtools-instrument.js';
+import { __devtools, _devtoolsStream, _devtoolsStreamEvent, _devtoolsStreamError } from './devtools-instrument.js';
 import { formatTimeout } from './rpc-error.js';
 import { clientState, RpcError, _isConnectionLoss, _IS_DEV, _useRAF, _nextId, PendingEntry, pending } from './internal-state.js';
 import { _addInFlight, _removeInFlight } from './quiescence.js';
@@ -19,6 +19,9 @@ import { _onTopic } from './adapter-topics.js';
 import { _conn, _closedForGoodNow, _explicitlyClosed, ensureListener, ensureDisconnectListener, ensureDenialsListener, _getTimeout, _getResumeGraceMs, _getResumeMaxCursorAgeMs, _registerTopicErrorSetter, _unregisterTopicErrorSetter } from './connection.js';
 import { closedSessions } from './adapter-link.js';
 import { _maybeHintPublishRate } from './rpc.js';
+
+// A local flag lets bundlers drop recording hooks before minification.
+const devtools = import.meta.env?.DEV === true && __devtools;
 
 /**
  * First-class reactive-stream primitive for Svelte 5 fine-grained reactivity:
@@ -604,14 +607,14 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 			_statusStore.set('error');
 		}
 		_setPhase('failed');
-		_devtoolsStreamError(path, err);
+		if (devtools) _devtoolsStreamError(path, err);
 	}
 
 	function _clearError() {
 		if (_error !== null) {
 			_error = null;
 			_errorStore.set(null);
-			_devtoolsStreamError(path, null);
+			if (devtools) _devtoolsStreamError(path, null);
 		}
 	}
 
@@ -1464,7 +1467,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 	function applyEvent(envelope) {
 		if (_finishReplayMarker(envelope)) return;
 
-		_devtoolsStreamEvent(path, envelope.event, envelope.data);
+		if (devtools) _devtoolsStreamEvent(path, envelope.event, envelope.data);
 		if (_IS_DEV) _maybeHintPublishRate(path, options);
 
 		if (_useRAF) _queueBrowserEvent(envelope);
@@ -2464,7 +2467,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		// just above - a phase reporting a failure with no error to show
 		// would outlive it for as long as the store is cached.
 		if (!keepClose && _phase === 'failed') _setPhase(subCount ? 'attaching' : 'detached');
-		_devtoolsStream(path, null, 0, shape.merge);
+		if (devtools) _devtoolsStream(path, null, 0, shape.merge);
 	}
 
 	/**
@@ -2659,7 +2662,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		_statusStore.set('error');
 		_setPhase('failed');
 		// A first subscribe shows the close before its devtools entry exists.
-		_devtoolsStreamError(path, _error);
+		if (devtools) _devtoolsStreamError(path, _error);
 	}
 
 	function _waitForAttach() {
@@ -2807,11 +2810,11 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 					}
 					_attachLifecycleListeners(_agingSince);
 					fetchAndSubscribe();
-					_devtoolsStream(path, topic, subCount, shape.merge);
+					if (devtools) _devtoolsStream(path, topic, subCount, shape.merge);
 				} else {
 					// First subscriber - start the stream
 					fetchAndSubscribe();
-					_devtoolsStream(path, topic, subCount, shape.merge);
+					if (devtools) _devtoolsStream(path, topic, subCount, shape.merge);
 					_attachLifecycleListeners();
 				}
 			}
