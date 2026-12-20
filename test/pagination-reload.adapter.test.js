@@ -164,8 +164,9 @@ it.each(['snapshot first', 'page first', 'replay'])('keeps every row when a page
 it('ignores a page outstanding when the app hydrates a different list', async () => {
 	const gate = Promise.withResolvers();
 	const started = Promise.withResolvers();
+	let first = rows(1, 2);
 	await open('hydrate', async ({ cursor }) => {
-		if (cursor === null) return { data: rows(1, 2), hasMore: true, cursor: 2 };
+		if (cursor === null) return { data: first, hasMore: true, cursor: first.at(-1).id };
 		started.resolve();
 		await gate.promise;
 		return { data: rows(3, 4), hasMore: true, cursor: 4 };
@@ -173,7 +174,8 @@ it('ignores a page outstanding when the app hydrates a different list', async ()
 	const pending = stream.loadMore();
 	try {
 		await started.promise;
-		stream.hydrate(rows(11, 12));
+		first = rows(11, 12);
+		stream.hydrate(first);
 	} finally { gate.resolve(); }
 	expect(await pending).toBe(false);
 	expect(stream.current).toEqual(rows(11, 12));
