@@ -7,6 +7,26 @@ import { toArrayBuffer } from './helpers/encode.js';
 import { _buildCtx } from '../src/server/ctx.js';
 
 describe('per-operation request correlation', () => {
+	it.each(['freeze', 'setter'])('owns both ids after a late platform change (%s)', (change) => {
+		const platform = { requestId: 'original', connectionId: 'socket' };
+		const first = _buildCtx(null, {}, platform, {}, null, undefined, 'first');
+		const writes = [];
+		if (change === 'freeze') Object.freeze(platform);
+		else {
+			for (const name of ['requestId', 'connectionId']) {
+				const value = platform[name];
+				Object.defineProperty(platform, name, { get: () => value, set: v => writes.push(v) });
+			}
+		}
+		const second = _buildCtx(null, {}, platform, {}, null, undefined, 'second');
+		expect(writes).toEqual([]);
+		expect(Object.keys(second.platform)).toEqual(['requestId', 'connectionId']);
+		expect(first.platform.requestId).toBe('first');
+		expect(second.platform.requestId).toBe('second');
+		expect(second.platform.connectionId).toBe('socket');
+		expect(platform.requestId).toBe('original');
+	});
+
 	it('shadows frozen platform IDs without copying live state or leaking operation mutations', () => {
 		let count = 1;
 		const send = () => {};

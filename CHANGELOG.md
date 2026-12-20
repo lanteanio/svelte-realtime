@@ -166,6 +166,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Smooth interest queries include entities on a rounded cell boundary just as a flat scan does. The spatial index spreads regularly spaced arenas across its buckets and preserves catalog order within a cell.
 
 - `combineCounts`, `combineMerge` and the in-memory dead-letter `summary()` treat names such as `toString`, `constructor` and `__proto__` as ordinary keys. A bucket with a `__proto__` key can no longer replace the prototype of the result.
+- WebSocket operations keep their own request and connection IDs when an adapter freezes the platform or adds ID setters after the first call.
+
 - The first `onConnect` callback waits for a hidden tab to become visible. A later disconnect and reconnect still drains queued calls in the background without repeating the callback on visibility changes.
 - The fallback of `live.breaker()` no longer empties a page. A stream that reconnects or reloads while the breaker is open keeps its rows and its place in the list, and it loads the real data by itself after the outage. The fallback still fills a page that has nothing to show, `loadMore()` rejects with `SERVICE_UNAVAILABLE`, and `invalidateOn` reloads and derived streams run again later. See [streams during an outage](docs/circuit-breaker.md#streams-during-an-outage).
 

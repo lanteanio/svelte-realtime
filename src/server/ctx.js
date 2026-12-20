@@ -234,22 +234,6 @@ function _resolveBasePlatform(platform) {
 	return proto;
 }
 
-/**
- * Check whether `prop` is non-writable (or setter-less getter) anywhere on
- * `obj`'s prototype chain so `OperationPlatform` falls back to
- * `Object.defineProperty` on frozen/read-only base platforms.
- * @param {object} obj
- * @param {string} prop
- */
-function _isReadOnlyOnChain(obj, prop) {
-	for (let cur = obj; cur !== null && cur !== undefined; cur = Object.getPrototypeOf(cur)) {
-		if (isProxy(cur)) return true;
-		const desc = Object.getOwnPropertyDescriptor(cur, prop);
-		if (desc !== undefined) return !desc.writable;
-	}
-	return false;
-}
-
 /** @type {WeakMap<object, new (requestId: any, connectionId: any) => any>} */
 const _opPlatformCtors = new WeakMap();
 
@@ -261,19 +245,22 @@ const _opPlatformCtors = new WeakMap();
 function _getOperationPlatformCtor(base) {
 	let Ctor = _opPlatformCtors.get(base);
 	if (Ctor === undefined) {
-		const defineOwn = _isReadOnlyOnChain(base, 'requestId') || _isReadOnlyOnChain(base, 'connectionId');
-		/** @this {{ requestId: any, connectionId: any }} @param {any} requestId @param {any} connectionId */
-		const OperationPlatform = defineOwn
-			? function OperationPlatform(requestId, connectionId) {
-				Object.defineProperty(this, 'requestId', { value: requestId, writable: true, enumerable: true, configurable: true });
-				Object.defineProperty(this, 'connectionId', { value: connectionId, writable: true, enumerable: true, configurable: true });
-			}
-			: function OperationPlatform(requestId, connectionId) {
+		// Class fields define own properties even if the platform gains a setter
+		// or is frozen between calls. Keep the platform as the direct prototype.
+		class PlatformView {
+			constructor() { return Object.create(base); }
+		}
+		Ctor = class OperationPlatform extends PlatformView {
+			requestId;
+			connectionId;
+
+			/** @param {any} requestId @param {any} connectionId */
+			constructor(requestId, connectionId) {
+				super();
 				this.requestId = requestId;
 				this.connectionId = connectionId;
-			};
-		OperationPlatform.prototype = base;
-		Ctor = /** @type {any} */ (OperationPlatform);
+			}
+		};
 		_opPlatformCtors.set(base, Ctor);
 	}
 	return Ctor;

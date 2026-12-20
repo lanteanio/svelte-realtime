@@ -10,6 +10,8 @@ The WebSocket client generates an ID for each RPC envelope. Realtime refuses an 
 
 HTTP handlers use the `X-Request-ID` header or generate an ID if the header is absent.
 
+Each WebSocket call gets its own `requestId` and `connectionId` on `ctx.platform`. Everything else on it is inherited from the adapter's platform, and assigning either ID changes only that call's view, even if the adapter's platform is frozen.
+
 **Following a request**
 
 - Pass both IDs downstream. A tuple such as `JSON.stringify([ctx.connectionId, ctx.requestId])` keeps connections separate.
