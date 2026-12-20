@@ -26,6 +26,23 @@ The Kit 2 compatibility fixtures still exercise Vite 5 and 6.4.6. The two
 Vite 5 fixtures override only Vite's esbuild dependency. Keep the cookie
 override local to Kit 2, since Kit 3 needs the cookie 2 API.
 
+### Legacy fixture advisories
+
+Keep the development servers on loopback. The following test apps use
+SvelteKit 2.70.4, the latest Kit 2 release available on December 20, 2026.
+`npm audit` still reports Kit advisories on that release. Moving all three
+apps to Kit 3 would remove the locked coverage of the Kit 2 peer range.
+
+| Fixture | Coverage that requires the older packages |
+| --- | --- |
+| `test/fixtures/kit2` | Kit 2 with Svelte 5 and Vite 6.4.6 |
+| `test/fixtures/kit2-vite5` | Kit 2 with the Vite 5 plugin API and Svelte 5 |
+| `test/fixtures/svelte4` | Svelte 4 with Kit 2 and its Vite 5 plugin |
+
+Both Vite 5 apps also retain Vite and plugin advisories, and the Svelte 4
+app retains Svelte advisories. Check for fixes within those major versions
+when updating the locks. Use `test/fixture` for current browser tests.
+
 ## Peer jobs
 
 On pushes to dev, nightly schedules and manual runs, CI tests each compatible

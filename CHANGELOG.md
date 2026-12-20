@@ -128,6 +128,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - CI now runs every Redis test suite, including distributed locks, document bursts and replica recovery. To run them locally, set `REDIS_URL` and `POSTGRES_URL` for disposable services and run `npm run test:redis`.
 
 - Browser tests and the Svelte 4 fixture share Playwright 1.66.1. Chromium installation now completes on Node 26. The browser and recovery suites use SvelteKit 3 with cookie 2 and Vite 8.3.7. The [Vite 5 fixtures](docs/ci-support.md#runtime-jobs) use esbuild 0.25.12, and the Kit 2 fixture on Vite 6 uses 6.4.6. Updated the development lock to semver 7.8.6. Room checks now work when Vite listens on IPv6 localhost.
+- Development installs require semver 7.8.6 or newer in the 7.x line. The [compatibility guide](docs/ci-support.md#legacy-fixture-advisories) lists the remaining advisories in the Kit 2 test apps.
+- Browser tests and the Svelte 4 fixture share Playwright 1.66.1. Chromium installation now completes on Node 26. The browser and recovery suites use SvelteKit 3 with cookie 2 and Vite 8.3.7. The [Vite 5 fixtures](docs/ci-support.md#runtime-jobs) use esbuild 0.25.12, and the Kit 2 fixture on Vite 6 uses 6.4.6. Room checks now work when Vite listens on IPv6 localhost.
 - The first `onConnect` callback waits for a hidden tab to become visible. A later disconnect and reconnect still drains queued calls in the background without repeating the callback on visibility changes.
 
 - Vite keeps the offline queue when a browser alias hides the client import. An explicit `offline: false` still leaves it out.

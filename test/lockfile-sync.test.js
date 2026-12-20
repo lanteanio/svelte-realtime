@@ -26,6 +26,15 @@ describe('committed lockfile sync guard', () => {
 		return JSON.parse(readFileSync(join(import.meta.dirname, '..', dir, 'package-lock.json'), 'utf8')).packages;
 	}
 
+	it('keeps the semver development range and lock above the affected releases', () => {
+		const root = packages('.');
+		const range = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8')).devDependencies.semver;
+		expect(root[''].devDependencies.semver).toBe(range);
+		expect(packages('test/fixture')['../..'].devDependencies.semver).toBe(range);
+		expect(semver.subset(range, '>=7.8.6'), range).toBe(true);
+		expect(semver.satisfies(root['node_modules/semver'].version, range)).toBe(true);
+	});
+
 	it.each(['.', 'test/fixtures/svelte4'])('locks a Node 26 browser installer in %s', dir => {
 		const lock = packages(dir);
 		const version = lock['node_modules/@playwright/test'].version;
