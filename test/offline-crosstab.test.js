@@ -189,9 +189,10 @@ function createSharedLocks() {
 	};
 }
 
-function createBroadcastBus() {
+function createBroadcastBus(manual = false) {
 	const channels = new Map();
 	const allInstances = [];
+	const pending = [];
 	class MockBroadcastChannel {
 		constructor(name) {
 			this.name = name;
@@ -208,9 +209,9 @@ function createBroadcastBus() {
 			for (const peer of peers) {
 				if (peer === this || peer.closed) continue;
 				const payload = structuredClone(data);
-				setTimeout(() => {
-					if (!peer.closed) peer.onmessage?.({ data: payload });
-				}, 0);
+				const deliver = () => { if (!peer.closed) peer.onmessage?.({ data: payload }); };
+				if (manual) pending.push(deliver);
+				else setTimeout(deliver, 0);
 			}
 		}
 		close() {
@@ -218,7 +219,12 @@ function createBroadcastBus() {
 			channels.get(this.name)?.delete(this);
 		}
 	}
-	return { MockBroadcastChannel, allInstances };
+	return {
+		MockBroadcastChannel,
+		allInstances,
+		deliverNext() { pending.shift()?.(); },
+		deliverAll() { for (const deliver of pending.splice(0)) deliver(); }
+	};
 }
 
 async function spawnTab(serverSent) {
@@ -366,6 +372,94 @@ describe('cross-tab IndexedDB offline queue isolation and coordination', () => {
 		expect(lockHub.maxConcurrent).toBe(1);
 		await until(() => [...idb.map.keys()].filter((k) => k.startsWith('q:')).length === 0);
 		expect(sent).toHaveLength(2);
+	});
+
+	it.each(['late reply', 'disconnect'])('delivers a peer clear during concurrent replay before a %s', async (ending) => {
+		const idb = createSharedIndexedDb();
+		const lockHub = createSharedLocks();
+		const bus = createBroadcastBus(true);
+		vi.stubGlobal('indexedDB', idb);
+		vi.stubGlobal('navigator', { locks: lockHub.locks });
+		vi.stubGlobal('BroadcastChannel', bus.MockBroadcastChannel);
+		const sent = [];
+		const tabA = await spawnTab(sent);
+		tabA.mod.configure({ offline: { queue: true, persist: true, replay: 'concurrent' } });
+		await until(() => tabA.mod.offlinePersistence().status === 'ready');
+		tabA.setStatus('disconnected');
+		const results = [undefined, undefined];
+		const outcomes = ['A', 'B'].map((tab, index) => tabA.mod.__rpc('orders/create')({ tab }).then(
+			value => { results[index] = { value }; },
+			error => { results[index] = { code: error.code }; }
+		));
+		await until(() => [...idb.map.keys()].filter(k => k.startsWith('q:')).length === 2);
+		tabA.setStatus('open');
+		await until(() => sent.length === 2);
+		expect(lockHub.activeCount).toBe(1);
+
+		const tabB = await spawnTab(sent);
+		tabB.mod.configure({ offline: { queue: true, persist: true } });
+		await until(() => tabB.mod.offlinePersistence().status === 'ready');
+		try {
+			await tabB.mod.clearOffline();
+			bus.deliverNext();
+			await flush(20);
+			expect(results[0]).toEqual({ code: 'OFFLINE_CLEARED' });
+
+			if (ending === 'late reply') sent[1].reply({ ok: true, data: { applied: 'B' } });
+			else tabA.setStatus('disconnected');
+			await flush(60);
+			expect(results).toEqual([{ code: 'OFFLINE_CLEARED' }, { code: 'OFFLINE_CLEARED' }]);
+			if (ending === 'late reply') sent[0].reply({ ok: true, data: { applied: 'A' } });
+			bus.deliverAll();
+			await Promise.all(outcomes);
+			await until(() => lockHub.activeCount === 0);
+			expect(lockHub.activeCount).toBe(0);
+			await flush(60);
+			expect(results).toEqual([{ code: 'OFFLINE_CLEARED' }, { code: 'OFFLINE_CLEARED' }]);
+			expect(sent).toHaveLength(2);
+			expect([...idb.map.keys()].filter(k => k === 'c:default' || k.startsWith('q:default:'))).toEqual([]);
+		} finally {
+			bus.deliverAll();
+			for (const call of sent) call.reply({ ok: true, data: { applied: call.msg.args[0].tab } });
+			tabA.setStatus('disconnected');
+			tabB.setStatus('disconnected');
+		}
+	});
+
+	it('delivers a namespace clear to a restored-only concurrent replay', async () => {
+		const idb = createSharedIndexedDb();
+		for (const [seq, tab] of [[1, 'A'], [2, 'B']]) idb.map.set('q:default:' + String(seq).padStart(12, '0') + ':t' + String(seq).repeat(12), {
+			seq, path: 'orders/create', args: [{ tab }], queuedAt: Date.now(), idempotencyKey: 'off-' + tab
+		});
+		const lockHub = createSharedLocks();
+		const bus = createBroadcastBus();
+		vi.stubGlobal('indexedDB', idb);
+		vi.stubGlobal('navigator', { locks: lockHub.locks });
+		vi.stubGlobal('BroadcastChannel', bus.MockBroadcastChannel);
+		const sent = [];
+		const tabA = await spawnTab(sent);
+		tabA.mod.configure({ offline: { queue: true, persist: true, replay: 'concurrent' } });
+		tabA.setStatus('disconnected');
+		await until(() => tabA.mod.offlinePersistence().status === 'ready');
+		tabA.setStatus('open');
+		await until(() => sent.length === 2);
+		const tabB = await spawnTab(sent);
+		tabB.mod.configure({ offline: { queue: true, persist: true } });
+		tabB.setStatus('disconnected');
+		await until(() => tabB.mod.offlinePersistence().status === 'ready');
+		try {
+			await tabB.mod.clearOffline();
+			await flush(60);
+			for (const call of sent) call.reply({ ok: true, data: { applied: call.msg.args[0].tab } });
+			await until(() => lockHub.activeCount === 0);
+			expect(lockHub.activeCount).toBe(0);
+			await flush(60);
+			expect([...idb.map.keys()].filter(k => k === 'c:default' || k.startsWith('q:default:'))).toEqual([]);
+		} finally {
+			for (const call of sent) call.reply({ ok: true, data: { applied: call.msg.args[0].tab } });
+			tabA.setStatus('disconnected');
+			tabB.setStatus('disconnected');
+		}
 	});
 
 	it('prevents concurrent double-replay when two tabs restore the same persisted mutation under navigator.locks', async () => {

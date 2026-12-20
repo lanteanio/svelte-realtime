@@ -17,6 +17,7 @@ import { resolveOfflineStore, _isDurableStore, _isTabScopedStore, _offlineStoreH
 // A replay in a different tab must return its actual outcome to the caller.
 // Address only this queue lifetime. Results never enter persistent storage.
 const replyPrefix = 'svelte-realtime:offline-result:';
+const clearPrefix = 'svelte-realtime:offline-clear:';
 let pageHidden = false;
 function _onPageHide() {
 	pageHidden = true;
@@ -25,6 +26,24 @@ function _onPageHide() {
 function _closeReplies() {
 	_scope.replies?.close();
 	_scope.replies = null;
+	_scope.clears?.close();
+	_scope.clears = null;
+}
+
+function _settlePeer(scope, entry, data) {
+	if (!entry || entry.settled) return false;
+	const index = _offlineQueue.indexOf(entry);
+	if (index >= 0) _offlineQueue.splice(index, 1);
+	scope.entries.delete(entry);
+	if (scope.draining) scope.peerSettled = true;
+	entry.settled = true;
+	if (data.ok) entry.resolve(data.result);
+	else {
+		const error = new RpcError(data.code, data.message, data);
+		entry.reject(error);
+		if (error.code !== 'OFFLINE_CLEARED') _reportDrop(entry, error);
+	}
+	return true;
 }
 
 function _listenForReplies(scope) {
@@ -34,18 +53,28 @@ function _listenForReplies(scope) {
 		channel.onmessage = ({ data }) => {
 			if (scope !== _scope || channel !== scope.replies || typeof data?.ok !== 'boolean' || typeof data.key !== 'string') return;
 			const index = _offlineQueue.findIndex(e => !e.restored && e.rowKey === data.key);
-			if (index < 0) return;
-			const [entry] = _offlineQueue.splice(index, 1);
-			entry.settled = true;
-			if (data.ok) entry.resolve(data.result);
-			else {
-				const error = new RpcError(data.code, data.message, data);
-				entry.reject(error);
-				if (error.code !== 'OFFLINE_CLEARED') _reportDrop(entry, error);
-			}
-			_bumpPending();
+			const entry = index >= 0 ? _offlineQueue[index] : [...scope.entries].find(e => !e.restored && e.rowKey === data.key);
+			if (_settlePeer(scope, entry, data)) _bumpPending();
 		};
-	} catch { /* An unavailable channel leaves an explicit unknown outcome. */ }
+		const clears = scope.clears = new globalThis.BroadcastChannel(clearPrefix + scope.persistKey);
+		clears.onmessage = ({ data }) => {
+			if (scope !== _scope || channel !== scope.replies || clears !== scope.clears || !Array.isArray(data?.keys)) return;
+			const keys = new Set(data.keys.filter(key => typeof key === 'string'));
+			if (!keys.size) return;
+			let settled = false;
+			for (const entry of new Set([..._offlineQueue, ...scope.entries])) {
+				if (scope !== _scope) return;
+				if (!keys.has(entry.rowKey)) continue;
+				settled = _settlePeer(scope, entry, { ok: false, code: 'OFFLINE_CLEARED', message: 'Offline mutation was cleared' }) || settled;
+			}
+			if (settled) _bumpPending();
+		};
+	} catch {
+		scope.replies?.close();
+		scope.replies = null;
+		scope.clears?.close();
+		scope.clears = null;
+	}
 }
 
 function _sendReply(key, ok, result) {
@@ -59,6 +88,16 @@ function _sendReply(key, ok, result) {
 			key, ok, ...new RpcError(result.code, result.message, result), message: result.message
 		});
 	} catch { /* Never retry a committed mutation to recover its response. */ }
+	finally { channel?.close(); }
+}
+
+function _sendClear(persistKey, keys) {
+	if (!keys.length || !_pageShowInstalled || typeof globalThis.BroadcastChannel !== 'function') return;
+	let channel;
+	try {
+		channel = new globalThis.BroadcastChannel(clearPrefix + persistKey);
+		channel.postMessage({ keys });
+	} catch { /* A missing row still produces an explicit unknown outcome. */ }
 	finally { channel?.close(); }
 }
 
@@ -92,7 +131,7 @@ export function _onOfflineRecover(fn) { _onRecoverHook = fn; }
 
 function _onPageShow() {
 	pageHidden = false;
-	if (_offlineQueue.length) _listenForReplies(_scope);
+	if (_offlineQueue.length || _scope.entries.size) _listenForReplies(_scope);
 	if (_scope.scanFailed && _scope.configuredStore && _isTabScopedStore(_scope.configuredStore) && !_scope.erased && !_scope.restoring && !_scope.draining) {
 		_scope.recoveryRetryAt = 0;
 		_recoverOfflinePersistence(_scope);
@@ -127,12 +166,12 @@ let _erasures = /* @__PURE__ */ new WeakMap();
 /** A queue scope owns its counters and storage for its entire lifetime. */
 function _newScope(store = null, persistKey = 'default', persist = undefined) {
 	return {
-		store, configuredStore: store, persistKey, persist, seq: 0, tabId: '', replies: null,
+		store, configuredStore: store, persistKey, persist, seq: 0, tabId: '', replies: null, clears: null,
 		checkpoint: { lastUploadedSeq: 0, gapDetected: false },
 		rehydratePromise: null, restoring: false, unstamped: [], scanFailed: false,
 		recoveryFailures: 0, recoveryRetryAt: 0,
 		batch: { failedSeq: Infinity, clean: true }, droppedUnnumbered: false,
-		checkpointDirty: false, checkpointUnknown: false, entries: new Set(),
+		checkpointDirty: false, checkpointUnknown: false, entries: new Set(), peerSettled: false,
 		unreadableRows: 0, failedWrites: 0, failedErasure: false, retentionMs: DEFAULT_RETENTION_MS, erased: false
 	};
 }
@@ -146,7 +185,7 @@ export const _isHeldAfterClose = (entry) => _heldAfterClose.has(entry);
 // can finish against a newer lifetime of the same namespace without replacing
 // that lifetime's checkpoint. Entries leave this set when their drain ends.
 const _retiredScopes = /* @__PURE__ */ new Set();
-export function _startOfflineDrain(scope) { scope.draining = true; }
+export function _startOfflineDrain(scope) { scope.draining = true; scope.peerSettled = false; }
 /** Capture ownership only when calls leave the current queue for replay. */
 export function _ownOfflineReplay(scope, entries) {
 	scope.entries = new Set(entries);
@@ -275,14 +314,18 @@ export function _setUploading(v) {
 	_uploadingStore.set(v);
 }
 
+function _ensureTabIdentity(scope) {
+	scope.tabId ||= randomUuid().toLowerCase().replace(/[^0-9a-f]/g, '').padEnd(12, '0').slice(0, 12);
+	_listenForReplies(scope);
+}
+
 function _entryKey(seq, scope = _scope, tabScoped = false) {
 	// Zero-padded so string key order == numeric seq order (the store scans
 	// key ranges; IndexedDB compares keys lexicographically). Multi-tab stores
 	// append `:t<12 hex>` so concurrent tabs never overwrite the same seq key.
 	const base = 'q:' + scope.persistKey + ':' + String(seq).padStart(12, '0');
 	if (!tabScoped) return base;
-	scope.tabId ||= randomUuid().toLowerCase().replace(/[^0-9a-f]/g, '').padEnd(12, '0').slice(0, 12);
-	_listenForReplies(scope);
+	_ensureTabIdentity(scope);
 	return base + ':t' + scope.tabId;
 }
 
@@ -488,7 +531,7 @@ export function clearOffline({ persistKey = _scope.persistKey } = {}) {
 				throw new Error('stored data remains');
 			}
 			_markOfflineRowsErased(store, keys);
-			for (const key of keys) _sendReply(key, false, { code: 'OFFLINE_CLEARED', message: 'Offline mutation was cleared' });
+			_sendClear(persistKey, keys);
 		}).catch(cause => { const error = new RpcError('OFFLINE_CLEAR_FAILED', 'Offline stored data could not be erased'); error.cause = cause; throw error; });
 		scopes.set(persistKey, erased);
 		void erased.finally(() => { if (scopes.get(persistKey) === erased) scopes.delete(persistKey); }).catch(() => {});
@@ -593,6 +636,7 @@ async function _rehydrate(scope, isRecovery = false) {
 			const fresh = restored.filter((entry) => !existingKeys.has(entry.rowKey));
 			if (fresh.length > 0) {
 				restoredCount = fresh.length;
+				if (_isTabScopedStore(scope.store)) _ensureTabIdentity(scope);
 				fresh.sort((a, b) => (a.seq - b.seq) || (a.queuedAt - b.queuedAt) || (a.rowKey < b.rowKey ? -1 : a.rowKey > b.rowKey ? 1 : 0));
 				_offlineQueue.unshift(...fresh);
 				_bumpPending();

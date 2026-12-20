@@ -386,6 +386,7 @@ async function _drainOfflineQueue() {
 
 		/** @param {OfflineEntry} entry @param {any} result */
 		function settleOk(entry, result) {
+			if (entry.settled) return;
 			settled.add(entry);
 			const hole = Math.min(lowestFailedSeq, heldBackSeq) < (entry.seq ?? 0);
 			if (hole) clean = false;
@@ -399,7 +400,7 @@ async function _drainOfflineQueue() {
 		 * @param {OfflineEntry} entry @param {any} err @param {number} retryAt
 		 */
 		function defer(entry, err, retryAt) {
-			if (scope !== _offlineScope()) return;
+			if (scope !== _offlineScope() || entry.settled) return;
 			deferred.add(entry);
 			clean = false;
 			lowestFailedSeq = Math.min(lowestFailedSeq, entry.seq ?? 0);
@@ -411,7 +412,7 @@ async function _drainOfflineQueue() {
 
 		/** @param {OfflineEntry} entry @param {any} err */
 		function settleFail(entry, err) {
-			if (scope !== _offlineScope()) return;
+			if (scope !== _offlineScope() || entry.settled) return;
 			settled.add(entry);
 			clean = false;
 			lowestFailedSeq = Math.min(lowestFailedSeq, entry.seq ?? 0);
@@ -437,6 +438,7 @@ async function _drainOfflineQueue() {
 			let args = over ? over.args : entry.args;
 			let retried = false;
 			for (;;) {
+				if (entry.settled) return;
 				// Nothing is sent once the drain was cut, nor while the connection
 				// is down: `_sendRpc` would queue the call again as a new entry, and
 				// this drain would wait on that. Nor while the socket is being
@@ -452,7 +454,7 @@ async function _drainOfflineQueue() {
 					settleOk(entry, result);
 					return;
 				} catch (err) {
-					if (scope !== _offlineScope()) return;
+					if (scope !== _offlineScope() || entry.settled) return;
 					// The connection went away under the replay (a drop, a device
 					// sleep, the close for good) and it may never have reached the
 					// server: not a replay failure.
@@ -692,11 +694,12 @@ async function _drainOfflineQueue() {
 		// expired already is dropped. Not when the connection went: the next
 		// open replays the queue as it was, and a last try the loss kept from
 		// going out is not used up.
-		if (closed() || clientState.isOffline) for (const entry of held.keys()) delete entry.idempotencyLastTry;
+		if (closed() || clientState.isOffline) for (const entry of held.keys()) { if (!entry.settled) delete entry.idempotencyLastTry; }
 		else if (held.size) {
 			const redrainAt = Math.max(now(), heldUntil);
 			heldUntil = 0;
 			for (const [entry, hold] of held) {
+				if (entry.settled) { held.delete(entry); continue; }
 				if (!expiredAt(entry, redrainAt)) {
 					heldUntil = Math.max(heldUntil, hold.until);
 					continue;
@@ -729,10 +732,10 @@ async function _drainOfflineQueue() {
 			// as it was queued (same seq, idempotency key and stored copy, call
 			// still pending), in seq order and ahead of anything queued since, so
 			// a custom `replay` function sees it as before at the next drain.
-			const back = queue.filter((entry) => !settled.has(entry)).sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+			const back = queue.filter((entry) => !settled.has(entry) && !entry.settled).sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
 			// The next drain carries on this batch: a call queued after one that
 			// failed here still leaves a hole when it goes up then.
-			_carryBatch(lowestFailedSeq);
+			if (!scope.peerSettled) _carryBatch(lowestFailedSeq);
 			if (scope !== _offlineScope()) return;
 			_offlineQueue.unshift(...back);
 			// After the close for good the queue is kept as it is for a later page
@@ -753,15 +756,17 @@ async function _drainOfflineQueue() {
 			// nothing left queued) closes any upload-order hole an EARLIER batch
 			// left; one that failed or left a hole keeps the gap visible for the
 			// app to act on. The next drain starts a new batch.
-			if (clean && !early) _clearGapIfClean();
+			if (!scope.peerSettled && clean && !early) _clearGapIfClean();
 			if (scope !== _offlineScope()) return;
 			// Calls set aside go back to the front of the queue, in seq order.
-			if (deferred.size) _offlineQueue.unshift(...[...deferred].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0)));
+			if (deferred.size) _offlineQueue.unshift(...[...deferred].filter(entry => !entry.settled).sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0)));
 			// While any call is set aside the batch carries on: one going up after
 			// calls queued behind it is an upload-order hole no drain may close.
 			// So does a drain that left the held head waiting.
-			if (early || _offlineQueue.some(entry => entry.retryAt !== undefined)) _carryBatch(lowestFailedSeq);
-			else _endBatch();
+			if (!scope.peerSettled) {
+				if (early || _offlineQueue.some(entry => entry.retryAt !== undefined)) _carryBatch(lowestFailedSeq);
+				else _endBatch();
+			}
 		}
 		if (lock.shared && !lock.isReleased()) await _flushOfflineWrites(scope);
 		});
