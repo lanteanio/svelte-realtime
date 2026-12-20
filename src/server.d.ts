@@ -2268,11 +2268,13 @@ type CombineAccess = <C extends AccessContext = LiveContext, P extends AccessPre
 export type ValidationSchema =
 	| {
 		readonly '~standard': {
-			readonly validate: (value: unknown) => unknown;
+			readonly version?: number;
+			readonly vendor?: string;
+			validate(value: unknown): unknown;
 			readonly types?: { readonly input: unknown; readonly output: unknown } | undefined;
 		};
 	}
-	| { readonly safeParse: (value: unknown) => unknown }
+	| { safeParse(value: unknown): unknown }
 	| { readonly _run: (...args: any[]) => unknown };
 
 // Read the optional Standard Schema type metadata structurally. Older Zod and
@@ -2519,6 +2521,36 @@ export interface ResolvedTopicName {
 	readonly text: string;
 }
 
+type DerivedSources = (...args: any[]) => string[];
+// A source can require an argument the loader defaults or accepts more broadly.
+type LoaderSources<T> = T extends (ctx: any, ...args: infer Args) => any
+	? { sources(...args: [...Args, ...any[]]): string[] }['sources'] : never;
+interface DerivedOptions {
+	/** For `latest`, each array replaces the rows and each single value appends one entry. */
+	merge?: StreamOptions['merge'];
+	debounce?: number;
+	/** Source-triggered recomputation deadline in ms. Default 30000. Infinity disables it. */
+	timeoutMs?: number;
+	/** Called after a client successfully attaches to a derived output. */
+	onSubscribe?(ctx: LiveContext, topic: string): void | Promise<void>;
+	/** Called when an observer unsubscribes or disconnects. Counts other local sockets. */
+	onUnsubscribe?(ctx: LiveContext, topic: string, remainingSubscribers: number): void | Promise<void>;
+	/** Surface addressing scope (`'shared'` watches and emits shared topics). @default 'tenant' */
+	scope?: SurfaceScope;
+	/** Enable replay buffering on the derived output topic. @default false */
+	replay?: boolean | { size?: number };
+	/**
+	 * Recompute and publish only on the worker elected by `realtime({ bus, leader })`.
+	 * While `leader()` throws, this worker skips the recompute.
+	 * @default false
+	 */
+	leaderOnly?: boolean;
+}
+type DynamicDerivedOptions<Sources extends DerivedSources> = Omit<DerivedOptions, 'leaderOnly'> & {
+	/** Defaults to authenticated identity or guest connection. Include permissions when different sessions see different data. */
+	scopeKey?: (ctx: LiveContext, ...args: Parameters<Sources>) => string | number;
+};
+
 export namespace live {
 	/** Build a topic from literal strings and raw primitive substitutions. Return the token directly from a topic factory. */
 	export function topic(parts: TemplateStringsArray, ...values: (string | number | boolean)[]): ResolvedTopicName;
@@ -2589,6 +2621,19 @@ export namespace live {
 		initFn: T,
 		options?: StreamOptions<S, P, Rules, Redacted>
 	): StreamHandler<T, Topic, S, P, Rules | Redacted>;
+
+	// With only the loader type supplied, TypeScript cannot infer the schema
+	// or projection generics. Keep inferred calls on the precise overloads.
+	function stream<T extends (ctx: LiveContext, ...args: any[]) => any = never>(
+		topic: string,
+		initFn: NoInfer<T>,
+		options?: StreamOptions
+	): NoInfer<StreamHandler<T, string, ValidationSchema | undefined, any, any>>;
+	function stream<T extends (ctx: LiveContext, ...args: any[]) => any = never>(
+		topic: StreamTopic<undefined>,
+		initFn: NoInfer<T>,
+		options?: StreamOptions
+	): NoInfer<StreamHandler<T, StreamTopic<undefined>, ValidationSchema | undefined, any, any>>;
 
 	/**
 	 * Create an ephemeral pub/sub channel with no database initialization.
@@ -4071,58 +4116,22 @@ export namespace live {
 	 * );
 	 * ```
 	 */
+	// Keep the single explicit loader form alongside source-driven inference.
+	function derived<T extends (ctx: LiveContext, ...args: any[]) => any = never>(
+		sources: LoaderSources<NoInfer<T>>,
+		fn: NoInfer<T> & ((ctx: LiveContext, ...args: Parameters<LoaderSources<NoInfer<T>>>) => any),
+		options?: DynamicDerivedOptions<LoaderSources<NoInfer<T>>>
+	): NoInfer<T> & (NoInfer<T> extends () => string[] ? ((ctx: LiveContext) => ReturnType<T>) : unknown)
+		& { readonly __derivedSourceFactory: LoaderSources<T> };
 	function derived<
-		Sources extends (...args: any[]) => string[],
+		Sources extends DerivedSources,
 		T extends (ctx: LiveContext, ...args: Parameters<Sources>) => any = (ctx: LiveContext, ...args: Parameters<Sources>) => any
 	>(
 		sources: Sources,
 		fn: T,
-		options?: {
-			/** For `latest`, each array replaces the rows and each single value appends one entry. */
-			merge?: StreamOptions['merge'];
-			debounce?: number;
-			/** Source-triggered recomputation deadline in ms. Default 30000. Infinity disables it. */
-			timeoutMs?: number;
-			/** Called after a client successfully attaches to the resolved derived output. */
-			onSubscribe?(ctx: LiveContext, topic: string): void | Promise<void>;
-			/** Called when an observer unsubscribes or disconnects. Counts other local sockets. */
-			onUnsubscribe?(ctx: LiveContext, topic: string, remainingSubscribers: number): void | Promise<void>;
-			/**
-			 * Defines which callers share one output. Defaults to authenticated identity; guests are per connection.
-			 * Include permissions in this key when sessions of the same identity can have different authorized views.
-			 */
-			scopeKey?: (ctx: LiveContext, ...args: Parameters<Sources>) => string | number;
-			/** Surface addressing scope (`'shared'` watches `@s/<source>` and emits under `@s/`). @default 'tenant' */
-			scope?: SurfaceScope;
-			/** Enable replay buffering on the derived output topic. @default false */
-			replay?: boolean | { size?: number };
-		}
+		options?: DynamicDerivedOptions<Sources>
 	): T & { readonly __derivedSourceFactory: Sources };
-	function derived<T extends () => any>(
-		sources: string[],
-		fn: T,
-		options?: {
-			/** For `latest`, each array replaces the rows and each single value appends one entry. */
-			merge?: StreamOptions['merge'];
-			debounce?: number;
-			/** Source-triggered recomputation deadline in ms. Default 30000. Infinity disables it. */
-			timeoutMs?: number;
-			/** Called after a client successfully attaches to the derived output. */
-			onSubscribe?(ctx: LiveContext, topic: string): void | Promise<void>;
-			/** Called when an observer unsubscribes or disconnects. Counts other local sockets. */
-			onUnsubscribe?(ctx: LiveContext, topic: string, remainingSubscribers: number): void | Promise<void>;
-			/** Surface addressing scope (`'shared'` watches `@s/<source>` and emits `@s/<path>`). @default 'tenant' */
-			scope?: SurfaceScope;
-			/** Enable replay buffering on the derived output topic. @default false */
-			replay?: boolean | { size?: number };
-			/**
-			 * Recompute and publish only on the worker elected by `realtime({ bus, leader })`.
-			 * While `leader()` throws, this worker skips the recompute.
-			 * @default false
-			 */
-			leaderOnly?: boolean;
-		}
-	): T;
+	function derived<T extends () => any>(sources: string[], fn: T, options?: DerivedOptions): T;
 
 	/**
 	 * Create a collaborative room that bundles data stream, presence, cursors, and scoped RPC.
@@ -6022,7 +6031,7 @@ export interface PipeTransform {
  * );
  * ```
  */
-export function pipe<T extends Function, Steps extends PipeTransform[]>(
+export function pipe<T extends Function, Steps extends PipeTransform[] = PipeTransform[]>(
 	stream: T, ...transforms: Steps
 ): T & (T extends { readonly __streamSteps: unknown } ? { readonly __streamRepiped: true } : { readonly __streamSteps: Steps });
 /** A step that keeps the row type. The marker exists in the types only. */

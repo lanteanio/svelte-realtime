@@ -99,7 +99,7 @@ import { _shouldShed, _resetAdmission, installAdmission } from './server/admissi
 export { PRESSURE_REASONS } from './server/admission.js';
 export { BACKGROUND_METRICS } from './server/background-metrics.js';
 import { _getAuthenticatedId, _isIdentityValue, _resetUnusableIdWarning, _scalarId } from './server/identity.js';
-export { getIdentityKey } from './server/identity.js';
+export { getIdentityKey, _getIdentityKey } from './server/identity.js';
 import { installRevoke, configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_REASONS,
 	_resumeRevocationChannels, _deregisterRevocationConnection, _resetRevocationRegistry } from './server/revoke.js';
 export { configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_REASONS, _resetRevocationRegistry };

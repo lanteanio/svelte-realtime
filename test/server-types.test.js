@@ -490,6 +490,98 @@ live.smooth({ topic: 'w', initial: {}, apply: (state: any) => state, guard: () =
 	});
 }, 30000);
 
+it('supports explicit loader types, narrower validator inputs and named reaction data', () => {
+	const file = resolve(import.meta.dirname, 'explicit-consumer.mts').replaceAll('\\', '/');
+	const source = `
+import { live, pipe, type LiveContext, type StreamOptions } from 'svelte-realtime/server';
+import type { MultiplayerRoom } from 'svelte-realtime/multiplayer';
+declare const ctx: LiveContext;
+declare const room: MultiplayerRoom;
+interface Point { x: number; y: number }
+const point: Point = { x: 2, y: 3 };
+room.react('wave', point);
+room.react('wave', null);
+function forward<T extends Record<string, unknown>>(value: T) { room.react('wave', value); }
+function forwardPoint<T extends Point>(value: T) { room.react('wave', value); }
+const load = (ctx: LiveContext, id: string) => [{ id, at: new Date() }];
+const options: StreamOptions = { merge: 'set' };
+const topic = (ctx: LiveContext, id: string) => 'docs:' + id;
+const docs = live.stream<typeof load>('docs', load, options);
+const byId = live.stream<typeof load>(topic, load, options);
+const pair: Parameters<typeof live.stream> = [topic, load];
+const typedPair: Parameters<typeof live.stream<typeof load>> = [topic, load];
+function forwardTopic(fn: Parameters<typeof live.stream>[0]) {
+	fn(ctx, 'a');
+	return live.stream(fn, load);
+}
+forwardTopic(topic);
+const projected = live.stream<typeof load>(topic, load, { transform: (row: { id: string }) => row.id });
+live.stream<typeof load>('docs', load, { args: { safeParse: (input: string[]) => ({ success: true, data: input }) } });
+live.stream<typeof load>('docs', load, { args: { '~standard': { version: 1, vendor: 'example', validate: input => ({ value: input }) } } });
+live.stream<typeof load>('docs', load, { piiRedact: true });
+const first: Date = pipe<typeof byId>(byId, pipe.limit(3))(ctx, 'a')[0].at;
+const id: string = live.derived<typeof load>((id: string) => ['docs:' + id], load)(ctx, 'a')[0].id;
+const sources = (id: string) => ['docs:' + id];
+// @ts-expect-error a numeric source cannot supply the loader's string id
+live.derived<typeof load>((id: number) => [String(id)], load);
+// @ts-expect-error scopeKey receives the loader's string id
+live.derived<typeof load>(sources, load, { scopeKey: (ctx, id) => id.toFixed() });
+// @ts-expect-error a dynamic source cannot restrict recomputation to the leader
+live.derived<typeof load>(sources, load, { leaderOnly: true });
+live.derived<typeof sources>(sources, load);
+live.derived<typeof sources, typeof load>(sources, load);
+const names: string[] = live.derived<() => string[]>(() => ['docs'], () => ['name'])();
+const constant = () => ['docs'];
+live.derived<typeof constant>(constant, ctx => [ctx.user.id])(ctx);
+const optional = (_ctx: LiveContext, id = 'all') => [id];
+live.derived<typeof optional>(sources, optional);
+const flexible = (_ctx: LiveContext, id: number | string) => [id];
+live.derived<typeof flexible>(sources, flexible);
+const inferred = live.derived(sources, (ctx, id) => id.toUpperCase(), { scopeKey: (ctx, id) => id.toLowerCase() });
+// @ts-expect-error source arguments have contextual string types in the callback
+live.derived(sources, (ctx, id) => id.toFixed());
+// @ts-expect-error source arguments also constrain the scope key
+live.derived(sources, load, { scopeKey: (ctx, id) => id.toFixed() });
+// @ts-expect-error a derived callback keeps the source signature
+inferred(ctx, 42);
+const legacy = live.validated({ safeParse: (s: string) => ({ success: true, data: s }) }, (ctx, input: string) => input);
+live.validated({ '~standard': { validate: (s: string) => ({ value: s }) } }, (ctx, input: string) => input);
+// @ts-expect-error a named point still has to be an object
+room.react('wave', 'x');
+// @ts-expect-error arrays and functions cannot be reaction metadata
+room.react('wave', []);
+// @ts-expect-error non-data value
+room.react('wave', () => true);
+// @ts-expect-error a class instance with methods is not a plain metadata object
+room.react('wave', new Date());
+// @ts-expect-error a map is not JSON metadata
+room.react('wave', new Map());
+// @ts-expect-error the declared loader still takes a string
+docs(ctx, 42);
+// @ts-expect-error the explicit type must match the loader
+live.stream<typeof load>('docs', (ctx, id: number) => [{ id, at: new Date() }], options);
+// @ts-expect-error validator input annotations still constrain calls
+legacy(ctx, false);
+// @ts-expect-error malformed schema cannot select an explicit fallback
+live.stream('docs', load, { args: { parse() {} } });
+declare const schema: { '~standard': { validate(value: unknown): unknown; types: { input: [string]; output: [number] } } };
+// @ts-expect-error the loader must accept the parsed number
+live.stream('docs', load, { args: schema });
+// @ts-expect-error the assignment target must not select the explicit overload
+const wrong: typeof load = live.stream('docs', load, { args: schema });
+// @ts-expect-error a contextual return type must not hide a dynamic topic mismatch either
+const alsoWrong: Function = live.stream(topic, load, { args: schema });
+// @ts-expect-error pipe steps are still checked
+pipe<typeof byId>(byId, 42);
+`;
+	checkConsumer(file, source, {
+		module: ts.ModuleKind.NodeNext,
+		moduleResolution: ts.ModuleResolutionKind.NodeNext,
+		skipLibCheck: false,
+		types: ['node']
+	});
+}, 30000);
+
 it('validates raw RPC arguments and gives the handler the parsed Standard Schema output', () => {
 	const file = resolve(import.meta.dirname, 'validated-consumer.mts').replaceAll('\\', '/');
 	const source = `

@@ -157,6 +157,14 @@ export interface MultiplayerView {
 
 export interface MultiplayerRoom extends MultiplayerView {}
 
+// Named interfaces need no index signature. Reject common non-records such
+// as arrays, functions and dates without reserving any string keys.
+type ReactionMetadata = object & {
+	[Symbol.iterator]?: never;
+	[Symbol.hasInstance]?: never;
+	[Symbol.toPrimitive]?: never;
+};
+
 /**
  * The send methods of a `MultiplayerRoom`, bound to one room: what
  * `room.here()` returns.
@@ -205,7 +213,7 @@ export class MultiplayerRoom {
 	 * the server adds the sender key. The browser drops invalid payloads and
 	 * warns once per reason.
 	 */
-	react<T extends object>(token: string, at?: Record<string, unknown> | (T extends readonly unknown[] | Function ? never : T) | null): any;
+	react<T extends object = ReactionMetadata>(token: string, at?: Record<string, unknown> | (T & ReactionMetadata) | null): any;
 	/** Toggle the local typing flag, published onto the presence roster. */
 	setTyping(on: boolean): any;
 	/** Claim an advisory lock on a key (collaborative awareness, not exclusion). */

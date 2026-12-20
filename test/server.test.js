@@ -80,9 +80,9 @@ import {
 	_resetUnusableIdWarning,
 	_resetOwnerAliasWarning,
 	_resetReplayRouting,
-	WRAPPED_FOR_REPLAY
+	WRAPPED_FOR_REPLAY,
+	_getIdentityKey
 } from '../src/server.js';
-import { _getIdentityKey } from '../src/server/identity.js';
 import { createMetrics } from 'svelte-adapter-uws-extensions/prometheus';
 import http from 'node:http';
 import { createHash, createHmac } from 'node:crypto';
