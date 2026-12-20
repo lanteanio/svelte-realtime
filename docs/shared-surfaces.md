@@ -68,6 +68,8 @@ Every subscriber to a shared topic can receive the same published data. A guard 
 - `realtime({ subscribe, subscribeBatch })` receives the logical topic with `ctx.tenantId`, `ctx.wireTopic` (or `ctx.wireTopics`), and `ctx.scope` (`'tenant'` or `'shared'`). Mixed `subscribeBatch` requests containing both `@t/<tenantId>/X` and `@s/X` are partitioned by `scope` into separate gate calls so logical names never collide.
 - Alarms on shared streams and rooms persist `tenantId: null` so `onAlarm(ctx)` never binds the arming caller's tenant.
 
+If you explicitly allow [legacy bare names](multi-tenancy.md#bare-topic-names) on tenant connections, those requests form a separate `'unscoped'` group. Check that group independently of the shared surface.
+
 ## Participant identity and erasure
 
 Shared participant keys distinguish equal user IDs from different tenants. A shared roster exposes the tenant and local ID in `@t/<tenantId>/<id>` to other participants. Use public pseudonyms for both if those identifiers are sensitive. Unscoped IDs starting with `@` are escaped.

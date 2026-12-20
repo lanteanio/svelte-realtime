@@ -62,7 +62,15 @@ An upload keeps its slot, including `maxConcurrentPerSession`, until it ends and
 - A start over a concurrency limit fails with `TOO_MANY_UPLOADS`.
 - A chunk over a byte limit fails the upload with `OVERLOADED`. This also covers a start with too many bytes queued during authorization. A waiting handler consumes chunks directly without buffering.
 
-Upload quotas bound concurrency and queued bytes. The library imposes no idle or total upload deadline. An idle sender can hold a slot until completion, cancellation or disconnect, and the handler must return to release the slot. Apply application deadlines where needed. While authorization is pending, uploads share a separate 64 MiB staging allowance across the process. That allowance has no per-tenant reservation.
+While authorization is pending, uploads share a separate 64 MiB staging allowance across the process. That allowance has no per-tenant reservation.
+
+## Upload deadlines
+
+By default, the server waits up to **120 seconds** for the next chunk. The wait restarts after each chunk. It pauses while the receiver withholds credit or checks authorization again, and ends with the last chunk. Socket pings do not count as progress.
+
+For longer pauses, pass `{ chunkTimeoutMs: 300_000 }` to `live.upload` for five minutes. Set `chunkTimeoutMs: Infinity` to disable the idle limit. A stalled sender can then hold a slot indefinitely.
+
+Use the separate `timeout` option in milliseconds to limit the entire running upload, including handler work after the final chunk. There is no total deadline by default. Either deadline returns `TIMEOUT` and aborts `ctx.abortSignal`. Return promptly on abort to release the slot.
 
 ## Client
 

@@ -2941,7 +2941,7 @@ live.upload = function upload(fn, options) {
 		maxBufferedBytesTotal: options?.maxBufferedBytesTotal ?? 1073741824,
 		reauthEvery: reauthEvery ?? 0,
 		timeout: options?.timeout ?? 0,
-		chunkTimeoutMs: chunkTimeoutMs ?? Infinity,
+		chunkTimeoutMs: chunkTimeoutMs ?? 120_000,
 		diagnostics: diagnostics === true
 	};
 	return fn;

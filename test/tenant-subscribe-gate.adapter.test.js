@@ -10,6 +10,7 @@ import { createTestServer } from 'svelte-adapter-uws/testing';
 import * as subscriptions from 'svelte-adapter-uws/subscriptions';
 import { live, realtime, __register, _prepareHmr, _resetCrdt, _resetLifecycle, _resetSmooth } from '../src/server.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
+import { setOperationalEventSink } from '../src/shared/diagnostic.js';
 
 const hasPrefixGate = Reflect.get(subscriptions, 'hasPrefixSubscribeGate');
 
@@ -310,7 +311,18 @@ describe('an application subscribe gate under tenancy, on the real adapter', () 
 			}
 		});
 		const alice = await connect({ id: 'alice', org: 'acme', tenant: 'acme' });
-		expect(await alice.wire('audit:acme')).toMatchObject({ type: 'subscribe-denied', topic: 'audit:acme', reason: 'FORBIDDEN' });
+		const events = [];
+		const restore = setOperationalEventSink(record => events.push(record));
+		try {
+			for (const topic of ['audit:acme', 'audit:private']) {
+				expect(await alice.wire(topic)).toMatchObject({ type: 'subscribe-denied', topic, reason: 'FORBIDDEN' });
+			}
+		} finally { restore(); }
+		const warnings = events.filter(e => e.event === 'subscribe.tenant.unscoped');
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0].message).toContain('@s/');
+		expect(warnings[0].message).toContain('allowUnscopedTopics: true');
+		expect(JSON.stringify(warnings)).not.toMatch(/acme|audit:|private/);
 		expect(seen).toEqual([]);
 		expect(await alice.wire('@t/acme/audit:acme')).toMatchObject({ type: 'subscribed', topic: '@t/acme/audit:acme' });
 		expect(seen).toEqual([['audit:acme', '@t/acme/audit:acme', 'tenant']]);

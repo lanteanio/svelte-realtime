@@ -107,7 +107,7 @@ describe('live.upload timeout, chunkTimeoutMs, pendingChunks cap, and reauthEver
 		await started1.promise;
 		await vi.advanceTimersByTimeAsync(60);
 		expect(uploadResponses(platform, 1)).toHaveLength(1);
-		expect(uploadResponses(platform, 1)[0].data).toMatchObject({ ok: false, code: 'TIMEOUT', error: 'upload chunk timeout' });
+		expect(uploadResponses(platform, 1)[0].data).toMatchObject({ ok: false, code: 'TIMEOUT', error: expect.stringContaining('chunkTimeoutMs') });
 		expect(abortedChunk).toBe(true);
 
 		// Concurrency slot was released, so a fresh upload succeeds immediately.
@@ -140,8 +140,7 @@ describe('live.upload timeout, chunkTimeoutMs, pendingChunks cap, and reauthEver
 		expect(uploadResponses(platform, 3)[0].data).toMatchObject({ ok: false, code: 'TIMEOUT', error: 'upload timed out' });
 		expect(abortedTotal).toBe(true);
 
-		// 3. Default chunkTimeoutMs is Infinity (no inactivity timeout unless configured),
-		// so a legitimate slow upload pausing >30s completes cleanly.
+		// A legitimate pause over 30 seconds still completes.
 		const started3 = deferred();
 		__register('up/default-slow', live.upload(async (ctx) => {
 			started3.resolve();
@@ -157,6 +156,52 @@ describe('live.upload timeout, chunkTimeoutMs, pendingChunks cap, and reauthEver
 		await vi.advanceTimersByTimeAsync(10);
 		expect(uploadResponses(platform, 4)).toHaveLength(1);
 		expect(uploadResponses(platform, 4)[0].data).toMatchObject({ ok: true, data: 5 });
+	});
+
+	it('defaults to two minutes between chunks and keeps the explicit opt-out', async () => {
+		vi.useFakeTimers();
+		installFakeRuntimeClock();
+		const consume = async ctx => {
+			let total = 0;
+			for await (const chunk of ctx.stream) total += chunk.byteLength;
+			return total;
+		};
+		__register('up/finite', live.upload(ctx => consume(ctx)));
+		__register('up/unlimited', live.upload(ctx => consume(ctx), { chunkTimeoutMs: Infinity }));
+		for (const [streamId, path] of [[1, 'up/finite'], [2, 'up/unlimited']]) {
+			handleRpc(ws, uploadChunk({ streamId, path, size: 2, credit: true }), platform);
+		}
+		await vi.advanceTimersByTimeAsync(119_999);
+		expect(uploadResponses(platform, 1)).toHaveLength(0);
+		expect(creditFrames(platform, 1).length).toBeGreaterThan(0);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(uploadResponses(platform, 1).map(f => f.data)).toEqual([
+			expect.objectContaining({ ok: false, code: 'TIMEOUT', error: expect.stringContaining('chunkTimeoutMs') })
+		]);
+		expect(uploadResponses(platform, 2)).toHaveLength(0);
+		handleRpc(ws, uploadChunk({ streamId: 2, seq: 1, size: 3, last: true }), platform);
+		await vi.advanceTimersByTimeAsync(10);
+		expect(uploadResponses(platform, 2)[0].data).toMatchObject({ ok: true, data: 5 });
+	});
+
+	it('keeps the original deadline when a credit top-up arrives before the window runs out', async () => {
+		vi.useFakeTimers();
+		installFakeRuntimeClock();
+		const consume = deferred();
+		const started = deferred();
+		__register('up/slow-reader', live.upload(async ctx => {
+			started.resolve();
+			await consume.promise;
+			for await (const chunk of ctx.stream) void chunk;
+		}, { maxBufferedChunks: 2 }));
+		handleRpc(ws, uploadChunk({ path: 'up/slow-reader', size: 2, credit: true }), platform);
+		await started.promise;
+		expect(creditFrames(platform, 1)).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(100_000);
+		consume.resolve();
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(creditFrames(platform, 1)).toHaveLength(2);
+		expect(uploadResponses(platform, 1)[0]?.data).toMatchObject({ ok: false, code: 'TIMEOUT' });
 	});
 
 	it('pauses chunkTimeoutMs while credit window is exhausted and clears it on EOF', async () => {

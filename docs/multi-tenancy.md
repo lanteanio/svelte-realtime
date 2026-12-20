@@ -21,6 +21,12 @@ Export `init` so Realtime registers and verifies the adapter's subscription gate
 
 Keep exporting the returned `subscribe` and `subscribeBatch` wrappers when you pass a policy to `realtime()`. They pass logical names, including inside document and smooth channels, with `ctx.tenantId`, `ctx.scope` and `ctx.wireTopic` or `ctx.wireTopics`. Use the wire name for plugin state such as presence. The wrappers split mixed tenant and shared batches by scope. An unverified scoped membership fails with `TENANT_GUARD_REQUIRED`.
 
+## Bare topic names
+
+Export the `subscribe` and `subscribeBatch` wrappers returned by `realtime()` from `src/hooks.ws.js`. They return `FORBIDDEN` when a connection with a tenant requests a bare wire name, even with `authorizeWireSubscribe: false`. This includes subscriptions made through `platform.subscribe` that reach those hooks. Use a tenant-scoped stream for private data. For an intentionally common audience, declare [a shared surface](shared-surfaces.md) with `scope: 'shared'` and publish through `ctx.shared`. Its wire name begins with `@s/`.
+
+If existing clients must keep bare names, set `allowUnscopedTopics: true` in `realtime()`. The hooks then receive `ctx.scope === 'unscoped'` for those requests. Restrict access to the specific legacy topics you intend to share. A bare name has no tenant isolation. The server logs migration guidance once per worker on denial.
+
 ## What you get
 
 - **`ctx.tenantId`** - the connection's server-trusted tenant (or `null`). Available on every handler ctx; use it to scope your own database reads.

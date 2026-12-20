@@ -129,7 +129,7 @@ async function connect(user) {
 				}
 			});
 		},
-		async creditUpload(path, chunks, args = []) {
+		async creditUpload(path, chunks, args = [], stall = false) {
 			const streamId = ++seq;
 			const key = streamId.toString(16).padStart(8, '0');
 			const replyPromise = new Promise((resolve, reject) => {
@@ -139,7 +139,7 @@ async function connect(user) {
 			ws.send(encodeUploadChunkFrame(streamId, 0, chunks[0], {
 				path,
 				args,
-				isLast: chunks.length === 1
+				isLast: chunks.length === 1 && !stall
 			}));
 			if (chunks.length > 1) {
 				await until(() => (uploadFrames.get(key) || []).some((f) => f.flow === 1 || 'ok' in f), 'credit grant or settlement');
@@ -173,6 +173,23 @@ afterEach(async () => {
 	_resetRateLimits();
 	_resetTenantResolver();
 	_prepareHmr();
+});
+
+it('aborts an idle sender and admits the next upload on the same connection', async () => {
+	let signal;
+	__register('files/upload', live.upload(async ctx => {
+		signal = ctx.abortSignal;
+		let total = 0;
+		for await (const chunk of ctx.stream) total += chunk.byteLength;
+		return total;
+	}, { chunkTimeoutMs: 150, maxConcurrentPerSession: 1 }));
+	await startServer();
+	const client = await connect({ id: 'sender' });
+	const data = [new Uint8Array(5)];
+	const stalled = await client.creditUpload('files/upload', data, [], true);
+	expect(stalled.reply).toMatchObject({ ok: false, code: 'TIMEOUT', error: expect.stringContaining('chunkTimeoutMs') });
+	expect(signal.aborted).toBe(true);
+	expect((await client.creditUpload('files/upload', data)).reply).toMatchObject({ ok: true, data: 5 });
 });
 
 describe('live.rateLimits across JSON RPC, 0x00 binary RPC, and 0x01 upload frames', () => {

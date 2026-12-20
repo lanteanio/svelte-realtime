@@ -173,7 +173,9 @@ function _resetChunkTimer(upload) {
 	if (!ms || !Number.isFinite(ms) || ms <= 0) return;
 	upload._chunkTimer = setTimer(() => {
 		upload._chunkTimer = null;
-		if (upload.phase !== 'settled' && !upload.lastReceived) upload.fail('TIMEOUT', 'upload chunk timeout');
+		if (upload.phase !== 'settled' && !upload.lastReceived) {
+			upload.fail('TIMEOUT', 'Upload stalled while waiting for the next chunk. Increase chunkTimeoutMs in live.upload to allow longer pauses.');
+		}
 	}, ms);
 }
 
@@ -1029,7 +1031,9 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 			if (end - upload.creditEnd >= Math.max(1, win >>> 1)) {
 				upload.creditEnd = end;
 				_respondUpload(ws, platform, streamId, { flow: 1, creditEnd: end });
-				_resetChunkTimer(upload);
+				// Extending an open window is receiver activity. Only resume a
+				// paused deadline when the sender can start sending again.
+				if (upload._chunkTimer === null) _resetChunkTimer(upload);
 			}
 		};
 		upload._grantCredit = grantCredit;

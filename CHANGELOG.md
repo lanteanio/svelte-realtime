@@ -101,6 +101,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Multiplayer presence updates carry only enabled fields. Lock names cannot shadow object methods, and selections and locks use dictionaries without inherited keys. Cursor methods on rooms without cursors send nothing.
 - Reactions preserve the sender and token. Both ends enforce the same 2,048-byte limit on the serialized token and metadata before adding the sender key. The client accepts interface-typed metadata again. See [multiplayer limits](docs/multiplayer.md#which-fields-persist).
+- Tenant connections receive `FORBIDDEN` for bare wire subscriptions. Move shared data to `scope: 'shared'` (`@s/`) or set `realtime({ allowUnscopedTopics: true })` and [authorize legacy names](docs/multi-tenancy.md#bare-topic-names).
+- Idle uploads now abort with `TIMEOUT` after two minutes while the sender has credit. Raise `chunkTimeoutMs` on `live.upload` for longer pauses, or set it to `Infinity` to restore [unlimited waiting](docs/uploads.md#upload-deadlines).
 
 - Lobby updates received together from another instance now respect each viewer's `enumerable` predicate. Effects, derived streams and aggregates on the receiving instance also observe these updates.
 

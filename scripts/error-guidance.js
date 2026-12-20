@@ -332,6 +332,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'The worker stores events for a topic once one of its own clients has subscribed to it.',
 		nextAction: 'Build the topic from the stream arguments alone, or declare the prefix as a `topicMetadata` family with `replay: true` on every worker that publishes.'
 	}),
+	'subscribe.tenant.unscoped': Object.freeze({
+		cause: 'A connection with a tenant requested a bare wire topic.',
+		consequence: 'The subscription returns FORBIDDEN before the application hook runs.',
+		automaticRecovery: 'None. The server reports this once per worker.',
+		nextAction: 'Use a tenant stream for private data or a shared surface (@s/) for shared data. For legacy names enable `allowUnscopedTopics: true` and authorize requests with `ctx.scope === "unscoped"`.'
+	}),
 	'wire-subscribe.late-init': Object.freeze({
 		cause: 'Clients connected while the application `init` was still waiting, before Realtime `init` enabled strict subscription checks.',
 		consequence: 'Subscriptions sent in that interval were accepted without the strict check.',

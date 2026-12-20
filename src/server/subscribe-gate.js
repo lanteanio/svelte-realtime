@@ -2,6 +2,7 @@
 import * as adapterSubscriptions from 'svelte-adapter-uws/subscriptions';
 import { _IS_DEV } from './env.js';
 import { microtask } from '../shared/runtime.js';
+import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _isTenancyEnabled, _resolveTenant, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS } from './tenant.js';
 import { _armWireSubscribeStatus } from './reactive.js';
 import { hasPlatformCapability } from './platform-contract.js';
@@ -49,6 +50,7 @@ const hasPrefixGate = Reflect.get(adapterSubscriptions, 'hasPrefixSubscribeGate'
 const observeRemovals = Reflect.get(adapterSubscriptions, 'observeSubscriptionRemovals');
 
 let _warnedGuardMissing = false;
+let _warnedUnscoped = false;
 
 /** The adapter's per-connection subscription registry, a registered slot. */
 const WS_SUBSCRIPTIONS = Symbol.for('adapter-uws.ws.subscriptions');
@@ -366,7 +368,17 @@ function _scopeTopic(topic, tenantId, allowUnscoped = false) {
 		return { denial: null, logical: prefix + logical, tenantId, scope: 'shared' };
 	}
 	if (tenantId !== null) {
-		if (!allowUnscoped) return { denial: 'FORBIDDEN' };
+		if (!allowUnscoped) {
+			// Keep the wire reason stable. Migration advice belongs on the server.
+			if (!_warnedUnscoped) {
+				_warnedUnscoped = true;
+				emitOperationalEvent({
+					source: 'svelte-realtime', component: 'server.subscribe', event: 'subscribe.tenant.unscoped', severity: 'warn',
+					message: "FORBIDDEN. A tenant connection requested a bare topic. Use scope: 'shared' (@s/) for shared data or realtime({ allowUnscopedTopics: true }) with a gate for legacy topics."
+				});
+			}
+			return { denial: 'FORBIDDEN' };
+		}
 		return { denial: null, logical: topic, tenantId, scope: 'unscoped' };
 	}
 	return { denial: null, logical: topic, tenantId, scope: 'tenant' };
