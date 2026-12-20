@@ -54,3 +54,7 @@ The adapter retries with backoff and immediately when a tab becomes visible or t
 Batched and binary RPCs follow the same rules. Reliable one-way `.send()` uses the adapter queue. If you enable the [offline queue](offline-queue.md), it holds and replays calls made while disconnected.
 
 For a banner, read `status` from `svelte-realtime/client`. After the first `'open'`, `'disconnected'` or `'connecting'` indicates a reconnect. Every attempt passes through `'connecting'`. A `'failed'` connection has [closed for good](error-handling.md#connection-closed-for-good).
+
+If a deployment leaves a tab running an incompatible client, check the `failure` store. On a `ws-close` failure, adapters that check the welcome can report `wireMismatch` during `RETRY` and after retries run out (`EXHAUSTED`). It contains `clientRevision` and `serverRevision`. The latter is `null` if the server omitted its revision or sent an invalid one. A successful reconnect clears the failure.
+
+Serve matching adapter builds and refresh the tab. Changing your application's `protocolVersion` cannot fix a wire mismatch. The client sends that separate version when the connection opens.

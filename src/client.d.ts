@@ -1200,7 +1200,16 @@ export function onDerived<T = unknown>(
  * and debugging; `reason` is a deprecated alias of it.
  */
 export type Failure =
-	| { kind: 'ws-close'; class: 'TERMINAL' | 'EXHAUSTED' | 'THROTTLE' | 'RETRY' | 'DRAIN'; code: number; diagnosticReason: string; /** @deprecated Use `diagnosticReason`. */ reason: string }
+	| {
+		kind: 'ws-close';
+		class: 'TERMINAL' | 'EXHAUSTED' | 'THROTTLE' | 'RETRY' | 'DRAIN';
+		code: number;
+		diagnosticReason: string;
+		/** @deprecated Use `diagnosticReason`. */
+		reason: string;
+		/** Incompatible welcome on RETRY or EXHAUSTED. A missing or invalid server revision is null. */
+		wireMismatch?: { clientRevision: number; serverRevision: number | null };
+	}
 	| { kind: 'auth-preflight'; class: 'AUTH'; status: number; diagnosticReason: string; /** @deprecated Use `diagnosticReason`. */ reason: string };
 
 /**

@@ -27,7 +27,7 @@ After a [close for good](error-handling.md#connection-closed-for-good), reading 
 | Store | Type | Behavior |
 |---|---|---|
 | `status` | `'connecting' \| 'open' \| 'suspended' \| 'disconnected' \| 'failed'` | A background tab can be `'suspended'`. A connection [closed for good](error-handling.md#connection-closed-for-good) reports `'failed'`. |
-| `failure` | `Failure \| null` | Cause of the most recent transition to a non-open state. Clears on the next `'open'`. An intentional `close()` sets no failure. |
+| `failure` | `Failure \| null` | Cause of the most recent transition to a non-open state. Clears on the next `'open'` and on an intentional `close()`. |
 | `quiescent` | `CurrentReadable<boolean>` | `true` when all active streams have settled. After a reconnect, the change from `false` to `true` means every stream has caught up. |
 | `health` | `'healthy' \| 'degraded' \| 'outdated' \| 'incompatible'` | Starts healthy. Protocol notices take precedence over temporary problems. |
 | `degradation` | `CurrentReadable<{ active, mitigation, recovery }>` | Server breaker state, optional application message code and parameters, affected operations and retry or recovery hints. |
@@ -38,7 +38,7 @@ After a [close for good](error-handling.md#connection-closed-for-good), reading 
 
 An intentional `close()`, a terminal close code, a rejected auth preflight or exhausted retries can leave `status` at `'failed'`.
 
-Inspect `failure.current` for details. WebSocket failures include `{ kind, class, code, diagnosticReason }`. HTTP preflight failures carry `status` in place of `code`.
+Inspect `failure.current` for details. WebSocket failures include `{ kind, class, code, diagnosticReason }`. They can also include [`wireMismatch`](reconnection.md) when client and server speak different wire revisions. HTTP preflight failures carry `status` in place of `code`.
 
 | `class` | Meaning |
 | --- | --- |

@@ -30,6 +30,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Added
 
+- The client `failure` store exposes the adapter's [wire revision mismatch](docs/reconnection.md) on retry and exhaustion. Subscribers that arrive after the final attempt can still read its cause.
+
 - Client `configure()` types include `upload.frameSize`, `upload.highWaterMark`, `upload.lowWaterMark` and the deprecated `upload.chunkSize` alias.
 - `createTestContext()` provides `now`, `random`, `hlc`, `skip`, `tenant`, `publishThrottled`, `publishDebounced`, `compensate`, `setAlarm`, `getAlarm` and `deleteAlarm`, and its `TestContext` type is assignable to `LiveContext` under strict TypeScript.
 - `createTestEnv()` clients have `upload(path, source, ...args)`, which streams bytes, a Blob, a ReadableStream or an async iterable to a `live.upload()` endpoint over the real upload protocol. `register()` also registers `live.smooth`, `live.doc`/`map`/`array` and `live.webhooks.outbound` exports.

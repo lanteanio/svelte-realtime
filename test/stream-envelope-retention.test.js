@@ -6,7 +6,7 @@ it('does not retain a released topic payload through a cached cold stream', () =
 	const script = `
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
-const mock = 'data:text/javascript,' + encodeURIComponent('export const connect=()=>globalThis.adapter; export const status=globalThis.adapter.status; export const revoked=globalThis.adapter.revoked; export const setTopicManaged=()=>{};');
+const mock = 'data:text/javascript,' + encodeURIComponent('export const connect=()=>globalThis.adapter; export const status=globalThis.adapter.status; export const failure=globalThis.adapter.failure; export const revoked=globalThis.adapter.revoked; export const setTopicManaged=()=>{};');
 const loader = 'data:text/javascript,' + encodeURIComponent('export async function resolve(id,context,next){return id === "svelte-adapter-uws/client" ? {url:'+JSON.stringify(mock)+',shortCircuit:true} : next(id,context);}');
 register(loader, import.meta.url);
 const listeners = new Map();

@@ -23,7 +23,7 @@ export { __stream, _createStreamAtSchemaVersion, createReactiveStream } from './
  *
  * `failure` carries the cause of the most recent non-open status transition:
  * `{ kind: 'ws-close', class: 'TERMINAL' | 'EXHAUSTED' | 'THROTTLE' |
- * 'RETRY' | 'DRAIN', code, diagnosticReason }` for WebSocket closes, or
+ * 'RETRY' | 'DRAIN', code, diagnosticReason, wireMismatch? }` for WebSocket closes, or
  * `{ kind: 'auth-preflight', class: 'AUTH', status, diagnosticReason }` for
  * auth-preflight failures. `null` while connected. Cleared on the next
  * successful `'open'`. Not set on intentional `close()`.

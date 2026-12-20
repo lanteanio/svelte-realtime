@@ -2,7 +2,7 @@
 import { derived, readable } from 'svelte/store';
 import { _withCurrent, _localValue, _notifyCurrent } from './current.js';
 import { __devtools, _devtoolsConnectionStatus, _devtoolsConnectionFailure } from './devtools-instrument.js';
-import { connect as _connect, status as _adapterStatus, revoked as _adapterRevoked } from 'svelte-adapter-uws/client';
+import { connect as _connect, status as _adapterStatus, failure as _adapterFailure, revoked as _adapterRevoked } from 'svelte-adapter-uws/client';
 import { now, clearTimer } from '../client-runtime.js';
 import { clientState, RpcError, pending, pendingUploads, _IS_DEV, _connectionLost } from './internal-state.js';
 import { _closeOfflineQueue } from './offline.js';
@@ -360,7 +360,7 @@ export function ensureDisconnectListener() {
 	// A first realtime consumer can arrive after the app already closed the
 	// adapter. Reading that closed status must not call explicit connect().
 	_bound = initialStatus === 'failed' ? {
-		status: readable('failed'), failure: readable(null), denials: readable(null), events: readable(null),
+		status: readable('failed'), failure: _adapterFailure, denials: readable(null), events: readable(null),
 		get revoked() { return _adapterRevoked; },
 		on: () => readable(null), onRequest: () => () => {},
 		send: () => false, sendQueued: () => false

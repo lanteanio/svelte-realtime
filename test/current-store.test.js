@@ -680,6 +680,17 @@ const statusValue: string = status.current;
 const streamStatus: string = stream.status.current;
 const phase: string = stream.phase.current;
 const failureValue = failure.current;
+if (failureValue?.kind === 'ws-close' && failureValue.wireMismatch) {
+	const clientRevision: number = failureValue.wireMismatch.clientRevision;
+	const serverRevision: number | null = failureValue.wireMismatch.serverRevision;
+	// @ts-expect-error a server without a revision reports null
+	const alwaysKnown: number = failureValue.wireMismatch.serverRevision;
+	void clientRevision; void serverRevision; void alwaysKnown;
+}
+if (failureValue?.kind === 'auth-preflight') {
+	// @ts-expect-error a failed HTTP preflight never received a welcome
+	void failureValue.wireMismatch;
+}
 const noValue: undefined = empty.current;
 const topic = onDerived(value => value, status).current;
 const alias: typeof stream = stream.rune();
