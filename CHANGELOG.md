@@ -126,6 +126,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - [Paginated streams](docs/pagination.md) could expose private fields when `invalidateOn` or `staleAfterMs` triggered a reload. Reloads now transform and redact the rows just as the first load does. The client returns to page 1 and retries an outstanding `loadMore()` with the new cursor. A `refreshed` event that your app publishes with plain rows ends paging, because it carries no cursor.
 
+- Postgres notifications now apply the stream's transform and redaction before delivery or Redis relay. Effects and aggregates see the projected row, and derived streams recompute. Upgrade [both packages](docs/postgres-notify.md#protect-the-row-and-its-audience) on every listener. With Realtime through `0.6.0-next.93` or extensions through `0.6.0-next.66`, subscribers could receive raw columns even on a redacted stream.
+
 - Lobby updates received together from another instance now respect each viewer's `enumerable` predicate. Effects, derived streams and aggregates on the receiving instance also observe these updates.
 
 - The documented login check `if (!ctx.user)` never refused anyone, because the adapter supplies a user object for every visitor. If you copied it and also serve anonymous visitors, use `guard({ authenticated: true })` or `if (!ctx.user?.id)`. See [requiring a signed-in user](docs/access-control.md#require-a-signed-in-user).

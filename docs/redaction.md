@@ -2,12 +2,15 @@
 
 `piiRedact` strips, masks, or pseudonymizes sensitive fields before a stream's data leaves the process. Every subscriber sees the same result.
 
-It covers everything the stream sends.
+These paths apply the stream's policy.
 
 - The initial load and server-pushed reloads
 - `ctx.publish`, `ctx.publishThrottled`, `ctx.publishDebounced`, `ctx.batch` and `ctx.publishBatched`
 - The top-level `publish()`, inbound `live.webhook()` and cron ticks that target the stream
+- [Postgres notifications](postgres-notify.md#protect-the-row-and-its-audience) with both packages updated. Each listener projects and redacts once in `all` mode. In `advisory` mode the leader does it before Redis relay.
 - Replay. Redaction happens before the buffer stores an event, so raw personal data never rests there.
+
+With Realtime through `0.6.0-next.93` or extensions through `0.6.0-next.66`, the bridge passes parsed rows through unchanged. Omit sensitive columns until every listener has both updates.
 
 <!-- doc-code: ambient names="live" -->
 ```js

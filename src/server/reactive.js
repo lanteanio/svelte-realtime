@@ -793,6 +793,12 @@ function captureBatchGaps(batch) {
 }
 
 function _wrapPlatformPublish(platform) {
+	// A NOTIFY row is still raw here. Redis deliveries share the receive
+	// path but already carry the producer's projection.
+	platform[Symbol.for('svelte-realtime.project-notify.v1')] = (topic, row) => {
+		const data = _projectAndRedactOrDrop(topic, row);
+		return data === REDACT_DROP ? null : { data };
+	};
 
 	const originalPublish = platform.publish.bind(platform);
 	const originalPublishBatched = hasPlatformCapability(platform, 'publishBatched')

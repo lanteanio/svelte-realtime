@@ -286,6 +286,13 @@ export function _applyTransform(transform, data) {
 	return transform(data);
 }
 
+/** A field redactor would turn a Promise into an empty row. */
+function _isAsyncRow(/** @type {any} */ row) {
+	if (typeof row?.then !== 'function') return false;
+	Promise.resolve(row).catch(() => {});
+	return true;
+}
+
 /**
  * Project once at the producer, before redaction, replay and relay. Deferred
  * publications have no application caller to catch errors, so drop on error.
@@ -297,9 +304,15 @@ export function _projectAndRedactOrDrop(topic, data, deferred = true, ownedOutpu
 	if (_hasTransforms()) {
 		try {
 			entry = _resolveTransform(topic, undefined, ownedOutput);
-			if (entry && data != null) data = _isArray(data) ? _applyTransform(entry.transform, data) : entry.transform(data);
+			if (entry && data != null) {
+				const list = _isArray(data);
+				data = list ? _applyTransform(entry.transform, data) : entry.transform(data);
+				let late = !list && _isAsyncRow(data);
+				if (list) for (let i = 0; i < data.length; i++) if (_isAsyncRow(data[i])) late = true;
+				if (late) throw new LiveError('VALIDATION', 'Stream transforms must be synchronous');
+			}
 		} catch (error) {
-			if (entry?.onError) { try { entry.onError(error, null, topic); } catch {} }
+			if (entry?.onError) { try { Promise.resolve(entry.onError(error, null, topic)).catch(() => {}); } catch {} }
 			else if (!deferred) throw error;
 			return REDACT_DROP;
 		}

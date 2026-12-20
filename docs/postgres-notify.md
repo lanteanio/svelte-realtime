@@ -1,6 +1,6 @@
 # Postgres NOTIFY
 
-Use `live.stream` with a PostgreSQL trigger. The trigger calls `pg_notify()`, the bridge calls `platform.publish()` and subscribers receive the update. Await `notify.activate(platform)` during startup so a connection or LISTEN failure stops the server before it accepts traffic.
+Use `live.stream` with a PostgreSQL trigger. The trigger calls `pg_notify()` and the bridge delivers the update to subscribers. Initialize Realtime first, then await `notify.activate(platform)` so a connection or LISTEN failure stops the server before it accepts traffic.
 
 Use a direct or session-pooled DSN. Budget one dedicated session per bridge per replica, including advisory followers. Notifications missed during a disconnect cannot be replayed.
 
@@ -16,7 +16,7 @@ const notify = createNotifyBridge(pg, {
   parse: (payload) => JSON.parse(payload)
 });
 export async function init(ctx) {
-  realtimeInit(ctx);
+  await realtimeInit(ctx);
   await notify.activate(ctx.platform);
 }
 ```
@@ -38,7 +38,17 @@ export const orders = live.stream(
 );
 ```
 
-A loader that filters by user does not filter live events. The topic does. Both the stream and the trigger must use the same per-user topic so one customer's rows never reach another subscriber:
+## Protect the row and its audience
+
+Upgrade both packages before relying on stream policies. With `svelte-realtime` through `0.6.0-next.93`, extensions through `0.6.0-next.66`, or a standalone bridge, the parsed row goes straight to subscribers. Keep sensitive columns out of notifications until every listener has both updates.
+
+With both updates, the bridge applies the stream's `transform` and then [redaction](redaction.md) to the data returned by `parse`. In `all` mode each listener does this before local delivery. In `advisory` mode the leader does it before Redis relay. The receiving worker uses that same value. A failing policy drops the row and increments `notify_projection_dropped_total` when metrics are enabled.
+
+Load the stream declaration on every potential listener, even workers without local subscribers. Use synchronous policies. Give the stream the original fields it needs. Remove duplicate renames and hashes from the trigger or `parse` when you switch.
+
+The `orders` example above reads the user from `ctx`. If you add a policy, the listener cannot infer that topic from the factory alone. For a transform, supply [`transformTopic`](0.6-upgrade.md#stream-projections). For redaction alone, declare a [shared namespace policy](redaction.md#protect-dynamic-topics-across-workers) for the user topics.
+
+Restrict subscriptions to the intended user or tenant. A loader that filters by user cannot filter live events. The trigger must send the same per-user topic as the stream, including any tenant prefix on the wire.
 
 ```sql
 CREATE OR REPLACE FUNCTION notify_order_change() RETURNS trigger AS $$
@@ -64,7 +74,9 @@ Use a direct database DSN or a proxy configured for session pooling. Transaction
 
 Each active bridge reserves one standalone database session outside `pool.max`. With N replicas and B bridges per replica, budget N x B additional sessions in both `multiListener: 'all'` and `'advisory'` modes. Advisory election limits active listeners to the lock owner, while every follower retains its own session to attempt the lock. Include these sessions, query pools, migrations and administrative connections in the server and proxy connection budgets.
 
-In advisory mode with a Redis bus, first await `bus.activate(platform)`, then await `notify.activate(bus.wrap(platform))`. Activation resolves for a healthy advisory follower as well as the listener; connection and setup failures reject. Concurrent activation calls share startup work. Notifications sent before LISTEN is established or during a disconnection are not durable and cannot be replayed by the bridge. Applications needing durable recovery must keep their own durable event source or refresh their current database snapshot.
+In advisory mode, route each row through Redis once. With `realtime({ bus })`, await `realtimeInit(ctx)`, then `notify.activate(ctx.platform)`. With a separate bus that Realtime does not manage, first await `bus.activate(platform)`, then `notify.activate(bus.wrap(platform))`. Wrapping a platform that already routes through the same bus can send each row twice.
+
+Activation resolves for a healthy advisory follower as well as the listener. Connection and setup failures reject. Concurrent activation calls share startup work. Notifications sent before LISTEN is established or during a disconnection are not durable and cannot be replayed by the bridge. Applications needing durable recovery must keep their own durable event source or refresh their current database snapshot.
 
 ## Shut down the bridge
 
