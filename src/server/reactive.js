@@ -1185,7 +1185,19 @@ function _wrapPlatformPublish(platform) {
 		};
 	}
 
+	if (typeof /** @type {any} */ (platform).deliverReceivedBatch === 'function') {
+		const receive = /** @type {any} */ (platform).deliverReceivedBatch.bind(platform);
+		/** @type {any} */ (platform).deliverReceivedBatch = (batch, opts) =>
+			deliverBatch(batch, opts, null, receive, false);
+	}
+
 	function derivedPublishBatchedLocal(batch, opts, resolve = null) {
+		return deliverBatch(batch, opts, resolve, originalPublishBatched, batchCallsPublish);
+	}
+
+	// Received batches use the same per-viewer checks and observers, but must
+	// stay on the adapter's inbound path to avoid publishing them again.
+	function deliverBatch(batch, opts, resolve, deliver, callsPublish) {
 		if (_silentTopicWatch.size > 0 && Array.isArray(batch)) {
 			for (const item of batch) if (item && typeof item.topic === 'string') _noteTopicPublish(item.topic);
 		}
@@ -1197,16 +1209,16 @@ function _wrapPlatformPublish(platform) {
 			rest = _enumGateInterceptBatch(platform, batch, resolve);
 		}
 		let result;
-		if (originalPublishBatched && (!Array.isArray(rest) || rest.length > 0)) {
+		if (deliver && (!Array.isArray(rest) || rest.length > 0)) {
 			// Only older adapters re-enter platform.publish for the fallback.
 			// Keep nested publishes from onCommit on the wrapped platform.
-			if (batchCallsPublish) {
+			if (callsPublish) {
 				const publish = platform.publish;
 				platform.publish = originalPublish;
-				try { result = originalPublishBatched(rest, opts); }
+				try { result = deliver(rest, opts); }
 				finally { platform.publish = publish; }
 			} else {
-				result = originalPublishBatched(rest, opts);
+				result = deliver(rest, opts);
 			}
 		}
 		if (Array.isArray(batch) && _watchedTopics.size > 0) {

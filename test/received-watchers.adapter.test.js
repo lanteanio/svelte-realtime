@@ -1,10 +1,13 @@
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
-import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
+import { PLATFORM_CONTRACT, TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
+import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
 import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pubsub';
-import { live, realtime, __registerEffect, __registerDerived, __registerAggregate, _activateDerived, _resetAggregates, setBus } from '../src/server.js';
+import { live, realtime, __register, __registerEffect, __registerDerived, __registerAggregate, _activateDerived, _resetAggregates, setBus } from '../src/server.js';
+import { _clearEnumGatesForTests } from '../src/server/rooms-gate.js';
 
 const servers = [];
 const buses = [];
@@ -12,6 +15,7 @@ const buses = [];
 afterEach(async () => {
 	await Promise.all(buses.splice(0).map(bus => bus.deactivate()));
 	await Promise.all(servers.splice(0).map(server => server.close()));
+	_clearEnumGatesForTests();
 	_resetAggregates();
 	setBus(null);
 });
@@ -53,6 +57,110 @@ function transport(kind) {
 const createBus = (kind, client) => (kind === 'sharded' ? createShardedBus : createPubSubBus)(client, { platformContract: TEST_PLATFORM_CONTRACT });
 
 let n = 0;
+
+it('wraps every topic delivery method in the worker contracts', async () => {
+	const server = await createTestServer({ handler: {} });
+	servers.push(server);
+	const { platform } = server;
+	// Game, grant and wire methods send specialized payloads. Coalesced relay
+	// forwards an already delivered event to peers.
+	const separate = new Set(['publishGame', 'publishGrant', 'publishWire', 'publishWireBatch', 'relayCoalesced']);
+	const names = new Set([PLATFORM_CONTRACT, TEST_PLATFORM_CONTRACT].flatMap(contract =>
+		Object.keys(contract.members).filter(name => /^(deliver|publish|batch|relay)/.test(name) && !separate.has(name))));
+	const original = new Map([...names].map(name => [name, platform[name]]));
+	_activateDerived(platform);
+	for (const [name, fn] of original) {
+		expect(platform[name], name).toBeTypeOf('function');
+		expect(platform[name], name).not.toBe(fn);
+	}
+});
+
+for (const kind of ['pubsub', 'sharded']) {
+	it.skipIf(!process.env.REDIS_URL)(`filters a received ${kind} batch per lobby viewer and notifies local observers once`, async () => {
+		const id = ++n;
+		const namespace = randomUUID();
+		const clients = Array.from({ length: 2 }, () => createRedisClient({ url: process.env.REDIS_URL, autoShutdown: false }));
+		const [receiver, sender] = clients.map(client => kind === 'sharded'
+			? createShardedBus(client, { channelPrefix: namespace + ':', platformContract: TEST_PLATFORM_CONTRACT })
+			: createPubSubBus(client, { channel: namespace, platformContract: TEST_PLATFORM_CONTRACT }));
+		const sockets = [];
+		const room = live.room({
+			topic: (_ctx, name) => 'game:' + name, topicArgs: 1, init: () => [],
+			enumerable: (ctx, room) => ctx.user.id === 'host' || !room.meta.private
+		});
+		const path = 'lobby/game' + id;
+		room.__setEnumId(path);
+		__register(path + '/__rooms', room.__roomsStream, 'lobby');
+		const topic = room.__roomsStream.__streamTopic;
+		const effects = [], reductions = [], computations = [];
+		__registerEffect(path + '/effect', live.effect([topic], (_event, room) => effects.push(room.topic)));
+		__registerAggregate(path + '/count', live.aggregate(topic, {
+			count: { init: () => 0, reduce(count, _event, room) { reductions.push(room.topic); return count + 1; } }
+		}, { topic: 'counts:' + id, windows: { total: { type: 'lifetime' } } }));
+		__registerDerived(path + '/derived', live.derived([topic], () => computations.push(reductions.at(-1))));
+		let delivered, wrapped;
+		try {
+			const hooks = realtime({ bus: receiver });
+			const a = await createTestServer({ handler: {
+				...hooks,
+				init(ctx) {
+					if (TEST_PLATFORM_CONTRACT.members.deliverReceivedBatch) {
+						delivered = vi.spyOn(ctx.platform, 'deliverReceivedBatch');
+						wrapped = receiver.wrap(ctx.platform);
+					}
+					return hooks.init(ctx);
+				},
+				upgrade: req => ({ id: new URL(req.url, 'http://localhost').searchParams.get('id') })
+			} });
+			servers.push(a);
+			const b = await createTestServer({ handler: {} });
+			servers.push(b);
+			await receiver.activate(a.platform);
+			await sender.activate(b.platform);
+			if (kind === 'sharded') await receiver.follow(topic);
+			async function watch(user) {
+				const socket = new WebSocket(a.wsUrl + '?id=' + user);
+				sockets.push(socket);
+				const frames = [];
+				socket.onmessage = ({ data }) => frames.push(JSON.parse(data));
+				await once(socket, 'open');
+				socket.send(JSON.stringify({ rpc: path + '/__rooms', id: 'list', args: [], stream: true }));
+				await expect.poll(() => frames.find(frame => frame.event === 'list')?.data, { timeout: 5000 }).toMatchObject({ ok: true });
+				return frames;
+			}
+			const [guest, host] = await Promise.all([watch('guest'), watch('host')]);
+			computations.length = 0;
+			const names = ['private-game', 'public-game'];
+			const messages = names.map(name => ({
+				topic, event: 'created',
+				data: { topic: 'game:' + name, count: 1, args: [name], meta: { private: name === names[0] } }
+			}));
+			sender.wrap(b.platform).publishBatched(messages);
+			await expect.poll(() => JSON.stringify(guest), { timeout: 5000 }).toContain('public-game');
+			expect(JSON.stringify(guest)).not.toContain('private-game');
+			const expected = names.map(name => 'game:' + name);
+			await expect.poll(() => host.filter(frame => frame.topic === topic).map(frame => frame.data.topic)).toEqual(expected);
+			expect(effects).toEqual(expected);
+			expect(reductions).toEqual(expected);
+			expect(computations).toEqual(expected);
+			// Earlier adapters deliver through publishBatched. A bus wrapped
+			// before init must also pick up the newer inbound method.
+			if (delivered) {
+				expect(delivered).not.toHaveBeenCalled();
+				const ordinary = { topic: 'news', event: 'created', data: 1, options: { seq: 42 } };
+				const target = typeof wrapped.deliverReceivedBatch === 'function' ? wrapped : a.platform;
+				target.deliverReceivedBatch([messages[0], ordinary], { compress: true });
+				expect(delivered.mock.calls).toEqual([[[ordinary], { compress: true }]]);
+				await expect.poll(() => effects).toEqual([...expected, expected[0]]);
+			}
+		} finally {
+			delivered?.mockRestore();
+			for (const socket of sockets) socket.close();
+			await Promise.all([receiver.deactivate(), sender.deactivate()]);
+			await Promise.all(clients.map(client => client.quit()));
+		}
+	}, 20000);
+}
 
 /**
  * Instance A runs realtime with an effect, a derived stream and an aggregate on
