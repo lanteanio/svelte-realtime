@@ -13,7 +13,9 @@ export const orderStats = live.aggregate('orders', {
 }, { topic: 'order-stats' });
 ```
 
-The aggregate publishes its state to the output topic on every event. Clients subscribe to the output topic as a regular stream.
+The aggregate publishes its state to the output topic on every application event. Clients subscribe to the output topic as a regular stream.
+
+Reducers skip [source gap notices](delta-sync.md#external-change-source-gaps), so the aggregate keeps its current value and any events missed during the outage remain missing.
 
 ## Time windows
 

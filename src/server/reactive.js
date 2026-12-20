@@ -3,6 +3,7 @@ import { serialize, deserialize } from 'node:v8';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { now as runtimeNow, wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
+import { SOURCE_GAP_EVENT, isValidSourceGapPayload } from '../shared/source-gap.js';
 import { state, _derivedBySource, _effectBySource, _webhookOutBySource, _aggregateBySource, _aggregateByTopic, _watchedTopics, _dynamicDerivedByFn, _silentTopicWatch } from './state.js';
 import { _getBus, _registerBusRelaySync, COALESCED_RELAY_AVAILABLE } from './bus.js';
 import { _getCtxHelpers, _buildCtx } from './ctx.js';
@@ -766,6 +767,30 @@ function _reportWatcherFailure(topic, error) {
 	}, { topic, error });
 }
 
+// A bus can replace data with a JSON projection for commit receipts. Classify
+// the original input before that happens or an onCommit callback changes it.
+// The private mark survives the bus's shallow copies and stays off the wire.
+const GAP_INPUT = Symbol();
+
+/** @param {string} topic @param {any} data @param {any} opts */
+function captureGap(topic, data, opts) {
+	return { ...opts, [GAP_INPUT]: { data, notice: opts?.seq === false && isValidSourceGapPayload(topic, data) } };
+}
+
+/** @param {any} batch */
+function captureBatchGaps(batch) {
+	if (!_watchedTopics.size || !Array.isArray(batch)) return batch;
+	let result = batch;
+	for (let i = 0; i < batch.length; i++) {
+		const item = batch[i];
+		if (item?.event !== SOURCE_GAP_EVENT || !_watchedTopics.has(item.topic)) continue;
+		if (result === batch) result = batch.slice();
+		const options = captureGap(item.topic, item.data, item.options);
+		result[i] = { ...item, options, [GAP_INPUT]: options[GAP_INPUT] };
+	}
+	return result;
+}
+
 function _wrapPlatformPublish(platform) {
 
 	const originalPublish = platform.publish.bind(platform);
@@ -896,7 +921,7 @@ function _wrapPlatformPublish(platform) {
 		lastOutput = out;
 	}
 
-	function fireWatchers(topic, event, data, resolve = null) {
+	function fireWatchers(topic, event, data, publication, resolve = null) {
 		if (!_watchedTopics.has(topic)) return;
 
 		const frame = _reactiveDepth.getStore();
@@ -907,7 +932,9 @@ function _wrapPlatformPublish(platform) {
 		const nested = collecting;
 		collecting = true;
 		try {
-			let errors = _fireWatchersInner(topic, event, resolve ? resolve(data) : data, depth + 1);
+			const input = event === SOURCE_GAP_EVENT ? publication?.[GAP_INPUT] : null;
+			const logical = input ? input.data : resolve ? resolve(data) : data;
+			let errors = _fireWatchersInner(topic, event, logical, input?.notice, depth + 1);
 			// Follow aggregate outputs breadth first. A reset during a sibling
 			// reducer invalidates even the values we have already computed.
 			if (!nested) for (let out = firstOutput; out; out = out.next) {
@@ -946,7 +973,7 @@ function _wrapPlatformPublish(platform) {
 		}
 	}
 
-	function _fireWatchersInner(topic, event, data, depth) {
+	function _fireWatchersInner(topic, event, data, notice, depth) {
 		const derivedEntries = _derivedBySource.get(topic);
 		if (derivedEntries) {
 			for (const entry of derivedEntries) {
@@ -964,6 +991,9 @@ function _wrapPlatformPublish(platform) {
 				lastDerived = link;
 			}
 		}
+
+		// A gap invalidates derived values but carries no application event.
+		if (notice) return;
 
 		// Fire matching effects. An effect gets every event of every source it
 		// watches: each call goes through its lane, which starts it off the publish
@@ -1144,8 +1174,8 @@ function _wrapPlatformPublish(platform) {
 	// The events of a batch are already out, so a watcher that throws must not
 	// look like a refused batch: the bus would withdraw its relay and the
 	// deferred lane would send every event again.
-	function fireWatchersContained(topic, event, data, resolve) {
-		try { fireWatchers(topic, event, data, resolve); }
+	function fireWatchersContained(topic, event, data, publication, resolve) {
+		try { fireWatchers(topic, event, data, publication, resolve); }
 		catch (err) { _reportWatcherFailure(topic, err); }
 	}
 
@@ -1169,11 +1199,11 @@ function _wrapPlatformPublish(platform) {
 		_noteTopicPublish(topic);
 		const logical = resolve && _enumGates.has(topic) ? resolve(data) : data;
 		if (_enumGates.size !== 0 && _enumGateIntercept(platform, topic, event, logical)) {
-			fireWatchers(topic, event, logical);
+			fireWatchers(topic, event, logical, opts);
 			return true;
 		}
 		const result = originalPublish(topic, event, data, opts);
-		fireWatchers(topic, event, data, resolve);
+		fireWatchers(topic, event, data, opts, resolve);
 		return result;
 	}
 
@@ -1181,13 +1211,14 @@ function _wrapPlatformPublish(platform) {
 	// replacing it here holds whichever of bus activation and this wrap ran first.
 	if (originalDeliverReceived) {
 		/** @type {any} */ (platform).deliverReceived = function derivedDeliverReceived(topic, event, data, opts) {
+			if (event === SOURCE_GAP_EVENT && _watchedTopics.has(topic)) opts = captureGap(topic, data, opts);
 			_noteTopicPublish(topic);
 			if (_enumGates.size !== 0 && _enumGateIntercept(platform, topic, event, data)) {
-				fireWatchersContained(topic, event, data);
+				fireWatchersContained(topic, event, data, opts);
 				return true;
 			}
 			const result = originalDeliverReceived(topic, event, data, opts);
-			fireWatchersContained(topic, event, data);
+			fireWatchersContained(topic, event, data, opts);
 			return result;
 		};
 	}
@@ -1195,7 +1226,7 @@ function _wrapPlatformPublish(platform) {
 	if (typeof /** @type {any} */ (platform).deliverReceivedBatch === 'function') {
 		const receive = /** @type {any} */ (platform).deliverReceivedBatch.bind(platform);
 		/** @type {any} */ (platform).deliverReceivedBatch = (batch, opts) =>
-			deliverBatch(batch, opts, null, receive, false);
+			deliverBatch(captureBatchGaps(batch), opts, null, receive, false);
 	}
 
 	function derivedPublishBatchedLocal(batch, opts, resolve = null) {
@@ -1231,7 +1262,7 @@ function _wrapPlatformPublish(platform) {
 		if (Array.isArray(batch) && _watchedTopics.size > 0) {
 			for (const item of batch) {
 				if (!item || typeof item.topic !== 'string') continue;
-				fireWatchersContained(item.topic, item.event, item.data, resolve);
+				fireWatchersContained(item.topic, item.event, item.data, item, resolve);
 			}
 		}
 		return result;
@@ -1271,7 +1302,7 @@ function _wrapPlatformPublish(platform) {
 			let errors;
 			for (const m of messages) {
 				if (!m || typeof m.topic !== 'string') continue;
-				try { fireWatchers(m.topic, m.event, m.data, resolve); }
+				try { fireWatchers(m.topic, m.event, m.data, m, resolve); }
 				catch (error) { (errors ??= []).push(error); }
 			}
 			if (errors) _throwCommitErrors(errors, 'Batch watchers failed');
@@ -1284,6 +1315,7 @@ function _wrapPlatformPublish(platform) {
 	// locally (with watchers) and relays to the cluster in one step.
 	// Without a bus, identical to the legacy local-only path.
 	platform.publish = function derivedPublish(topic, event, data, opts) {
+		if (event === SOURCE_GAP_EVENT && _watchedTopics.has(topic)) opts = captureGap(topic, data, opts);
 		if (_localOnlyTarget === platform && _localOnlyTopic === topic) {
 			_localOnlyTarget = null;
 			_localOnlyTopic = null;
@@ -1302,6 +1334,7 @@ function _wrapPlatformPublish(platform) {
 		// publishes from the batched path - they only fire from the unbatched
 		// platform.publish path that some test mocks happen to use.
 		/** @type {any} */ (platform).publishBatched = function derivedPublishBatched(batch, opts) {
+			batch = captureBatchGaps(batch);
 			if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
 			if (_busPublishBatched) return _busPublishBatched(batch, opts);
 			return derivedPublishBatchedLocal(batch, opts);
@@ -1313,6 +1346,7 @@ function _wrapPlatformPublish(platform) {
 		// entries through its built-in publish never reaches the wrap above, so
 		// batch takes the same bus relay and watcher fan-out itself.
 		/** @type {any} */ (platform).batch = function derivedBatch(messages, options) {
+			messages = captureBatchGaps(messages);
 			if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
 			if (_busBatch) return _busBatch(messages, options);
 			if (_busPublish && Array.isArray(messages)) return _publishBatchEntries(messages, options, _busPublish);

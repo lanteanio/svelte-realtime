@@ -37,6 +37,8 @@ the result of a fast query while a slower query is still running, then update
 again when the slow result arrives. Several synchronous aggregate updates
 from one publish trigger one recomputation after the reducers finish.
 
+A [source gap notice](delta-sync.md#external-change-source-gaps) also triggers a recomputation so the stream can pick up changes missed during an outage.
+
 Chained publishes can trigger nine rounds of watchers per process. Awaiting
 a result keeps the count. A timer created inside a handler starts a new chain
 if it runs after that handler settles. See [chained publishes](effects.md#chained-publishes).

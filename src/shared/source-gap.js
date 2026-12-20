@@ -34,10 +34,14 @@ export function isValidSourceGapNotice(envelope, expectedTopic) {
 		const j = envelope.j;
 		if (j !== undefined && (typeof j !== 'number' || !Number.isFinite(j) || j < 0 || j > 60000)) return false;
 	}
-	if (typeof expectedTopic !== 'string' || expectedTopic === '' || expectedTopic.startsWith('__')) return false;
 	if (!Object.hasOwn(envelope, 'topic') || envelope.topic !== expectedTopic) return false;
 	if (!Object.hasOwn(envelope, 'data')) return false;
-	const data = envelope.data;
+	return isValidSourceGapPayload(expectedTopic, envelope.data);
+}
+
+/** @param {string | null | undefined} topic @param {any} data */
+export function isValidSourceGapPayload(topic, data) {
+	if (typeof topic !== 'string' || topic === '' || topic.startsWith('__')) return false;
 	if (!isPlainObject(data)) return false;
 	if (!Object.hasOwn(data, 'source') || typeof data.source !== 'string' || !/\S/.test(data.source)) return false;
 	if (Object.hasOwn(data, 'reason') && data.reason !== undefined && typeof data.reason !== 'string') return false;

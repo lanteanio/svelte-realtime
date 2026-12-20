@@ -31,6 +31,8 @@ The adapter checks the full wire frame before projecting the event. Mounted stre
 
 Notices that arrive before the reload request share that request. A later notice supersedes an in-flight snapshot. Fresh subscriptions ignore cached notices and load current state through the normal snapshot path.
 
+On the server, a valid notice recomputes derived streams. It does not call effects, aggregate reducers or outbound webhooks.
+
 ## Delta sync
 
 Enable delta sync for efficient reconnection on streams with large datasets. Instead of refetching all data, the server sends only what changed since the client's last known version.
