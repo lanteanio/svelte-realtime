@@ -315,6 +315,8 @@ async function _drainOfflineQueue() {
 	_replayingScope = scope;
 	_startOfflineDrain(scope);
 	let again = false, retryIdempotency = false, reachedQueue = false, contendedRetry = false;
+	let verified = true;
+	const eligible = entry => (verified || !entry.restored) && !_isHeldAfterClose(entry);
 	// Calls an idempotency refusal holds the queue for: when each was refused,
 	// when its wait ends, the soonest the server allows it again, and the
 	// refusal; and when the last of the waits ends.
@@ -336,11 +338,7 @@ async function _drainOfflineQueue() {
 		if (scope !== _offlineScope()) return;
 		if (lock.isReleased() || closed() || clientState.isOffline || clientState.terminated || !clientState.socketUp) return;
 		if (lock.shared) {
-			const reconciled = await _reconcileOfflineBeforeDrain(scope);
-			if (!reconciled) {
-				contendedRetry = true;
-				return;
-			}
+			verified = await _reconcileOfflineBeforeDrain(scope);
 			if (scope !== _offlineScope() || lock.isReleased() || closed() || clientState.isOffline || clientState.terminated || !clientState.socketUp) return;
 		}
 		const readyAt = now();
@@ -349,7 +347,7 @@ async function _drainOfflineQueue() {
 		const floorAt = _floorOf(scope);
 		const early = earlyDrain = readyAt < floorAt;
 		maxAge = clientState.config.offline?.maxAge || 0;
-		const ready = (/** @type {OfflineEntry} */ entry, /** @type {number} */ at) => !_isHeldAfterClose(entry) && (early ? _urgent(entry, at, floorAt, maxAge) : !_waiting(entry, at));
+		const ready = (/** @type {OfflineEntry} */ entry, /** @type {number} */ at) => eligible(entry) && (early ? _urgent(entry, at, floorAt, maxAge) : !_waiting(entry, at));
 		if (!_offlineQueue.some(entry => ready(entry, readyAt))) return;
 		_setUploading(true);
 		if (scope !== _offlineScope()) return;
@@ -391,7 +389,7 @@ async function _drainOfflineQueue() {
 			settled.add(entry);
 			const hole = Math.min(lowestFailedSeq, heldBackSeq) < (entry.seq ?? 0);
 			if (hole) clean = false;
-			_settlePersist(entry, true, hole);
+			_settlePersist(entry, true, hole, result);
 			entry.resolve(result);
 		}
 
@@ -418,7 +416,7 @@ async function _drainOfflineQueue() {
 			clean = false;
 			lowestFailedSeq = Math.min(lowestFailedSeq, entry.seq ?? 0);
 			if (typeof entry.seq === 'number') _noteBatchFailure(entry.seq);
-			_settlePersist(entry, false);
+			_settlePersist(entry, false, false, err);
 			if (scope !== _offlineScope()) return;
 			const over = overrides.get(entry);
 			_notifyReplayError({ path: over ? over.path : entry.path, args: over ? over.args : entry.args, queuedAt: entry.queuedAt }, err);
@@ -547,8 +545,8 @@ async function _drainOfflineQueue() {
 		const expired = (/** @type {OfflineEntry} */ entry) => expiredAt(entry, nowMs);
 		// A call set aside stays queued until it is due, unless it expired.
 		reachedQueue = true;
-		const captured = new Set(_offlineQueue.filter(entry => ready(entry, nowMs) || (!_isHeldAfterClose(entry) && expired(entry))));
-		if (early) for (const entry of _offlineQueue) if (!captured.has(entry)) heldBackSeq = Math.min(heldBackSeq, entry.seq ?? 0);
+		const captured = new Set(_offlineQueue.filter(entry => ready(entry, nowMs) || (eligible(entry) && expired(entry))));
+		if (early || !verified) for (const entry of _offlineQueue) if (!captured.has(entry)) heldBackSeq = Math.min(heldBackSeq, entry.seq ?? 0);
 		for (const entry of captured) {
 			if (entry.settled) continue;
 			if (scope !== _offlineScope()) return;
@@ -785,7 +783,7 @@ async function _drainOfflineQueue() {
 		let floorAt = _floorOf(scope);
 		let due = false;
 		for (const entry of _offlineQueue) {
-			if (entry.retryAt === undefined || entry.retryAt > at || _isHeldAfterClose(entry)) continue;
+			if (entry.retryAt === undefined || entry.retryAt > at || !eligible(entry)) continue;
 			if (at >= floorAt || _urgent(entry, at, floorAt, maxAge)) due = true;
 		}
 		// Draining again keeps `uploading` up: what was put back still waits to
@@ -809,7 +807,7 @@ async function _drainOfflineQueue() {
 		floorAt = _floorOf(scope);
 		let wakeAt = Infinity, urgentAt = Infinity, waitsForFloor = false;
 		for (const entry of _offlineQueue) {
-			if (_isHeldAfterClose(entry)) continue;
+			if (!eligible(entry)) continue;
 			if (entry.retryAt !== undefined && _urgent(entry, entry.retryAt, floorAt, maxAge)) urgentAt = Math.min(urgentAt, entry.retryAt);
 			else if (entry.retryAt !== undefined && entry.retryAt > at) wakeAt = Math.min(wakeAt, entry.retryAt);
 			else waitsForFloor = true;

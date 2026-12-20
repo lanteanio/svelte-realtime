@@ -14,11 +14,52 @@ import { randomUuid, now, setTimer, clearTimer } from '../client-runtime.js';
 import { _offlineQueue, RpcError, _IS_DEV, clientState } from './internal-state.js';
 import { resolveOfflineStore, _isDurableStore, _isTabScopedStore, _offlineStoreHealth, _markOfflineRowsErased, _offlineExpiry, DEFAULT_RETENTION_MS } from './offline-store.js';
 
-/** Per-tab identifier appended to IndexedDB row keys so concurrent tabs never overwrite each other. */
-let _tabId = '';
-function _getTabId() {
-	if (!_tabId) _tabId = randomUuid().toLowerCase().replace(/[^0-9a-f]/g, '').padEnd(12, '0').slice(0, 12);
-	return _tabId;
+// A replay in a different tab must return its actual outcome to the caller.
+// Address only this queue lifetime. Results never enter persistent storage.
+const replyPrefix = 'svelte-realtime:offline-result:';
+let pageHidden = false;
+function _onPageHide() {
+	pageHidden = true;
+	_closeReplies();
+}
+function _closeReplies() {
+	_scope.replies?.close();
+	_scope.replies = null;
+}
+
+function _listenForReplies(scope) {
+	if (!scope.tabId || scope.replies || pageHidden || !_pageShowInstalled || typeof globalThis.BroadcastChannel !== 'function') return;
+	try {
+		const channel = scope.replies = new globalThis.BroadcastChannel(replyPrefix + scope.tabId);
+		channel.onmessage = ({ data }) => {
+			if (scope !== _scope || channel !== scope.replies || typeof data?.ok !== 'boolean' || typeof data.key !== 'string') return;
+			const index = _offlineQueue.findIndex(e => !e.restored && e.rowKey === data.key);
+			if (index < 0) return;
+			const [entry] = _offlineQueue.splice(index, 1);
+			entry.settled = true;
+			if (data.ok) entry.resolve(data.result);
+			else {
+				const error = new RpcError(data.code, data.message, data);
+				entry.reject(error);
+				if (error.code !== 'OFFLINE_CLEARED') _reportDrop(entry, error);
+			}
+			_bumpPending();
+		};
+	} catch { /* An unavailable channel leaves an explicit unknown outcome. */ }
+}
+
+function _sendReply(key, ok, result) {
+	const id = /:t([0-9a-f]{12})$/.exec(key)?.[1];
+	if (!id || !_pageShowInstalled || typeof globalThis.BroadcastChannel !== 'function') return;
+	let channel;
+	try {
+		channel = new globalThis.BroadcastChannel(replyPrefix + id);
+		// Copy only public error fields. Error.message is non-enumerable.
+		channel.postMessage(ok ? { key, ok, result } : {
+			key, ok, ...new RpcError(result.code, result.message, result), message: result.message
+		});
+	} catch { /* Never retry a committed mutation to recover its response. */ }
+	finally { channel?.close(); }
 }
 
 /** Releasers for active cross-tab flush locks per scope, invoked on scope switch or reset. */
@@ -50,6 +91,8 @@ let _onRecoverHook = null;
 export function _onOfflineRecover(fn) { _onRecoverHook = fn; }
 
 function _onPageShow() {
+	pageHidden = false;
+	if (_offlineQueue.length) _listenForReplies(_scope);
 	if (_scope.scanFailed && _scope.configuredStore && _isTabScopedStore(_scope.configuredStore) && !_scope.erased && !_scope.restoring && !_scope.draining) {
 		_scope.recoveryRetryAt = 0;
 		_recoverOfflinePersistence(_scope);
@@ -59,6 +102,7 @@ function _ensurePageShowListener() {
 	if (_pageShowInstalled) return;
 	if (typeof globalThis.addEventListener === 'function') {
 		globalThis.addEventListener('pageshow', _onPageShow);
+		globalThis.addEventListener('pagehide', _onPageHide);
 		_pageShowInstalled = true;
 	}
 }
@@ -66,6 +110,7 @@ function _removePageShowListener() {
 	if (!_pageShowInstalled) return;
 	if (typeof globalThis.removeEventListener === 'function') {
 		globalThis.removeEventListener('pageshow', _onPageShow);
+		globalThis.removeEventListener('pagehide', _onPageHide);
 	}
 	_pageShowInstalled = false;
 }
@@ -82,7 +127,7 @@ let _erasures = /* @__PURE__ */ new WeakMap();
 /** A queue scope owns its counters and storage for its entire lifetime. */
 function _newScope(store = null, persistKey = 'default', persist = undefined) {
 	return {
-		store, configuredStore: store, persistKey, persist, seq: 0,
+		store, configuredStore: store, persistKey, persist, seq: 0, tabId: '', replies: null,
 		checkpoint: { lastUploadedSeq: 0, gapDetected: false },
 		rehydratePromise: null, restoring: false, unstamped: [], scanFailed: false,
 		recoveryFailures: 0, recoveryRetryAt: 0,
@@ -221,6 +266,7 @@ export const uploading = /* @__PURE__ */ _readonlyStore(_uploadingStore);
 
 /** @internal Recompute the pending count from the live queue. */
 export function _bumpPending() {
+	if (!_offlineQueue.length && !_scope.draining) _closeReplies();
 	_pendingStore.set(_offlineQueue.length);
 }
 
@@ -234,7 +280,10 @@ function _entryKey(seq, scope = _scope, tabScoped = false) {
 	// key ranges; IndexedDB compares keys lexicographically). Multi-tab stores
 	// append `:t<12 hex>` so concurrent tabs never overwrite the same seq key.
 	const base = 'q:' + scope.persistKey + ':' + String(seq).padStart(12, '0');
-	return tabScoped ? base + ':t' + _getTabId() : base;
+	if (!tabScoped) return base;
+	scope.tabId ||= randomUuid().toLowerCase().replace(/[^0-9a-f]/g, '').padEnd(12, '0').slice(0, 12);
+	_listenForReplies(scope);
+	return base + ':t' + scope.tabId;
 }
 
 function _checkpointKey(scope = _scope) {
@@ -387,6 +436,7 @@ function _switchOfflineScope(store, key, persist, retentionMs, code = 'OFFLINE_S
 			if (!retired.erased) next.seq = Math.max(next.seq, retired.seq);
 		}
 	}
+	_closeReplies();
 	_scope = next;
 	next.restoring = !!store;
 	// Install the new scope before rejecting or notifying any application code.
@@ -438,6 +488,7 @@ export function clearOffline({ persistKey = _scope.persistKey } = {}) {
 				throw new Error('stored data remains');
 			}
 			_markOfflineRowsErased(store, keys);
+			for (const key of keys) _sendReply(key, false, { code: 'OFFLINE_CLEARED', message: 'Offline mutation was cleared' });
 		}).catch(cause => { const error = new RpcError('OFFLINE_CLEAR_FAILED', 'Offline stored data could not be erased'); error.cause = cause; throw error; });
 		scopes.set(persistKey, erased);
 		void erased.finally(() => { if (scopes.get(persistKey) === erased) scopes.delete(persistKey); }).catch(() => {});
@@ -734,8 +785,9 @@ export function _setRetryAt(entry, retryAt) {
  * @param {any} entry
  * @param {boolean} success
  * @param {boolean} [hadEarlierFailure]
+ * @param {any} [result] - value or rejection from the replay
  */
-export function _settlePersist(entry, success, hadEarlierFailure) {
+export function _settlePersist(entry, success, hadEarlierFailure, result) {
 	const original = _entryScopes.get(entry) || _scope;
 	const scope = original.successor || original;
 	original.entries.delete(entry);
@@ -744,6 +796,7 @@ export function _settlePersist(entry, success, hadEarlierFailure) {
 	if (original.store && typeof entry.rowKey === 'string') {
 		const store = original.store;
 		const key = entry.rowKey;
+		if (entry.restored) _sendReply(key, success, result);
 		void _write(store, key, () => store.delete(key)).catch(() => {});
 	}
 	if (typeof entry.seq !== 'number') return;
@@ -803,7 +856,7 @@ export function _trimQueue(max) {
 	while (_offlineQueue.length > Math.max(max, 0)) {
 		const entry = _offlineQueue.shift();
 		dropped.push(entry);
-		_settlePersist(entry, false);
+		_settlePersist(entry, false, false, { code: 'QUEUE_FULL', message: 'Offline queue full' });
 		// What is queued after it goes up later: holes in the batch's order.
 		if (typeof entry.seq === 'number') {
 			if (entry.seq < _scope.batch.failedSeq) _scope.batch.failedSeq = entry.seq;
@@ -972,7 +1025,7 @@ export function _clearGapIfClean() {
 function _putCheckpoint(scope = _scope) {
 	if (scope.erased) return;
 	const store = scope.store;
-	if (!store || scope.checkpointUnknown) return;
+	if (!store || scope.checkpointUnknown || scope.unverified) return;
 	// The stored checkpoint is not read yet while the restore runs: writing
 	// now would replace it with this page's empty one. The restore writes
 	// once it has merged the two.
@@ -1031,8 +1084,8 @@ export async function _flushOfflineWrites(scope) {
  * stored checkpoint after acquiring a cross-tab flush lock. Any entry already
  * replayed and deleted by another tab while we waited is removed from
  * `_offlineQueue` so it is never double-replayed. Returns `false` if the
- * shared store could not be read, so the caller avoids replaying unverified
- * persisted rows.
+ * shared store could not be read. Restored copies must wait, but calls from
+ * the current page can still drain with their original idempotency keys.
  * @param {any} scope
  * @returns {Promise<boolean>}
  */
@@ -1041,29 +1094,28 @@ export async function _reconcileOfflineBeforeDrain(scope) {
 	await _flushOfflineWrites(scope);
 	if (scope !== _scope || !scope.store) return false;
 	const prefix = 'q:' + scope.persistKey + ':';
-	let stored;
+	// A disconnect during either read can enqueue calls after this snapshot.
+	const candidates = _offlineQueue.filter(e => e.rowKey && (e.restored || e.persisted));
+	let missing;
+	// Do not replace another tab's checkpoint with stale local counters.
+	scope.unverified = true;
 	try {
-		stored = new Set((await _storedKeys(scope.store, prefix)).filter((key) => _seqOfRowKey(key, prefix) > 0));
-	} catch {
-		return false;
-	}
+		const stored = new Set(await _storedKeys(scope.store, prefix));
+		missing = new Set(candidates.filter(e => !stored.has(e.rowKey)));
+	} catch { /* Still merge the checkpoint before sending local calls. */ }
 	if (scope !== _scope) return false;
-	let removed = 0;
-	for (let i = _offlineQueue.length - 1; i >= 0; i--) {
-		const entry = _offlineQueue[i];
-		if (!entry.rowKey || !(entry.restored || entry.persisted)) continue;
-		if (!stored.has(entry.rowKey)) {
-			_offlineQueue.splice(i, 1);
-			entry.settled = true;
-			removed++;
-			if (!entry.restored) entry.resolve(undefined);
-		}
+	// A lock handoff can beat delivery of a posted result, especially with
+	// a synchronous custom store. Give that task a chance to run.
+	if (candidates.some(e => !e.restored && (!missing || missing.has(e)))) {
+		await new Promise(resolve => setTimer(resolve, 25));
+		if (scope !== _scope) return false;
 	}
 	// Always monotonically merge the stored checkpoint and batch state so a
 	// second tab never regresses lastUploadedSeq or drops a prior tab's hole.
 	try {
 		const cp = _rowsOf(await scope.store.getAll(_checkpointKey(scope)));
 		if (scope === _scope) {
+			scope.unverified = false;
 			for (const row of cp) {
 				const value = row && row.value;
 				if (row && row.key === _checkpointKey(scope) && value && (value.lastUploadedSeq === 0 || _validSeq(value.lastUploadedSeq))) {
@@ -1083,7 +1135,42 @@ export async function _reconcileOfflineBeforeDrain(scope) {
 			}
 		}
 	} catch {}
-	if (removed > 0) _bumpPending();
+	if (!missing || scope !== _scope) return false;
+	// A peer may have deferred an entry after this page read it. Only a
+	// carried failure needs a second scan that reads the payloads.
+	if (scope.batch.failedSeq !== Infinity && candidates.length > missing.size) {
+		try {
+			const rows = _rowsOf(await scope.store.getAll(prefix));
+			if (scope !== _scope) return false;
+			const waits = new Map(rows.map(row => [row.key, row.value?.retryAt]));
+			for (const entry of candidates) {
+				const retryAt = waits.get(entry.rowKey);
+				if (Number.isFinite(retryAt) && retryAt > (entry.retryAt ?? 0)) entry.retryAt = retryAt;
+			}
+		} catch { /* The keys were verified. Keep the known retry times. */ }
+	}
+	if (missing.size) {
+		const unknown = [];
+		let remaining = 0;
+		for (const entry of _offlineQueue) {
+			if (!missing.has(entry)) { _offlineQueue[remaining++] = entry; continue; }
+			entry.settled = true;
+			if (entry.restored) continue;
+			if (entry.seq < scope.checkpoint.lastUploadedSeq) scope.checkpoint.gapDetected = true;
+			scope.batch.failedSeq = Math.min(scope.batch.failedSeq, entry.seq);
+			unknown.push(entry);
+		}
+		_offlineQueue.length = remaining;
+		// A peer may have erased this namespace while the page was asleep.
+		// Keep the hole in memory until a later call actually goes out.
+		if (unknown.length) scope.batch.clean = false;
+		for (const entry of unknown) {
+			const error = new RpcError('OFFLINE_OUTCOME_UNKNOWN', 'The stored offline mutation disappeared without a replay result');
+			entry.reject(error);
+			if (scope === _scope) _reportDrop(entry, error);
+		}
+		_bumpPending();
+	}
 	return true;
 }
 
@@ -1168,7 +1255,7 @@ export async function _withOfflineFlushLock(scope, fn) {
  * @returns {Promise<{ acquired: boolean, released: boolean }>}
  */
 async function _withBroadcastChannelLock(scope, lockName, fn) {
-	const myId = _getTabId() + ':' + randomUuid();
+	const myId = randomUuid();
 	let bc;
 	try { bc = new globalThis.BroadcastChannel(lockName); }
 	catch { await fn({ shared: true, isReleased: () => false }); return { acquired: true, released: false }; }
@@ -1255,7 +1342,8 @@ export function _resetOffline() {
 	for (const scope of [..._scopeLockReleasers.keys()]) _releaseScopeLocks(scope);
 	_removePageShowListener();
 	_onRecoverHook = null;
-	_tabId = '';
+	pageHidden = false;
+	_closeReplies();
 	_erasures = new WeakMap();
 	_scope = _newScope();
 	_retiredScopes.clear();

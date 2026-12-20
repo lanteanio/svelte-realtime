@@ -79,7 +79,8 @@ export const emit = live((ctx, name, kind, id, value) => {
 });
 
 export const queued = live.idempotent({}, (ctx, name, id, fail = false) => {
-	if (fail) throw new LiveError('TEST_FAIL', 'Fixture queue refusal');
+	if (fail === 'busy') throw new LiveError('IDEMPOTENCY_CAPACITY', 'Try again later', { retryAfter: 60_000 });
+	if (fail) throw new LiveError('TEST_FAIL', 'Fixture queue refusal', { details: { id } });
 	const state = room(name), row = { id, value: id, version: ++state.version };
 	state.rows.set(id, row); state.effects++;
 	ctx.publish('gap:' + name, 'created', row);

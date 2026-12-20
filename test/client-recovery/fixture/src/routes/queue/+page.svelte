@@ -1,18 +1,28 @@
 <script>
 	import { onMount } from 'svelte';
-	import { configure, simulateOffline, resumeOnline, createIndexedDbStore, pendingMutations, uploading, offlineCheckpoint, offlinePersistence, status } from 'svelte-realtime/client';
+	import { configure, simulateOffline, resumeOnline, createIndexedDbStore, clearOffline, pendingMutations, uploading, offlineCheckpoint, offlinePersistence, status } from 'svelte-realtime/client';
 	import { items, queued, inspect } from '$live/gaps';
 	let rows = $state([]), pending = $state(0), active = $state(false), ready = $state(false), settled = $state([]);
 	onMount(() => {
 		const parameters = new URL(location.href).searchParams;
 		const name = parameters.get('room'), paused = parameters.get('offline') === '1';
 		const durable = createIndexedDbStore(), committed = new Set(), waiters = new Set();
-		const storage = { ...durable, async put(key, value) {
+		let unreadable = false, failedReads = 0;
+		const storage = { ...(parameters.has('delegate') ? {
+			getAll: key => durable.getAll(key), delete: key => durable.delete(key), clear: key => durable.clear(key)
+		} : durable), async keys(prefix) {
+			if (unreadable) { failedReads++; throw new Error('Keys unavailable'); }
+			return durable.keys(prefix);
+		}, async put(key, value) {
 			await durable.put(key, value);
 			if (key.startsWith('q:') && value.args?.[0] === name) committed.add(value.args[1]);
 			for (const check of [...waiters]) check();
 		} };
-		configure({ resumeGraceMs: 0, resumeMaxCursorAgeMs: 0, offline: { queue: true, persist: storage, persistKey: name, replay: 'concurrent' } });
+		const failures = [];
+		configure({ resumeGraceMs: 0, resumeMaxCursorAgeMs: 0, offline: {
+			queue: true, persist: storage, persistKey: name, replay: 'concurrent',
+			onReplayError(call, error) { failures.push({ code: error.code, details: error.details }); }
+		} });
 		if (paused) simulateOffline();
 		const store = items(name);
 		const offs = [store.subscribe(value => { if (Array.isArray(value)) rows = value; }),
@@ -25,6 +35,12 @@
 			},
 			inspect: () => inspect(name),
 			stored: () => durable.getAll('q:' + name + ':'),
+			clear: () => clearOffline(),
+			removeRows: () => durable.clear('q:' + name + ':'),
+			failReads: () => { unreadable = true; },
+			failures: () => failures,
+			failedReads: () => failedReads,
+			restoreReads: () => { unreadable = false; },
 			waitPersisted(id, timeoutMs = 5000) {
 				return new Promise((resolve, reject) => {
 					const timer = setTimeout(() => { waiters.delete(check); reject(new Error('Actual IndexedDB commit missing: ' + id)); }, timeoutMs);

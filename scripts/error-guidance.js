@@ -191,6 +191,12 @@ export const CODE_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None. The erasure is not retried automatically.',
 		nextAction: 'Inspect `cause` and the browser storage state, then call `clearOffline()` again. Do not report erasure as complete until it resolves.'
 	}),
+	OFFLINE_OUTCOME_UNKNOWN: Object.freeze({
+		cause: 'A stored call disappeared before replay and the tab that queued it received no outcome. Storage may have been cleared or another tab may have sent the call.',
+		consequence: 'The original caller rejects. The server may already have applied the mutation.',
+		automaticRecovery: 'None. Sending a second time could repeat a write.',
+		nextAction: 'Read the authoritative state before retrying. Use the same idempotency key if the handler supports it.'
+	}),
 	OFFLINE_SCOPE_CHANGED: Object.freeze({
 		cause: '`configure({ offline })` changes the persistence store or `persistKey`, or rebuilds a scope whose stored queue could not be read, while mutations are queued.',
 		consequence: 'Every outstanding mutation promise in the previous scope rejects with an OFFLINE_SCOPE_CHANGED RpcError. Rows already stored stay under their own key and are not deleted.',

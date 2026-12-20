@@ -859,7 +859,10 @@ export function configure(config: {
 		 * supplied none), so a handler wrapped in `live.idempotent` can answer
 		 * a replay after reload with its original result instead of applying
 		 * the mutation twice (see `live.idempotent` for when a replay finds
-		 * that result). Persistence failures
+		 * that result). Tabs sharing a durable queue use Web Locks when
+		 * available. A peer can return its result via BroadcastChannel. If a
+		 * stored call disappears without a known outcome, its caller rejects
+		 * with OFFLINE_OUTCOME_UNKNOWN. Persistence failures
 		 * degrade to in-memory, with a warning in development: the queue never
 		 * breaks because storage did.
 		 * @default false

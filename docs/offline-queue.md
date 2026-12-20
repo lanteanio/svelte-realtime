@@ -109,6 +109,16 @@ configure({
 
 With `persist: true`, the queue picks IndexedDB when available and memory otherwise. To choose the storage yourself, import `createIndexedDbStore` or `createMemoryStore` from `svelte-realtime/client` and pass the result as `offline.persist`. `createIndexedDbStore()` opens IndexedDB lazily in the browser. `createMemoryStore()` keeps entries only for the life of that store, which is useful in tests.
 
+## Sharing a queue across tabs
+
+Use the same store and opaque `persistKey` in tabs that share an account. Durable browser stores, including wrappers that delegate to IndexedDB, write keys of the form `q:<persistKey>:<12 digits>:t<12 hex>`. The suffix identifies one tab's queue lifetime. Tabs can assign the same sequence number without replacing each other's work. The built-in memory store remains local.
+
+On a secure origin, Web Locks serialize drains of a namespace across tabs in the same storage partition. Each tab checks which rows remain after it acquires the lock. On `pagehide` it releases the lock. Without Web Locks, tabs use a short BroadcastChannel arbitration window when available. That fallback is best effort. A suspended or busy tab can miss the window. An interrupted send can also reach the server before its row is deleted. Use `live.idempotent` for operations you cannot safely repeat.
+
+A tab that replays another tab's entry sends the result or public error details to the original caller through BroadcastChannel. A waiting tab checks stored retry times when a peer has deferred a call. Replies are transient. A peer's verified `clearOffline()` reports `OFFLINE_CLEARED` to active callers. If a stored row disappears without a reply, the caller rejects with `OFFLINE_OUTCOME_UNKNOWN`. This can happen when storage is cleared, messaging is unavailable or the original page was suspended. Check the server state before retrying.
+
+**Before downgrading**, drain the queue or explicitly erase unwanted calls using this version. The current reader accepts older keys. Version 0.6.0-next.93 and earlier ignore suffixed rows during replay and `clearOffline()`.
+
 ## Retrying a busy server
 
 Each persisted call carries an idempotency key. The queue creates one if needed. Wrap server handlers in [`live.idempotent`](idempotency.md) so a replay can receive the previous result. Choose the slot and TTL with the [storage limits](capacity.md) in mind.
@@ -139,7 +149,7 @@ Replaying a set-aside call out of order leaves `gapDetected` set. Retention, sco
 - **Restored mutations have no promise holders** (the page reloaded); their outcomes surface through `onReplayError` / `onConflict` only.
 - **Storage failures degrade, never break.** A blocked or broken IndexedDB (private windows, storage pressure) falls back to in-memory, with a warning in development: a mutation whose write failed still replays on reconnect, but it does not survive a reload, and a [connection closed for good](error-handling.md#connection-closed-for-good) rejects it.
 
-  A stored queue that cannot be read at load disables persistence for that scope, so the page writes nothing that could replace a mutation it could not read. Calling `configure` with persistence again retries the restore as a new scope; pending in-memory callers reject with `OFFLINE_SCOPE_CHANGED`. A reload also retries the scan.
+  A failed initial scan pauses persistence. The browser retries on `pageshow` or a later write after backoff. Reconfiguring persistence retries as a new scope and rejects old callers with `OFFLINE_SCOPE_CHANGED`. If a later scan fails during replay, this page sends its own calls with their idempotency keys. Restored copies wait for a later successful scan.
 
   A custom store implementing `{ getAll, put, delete, clear }` (see `OfflineStore`) can replace IndexedDB entirely; its `put` resolves once the value is stored and rejects when it could not be, and its `getAll` rejects when it could not read (an answer that is not an array counts as a failed read).
 
@@ -178,7 +188,7 @@ It clears the active queue and checkpoint, rejects its pending callers with `OFF
 
 A failed or unverifiable deletion rejects with `OFFLINE_CLEAR_FAILED`; handle that failure before claiming local data was erased. Calls created after clearing starts belong to the new queue.
 
-Requests already sent can still complete on the server; their late responses cannot recreate the erased local checkpoint. Coordinate other tabs or clients that can still write the same namespace. Account switching alone preserves former stored rows; choose explicit erasure for logout/privacy requirements.
+Stop edits in every tab before erasing. A peer may still be writing or have a request in flight. A clear cannot undo a mutation already sent to the server. Switching accounts keeps stored rows for the previous account. Use explicit erasure when logging out if they should be removed.
 
 ## Upload checkpoint and consumer stores
 

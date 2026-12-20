@@ -65,13 +65,10 @@ function _checkpointDue(value, at, occupied) {
 
 const STORAGE_TIMEOUT_MS = 5000;
 /**
- * Own enumerable Symbol carrying internal store capabilities (`durable`,
- * `tabScoped`, `health`) so decorating or wrapping a built-in store with object
- * spread (`{ ...createIndexedDbStore(), put(...) {} }`) or `Object.assign`
- * preserves cross-tab key disambiguation, flush locking, and health tracking
- * without leaking into `Object.keys` or `JSON.stringify`.
+ * Spread and independently loaded clients retain memory-store identity
+ * and health information without adding fields to serialized records.
  */
-const _STORE_META = Symbol('svelte-realtime.offlineStore');
+const _STORE_META = Symbol.for('svelte-realtime.offlineStore');
 export function _offlineStoreHealth(store) { return store?.[_STORE_META]?.health; }
 export function _markOfflineRowsErased(store, keys) {
 	const health = _offlineStoreHealth(store);
@@ -117,7 +114,9 @@ export function _isDurableStore(store) {
  * @returns {boolean}
  */
 export function _isTabScopedStore(store) {
-	return Boolean(store?.[_STORE_META]?.tabScoped);
+	// Browser stores can share data even through a delegating wrapper.
+	// Server-side stores have no browser lifecycle or adjacent tabs.
+	return !!store && (store[_STORE_META]?.durable ?? typeof globalThis.addEventListener === 'function');
 }
 
 /**
@@ -128,7 +127,7 @@ export function _isTabScopedStore(store) {
 export function createMemoryStore() {
 	const map = new Map();
 	const store = {
-		[_STORE_META]: { durable: false, tabScoped: false },
+		[_STORE_META]: { durable: false },
 		async getAll(prefix) {
 			const out = [];
 			for (const [key, value] of map) {
@@ -467,7 +466,7 @@ export function createIndexedDbStore() {
 		} catch { health.failedErasure = true; }
 	}
 	const store = {
-		[_STORE_META]: { durable: true, tabScoped: true, health },
+		[_STORE_META]: { durable: true, health },
 		getAll(prefix) { return read(prefix); },
 		keys(prefix) { return read(prefix, true); },
 		get(key) { return read(key, false, true); },

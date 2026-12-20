@@ -54,6 +54,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- Durable browser queues now use `q:<persistKey>:<12 digits>:t<12 hex>` keys and coordinate replay across tabs. A peer can return the real result or refusal. Missing rows with no reply reject with `OFFLINE_OUTCOME_UNKNOWN`. After a failed restore the browser retries on `pageshow` or a later write. **Before downgrading**, [drain or clear the queue](docs/offline-queue.md#sharing-a-queue-across-tabs). Version 0.6.0-next.93 and earlier cannot replay or clear suffixed rows.
+
 - Publish helpers (`ctx.publish`, `ctx.batch`, `ctx.publishBatched`, `ctx.publishThrottled`, `ctx.publishDebounced`, `ctx.signal` and `publish`) validate topic and event names at call time (`INVALID_TOPIC` and `INVALID_EVENT`) and contain post-call delivery failures without interrupting sibling events.
 - `live.metrics` accepts the `createMetrics()` registry from `svelte-adapter-uws-extensions/prometheus` directly, including with `{ lifeline: true }`.
 - `TestEnv.cleanup()` also releases the server state of its connections: topic counts, stale-stream timers, room presence, upload slots and push entries. Uploads in flight end with `DISCONNECTED`; calls in flight and the client handles stay usable.
