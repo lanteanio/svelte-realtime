@@ -119,6 +119,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- The npm README links directly to the 0.6 guides on GitHub's `dev` branch.
+
 - The first `onConnect` callback waits for a hidden tab to become visible. A later disconnect and reconnect still drains queued calls in the background without repeating the callback on visibility changes.
 
 - Vite keeps the offline queue when a browser alias hides the client import. An explicit `offline: false` still leaves it out.

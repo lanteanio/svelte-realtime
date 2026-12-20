@@ -339,6 +339,8 @@ function checkSourceLink(ref, path, target) {
 	return sourceAnchors.get(object).has(decoded) ? null : `no source heading produces #${decoded} in ${ref}/${path}`;
 }
 
+const guideRoot = 'https://github.com/lanteanio/svelte-realtime/blob/dev/';
+
 /**
  * Resolve one link against the document it appears in.
  * @param {string} rel
@@ -347,6 +349,19 @@ function checkSourceLink(ref, path, target) {
  * @param {{ packagedDocs?: Set<string>, packagedFiles?: Set<string> }} [options]
  */
 export function checkLink(rel, target, docs, options = {}) {
+	// npm displays this file outside a checkout. Require a branch that
+	// publishes the guides, but still check the local file, package and anchor.
+	const readme = rel === 'README.md';
+	const guide = readme && target.startsWith(guideRoot + 'docs/');
+	const styleError = 'README guide links must use ' + guideRoot + 'docs/: ' + target;
+	if (guide) target = target.slice(guideRoot.length);
+	else if (readme && /^(?:https?:)?\/\//i.test(target)) {
+		try {
+			const url = new URL(target, guideRoot);
+			if (['github.com', 'www.github.com', 'raw.githubusercontent.com'].includes(url.hostname) &&
+				/^\/lanteanio\/svelte-realtime\/(?:.*\/)?docs\//i.test(decodeURIComponent(url.pathname))) return styleError;
+		} catch { return `malformed URL: ${target}`; }
+	}
 	// A single-slash scheme typo (https:/example.com) parses as a relative
 	// path in a browser but matches the scheme regex below, so it would be
 	// waved through as external while being dead in both worlds.
@@ -384,6 +399,7 @@ export function checkLink(rel, target, docs, options = {}) {
 	try { decodedPath = decodeURIComponent(encodedPath); }
 	catch { return `malformed percent escape in path: ${encodedPath}`; }
 	const resolved = posix.normalize(posix.join(posix.dirname(rel.split('\\').join('/')), decodedPath));
+	if (readme && (guide !== resolved.startsWith('docs/') || (guide && resolved !== decodedPath))) return styleError;
 	const status = ownedPathStatus(resolved);
 	if (status === 'outside') return `path leaves repository: ${resolved}`;
 	if (status === 'missing') return `no such file with exact case: ${resolved}`;

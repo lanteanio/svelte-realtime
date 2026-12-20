@@ -384,7 +384,12 @@ Chromium coverage in `coverage/scaffold`.
 ## Documentation examples
 
 Edit examples in the relevant guide under `docs/`. Keep the README focused on
-the quick start, requirements and feature links. `npm run check:examples` reads the
+the quick start, requirements and feature links. For README links to this
+package's guides, use `https://github.com/lanteanio/svelte-realtime/blob/dev/docs/`
+followed by the guide path. The default branch lacks the 0.6 guides.
+`npm run check:links` checks the URL, packaged file and heading.
+
+`npm run check:examples` reads the
 code blocks, checks JavaScript, TypeScript, Svelte, JSON and YAML, and verifies
 package imports and member names. Check shell commands, SQL and output manually.
 

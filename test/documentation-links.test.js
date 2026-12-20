@@ -21,6 +21,27 @@ describe('documentation link gates', () => {
 			packagedDocs: new Set(['README.md']), packagedFiles: new Set(['README.md'])
 		})).toContain('target omitted from package');
 	});
+	it('requires the public dev guide URL in the package README only', () => {
+		const repo = 'https://github.com/lanteanio/svelte-realtime/';
+		const guide = 'docs/first-run.md';
+		const docs = new Map();
+		for (const target of [guide, './' + guide, '/docs/first-run.md', 'docs%2Ffirst-run.md',
+			repo + 'blob/main/' + guide, repo + 'tree/dev/' + guide, repo + guide,
+			repo.replace('https:', '') + 'blob/dev/' + guide,
+			repo.replace('https:', 'http:') + 'blob/dev/' + guide,
+			repo.replace('github.com', 'raw.githubusercontent.com') + 'dev/' + guide,
+			repo + 'blob/dev/docs/../README.md']) {
+			expect(checkLink('README.md', target, docs), target).toContain('blob/dev/docs/');
+		}
+		const canonical = repo + 'blob/dev/' + guide;
+		expect(checkLink('README.md', canonical, docs)).toBeNull();
+		expect(checkLink('README.md', canonical + '#missing', new Map([[guide, { anchors: new Set() }]]))).toContain('no heading');
+		expect(checkLink('CONTRIBUTING.md', guide, docs)).toBeNull();
+		expect(checkLink('README.md', canonical.replace('svelte-realtime', 'svelte-adapter-uws'), docs)).toBeNull();
+		expect(checkLink('README.md', canonical, docs, {
+			packagedDocs: new Set(['README.md']), packagedFiles: new Set(['README.md'])
+		})).toContain('target omitted from package');
+	});
 	it('reports redirects, soft 404s and hard failures separately from successful pages', async () => {
 		const fetchImpl = async (url) => {
 			const pathname = new URL(url).pathname;
