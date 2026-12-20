@@ -2013,12 +2013,6 @@ Some development logs include the original error from an application hook, store
 - Message pattern: <code>[svelte-realtime] offline.beforeReplay returned a promise; it must answer synchronously, so the call is dropped as STALE.</code>
 - [src/client/misc.js](../src/client/misc.js) (`console.warn`)
 
-<a id="diagnostic-console-4103ebf040835c26"></a>
-### <code>console-4103ebf040835c26</code>
-
-- Message pattern: <code>[svelte-realtime] live.multiplayer(): dropping a reaction - &lt;reason&gt;.\n  Tokens must be non-empty strings up to &lt;value&gt; UTF-8 bytes and metadata must be a JSON-safe plain object up to &lt;value&gt; UTF-8 bytes (max &lt;value&gt; entries/elements, depth &lt;value&gt;). This warning fires once per reason per process.\n  See: https://svti.me/multiplayer</code>
-- [src/server/multiplayer.js](../src/server/multiplayer.js) (`console.warn`)
-
 <a id="diagnostic-console-4195c6cf9fb0a6c3"></a>
 ### <code>console-4195c6cf9fb0a6c3</code>
 
@@ -2180,6 +2174,12 @@ Some development logs include the original error from an application hook, store
 
 - Message pattern: <code>[svelte-realtime] live.access.owner() denied a connection whose identity lives in `&lt;alias&gt;`, not `id`.\n  owner() reads the ONE field you name (default `id`); guard({ authenticated: true }) probes id / user_id / userId.\n  Name the field explicitly - live.access.owner('&lt;alias&gt;') - or expose that value as `id`.</code>
 - [src/server.js](../src/server.js) (`console.warn`)
+
+<a id="diagnostic-console-71761a5b86366fb0"></a>
+### <code>console-71761a5b86366fb0</code>
+
+- Message pattern: <code>[svelte-realtime] live.multiplayer(): dropping a reaction - &lt;reason&gt;.\n  Use a non-empty token up to &lt;value&gt; UTF-8 bytes and plain JSON metadata (max &lt;value&gt; entries/elements, depth &lt;value&gt;). The serialized { token, ...metadata } must fit in &lt;value&gt; UTF-8 bytes before the server adds the sender key. This warning fires once per reason per process.\n  See: https://svti.me/multiplayer</code>
+- [src/server/multiplayer.js](../src/server/multiplayer.js) (`console.warn`)
 
 <a id="diagnostic-console-71c740c9b0e6a5f3"></a>
 ### <code>console-71c740c9b0e6a5f3</code>
