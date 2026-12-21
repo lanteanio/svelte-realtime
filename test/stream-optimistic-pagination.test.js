@@ -577,6 +577,24 @@ describe('keyed-stream snapshot deduplication and non-object guards', () => {
 			warn.mockRestore();
 		}
 	});
+
+	it.each([
+		['crud', { merge: 'crud', key: 'id', max: 2 }, 'refreshed', 'updated', 'deleted', (id, v) => ({ id, v })],
+		['presence', { merge: 'presence', max: 2 }, 'set', 'update', 'leave', (key, v) => ({ key, v })],
+		['cursor', { merge: 'cursor', max: 2 }, 'set', 'update', 'remove', (key, v) => ({ key, v })]
+	])('%s: later events reach the right rows after a snapshot longer than max', async (merge, options, replace, update, remove, row) => {
+		const ctx = await openStream('keyed/capped-' + merge, 't-keyed-capped-' + merge, [], options, { max: 2 });
+		try {
+			emit('t-keyed-capped-' + merge, { event: replace, data: [row(1, 'a'), row(2, 'b'), row(3, 'c'), row(4, 'd')] });
+			expect(ctx.last()).toEqual([row(3, 'c'), row(4, 'd')]);
+			emit('t-keyed-capped-' + merge, { event: update, data: row(4, 'new') });
+			expect(ctx.last()).toEqual([row(3, 'c'), row(4, 'new')]);
+			emit('t-keyed-capped-' + merge, { event: remove, data: row(3) });
+			expect(ctx.last()).toEqual([row(4, 'new')]);
+		} finally {
+			ctx.unsub();
+		}
+	});
 });
 
 describe('multi-writer unkeyed confirmation and partial multi-row replay', () => {
