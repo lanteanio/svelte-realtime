@@ -1,3 +1,4 @@
+import * as Y from 'yjs';
 import { live, guard, LiveError } from 'svelte-realtime/server';
 import { applyMotion } from '../lib/motion.js';
 
@@ -59,6 +60,44 @@ export const motion = live.smooth({
 export const document = live.doc({
 	topic: (ctx, name) => 'gap-doc:' + name,
 	guard: ctx => typeof ctx.user?.id === 'string'
+});
+
+const largeSnapshots = new Map();
+function buildLargeSnapshot(targetBytes) {
+	const doc = new Y.Doc();
+	const root = doc.getMap('root');
+	let i = 0;
+	while (true) {
+		const cur = Y.encodeStateAsUpdate(doc);
+		const rem = targetBytes - cur.byteLength;
+		if (rem <= 64) {
+			if (rem > 16) root.set('tail', 't'.repeat(rem - 12));
+			break;
+		}
+		const len = Math.min(4096, rem - 24);
+		if (len <= 0) break;
+		root.set('k' + String(i).padStart(4, '0'), String.fromCharCode(97 + (i % 26)).repeat(len));
+		i++;
+	}
+	const bytes = Y.encodeStateAsUpdate(doc);
+	const meta = { bytes: bytes.byteLength, size: root.size, first: root.get('k0000'), lastKey: 'k' + String(i - 1).padStart(4, '0'), last: root.get('k' + String(i - 1).padStart(4, '0')) };
+	doc.destroy();
+	return { bytes, meta };
+}
+
+export const seedLargeDoc = live((_ctx, name, targetBytes) => {
+	const built = buildLargeSnapshot(targetBytes);
+	largeSnapshots.set('gap-large:' + name, built.bytes);
+	return built.meta;
+});
+
+export const largeDoc = live.map({
+	topic: (ctx, name) => 'gap-large:' + name,
+	guard: ctx => typeof ctx.user?.id === 'string',
+	persist: {
+		load: topic => largeSnapshots.get(topic) ?? null,
+		store: (topic, bytes) => { largeSnapshots.set(topic, bytes); }
+	}
 });
 
 export const timeline = live.stream((ctx, name) => 'gap-latest:' + name, (_ctx, name) => {

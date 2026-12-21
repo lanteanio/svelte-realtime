@@ -131,8 +131,8 @@ export async function runCrdtConvergence(config = {}) {
 				if (frame.topic === '__crdt:' + topic && frame.data?.op === 'update') peer.updates.push(Uint8Array.from(frame.data.bytes));
 			});
 			await until(() => peer.socket.readyState === WebSocket.OPEN, 'native socket');
-			const reply = await call(peer, paths[0], [[], index + 1]);
-			Y.applyUpdate(doc, Uint8Array.from(reply.diff));
+			const reply = await syncCall(peer, paths[0], [[], index + 1]);
+			Y.applyUpdate(doc, reply.diff);
 			doc.on('update', (bytes, origin) => { if (origin !== 'delivery') updates.push({ actor: index, bytes }); });
 		}
 		for (let index = 0; index < operations; index++) {
@@ -175,14 +175,14 @@ export async function runCrdtConvergence(config = {}) {
 		}
 		// Each socket's own RPC answer is a transport barrier for its received frames.
 		const replies = [];
-		for (let index = 0; index < peers.length; index++) replies.push(await call(peers[index], paths[0], [[], index + 1]));
+		for (let index = 0; index < peers.length; index++) replies.push(await syncCall(peers[index], paths[0], [[], index + 1]));
 		for (const peer of peers) {
 			const deliveries = fault === 'ordered' ? peer.updates : shuffle(peer.updates.concat(peer.updates.filter((_bytes, index) => index % 4 === 0)), rng);
 			for (const bytes of deliveries) Y.applyUpdate(peer.doc, bytes, 'delivery');
 		}
 		const authority = new Y.Doc();
 		let authoritative;
-		try { Y.applyUpdate(authority, Uint8Array.from(replies[0].diff)); authoritative = snapshot(authority); } finally { authority.destroy(); }
+		try { Y.applyUpdate(authority, replies[0].diff); authoritative = snapshot(authority); } finally { authority.destroy(); }
 		const retainedById = new Map();
 		const winners = new Map();
 		for (const operation of model) {
@@ -232,6 +232,22 @@ export async function runCrdtConvergence(config = {}) {
 			}
 		}
 	}
+}
+async function syncCall(peer, path, args) {
+	const reply = await call(peer, path, args);
+	const first = Buffer.from(reply.diff, 'base64');
+	if (!reply.sync) return { ...reply, diff: first };
+	const { token, parts, bytes } = reply.sync;
+	const full = new Uint8Array(bytes);
+	full.set(first, 0);
+	let offset = first.length;
+	for (let part = 1; part < parts; part++) {
+		const chunk = await call(peer, path, [null, args[1], { token, part }]);
+		const piece = Buffer.from(chunk.diff, 'base64');
+		full.set(piece, offset);
+		offset += piece.length;
+	}
+	return { ...reply, diff: full };
 }
 async function call(peer, path, args) {
 	const id = 'oracle-' + peer.calls++;

@@ -66,7 +66,7 @@ it.each([false, true])('returns the exact missing edit for either state vector r
 	const coordinator = transport(binary);
 	const { base, vector, full, diff } = document();
 	const { topic, declKey, sync, call } = await mount(coordinator, full);
-	expect(Array.isArray(sync.diff) && Array.isArray(sync.sv)).toBe(true);
+	expect(typeof sync.diff === 'string' && typeof sync.sv === 'string').toBe(true);
 	expect(coordinator.requestSync.mock.calls[0][2]).toBeInstanceOf(binary ? Uint8Array : Array);
 	const [handlers] = coordinator.onMessage.mock.calls[0];
 	for (const sv of [vector, Array.from(vector)]) {
@@ -135,7 +135,7 @@ it('checks current ownership without encoding and merges both byte formats witho
 	handlers.onSyncReply(declKey, topic, edit('typedReply'));
 	handlers.onSyncReply(declKey, topic, Array.from(edit('arrayReply')));
 	const replica = new Y.Doc();
-	Y.applyUpdate(replica, new Uint8Array((await call('sync')).diff));
+	Y.applyUpdate(replica, Buffer.from((await call('sync')).diff, 'base64'));
 	expect(replica.getMap('fields').toJSON()).toEqual({ typed: true, array: true, typedReply: true, arrayReply: true });
 	expect(platform.published.filter(m => m.event === 'crdt')).toHaveLength(4);
 	expect(coordinator.relayUpdate).not.toHaveBeenCalled();

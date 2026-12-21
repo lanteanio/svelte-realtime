@@ -548,14 +548,14 @@ describe('real adapter: shared surfaces across replicas alongside tenant-isolate
 		// Re-sync from guest sees acme's shared edit; tenant doc on the exact same logical name 'main' stays empty!
 		const sdG2 = await guest.rpc('sh/sdoc/__doc/sync', ['main', [], 2]);
 		const checkShared = new Y.Doc();
-		Y.applyUpdate(checkShared, Uint8Array.from(sdG2.data.diff));
+		Y.applyUpdate(checkShared, Buffer.from(sdG2.data.diff, 'base64'));
 		expect(checkShared.getMap('m').toJSON()).toEqual({ from: 'acme' });
 		checkShared.destroy();
 
 		const tdA = await acme.rpc('sh/tdoc/__doc/sync', ['main', [], 1]);
 		expect(tdA.data.topic).toBe('@t/acme/canvas:main');
 		const checkTenant = new Y.Doc();
-		Y.applyUpdate(checkTenant, Uint8Array.from(tdA.data.diff));
+		Y.applyUpdate(checkTenant, Buffer.from(tdA.data.diff, 'base64'));
 		expect(checkTenant.getMap('m').toJSON()).toEqual({});
 		checkTenant.destroy();
 
@@ -641,7 +641,7 @@ describe('real adapter: shared surfaces across replicas alongside tenant-isolate
 		const restored = await acmeResumed.rpc('sh/sdoc/__doc/sync', ['main', [], 3]);
 		expect(restored.data.topic).toBe('@s/canvas:main');
 		const reloaded = new Y.Doc();
-		Y.applyUpdate(reloaded, Uint8Array.from(restored.data.diff));
+		Y.applyUpdate(reloaded, Buffer.from(restored.data.diff, 'base64'));
 		expect(reloaded.getMap('m').toJSON()).toEqual({ from: 'acme' });
 		reloaded.destroy();
 		const [mpAResumed, ownAResumed] = await Promise.all([

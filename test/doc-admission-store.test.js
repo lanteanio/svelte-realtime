@@ -109,7 +109,7 @@ async function worker(user, options, clustered = true) {
 		async read() {
 			const reply = await sync();
 			expect(reply).toMatchObject({ ok: true, data: { topic } });
-			return decode(reply.data.diff);
+			return decode(Buffer.from(reply.data.diff, 'base64'));
 		},
 		delivered: () => decode(...platform.published.filter(p => p.event === 'crdt').map(p => p.data.bytes))
 	};

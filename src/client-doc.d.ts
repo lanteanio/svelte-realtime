@@ -122,9 +122,14 @@ export function _acquireDoc(
 	cacheKey: string,
 	kind: 'doc' | 'map' | 'array',
 	makeChannel: (
-		bindMount: (topic: string, mountId: number, limits?: { maxUpdateBytes?: number; maxFrameBytes?: number }) => void,
+		bindMount: (topic: string, mountId: number, limits?: { maxUpdateBytes?: number; maxFrameBytes?: number; diff?: Uint8Array | number[] }) => void,
 		sendUpdate: (path: string, roomArgs: any[], bytes: number[], mountId: number, send: (...args: any[]) => void) => void,
-		canSendBinaryUpdate: (length: number) => boolean
+		canSendBinaryUpdate: (length: number) => boolean,
+		syncDoc: (
+			stateVector: number[],
+			mountId: number,
+			callSync: (stateVector: number[] | null, mountId: number, part?: { token: string; part: number }) => Promise<any>
+		) => Promise<any>
 	) => unknown,
 	status?: Readable<string>
 ): DocHandle | DocMap | DocList;

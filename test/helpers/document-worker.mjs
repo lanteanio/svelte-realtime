@@ -78,7 +78,7 @@ const connection = connect({ url: server.wsUrl });
 const runes = await loadRunes();
 const [sync, update, close] = ['sync', 'update', 'close'].map(method => __rpc(path + '/__doc/' + method));
 let mounts = 0;
-const acquire = () => runes._acquireDoc(path, 'map', (bindMount, sendUpdate, canSendBinaryUpdate) => {
+const acquire = () => runes._acquireDoc(path, 'map', (bindMount, sendUpdate, canSendBinaryUpdate, syncDoc) => {
 	let mountId;
 	mounts++;
 	return createCrdtChannel({
@@ -88,7 +88,7 @@ const acquire = () => runes._acquireDoc(path, 'map', (bindMount, sendUpdate, can
 			sendUpdate: bytes => sendUpdate(updatePath, [], bytes, mountId, (...args) => update.send(...args)),
 			async sync(vector, id) {
 				mountId = id;
-				const reply = await sync(vector, id);
+				const reply = await syncDoc(vector, id, (...args) => sync(...args));
 				bindMount(reply?.topic, id, reply);
 				return reply;
 			},
@@ -120,8 +120,21 @@ const actions = {
 		await until(() => view.size >= count && view.synced && !view.degraded, count + ' entries');
 		// What the server holds, read through a second mount of its own.
 		const reply = await sync([], 0);
+		let bytes = Buffer.from(reply.diff, 'base64');
+		if (reply.sync) {
+			const full = new Uint8Array(reply.sync.bytes);
+			full.set(bytes, 0);
+			let offset = bytes.length;
+			for (let part = 1; part < reply.sync.parts; part++) {
+				const chunk = await sync(null, 0, { token: reply.sync.token, part });
+				const piece = Buffer.from(chunk.diff, 'base64');
+				full.set(piece, offset);
+				offset += piece.length;
+			}
+			bytes = Buffer.from(full);
+		}
 		close.send(0);
-		return { ...state(), server: reply.diff };
+		return { ...state(), server: Array.from(bytes) };
 	},
 	async state() { return state(); },
 	async refusal() { await until(() => view.lastRefusal && view.synced, 'a refusal'); return state(); },

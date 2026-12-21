@@ -152,7 +152,7 @@ it('a read-only sync invalidates pending writes before its excess mount is refus
 		mode = 'allow';
 		const result = await call(peer, 'sync', 'one', 1);
 		expect(result.ok).toBe(true);
-		Y.applyUpdate(replica, Uint8Array.from(result.data.diff));
+		Y.applyUpdate(replica, Buffer.from(result.data.diff, 'base64'));
 		expect(replica.getMap('root').toJSON()).toEqual({});
 	} finally { draft.destroy(); replica.destroy(); }
 });

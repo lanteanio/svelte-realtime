@@ -196,14 +196,14 @@ describe('forget cascade.crdt under tenancy', () => {
 		const acmeAfter = await call(acmeWs2, 'ft/doc/__doc/sync', [logicalName, [], 1]);
 		expect(acmeAfter.ok).toBe(true);
 		const acmeDoc = new Y.Doc();
-		Y.applyUpdate(acmeDoc, Uint8Array.from(acmeAfter.data.diff));
+		Y.applyUpdate(acmeDoc, Buffer.from(acmeAfter.data.diff, 'base64'));
 		expect(acmeDoc.getMap('body').toJSON()).toEqual({});
 		acmeDoc.destroy();
 
 		const globexAfter = await call(globexWs, 'ft/doc/__doc/sync', [logicalName, [], 2]);
 		expect(globexAfter.ok).toBe(true);
 		const globexDoc = new Y.Doc();
-		Y.applyUpdate(globexDoc, Uint8Array.from(globexAfter.data.diff));
+		Y.applyUpdate(globexDoc, Buffer.from(globexAfter.data.diff, 'base64'));
 		expect(globexDoc.getMap('body').toJSON()).toEqual({ secret: 'bob-data' });
 		globexDoc.destroy();
 	});

@@ -418,4 +418,75 @@ describe('document runes: reactions that build what they read', () => {
 		} finally { handle.destroy(); }
 	});
 
+	it('ignores stale concurrent sync attempts so they cannot clear or poison DOCUMENT_TOO_LARGE state', async () => {
+		const { doc } = await loadRunes();
+		let syncFn;
+		const handle = doc._acquireDoc('test-stale-sync-attempt', 'doc', (_bind, _send, _canBin, syncDoc) => {
+			syncFn = syncDoc;
+			return fakeChannel();
+		});
+		try {
+			const gateA = Promise.withResolvers();
+			const attemptA = syncFn([0], 1, () => gateA.promise);
+
+			// A newer sync attempt starts on the same channel generation and hits DOCUMENT_TOO_LARGE.
+			const tooLarge = Object.assign(new Error('Too large'), {
+				code: 'DOCUMENT_TOO_LARGE', params: { limit: 100, actual: 200 }
+			});
+			const attemptB = syncFn([0], 1, () => Promise.reject(tooLarge));
+			await flush();
+			expect(handle.degraded).toBe(true);
+			expect(handle.lastRefusal?.code).toBe('DOCUMENT_TOO_LARGE');
+
+			// Stale attempt A now rejects transiently: it must NOT clear degraded or overwrite state.
+			gateA.reject(new Error('stale disconnect'));
+			expect(await attemptA).toBeNull();
+			await flush();
+			expect(handle.degraded).toBe(true);
+			expect(handle.lastRefusal?.code).toBe('DOCUMENT_TOO_LARGE');
+
+			// A third attempt succeeds; a stale DOCUMENT_TOO_LARGE from an older attempt must not poison it.
+			const gateC = Promise.withResolvers();
+			const attemptC = syncFn([0], 1, () => gateC.promise);
+			const attemptD = syncFn([0], 1, () => Promise.resolve({ topic: 'doc:ok', diff: '', sv: '' }));
+			expect(await attemptD).toMatchObject({ topic: 'doc:ok' });
+			expect(handle.degraded).toBe(false);
+
+			gateC.reject(tooLarge);
+			expect(await attemptC).toBeNull();
+			await flush();
+			expect(handle.degraded).toBe(false);
+			void attemptB;
+		} finally { handle.destroy(); }
+	});
+
+	it('returns an empty object when destroyed after part 0 claimed a server mount so the channel sends close', async () => {
+		const { doc } = await loadRunes();
+		let syncFn;
+		const handle = doc._acquireDoc('test-destroy-mid-chunked', 'doc', (_bind, _send, _canBin, syncDoc) => {
+			syncFn = syncDoc;
+			return fakeChannel();
+		});
+		const part0Gate = Promise.withResolvers();
+		let part1Calls = 0;
+		const pending = syncFn([0], 7, (_sv, _id, part) => {
+			if (part) {
+				part1Calls++;
+				return Promise.resolve({ part: 1, parts: 2, diff: 'AQID' });
+			}
+			return part0Gate.promise;
+		});
+		handle.destroy();
+		part0Gate.resolve({
+			topic: 'doc:big',
+			diff: 'AQID',
+			sv: '',
+			sync: { token: 'tok', parts: 2, bytes: 6 }
+		});
+		// Object reply without topic lets channel.js trigger follow-up closeMount()
+		// while skipping part 1 and keeping bindMount a no-op.
+		expect(await pending).toEqual({});
+		expect(part1Calls).toBe(0);
+	});
+
 });

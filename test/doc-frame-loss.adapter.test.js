@@ -101,11 +101,11 @@ function declare(options = {}, lazy = false) {
 async function mount(base, reconcileIntervalMs, negotiatedUpdates = false, kind = 'map') {
 	const call = __rpc(base + '/__doc/sync');
 	let answered = 0;
-	const sync = (sv, mountId) => call(sv, mountId).finally(() => { answered++; });
+	const sync = (...args) => call(...args);
 	const updatePath = base + '/__doc/update';
 	const update = __rpc(updatePath);
 	const close = __rpc(base + '/__doc/close');
-	const view = runes._acquireDoc(base, kind, (bindMount, sendUpdate, canSendBinaryUpdate) => {
+	const view = runes._acquireDoc(base, kind, (bindMount, sendUpdate, canSendBinaryUpdate, syncDoc) => {
 		let mountId;
 		return createCrdtChannel({
 			reconcileIntervalMs,
@@ -118,7 +118,7 @@ async function mount(base, reconcileIntervalMs, negotiatedUpdates = false, kind 
 				}),
 				sync: async (sv, id) => {
 					mountId = id;
-					const reply = await sync(sv, id);
+					const reply = await syncDoc(sv, id, (...args) => sync(...args)).finally(() => { answered++; });
 					bindMount(reply?.topic, id, reply);
 					return reply;
 				},
@@ -166,7 +166,7 @@ async function writer(base) {
 	ws.send(JSON.stringify({ rpc: base + '/__doc/sync', id: 'w-sync', args: [Array.from(Y.encodeStateVector(doc)), 1] }));
 	await until(() => replies.has('w-sync'), 'the writer to sync');
 	const diff = replies.get('w-sync').data?.diff;
-	if (diff && diff.length > 0) Y.applyUpdate(doc, Uint8Array.from(diff));
+	if (diff && diff.length > 0) Y.applyUpdate(doc, typeof diff === 'string' ? Buffer.from(diff, 'base64') : Uint8Array.from(diff));
 	return {
 		updates,
 		set(key, value) {
@@ -201,7 +201,7 @@ describe.each(['JSON', 'negotiated'])('document validation over %s updates', mod
 	function readMap(bytes) {
 		const copy = new Y.Doc();
 		try {
-			Y.applyUpdate(copy, Uint8Array.from(bytes));
+			Y.applyUpdate(copy, typeof bytes === 'string' ? Buffer.from(bytes, 'base64') : Uint8Array.from(bytes));
 			return copy.getMap('root').toJSON();
 		} finally { copy.destroy(); }
 	}
@@ -317,7 +317,7 @@ describe('document authority byte budgets', () => {
 		const final = await sync([], 2);
 		const doc = new Y.Doc();
 		try {
-			Y.applyUpdate(doc, Uint8Array.from(final.diff));
+			Y.applyUpdate(doc, Buffer.from(final.diff, 'base64'));
 			expect(doc.getMap('root').toJSON()).toEqual({ accepted: 'first', later: true });
 		} finally { doc.destroy(); }
 	});
@@ -397,7 +397,7 @@ describe('document authority byte budgets', () => {
 		const final = await __rpc(base + '/__doc/sync')([], 2);
 		const doc = new Y.Doc();
 		try {
-			Y.applyUpdate(doc, Uint8Array.from(final.diff));
+			Y.applyUpdate(doc, Buffer.from(final.diff, 'base64'));
 			expect(doc.getMap('root').toJSON()).toEqual({ accepted: 'first', later: true });
 		} finally { doc.destroy(); }
 	});
@@ -412,7 +412,7 @@ describe('document authority byte budgets', () => {
 		const baseline = await sync([], 2);
 		const readback = new Y.Doc();
 		try {
-			Y.applyUpdate(readback, Uint8Array.from(baseline.diff));
+			Y.applyUpdate(readback, Buffer.from(baseline.diff, 'base64'));
 			expect(readback.getMap('root').get('committed')).toBe(committed);
 		} finally { readback.destroy(); }
 

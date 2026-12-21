@@ -95,7 +95,7 @@ async function read(peer, args = [[], 1]) {
 	expect(response.ok).toBe(true);
 	const result = new Y.Doc();
 	try {
-		Y.applyUpdate(result, Uint8Array.from(response.data.diff));
+		Y.applyUpdate(result, Buffer.from(response.data.diff, 'base64'));
 		return result.getMap('root').toJSON();
 	} finally { result.destroy(); }
 }

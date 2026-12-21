@@ -237,8 +237,8 @@ describe('live.doc sync', () => {
 		expect(res.data).toMatchObject({ maxUpdateBytes: 262144, maxFrameBytes: 1048576 });
 		expect(typeof res.data.t).toBe('number');
 		expect(res.data.access).toEqual({ read: true, write: true, comment: true });
-		expect(res.data.diff).toEqual([1, 2, 3]);
-		expect(res.data.sv).toEqual([9]);
+		expect(res.data.diff).toBe(Buffer.from([1, 2, 3]).toString('base64'));
+		expect(res.data.sv).toBe(Buffer.from([9]).toString('base64'));
 		expect(ws.isSubscribed('__crdt:' + topic('r1'))).toBe(true);
 		expect(rt.calls.acquire).toEqual([topic('r1')]);
 		expect(rt.calls.diff[0].sv).toEqual([0]); // the client vector reached the diff
@@ -372,6 +372,91 @@ describe('live.doc sync', () => {
 		expect(res.ok).toBe(false);
 		expect(gated.calls.acquire).toHaveLength(1);
 		expect(gated.calls.release).toHaveLength(1); // no leaked reference
+	});
+
+	it('expires an unfinished chunked snapshot after its deadline and clears snapshots on close or erasure', async () => {
+		const big = new Uint8Array(600 * 1024);
+		for (let i = 0; i < big.length; i++) big[i] = i & 0xff;
+		_resetCrdt();
+		const chunkRt = fakeRuntime();
+		chunkRt.authority.diff = () => big;
+		chunkRt.authority.drop = () => true;
+		_setCrdtRuntime(chunkRt.mod);
+		const { name } = declareBoard();
+		const ws = mockWs({ id: 'u1' });
+		const platform = wirePlatform();
+
+		const first = await call(ws, platform, name + '/board/__doc/sync', ['r1', [], 1]);
+		expect(first.ok).toBe(true);
+		expect(first.data.sync).toMatchObject({ parts: 2, bytes: big.length });
+		const token = first.data.sync.token;
+
+		// Advancing past the 15s deadline evicts the snapshot.
+		await vi.advanceTimersByTimeAsync(15001);
+		expect(await call(ws, platform, name + '/board/__doc/sync', ['r1', null, 1, { token, part: 1 }]))
+			.toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+
+		// A fresh sync followed by erasure evicts the snapshot immediately.
+		const second = await call(ws, platform, name + '/board/__doc/sync', ['r1', [], 1]);
+		expect(second.ok).toBe(true);
+		_purgeCrdtDocs([second.data.topic]);
+		expect(await call(ws, platform, name + '/board/__doc/sync', ['r1', null, 1, { token: second.data.sync.token, part: 1 }]))
+			.toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+	});
+
+	it('caps per-connection in-flight chunked snapshots with OVERLOADED without leaking mounts', async () => {
+		const sixMib = new Uint8Array(6 * 1024 * 1024);
+		_resetCrdt();
+		const chunkRt = fakeRuntime();
+		chunkRt.authority.diff = () => sixMib;
+		_setCrdtRuntime(chunkRt.mod);
+		const { name } = declareBoard();
+		const ws = mockWs({ id: 'u1' });
+		const platform = wirePlatform();
+
+		// 2 mounts * 6 MiB = 12 MiB fits within the 16 MiB per-connection budget.
+		expect((await call(ws, platform, name + '/board/__doc/sync', ['r1', [], 1])).ok).toBe(true);
+		expect((await call(ws, platform, name + '/board/__doc/sync', ['r2', [], 2])).ok).toBe(true);
+		// A 3rd concurrent 6 MiB snapshot would reach 18 MiB > 16 MiB: refused with OVERLOADED and released cleanly.
+		expect(await call(ws, platform, name + '/board/__doc/sync', ['r3', [], 3]))
+			.toMatchObject({ ok: false, code: 'OVERLOADED' });
+		expect(chunkRt.calls.acquire).toEqual([expect.stringContaining(':r1'), expect.stringContaining(':r2'), expect.stringContaining(':r3')]);
+		expect(chunkRt.calls.release).toEqual([expect.stringContaining(':r3')]);
+	});
+
+	it('refuses an oversized state vector whose metadata alone cannot fit in a sync frame', async () => {
+		const giantSv = new Uint8Array(800 * 1024);
+		_resetCrdt();
+		const chunkRt = fakeRuntime();
+		chunkRt.authority.stateVector = () => giantSv;
+		_setCrdtRuntime(chunkRt.mod);
+		const { name } = declareBoard();
+		const ws = mockWs({ id: 'u1' });
+		const platform = wirePlatform();
+
+		const res = await call(ws, platform, name + '/board/__doc/sync', ['r1', [], 1]);
+		expect(res).toMatchObject({ ok: false, code: 'DOCUMENT_TOO_LARGE' });
+		expect(res.params.actual).toBeGreaterThan(res.params.limit);
+		expect(chunkRt.calls.release).toHaveLength(1);
+	});
+
+	it('still serves a tiny diff when metadata leaves less than 4 KiB but the single frame fits', async () => {
+		// 781,000 raw sv bytes -> ~1,041,336 base64 chars; leaves ~2.9 KiB under DOC_SYNC_FRAME_LIMIT.
+		// A 3-byte diff fits in one frame and must succeed rather than failing with actual <= limit.
+		const tightSv = new Uint8Array(781000);
+		_resetCrdt();
+		const chunkRt = fakeRuntime();
+		chunkRt.authority.stateVector = () => tightSv;
+		chunkRt.authority.diff = () => new Uint8Array([1, 2, 3]);
+		_setCrdtRuntime(chunkRt.mod);
+		const { name } = declareBoard();
+		const ws = mockWs({ id: 'u1' });
+		const platform = wirePlatform();
+
+		const res = await call(ws, platform, name + '/board/__doc/sync', ['r1', [], 1]);
+		expect(res.ok).toBe(true);
+		expect(res.data.diff).toBe(Buffer.from([1, 2, 3]).toString('base64'));
+		expect(res.data.sync).toBeUndefined();
 	});
 });
 
@@ -959,7 +1044,7 @@ describe('live.doc cluster persistence and sync replies (real replica)', () => {
 	}
 	function decode(...updates) {
 		const doc = new Y.Doc();
-		for (const u of updates) Y.applyUpdate(doc, new Uint8Array(u));
+		for (const u of updates) Y.applyUpdate(doc, typeof u === 'string' ? Buffer.from(u, 'base64') : new Uint8Array(u));
 		return doc.getMap('m').toJSON();
 	}
 

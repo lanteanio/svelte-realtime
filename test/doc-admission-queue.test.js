@@ -47,8 +47,10 @@ async function editor(board, platform, id) {
 		ctx, doc,
 		async sync() {
 			const reply = await board.__docSync(ctx, Array.from(Y.encodeStateVector(doc)), id);
-			if (reply.diff.length) Y.applyUpdate(doc, Uint8Array.from(reply.diff), 'server');
-			return { ...reply, missing: Y.encodeStateAsUpdate(doc, Uint8Array.from(reply.sv)) };
+			const diff = Buffer.from(reply.diff, 'base64');
+			const sv = Buffer.from(reply.sv, 'base64');
+			if (diff.length) Y.applyUpdate(doc, diff, 'server');
+			return { ...reply, diff, sv, missing: Y.encodeStateAsUpdate(doc, sv) };
 		},
 		edit(key, value = true) {
 			let bytes;

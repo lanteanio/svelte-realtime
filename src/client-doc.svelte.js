@@ -30,12 +30,30 @@ import { _setCrdtDegraded } from './client/health.js';
 import { microtask, setTimer, clearTimer, randomFloat } from './client-runtime.js';
 import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, DOC_RESYNC_EVENT } from './shared/doc-refusal.js';
 
-/** @typedef {{ maxUpdateBytes?: number, maxFrameBytes?: number, diff?: number[] }} DocSendLimits */
+/** @typedef {{ maxUpdateBytes?: number, maxFrameBytes?: number, diff?: Uint8Array | number[] }} DocSendLimits */
 /** @typedef {{ code: string, message: string, params?: { limit?: number, actual?: number } }} DocRefusal */
 /** @typedef {(topic: string, mountId: number, limits?: DocSendLimits) => void} BindDocMount */
 /** @typedef {(path: string, roomArgs: any[], bytes: number[], mountId: number, send: (...args: any[]) => void) => void} SendDocUpdate */
 /** @typedef {(length: number) => boolean} CanSendBinaryUpdate */
+/** @typedef {(sv: number[], id: number, callSync: (sv: number[] | null, id: number, part?: { token: string, part: number }) => Promise<any>) => Promise<any>} SyncDoc */
 const frameEncoder = new TextEncoder();
+
+/** @param {unknown} value @returns {Uint8Array} */
+function _decodeDocBytes(value) {
+	if (value instanceof Uint8Array) return value;
+	if (typeof value === 'string') {
+		if (value.length === 0) return new Uint8Array(0);
+		if (typeof /** @type {any} */ (Uint8Array).fromBase64 === 'function') {
+			return /** @type {any} */ (Uint8Array).fromBase64(value);
+		}
+		const binary = atob(value);
+		const out = new Uint8Array(binary.length);
+		for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+		return out;
+	}
+	if (Array.isArray(value)) return Uint8Array.from(value);
+	return new Uint8Array(0);
+}
 /** Wait before syncing again for an edit the server asked for, doubled up to the maximum while it keeps asking. */
 const RESYNC_MIN_MS = 50;
 const RESYNC_MAX_MS = 2000;
@@ -131,26 +149,32 @@ class SharedDoc {
 	#unsubs = [];
 	#healthFlagged = false;
 	#syncFailing = false;
+	#syncBlocked = false;
 	/** The server lacks an edit it would accept, so this view is ahead of it. */
 	#ahead = false;
 	/** @type {any} */
 	#resyncTimer = null;
 	#resyncWaiting = false;
 	#resyncDelay = RESYNC_MIN_MS;
+	/** @type {((value: any) => void) | null} */
+	#unparkSync = null;
+	/** @type {any} */
+	#unparkTimer = null;
 	#destroyed = false;
-	/** @type {(bindMount: BindDocMount, sendUpdate: SendDocUpdate, canSendBinaryUpdate: CanSendBinaryUpdate) => any} */
+	/** @type {(bindMount: BindDocMount, sendUpdate: SendDocUpdate, canSendBinaryUpdate: CanSendBinaryUpdate, syncDoc: SyncDoc) => any} */
 	#makeChannel;
 	/** @type {{ topic: string, id: number, limits?: DocSendLimits } | null} */
 	#mount = null;
 	/** @type {(() => void) | null} */
 	#offRefusal = null;
 	#generation = 0;
+	#syncAttempt = 0;
 	#resetQueued = false;
 	/** @type {any} */
 	#retiring = null;
 
 	/**
-	 * @param {(bindMount: BindDocMount, sendUpdate: SendDocUpdate, canSendBinaryUpdate: CanSendBinaryUpdate) => any} makeChannel
+	 * @param {(bindMount: BindDocMount, sendUpdate: SendDocUpdate, canSendBinaryUpdate: CanSendBinaryUpdate, syncDoc: SyncDoc) => any} makeChannel
 	 * @param {import('svelte/store').Readable<string> | undefined} status
 	 */
 	constructor(makeChannel, status) {
@@ -166,11 +190,11 @@ class SharedDoc {
 		// The adapter can echo a delete set during sync even when both
 		// replicas agree. Compare only a refused delete-only upload with the
 		// current reply, without pinning a full snapshot between exchanges.
-		/** @type {WeakRef<number[]> | undefined} */
+		/** @type {WeakRef<Uint8Array | number[]> | undefined} */
 		let serverDiff;
 		this.channel = this.#makeChannel((topic, id, limits) => {
 			if (this.#destroyed || generation !== this.#generation || typeof topic !== 'string') return;
-			serverDiff = Array.isArray(limits?.diff) ? new WeakRef(limits.diff) : undefined;
+			serverDiff = limits?.diff instanceof Uint8Array || Array.isArray(limits?.diff) ? new WeakRef(limits.diff) : undefined;
 			this.#releaseRetiring();
 			this.#mount = { topic, id, limits: { maxUpdateBytes: limits?.maxUpdateBytes, maxFrameBytes: limits?.maxFrameBytes } };
 			this.#listenForRefusal();
@@ -181,7 +205,8 @@ class SharedDoc {
 				const diff = bytes[0] === 0 && serverDiff?.deref();
 				if (diff) {
 					try {
-						if (equalDeleteSets(decodeUpdate(Uint8Array.from(bytes)).ds, decodeUpdate(Uint8Array.from(diff)).ds)) return;
+						const serverBytes = diff instanceof Uint8Array ? diff : Uint8Array.from(diff);
+						if (equalDeleteSets(decodeUpdate(Uint8Array.from(bytes)).ds, decodeUpdate(serverBytes).ds)) return;
 					} catch { /* an unconfirmed match must still reset */ }
 				}
 				this.#queueRefusal(refusal, generation);
@@ -194,6 +219,85 @@ class SharedDoc {
 			// Two tag bytes, an optional zero seq, up to eight bytes for the binding ID
 			// and five for its uint32 mount ID. Fallback retains the JSON refusal path.
 			return length <= maxUpdateBytes && length + 16 <= maxFrameBytes;
+		}, async (sv, id, callSync) => {
+			if (this.#destroyed || generation !== this.#generation) return null;
+			const attempt = ++this.#syncAttempt;
+			const stale = () => this.#destroyed || generation !== this.#generation || attempt !== this.#syncAttempt;
+			let claimed = false;
+			this.#releaseParkedSync();
+			try {
+				const first = await callSync(sv, id);
+				if (first && typeof first === 'object') claimed = true;
+				if (stale()) return claimed ? {} : null;
+				if (!claimed) return first;
+				const firstDiff = first.diff === undefined ? undefined : _decodeDocBytes(first.diff);
+				const decodedSv = first.sv === undefined ? undefined : _decodeDocBytes(first.sv);
+				let reply;
+				if (first.sync && typeof first.sync === 'object') {
+					const { token, parts, bytes } = first.sync;
+					if (
+						typeof token !== 'string' || !token ||
+						!Number.isSafeInteger(parts) || parts < 2 || parts > 64 ||
+						!Number.isSafeInteger(bytes) || !(firstDiff instanceof Uint8Array) ||
+						bytes < firstDiff.length || bytes > parts * DEFAULT_DOC_FRAME_BYTES
+					) {
+						throw new Error('Invalid chunked document sync reply');
+					}
+					const full = new Uint8Array(bytes);
+					full.set(firstDiff, 0);
+					let offset = firstDiff.length;
+					let access = first.access;
+					for (let part = 1; part < parts; part++) {
+						if (stale()) return {};
+						const chunk = await callSync(null, id, { token, part });
+						if (stale()) return {};
+						if (!chunk || typeof chunk !== 'object' || chunk.part !== part || chunk.parts !== parts || typeof chunk.diff !== 'string') {
+							throw new Error('Invalid document sync part reply');
+						}
+						const piece = _decodeDocBytes(chunk.diff);
+						if (offset + piece.length > bytes) {
+							throw new Error('Document sync part exceeded declared size');
+						}
+						full.set(piece, offset);
+						offset += piece.length;
+						if (chunk.access !== undefined) access = chunk.access;
+					}
+					if (offset !== bytes) throw new Error('Incomplete document sync snapshot');
+					const { sync: _meta, ...rest } = first;
+					reply = { ...rest, access, diff: full, ...(decodedSv !== undefined ? { sv: decodedSv } : {}) };
+				} else {
+					reply = {
+						...first,
+						...(firstDiff !== undefined ? { diff: firstDiff } : {}),
+						...(decodedSv !== undefined ? { sv: decodedSv } : {})
+					};
+				}
+				if (this.#syncBlocked) {
+					this.#syncBlocked = false;
+					this.#showDegraded();
+				}
+				return reply;
+			} catch (error) {
+				if (stale()) return claimed ? {} : null;
+				if (error && typeof error === 'object' && /** @type {any} */ (error).code === 'DOCUMENT_TOO_LARGE') {
+					this.#releaseRetiring();
+					this.lastRefusal = {
+						code: /** @type {any} */ (error).code,
+						message: typeof /** @type {any} */ (error).message === 'string' ? /** @type {any} */ (error).message : 'Document exceeds its byte limit',
+						params: /** @type {any} */ (error).params
+					};
+					this.#syncBlocked = true;
+					this.#showDegraded();
+					return new Promise((resolve) => {
+						this.#unparkSync = resolve;
+					});
+				}
+				if (this.#syncBlocked) {
+					this.#syncBlocked = false;
+					this.#showDegraded();
+				}
+				throw error;
+			}
 		});
 		this.channel.onState(({ synced, degraded, access }) => {
 			if (this.#destroyed || generation !== this.#generation) return;
@@ -205,11 +309,34 @@ class SharedDoc {
 	}
 
 	#showDegraded() {
-		const degraded = this.#syncFailing || this.#ahead;
+		const degraded = this.#syncFailing || this.#ahead || this.#syncBlocked;
 		this.degraded = degraded;
 		if (degraded === this.#healthFlagged) return;
 		this.#healthFlagged = degraded;
 		_setCrdtDegraded(degraded);
+	}
+
+	#releaseParkedSync() {
+		if (this.#unparkTimer !== null) {
+			clearTimer(this.#unparkTimer);
+			this.#unparkTimer = null;
+		}
+		const unpark = this.#unparkSync;
+		this.#unparkSync = null;
+		if (unpark) unpark(null);
+	}
+
+	resync() {
+		if (this.#destroyed) return;
+		if (this.#unparkSync) {
+			this.#releaseParkedSync();
+			this.#unparkTimer = setTimer(() => {
+				this.#unparkTimer = null;
+				if (!this.#destroyed) this.channel.resync();
+			}, 0);
+			return;
+		}
+		this.channel.resync();
 	}
 
 	/**
@@ -277,6 +404,9 @@ class SharedDoc {
 
 	#resetReplica() {
 		this.#stopResync();
+		this.#releaseParkedSync();
+		this.#syncBlocked = false;
+		this.#syncAttempt++;
 		this.#generation++;
 		this.#mount = null;
 		for (const entry of this.#containers.values()) entry.off();
@@ -373,7 +503,9 @@ class SharedDoc {
 	destroy() {
 		if (this.#destroyed) return;
 		this.#destroyed = true;
+		this.#syncAttempt++;
 		if (this.#resyncTimer !== null) clearTimer(this.#resyncTimer);
+		this.#releaseParkedSync();
 		this.#releaseRetiring();
 		this.#offRefusal?.();
 		this.#offRefusal = null;
@@ -455,7 +587,7 @@ export class DocView {
 
 	/** Re-run the sync exchange now (also runs on every reconnect). */
 	resync() {
-		this._shared.channel.resync();
+		this._shared.resync();
 	}
 
 	/**
@@ -705,7 +837,7 @@ export function _resetDocCache() {
  *
  * @param {string} cacheKey - export path + serialized room args
  * @param {'doc' | 'map' | 'array'} kind
- * @param {(bindMount: BindDocMount, sendUpdate: SendDocUpdate, canSendBinaryUpdate: CanSendBinaryUpdate) => any} makeChannel
+ * @param {(bindMount: BindDocMount, sendUpdate: SendDocUpdate, canSendBinaryUpdate: CanSendBinaryUpdate, syncDoc: SyncDoc) => any} makeChannel
  * @param {import('svelte/store').Readable<string>} [status]
  * @internal
  */

@@ -55,3 +55,68 @@ test('built document map, array and text recover native dependency and terminal 
 		expect(evidence.every(record => record.binary.seq === 0)).toBe(true);
 	} finally { await releaseActors(actors); }
 });
+
+test('built large document opens at 1 MiB default limit, reconnects, recovers after refused edit, and stops retrying on DOCUMENT_TOO_LARGE', async ({ browser }) => {
+	test.setTimeout(60000);
+	const room = randomUUID(), hugeRoom = randomUUID(), actors = [];
+	try {
+		const client = await openActor(browser, 'large-reader', room, 'large-doc'); actors.push(client);
+		const seeded = await client.page.evaluate(() => window.__gapTest.seed(1048576 - 256));
+		expect(seeded.bytes).toBeGreaterThan(1020 * 1024);
+		expect(seeded.bytes).toBeLessThanOrEqual(1048576);
+
+		await client.page.evaluate(() => window.__gapTest.mount());
+		await expect(client.page.getByTestId('synced')).toHaveText('true', { timeout: 10000 });
+		await expect(client.page.getByTestId('size')).toHaveText(String(seeded.size));
+
+		const initial = await client.page.evaluate((lastKey) => ({
+			state: window.__gapTest.read(),
+			last: window.__gapTest.get(lastKey),
+			syncSent: window.__gapWire.sent().filter(frame => frame.rpc === 'gaps/largeDoc/__doc/sync').length
+		}), seeded.lastKey);
+		expect(initial.state).toMatchObject({ synced: true, degraded: false, size: seeded.size, lastRefusal: null });
+		expect(initial.state.first).toBe(seeded.first);
+		expect(initial.last).toBe(seeded.last);
+		expect(initial.syncSent).toBe(2);
+
+		// Reconnect with an offline edit.
+		await client.page.evaluate(() => { window.__gapTest.pause(); window.__gapTest.set('small', 'ok'); window.__gapTest.resume(); });
+		await expect(client.page.getByTestId('synced')).toHaveText('true', { timeout: 10000 });
+		await expect(client.page.getByTestId('size')).toHaveText(String(seeded.size + 1));
+		expect(await client.page.evaluate(() => window.__gapTest.get('small'))).toBe('ok');
+
+		// Refused edit exceeding the 1 MiB default limit replaces the replica and reloads all parts.
+		const beforeRefusal = await client.page.evaluate(() => window.__gapWire.sent().filter(frame => frame.rpc === 'gaps/largeDoc/__doc/sync').length);
+		await client.page.evaluate(() => window.__gapTest.set('tooBig', 'z'.repeat(8000)));
+		await expect(client.page.getByTestId('refusal')).toHaveText('DOCUMENT_TOO_LARGE', { timeout: 10000 });
+		await expect(client.page.getByTestId('synced')).toHaveText('true', { timeout: 10000 });
+		await expect(client.page.getByTestId('size')).toHaveText(String(seeded.size + 1));
+
+		const afterRefusal = await client.page.evaluate((lastKey) => ({
+			state: window.__gapTest.read(),
+			last: window.__gapTest.get(lastKey),
+			syncSent: window.__gapWire.sent().filter(frame => frame.rpc === 'gaps/largeDoc/__doc/sync').length
+		}), seeded.lastKey);
+		expect(afterRefusal.state).toMatchObject({ synced: true, degraded: false, small: 'ok', tooBig: false });
+		expect(afterRefusal.last).toBe(seeded.last);
+		expect(afterRefusal.syncSent - beforeRefusal).toBe(2);
+
+		// A persisted snapshot exceeding 1 MiB returns DOCUMENT_TOO_LARGE immediately without 1s retries.
+		const blocked = await openActor(browser, 'huge-reader', hugeRoom, 'large-doc'); actors.push(blocked);
+		const huge = await blocked.page.evaluate(() => window.__gapTest.seed(1120 * 1024));
+		expect(huge.bytes).toBeGreaterThan(1048576);
+		await blocked.page.evaluate(() => window.__gapTest.mount());
+		await expect(blocked.page.getByTestId('refusal')).toHaveText('DOCUMENT_TOO_LARGE', { timeout: 10000 });
+		await blocked.page.waitForTimeout(2300);
+		const blockedState = await blocked.page.evaluate(() => ({
+			state: window.__gapTest.read(),
+			syncSent: window.__gapWire.sent().filter(frame => frame.rpc === 'gaps/largeDoc/__doc/sync').length
+		}));
+		expect(blockedState.state).toMatchObject({
+			synced: false,
+			degraded: true,
+			lastRefusal: { code: 'DOCUMENT_TOO_LARGE', params: { limit: 1048576, actual: huge.bytes } }
+		});
+		expect(blockedState.syncSent).toBe(1);
+	} finally { await releaseActors(actors); }
+});

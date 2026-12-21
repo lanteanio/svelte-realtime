@@ -146,7 +146,7 @@ describe('tenant namespace boundary on null-tenant connections', () => {
 		const verifyB = await tenantB.rpc('ns/doc/__doc/sync', ['r1', [], 2]);
 		expect(verifyB.ok).toBe(true);
 		const checkDoc = new Y.Doc();
-		Y.applyUpdate(checkDoc, Uint8Array.from(verifyB.data.diff));
+		Y.applyUpdate(checkDoc, Buffer.from(verifyB.data.diff, 'base64'));
 		expect(checkDoc.getMap('secret').toJSON()).toEqual({ token: 'only-for-B' });
 		checkDoc.destroy();
 
@@ -155,7 +155,7 @@ describe('tenant namespace boundary on null-tenant connections', () => {
 		expect(guestPlain.ok).toBe(true);
 		expect(guestPlain.data.topic).toBe('r1');
 		const guestDoc = new Y.Doc();
-		Y.applyUpdate(guestDoc, Uint8Array.from(guestPlain.data.diff));
+		Y.applyUpdate(guestDoc, Buffer.from(guestPlain.data.diff, 'base64'));
 		expect(guestDoc.getMap('secret').toJSON()).toEqual({});
 		guestDoc.destroy();
 

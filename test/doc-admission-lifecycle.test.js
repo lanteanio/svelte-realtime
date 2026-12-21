@@ -41,7 +41,7 @@ async function read(board, ctx, id) {
 	const { diff } = await board.__docSync(ctx, [0], id);
 	const doc = new Y.Doc();
 	try {
-		Y.applyUpdate(doc, Uint8Array.from(diff));
+		Y.applyUpdate(doc, Buffer.from(diff, 'base64'));
 		return doc.getMap('root').toJSON();
 	} finally { doc.destroy(); }
 }

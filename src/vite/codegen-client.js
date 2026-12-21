@@ -231,7 +231,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			dLines.push(`  status: status,`);
 			dLines.push(`  ${kind}(...args) {`);
 			dLines.push('    const argsKey = JSON.stringify(args);');
-			dLines.push(`    return _acquireDoc(${JSON.stringify(modulePath + '/' + name)} + '\\u0000' + argsKey, ${JSON.stringify(kind)}, (bindMount, sendUpdate, canSendBinaryUpdate) => {`);
+			dLines.push(`    return _acquireDoc(${JSON.stringify(modulePath + '/' + name)} + '\\u0000' + argsKey, ${JSON.stringify(kind)}, (bindMount, sendUpdate, canSendBinaryUpdate, syncDoc) => {`);
 			dLines.push('      const roomArgs = JSON.parse(argsKey);');
 			dLines.push('      let mountId;');
 			dLines.push(`      return createCrdtChannel({ ${reconcileOption}transport: {`);
@@ -239,7 +239,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			dLines.push(`        sendUpdate: (bytes) => sendUpdate(${updatePath}, roomArgs, bytes, mountId, ${name}._update.send),`);
 			dLines.push('        sync: async (sv, id) => {');
 			dLines.push('          mountId = id;');
-			dLines.push(`          const reply = await ${name}._sync(...roomArgs, sv, id);`);
+			dLines.push(`          const reply = await syncDoc(sv, id, (...a) => ${name}._sync(...roomArgs, ...a));`);
 			dLines.push('          bindMount(reply?.topic, id, reply);');
 			dLines.push('          return reply;');
 			dLines.push('        },');

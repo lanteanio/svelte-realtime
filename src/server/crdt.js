@@ -4,7 +4,7 @@ import { live } from '../server.js';
 import { _acceptsIngressRpcBinding, _executeIngressRpc, _runGuard } from './dispatch.js';
 import { registry, state, _closedWs as _crdtClosedWs } from './state.js';
 import { _validPathRe } from './validate.js';
-import { wallEpoch } from '../shared/runtime.js';
+import { wallEpoch, randomBytes as runtimeRandomBytes, setTimer, clearTimer } from '../shared/runtime.js';
 import { closeDocAdmissions, decideDocEdit, queueDocEdit, refreshDoc, renewDocAdmissions, validateLoadedDoc } from './doc-admission.js';
 import { CALL_ONE_WAY, ON_CALL_REFUSED } from './registration.js';
 import { LiveError } from './live-error.js';
@@ -177,6 +177,64 @@ const _crdtWsDocs = new WeakMap();
 /** @typedef {{ count: number, current: number, version: number, config: any }} CrdtSyncReservation */
 /** @type {WeakMap<any, Map<string, Map<number, CrdtSyncReservation>>>} */
 let _crdtPendingSyncs = new WeakMap();
+/**
+ * In-flight chunked sync snapshots per socket:
+ * ws -> Map<`${wsKey}\0${mountId}`, { ws: any, slotKey: string, rec: any, name: string, generation: object, token: string, bytes: Uint8Array, firstPartSize: number, partSize: number, parts: number, timer: any }>
+ * @type {WeakMap<any, Map<string, any>>}
+ */
+let _crdtSyncSnapshots = new WeakMap();
+
+const DOC_SYNC_PART_BYTES = 524288;
+const DOC_SYNC_ENVELOPE_RESERVE = 4096;
+const DOC_SYNC_FRAME_LIMIT = DEFAULT_DOC_FRAME_BYTES - DOC_SYNC_ENVELOPE_RESERVE;
+const DOC_SYNC_MIN_PART_B64 = 5464;
+const DOC_SYNC_MAX_PARTS = 16;
+const DOC_SYNC_SNAPSHOT_TTL_MS = 15000;
+const MAX_CONNECTION_SYNC_SNAPSHOT_BYTES = 16 * 1024 * 1024;
+
+/** @param {any} entry */
+function _clearSyncSnapshot(entry) {
+	if (!entry || entry.cleared) return;
+	entry.cleared = true;
+	clearTimer(entry.timer);
+	const bySlot = _crdtSyncSnapshots.get(entry.ws);
+	if (bySlot && bySlot.get(entry.slotKey) === entry) {
+		bySlot.delete(entry.slotKey);
+		if (bySlot.size === 0) _crdtSyncSnapshots.delete(entry.ws);
+	}
+	entry.rec?.syncSnapshots?.delete(entry);
+}
+
+/** @param {any} ws @param {string} wsKey @param {number} mountId */
+function _clearMountSyncSnapshot(ws, wsKey, mountId) {
+	if (!ws) return;
+	const entry = _crdtSyncSnapshots.get(ws)?.get(wsKey + '\u0000' + mountId);
+	if (entry) _clearSyncSnapshot(entry);
+}
+
+/** @param {any} rec @param {string} name */
+function _clearDocSyncSnapshots(rec, name) {
+	if (!rec?.syncSnapshots || rec.syncSnapshots.size === 0) return;
+	for (const entry of [...rec.syncSnapshots]) {
+		if (entry.name === name) _clearSyncSnapshot(entry);
+	}
+}
+
+/** @param {any} ws @param {string} declKey @param {number} mountId */
+function _clearDeclMountSyncSnapshot(ws, declKey, mountId) {
+	const bySlot = ws && _crdtSyncSnapshots.get(ws);
+	if (!bySlot || bySlot.size === 0) return;
+	for (const entry of [...bySlot.values()]) {
+		if (entry.rec?.key === declKey && entry.mountId === mountId) _clearSyncSnapshot(entry);
+	}
+}
+
+/** @param {any} ws */
+function _clearWsSyncSnapshots(ws) {
+	const bySlot = _crdtSyncSnapshots.get(ws);
+	if (!bySlot || bySlot.size === 0) return;
+	for (const entry of [...bySlot.values()]) _clearSyncSnapshot(entry);
+}
 
 /**
  * Keep a pending store's membership claim until its sync commits or fails.
@@ -339,6 +397,9 @@ function _assertCrdtTopicOwner(declarationKey, name) {
 /** Test seam: destroy every document record (replicas included). */
 export function _resetCrdt() {
 	for (const rec of _crdtDecls.values()) {
+		if (rec.syncSnapshots) {
+			for (const entry of [...rec.syncSnapshots]) _clearSyncSnapshot(entry);
+		}
 		for (const name of rec.admissions?.keys() ?? []) closeDocAdmissions(rec, name);
 		if (rec.authority) {
 			try { rec.authority.destroy(); } catch { /* test teardown */ }
@@ -348,6 +409,7 @@ export function _resetCrdt() {
 	_crdtLoadingTopics.clear();
 	_crdtCurrentConfigs.clear();
 	_crdtPendingSyncs = new WeakMap();
+	_crdtSyncSnapshots = new WeakMap();
 	_crdtAdmissions = new WeakMap();
 }
 
@@ -359,6 +421,7 @@ function releaseGeneration(rec, name, generation) {
 
 /** Drop a replica whose content was erased. Its mounts cannot write it back. */
 function _retireDoc(rec, name) {
+	_clearDocSyncSnapshots(rec, name);
 	closeDocAdmissions(rec, name);
 	rec.generations.delete(name);
 	rec.authority.drop(name);
@@ -432,6 +495,7 @@ export function _purgeCrdtDocs(names, holders) {
 			// durable store holds then, with no merge left over from before.
 			if (rec.mergePending) rec.mergePending.delete(name);
 			try {
+				_clearDocSyncSnapshots(rec, name);
 				closeDocAdmissions(rec, name);
 				// An issued storage operation cannot be recalled. Do not claim
 				// erasure until the caller can retry after it has settled.
@@ -465,6 +529,7 @@ export function _purgeCrdtDocs(names, holders) {
  * @param {any} ws
  */
 export function _drainCrdtOnClose(ws) {
+	_clearWsSyncSnapshots(ws);
 	_crdtAdmissions.delete(ws);
 	_crdtPendingSyncs.delete(ws);
 	const docs = _crdtWsDocs.get(ws);
@@ -489,6 +554,13 @@ function _jsonBytes(bytes) {
 	const numbers = new Array(bytes.length);
 	for (let i = 0; i < bytes.length; i++) numbers[i] = bytes[i];
 	return numbers;
+}
+
+/** @param {Uint8Array | number[] | null | undefined} bytes */
+function _base64Bytes(bytes) {
+	if (!bytes || bytes.length === 0) return '';
+	if (bytes instanceof Uint8Array) return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+	return Buffer.from(bytes).toString('base64');
 }
 
 /**
@@ -870,6 +942,7 @@ export function _crdtRegister(kind, config) {
 				generations: new Map(),
 				committing: new Map(),
 				admissions: new Map(),
+				syncSnapshots: new Set(),
 				broadcast: _publishUpdate,
 				merge: _mergeAndFanOut,
 				announce: _announceCommit,
@@ -1013,6 +1086,18 @@ export function _crdtRegister(kind, config) {
 		// the single-mount semantics.
 		const rawMount = args[argCount + 1];
 		const mountId = _normalizeCrdtMountId(rawMount);
+		const rawPart = args[argCount + 2];
+		let partReq = null;
+		if (rawPart !== undefined && rawPart !== null) {
+			if (
+				typeof rawPart !== 'object' || Array.isArray(rawPart) ||
+				typeof rawPart.token !== 'string' || rawPart.token.length === 0 ||
+				!Number.isSafeInteger(rawPart.part) || rawPart.part < 1
+			) {
+				throw new LiveError('INVALID_REQUEST', 'Invalid document sync part request');
+			}
+			partReq = { token: rawPart.token, part: rawPart.part };
+		}
 		const ws = ctx.ws;
 		const admission = { config: cfg, tenantId: ctx.tenantId ?? null, mountId, args: roomArgs, closed: false };
 		let admissions;
@@ -1037,6 +1122,7 @@ export function _crdtRegister(kind, config) {
 				access = { read: true, write: true, comment: true };
 			}
 		} catch (error) {
+			if (partReq !== null && ws) _clearDeclMountSyncSnapshot(ws, declKey, mountId);
 			observeSyncRefusal(ctx);
 			throw error;
 		} finally {
@@ -1044,6 +1130,7 @@ export function _crdtRegister(kind, config) {
 			if (admissions?.size === 0 && _crdtAdmissions.get(ws) === admissions) _crdtAdmissions.delete(ws);
 		}
 		if (!access.read) {
+			if (partReq !== null && ws) _clearDeclMountSyncSnapshot(ws, declKey, mountId);
 			observeSyncRefusal(ctx);
 			// Same authenticated-identity classification the RPC/stream gates use:
 			// an anonymous connection gets UNAUTHENTICATED so a client can tell
@@ -1072,6 +1159,27 @@ export function _crdtRegister(kind, config) {
 		_assertCrdtLiteralTopic(declKey, name, ctx.tenantId);
 		_assertCrdtTopicOwner(declKey, name);
 		_assertClusterMount(cfg, ctx.platform, name);
+		if (partReq !== null) {
+			const rec = _crdtDecls.get(declKey);
+			const wsKey = rec ? rec.key + '\u0000' + name : '';
+			const held = ctx.ws && rec ? _crdtWsDocs.get(ctx.ws)?.get(wsKey) : undefined;
+			const entry = ctx.ws && rec ? _crdtSyncSnapshots.get(ctx.ws)?.get(wsKey + '\u0000' + mountId) : undefined;
+			if (!rec || !held || !held.mounts.has(mountId) || rec.generations.get(name) !== held.generation || !entry || entry.token !== partReq.token || entry.generation !== held.generation || partReq.part >= entry.parts) {
+				if (entry && (!held || entry.generation !== held.generation)) _clearSyncSnapshot(entry);
+				throw new LiveError('UNAVAILABLE', 'Document sync snapshot expired; retry sync');
+			}
+			const start = entry.firstPartSize + (partReq.part - 1) * entry.partSize;
+			const end = Math.min(entry.bytes.length, start + entry.partSize);
+			const slice = entry.bytes.subarray(start, end);
+			const parts = entry.parts;
+			if (partReq.part === parts - 1) _clearSyncSnapshot(entry);
+			return {
+				part: partReq.part,
+				parts,
+				access,
+				diff: _base64Bytes(slice)
+			};
+		}
 		const rec = _record(rt);
 		// The record follows the caller's live platform (dev-server restarts
 		// and multi-platform test processes otherwise publish into a dead
@@ -1190,6 +1298,57 @@ export function _crdtRegister(kind, config) {
 			if (ctx.ws && _crdtClosedWs.has(ctx.ws)) {
 				throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during document sync');
 			}
+			const diff = rec.authority.diff(name, Array.isArray(stateVector) || stateVector instanceof Uint8Array ? stateVector : null);
+			const sv = rec.authority.stateVector(name);
+			const diffBytes = diff === null ? _emptyBytes : (diff instanceof Uint8Array ? diff : Uint8Array.from(diff));
+			const svB64 = _base64Bytes(sv);
+			const frameBytes = caps.maxPayloadLength ? ctx.platform.maxPayloadLength : undefined;
+			const maxFrameBytes = Number.isSafeInteger(frameBytes) && frameBytes > 0 ? frameBytes : DEFAULT_DOC_FRAME_BYTES;
+			const baseReply = {
+				topic: name,
+				access,
+				maxUpdateBytes: rec.maxUpdateBytes,
+				maxFrameBytes,
+				t: wallEpoch(),
+				diff: '',
+				sv: svB64
+			};
+			const slotKey = wsKey + '\u0000' + mountId;
+			let firstPartSize = diffBytes.length;
+			let parts = 1;
+			if (ctx.ws) {
+				const diffB64 = diffBytes.length === 0 ? 0 : Math.ceil(diffBytes.length / 3) * 4;
+				const metaBytes = Buffer.byteLength(JSON.stringify(baseReply)) + 96;
+				const availFirstB64 = DOC_SYNC_FRAME_LIMIT - metaBytes;
+				if (diffBytes.length <= DOC_SYNC_PART_BYTES && metaBytes + diffB64 <= DOC_SYNC_FRAME_LIMIT) {
+					firstPartSize = diffBytes.length;
+				} else if (availFirstB64 < DOC_SYNC_MIN_PART_B64) {
+					throw new LiveError('DOCUMENT_TOO_LARGE', 'Document sync answer exceeds its byte limit', {
+						params: { limit: DOC_SYNC_FRAME_LIMIT, actual: metaBytes + diffB64 }
+					});
+				} else {
+					firstPartSize = Math.min(DOC_SYNC_PART_BYTES, Math.floor(availFirstB64 / 4) * 3);
+				}
+				if (diffBytes.length > firstPartSize) {
+					parts = 1 + Math.ceil((diffBytes.length - firstPartSize) / DOC_SYNC_PART_BYTES);
+					const maxSyncBytes = firstPartSize + (DOC_SYNC_MAX_PARTS - 1) * DOC_SYNC_PART_BYTES;
+					if (parts > DOC_SYNC_MAX_PARTS) {
+						throw new LiveError('DOCUMENT_TOO_LARGE', 'Document sync answer exceeds its byte limit', {
+							params: { limit: maxSyncBytes, actual: diffBytes.length }
+						});
+					}
+					let inFlightBytes = 0;
+					const existingSnapshots = _crdtSyncSnapshots.get(ctx.ws);
+					if (existingSnapshots) {
+						for (const [k, s] of existingSnapshots) {
+							if (k !== slotKey) inFlightBytes += s.bytes.byteLength;
+						}
+					}
+					if (inFlightBytes + diffBytes.byteLength > MAX_CONNECTION_SYNC_SNAPSHOT_BYTES) {
+						throw new LiveError('OVERLOADED', 'Too many document snapshots in flight on this connection');
+					}
+				}
+			}
 			if (ctx.ws) {
 				let m = _crdtWsDocs.get(ctx.ws);
 				if (!m) {
@@ -1225,8 +1384,6 @@ export function _crdtRegister(kind, config) {
 					acc.set(name, { permissionVersion: 0, generation });
 				}
 			}
-			const diff = rec.authority.diff(name, Array.isArray(stateVector) ? stateVector : null);
-			const sv = rec.authority.stateVector(name);
 			// Clustered: a cold-loaded replica is only as fresh as the last
 			// persisted snapshot, so wire the relay loop (once) and, on a cold
 			// load, ask peers for anything newer than what we just loaded. A peer
@@ -1240,16 +1397,42 @@ export function _crdtRegister(kind, config) {
 					_crdtSync.requestSync(rec.key, name, _clusterBytes(_crdtSync, sv ?? _emptyBytes));
 				}
 			}
-			const frameBytes = caps.maxPayloadLength ? ctx.platform.maxPayloadLength : undefined;
+			if (ctx.ws) {
+				_clearMountSyncSnapshot(ctx.ws, wsKey, mountId);
+				if (parts > 1) {
+					const token = Buffer.from(runtimeRandomBytes(12)).toString('base64url');
+					const entry = {
+						ws: ctx.ws,
+						slotKey,
+						mountId,
+						rec,
+						name,
+						generation,
+						token,
+						bytes: diffBytes,
+						firstPartSize,
+						partSize: DOC_SYNC_PART_BYTES,
+						parts,
+						cleared: false,
+						timer: null
+					};
+					entry.timer = setTimer(() => _clearSyncSnapshot(entry), DOC_SYNC_SNAPSHOT_TTL_MS);
+					if (typeof entry.timer?.unref === 'function') entry.timer.unref();
+					let bySlot = _crdtSyncSnapshots.get(ctx.ws);
+					if (!bySlot) { bySlot = new Map(); _crdtSyncSnapshots.set(ctx.ws, bySlot); }
+					bySlot.set(slotKey, entry);
+					rec.syncSnapshots.add(entry);
+					return {
+						...baseReply,
+						diff: _base64Bytes(diffBytes.subarray(0, firstPartSize)),
+						sync: { token, parts, bytes: diffBytes.length }
+					};
+				}
+			}
 			// Direct callers return the exchange; finally releases their temporary reference.
 			return {
-				topic: name,
-				access,
-				maxUpdateBytes: rec.maxUpdateBytes,
-				maxFrameBytes: Number.isSafeInteger(frameBytes) && frameBytes > 0 ? frameBytes : DEFAULT_DOC_FRAME_BYTES,
-				t: wallEpoch(),
-				diff: diff === null ? [] : _jsonBytes(diff),
-				sv: sv === null ? [] : _jsonBytes(sv)
+				...baseReply,
+				diff: _base64Bytes(diffBytes)
 			};
 		} finally {
 			try {
@@ -1421,6 +1604,7 @@ export function _crdtRegister(kind, config) {
 		const name = resolveName(ctx, roomArgs);
 		const docs = _crdtWsDocs.get(ctx.ws);
 		const key = rec.key + '\u0000' + name;
+		_clearMountSyncSnapshot(ctx.ws, key, mountId);
 		const pending = _crdtPendingSyncs.get(ctx.ws)?.get(key)?.get(mountId);
 		if (pending) { pending.version++; pending.current = 0; }
 		const held = docs ? docs.get(key) : undefined;
