@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build, createServer } from 'vite';
+import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { compile } from 'svelte/compiler';
 import realtime from '../src/vite.js';
 import { _offlineUsage, _projectUsesOffline, _realtimeDependents, _scannedSourcePath, _sourceUsesOffline } from '../src/vite/offline-usage.js';
@@ -301,6 +302,30 @@ bindingInput?.configure({ key: 'Shift' });
 		for (const path of ['lib/.rt.js', '.cache/rt.js', 'lib/node_modules/x/rt.js', 'app.d.ts', 'lib/types.d.mts', 'lib/rt.md', '../rt.js']) {
 			expect(_scannedSourcePath(path), path).toBe(false);
 		}
+		expect(_scannedSourcePath('routes/+page.md', ['.md'])).toBe(true);
+		expect(_scannedSourcePath('routes/+page.svelte.md', ['.svelte.md'])).toBe(true);
+		expect(_scannedSourcePath('routes/README.md', ['.svelte.md'])).toBe(false);
+		expect(_scannedSourcePath('routes/.page.md', ['.md'])).toBe(false);
+		expect(_scannedSourcePath('routes/.md', ['.md'])).toBe(false);
+	});
+
+	it('scans configured Svelte component extensions as preprocessed components and skips them otherwise', () => {
+		const mdOffline = '---\ntitle: Page\n---\n# Offline page\n\n<script>\n' + OFFLINE_SETUP + '\n</script>\n';
+		const mdNoOffline = '# Plain page\n\n<script lang="ts">\n' + IMPORT_CONFIGURE + "const url: string = '/ws';\nconfigure({ url });\n</script>\n<style>.offline { color: red; }</style>\n";
+		const mdDynamic = '# Dynamic\n\n<button onclick={async () => (await import(\'svelte-realtime/client\')).configure(options)}>Start</button>\n';
+		const mdExternalScript = '<script src="./setup.js"></script>\n# Hello\n';
+		const mdProse = '# Guide\n\nSee `src/routes/+page.svelte` and <img src="diagram.png">.\n';
+
+		expect(_sourceUsesOffline('src/routes/+page.md', mdOffline, ['.md'])).toBe(true);
+		expect(_sourceUsesOffline('src/routes/+page.md', mdNoOffline, ['.md'])).toBe(false);
+		expect(_sourceUsesOffline('src/routes/+page.md', mdDynamic, ['.md'])).toBe(true);
+		expect(_sourceUsesOffline('src/routes/+page.md', mdExternalScript, ['.md'])).toBe(true);
+		expect(_sourceUsesOffline('src/routes/+page.md', mdProse, ['.md'])).toBe(false);
+
+		const root = project({ 'src/routes/+page.md': mdOffline });
+		expect(_projectUsesOffline(root)).toBe(false);
+		expect(_projectUsesOffline(root, ['.md'])).toBe(true);
+		expect(_projectUsesOffline(root, ['.svelte.md'])).toBe(false);
 	});
 
 	it('follows a linked folder inside src/', () => {
@@ -528,13 +553,79 @@ describe('when the client leaves the queue out', () => {
 			expect(written(configured(root, {}, { command, config: config({ ...generated, custom: 'extra.js' }) }).p)).toBe('kept');
 		}
 		setup.api.options.extensions.push('.md');
+		expect(written(configured(root, {}, { command: 'build', config: config(generated) }).p)).toBe('left out');
+		write(root, { 'src/routes/+page.md': '<script>\n' + OFFLINE_SETUP + '\n</script>\n# Page\n' });
 		expect(written(configured(root, {}, { command: 'build', config: config(generated) }).p)).toBe('kept');
 		setup.api.options.extensions.pop();
+		expect(written(configured(root, {}, { command: 'build', config: config(generated) }).p)).toBe('left out');
+		rmSync(join(root, 'src/routes/+page.md'));
+		setup.api.options.extensions.push('md');
+		expect(written(configured(root, {}, { command: 'build', config: config(generated) }).p)).toBe('kept');
+		setup.api.options.extensions.pop();
+		(options.kit ?? options).moduleExtensions = ['.js', '.ts', '.coffee'];
+		expect(written(configured(root, {}, { command: 'build', config: config(generated) }).p)).toBe('kept');
+		delete (options.kit ?? options).moduleExtensions;
 		kit.files.routes = join(root, 'routes');
 		expect(written(configured(root, {}, { command: 'serve', config: config(generated) }).p)).toBe('kept');
 		kit.files.routes = join(root, 'src/routes');
 		write(root, { 'src/app.html': '<script type="module">import "/extra.js";</script>' });
 		expect(written(configured(root, {}, { command: 'build', config: config(generated) }).p)).toBe('kept');
+	});
+
+	it('reads Svelte component extensions from older vite-plugin-svelte plugins and fails safe when unresolved', () => {
+		const mdPage = '<script>\n' + OFFLINE_SETUP + '\n</script>\n# Page\n';
+		const withMd = project({ 'src/Page.md': mdPage });
+		const withoutOffline = project({ 'src/Page.md': '# Plain\n' });
+		const v5Resolved = [{ name: 'vite-plugin-svelte', api: { options: { extensions: ['.svelte', '.md'] } } }];
+		const v5Default = [{ name: 'vite-plugin-svelte', api: { options: { extensions: ['.svelte'] } } }];
+		const v5Unresolved = [{ name: 'vite-plugin-svelte', api: {} }];
+		expect(written(configured(withMd, {}, { command: 'build', config: { plugins: v5Resolved } }).p)).toBe('kept');
+		expect(written(configured(withoutOffline, {}, { command: 'build', config: { plugins: v5Resolved } }).p)).toBe('left out');
+		expect(written(configured(withMd, {}, { command: 'build', config: { plugins: v5Default } }).p)).toBe('left out');
+		expect(written(configured(withoutOffline, {}, { command: 'build', config: { plugins: v5Unresolved } }).p)).toBe('kept');
+	});
+
+	it.each([2, 3])('scans configured Kit %i Svelte component extensions and keeps queue on unsupported module extensions', version => {
+		const root = mkdtempSync(join(repo, 'test', '.offline-kit-'));
+		roots.push(root);
+		write(root, {
+			'package.json': appManifest(),
+			'package-lock.json': '{}',
+			...unused,
+			'src/app.html': '<!doctype html>'
+		});
+		const kitPath = resolve(repo, 'node_modules/@sveltejs/kit');
+		const kit = {
+			adapter: { name: 'adapter-uws' },
+			outDir: join(root, '.svelte-kit'),
+			files: {
+				src: join(root, 'src'),
+				routes: join(root, 'src/routes'),
+				appTemplate: join(root, 'src/app.html')
+			}
+		};
+		const options = { ...(version === 2 ? { kit } : kit), extensions: ['.svelte', '.md'] };
+		const setup = { name: 'vite-plugin-sveltekit-setup', api: { options } };
+		const plugins = version === 2 ? [[setup, { name: 'vite-plugin-sveltekit-compile' }]] : [setup];
+		const directory = version === 2 ? 'generated/client-optimized' : 'generated/build/client-optimized';
+		const generated = {
+			start: join(kitPath, 'src/runtime/client/entry.js'),
+			...(version === 3 ? { payload: join(kitPath, 'src/runtime/client/payload.js') } : {}),
+			app: join(kit.outDir, directory, 'app.js'),
+			page: join(kit.outDir, directory, 'nodes/0.js')
+		};
+		const config = { plugins, build: { rollupOptions: { input: generated } } };
+		expect(written(configured(root, {}, { command: 'build', config }).p)).toBe('left out');
+		write(root, { 'src/routes/+page.md': '<script>\n' + OFFLINE_SETUP + '\n</script>\n# Page\n' });
+		expect(written(configured(root, {}, { command: 'build', config }).p)).toBe('kept');
+		setup.api.options.extensions = ['.svelte'];
+		expect(written(configured(root, {}, { command: 'build', config }).p)).toBe('left out');
+		rmSync(join(root, 'src/routes/+page.md'));
+		setup.api.options.extensions = ['.svelte', 'md'];
+		expect(written(configured(root, {}, { command: 'build', config }).p)).toBe('kept');
+		setup.api.options.extensions = ['.svelte', '.md'];
+		(options.kit ?? options).moduleExtensions = ['.js', '.ts', '.coffee'];
+		expect(written(configured(root, {}, { command: 'build', config }).p)).toBe('kept');
 	});
 
 	it('keeps it for Vitest\'s own server, but not for a Vite run that inherited its variable', () => {
@@ -737,6 +828,91 @@ describe('resolved Vite browser builds', () => {
 		expect(chunks.some(chunk => includesQueue(chunk.code))).toBe(expected);
 	});
 
+	const mdsvexLikePreprocessor = (extensions) => ({
+		name: 'mdsvex-like',
+		markup({ content, filename }) {
+			if (!filename || !extensions.some((ext) => filename.endsWith(ext))) return;
+			const scripts = [];
+			const body = content
+				.replace(/^---[\s\S]*?---\r?\n/, '')
+				.replace(/<script[\s\S]*?<\/script>/g, (block) => {
+					scripts.push(block);
+					return '';
+				})
+				.replace(/<style[\s\S]*?<\/style>/g, '')
+				.trim();
+			const html = body ? `<p>${body.replace(/[<>&{}]/g, '')}</p>` : '';
+			return { code: scripts.join('\n') + '\n' + html };
+		}
+	});
+
+	it.each([
+		['inline extensions, offline enabled', 'inline', ['.svelte', '.md'], 'src/Page.md', '---\ntitle: Offline\n---\n# Offline\n\n<script>\n' + "import { configure } from 'svelte-realtime/client';\nconfigure({ url: '/md-offline-test', offline: { queue: true } });\n</script>\n", true],
+		['inline extensions, known options only', 'inline', ['.svelte', '.md'], 'src/Page.md', '# No offline\n\n<script lang="ts">\n' + "import { configure } from 'svelte-realtime/client';\nconst url: string = '/md-offline-test';\nconfigure({ url });\n</script>\n", false],
+		['svelte.config.js extensions (svelte before realtime)', 'config-before', ['.svelte', '.md'], 'src/Page.md', '# Config\n\n<script>\n' + "import { configure } from 'svelte-realtime/client';\nconfigure({ url: '/md-offline-test', offline: { queue: true } });\n</script>\n", true],
+		['svelte.config.js extensions (realtime before svelte)', 'config-after', ['.svelte', '.md'], 'src/Page.md', '# Config\n\n<script>\n' + "import { configure } from 'svelte-realtime/client';\nconfigure({ url: '/md-offline-test', offline: { queue: true } });\n</script>\n", true],
+		['compound .svelte.md extension with offline enabled', 'inline', ['.svelte', '.svelte.md'], 'src/Page.svelte.md', '# Compound\n\n<script>\n' + "import { configure } from 'svelte-realtime/client';\nconfigure({ url: '/md-offline-test', offline: { queue: true } });\n</script>\n", true],
+		['compound .svelte.md extension skips plain .md docs', 'inline', ['.svelte', '.svelte.md'], 'src/Page.svelte.md', '# Compound\n\n<script>\n' + "import { configure } from 'svelte-realtime/client';\nconfigure({ url: '/md-offline-test' });\n</script>\n", false]
+	])('builds a preprocessed markdown Svelte page with replay only when needed (%s)', async (_label, mode, extensions, entryFile, pageSource, expected) => {
+		const root = mkdtempSync(join(repo, 'test', '.offline-md-'));
+		roots.push(root);
+		const extraExts = extensions.filter((ext) => ext !== '.svelte');
+		const files = {
+			'package.json': JSON.stringify({ name: 'app', type: 'module', devDependencies: { 'svelte-realtime': '*' } }),
+			'index.html': '<script type="module" src="/src/main.js"></script>',
+			'src/main.js': `import { mount } from 'svelte'; import Page from './${entryFile.slice(4)}'; mount(Page, { target: document.body });`,
+			[entryFile]: pageSource
+		};
+		if (extensions.includes('.svelte.md')) {
+			files['src/docs/README.md'] = '# Docs\n\n```js\n' + OFFLINE_SETUP + '\n```\n';
+		}
+		if (mode === 'config-before' || mode === 'config-after') {
+			files['svelte.config.js'] = [
+				'export default {',
+				`\textensions: ${JSON.stringify(extensions)},`,
+				'\tpreprocess: [{',
+				'\t\tmarkup({ content, filename }) {',
+				'\t\t\tif (!filename || !filename.endsWith(".md")) return;',
+				'\t\t\tconst scripts = [];',
+				'\t\t\tcontent.replace(/<script[\\s\\S]*?<\\/script>/g, (b) => { scripts.push(b); return ""; });',
+				'\t\t\treturn { code: scripts.join("\\n") + "\\n<p>md</p>" };',
+				'\t\t}',
+				'\t}]',
+				'};'
+			].join('\n');
+		}
+		write(root, files);
+		const sveltePlugin = mode === 'inline'
+			? svelte({ configFile: false, extensions, preprocess: [mdsvexLikePreprocessor(extraExts)] })
+			: svelte();
+		const config = configFor(root);
+		config.plugins = mode === 'config-after'
+			? [...config.plugins, sveltePlugin]
+			: [sveltePlugin, ...config.plugins];
+		const output = await build({ ...config, build: { minify: false, write: false, target: 'esnext' } });
+		const chunks = [output].flat().flatMap(result => result.output).filter(item => item.type === 'chunk');
+		expect(chunks.some(chunk => chunk.code.includes('/md-offline-test'))).toBe(true);
+		expect(chunks.some(chunk => includesQueue(chunk.code))).toBe(expected);
+	});
+
+	it('does not scan plain .md files when .md is not configured as a Svelte extension', async () => {
+		const root = mkdtempSync(join(repo, 'test', '.offline-plain-md-'));
+		roots.push(root);
+		write(root, {
+			'package.json': appManifest(),
+			'index.html': '<script type="module" src="/src/main.js"></script>',
+			'src/main.js': "import { mount } from 'svelte'; import App from './App.svelte'; mount(App, { target: document.body });",
+			'src/App.svelte': "<script>import { configure } from 'svelte-realtime/client'; configure({ url: '/plain-md-test' });</script><p>App</p>",
+			'src/docs/offline.md': '# Docs\n\n<script>\n' + OFFLINE_SETUP + '\n</script>\n'
+		});
+		const config = configFor(root);
+		config.plugins = [svelte({ configFile: false }), ...config.plugins];
+		const output = await build({ ...config, build: { minify: false, write: false, target: 'esnext' } });
+		const chunks = [output].flat().flatMap(result => result.output).filter(item => item.type === 'chunk');
+		expect(chunks.some(chunk => chunk.code.includes('/plain-md-test'))).toBe(true);
+		expect(chunks.some(chunk => includesQueue(chunk.code))).toBe(false);
+	});
+
 	it.each(['Vite 8 input', 'secondary HTML', 'late config hook'])('retains the queue for a configured browser entry (%s)', async (form) => {
 		const root = project({
 			'secondary.js': configureOffline,
@@ -798,11 +974,11 @@ describe('a dev server following the project', () => {
 	 * A dev server whose plugin scanned `files`, with a watcher the test
 	 * drives. A restart replaces the watcher, as Vite's does.
 	 */
-	function serve(files, { spelled, dependencies = {}, ready = false } = {}) {
+	function serve(files, { spelled, dependencies = {}, ready = false, plugins = [] } = {}) {
 		const root = project(files, dependencies);
 		const p = realtime({ typedImports: false, devtools: false });
-		p.config({ root: spelled?.(root) ?? root }, { command: 'serve', mode: 'development' });
-		p.configResolved({ root, command: 'serve', build: {}, logger: { info() {} } });
+		p.config({ root: spelled?.(root) ?? root, plugins }, { command: 'serve', mode: 'development' });
+		p.configResolved({ root, command: 'serve', build: {}, plugins, logger: { info() {} } });
 		const watcher = Object.assign(new EventEmitter(), { add: vi.fn(), _readyEmitted: ready });
 		const info = vi.fn();
 		const server = { httpServer: null, watcher, middlewares: { use() {} }, config: { base: '/', logger: { info } } };
@@ -813,6 +989,28 @@ describe('a dev server following the project', () => {
 	}
 	const restarted = (server, times) => vi.waitFor(() => expect(server.restart).toHaveBeenCalledTimes(times));
 	const settle = () => new Promise((done) => setTimeout(done, 100));
+
+	it('restarts when a configured .md Svelte page toggles offline configuration, and ignores plain .md files', async () => {
+		const mdOffline = '<script>\n' + OFFLINE_SETUP + '\n</script>\n# Page\n';
+		const mdPlugins = [{ name: 'vite-plugin-svelte:config', api: { options: { extensions: ['.svelte', '.md'] } } }];
+		const added = serve({ 'src/routes/+page.svelte': '<h1>App</h1>' }, { plugins: mdPlugins });
+		write(added.root, { 'src/routes/+page.md': mdOffline });
+		added.emit('add', 'src/routes/+page.md');
+		await restarted(added.server, 1);
+		expect(added.info).toHaveBeenCalledWith('[svelte-realtime] src/routes/+page.md configures the offline queue; restarting the dev server to include it.');
+
+		const removed = serve({ 'src/routes/+page.md': mdOffline }, { plugins: mdPlugins });
+		write(removed.root, { 'src/routes/+page.md': '# Plain page\n' });
+		removed.emit('change', 'src/routes/+page.md');
+		await restarted(removed.server, 1);
+		expect(removed.info).toHaveBeenCalledWith('[svelte-realtime] src/routes/+page.md changed and no file under src/ configures the offline queue any more; restarting the dev server to leave it out.');
+
+		const plain = serve({ 'src/routes/+page.svelte': '<h1>App</h1>' });
+		write(plain.root, { 'src/docs/notes.md': mdOffline });
+		plain.emit('add', 'src/docs/notes.md');
+		await settle();
+		expect(plain.server.restart).not.toHaveBeenCalled();
+	});
 
 	it('restarts once when a file under src/ starts configuring the queue, naming it', async () => {
 		const { root, server, info, emit } = serve({ 'src/routes/+page.svelte': '<h1>App</h1>' });

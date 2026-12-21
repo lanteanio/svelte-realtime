@@ -84,7 +84,7 @@ export default function svelteRealtime(options) {
 	// Decided after Vite merges its build and environment options,
 	// and what the decision rests on.
 	/** @type {import('./offline-flag.js').OfflineDecision} */
-	let offline = { leftOut: false, reason: null, scanned: false, sourceFiles: [], dependents: false, dependentFolders: [], watchFiles: [], htmlEntries: [] };
+	let offline = { leftOut: false, reason: null, scanned: false, sourceFiles: [], dependents: false, dependentFolders: [], watchFiles: [], htmlEntries: [], componentExtensions: [] };
 	let offlineReported = false;
 	let isKitBuild = false;
 	let missingDirReported = false;
@@ -219,7 +219,7 @@ export default function svelteRealtime(options) {
 		};
 		/** @param {typeof started.startup} [snapshot] */
 		const rescan = (snapshot) => {
-			const usage = _offlineUsage(projectRoot, started.htmlEntries, snapshot);
+			const usage = _offlineUsage(projectRoot, started.htmlEntries, snapshot, started.componentExtensions);
 			matching.clear();
 			for (const file of usage.sourceFiles) matching.add(key(file));
 			dependents = usage.dependents;
@@ -283,9 +283,9 @@ export default function svelteRealtime(options) {
 				const prefix = key(inside) + '/';
 				for (const file of [...matching]) if (file.startsWith(prefix)) matching.delete(file);
 			} else {
-				if (!_scannedSourcePath(inside)) return;
+				if (!_scannedSourcePath(inside, started.componentExtensions)) return;
 				const source = event === 'unlink' ? undefined : await _readChangedSource(file);
-				if (source !== undefined && _sourceUsesOffline(file, source)) matching.add(key(inside));
+				if (source !== undefined && _sourceUsesOffline(file, source, started.componentExtensions)) matching.add(key(inside));
 				else if (source !== undefined || event === 'unlink') matching.delete(key(inside));
 				else matching.add(key(inside));
 			}
@@ -313,7 +313,7 @@ export default function svelteRealtime(options) {
 			if (started.sourceFiles.length && matching.has(key(started.sourceFiles[0]))) {
 				const file = resolve(spelled, started.sourceFiles[0]);
 				const source = await _readChangedSource(file);
-				if (source !== undefined && _sourceUsesOffline(file, source)) return;
+				if (source !== undefined && _sourceUsesOffline(file, source, started.componentExtensions)) return;
 			}
 			rescan(snapshot);
 			return restartIfChanged((keeps) => 'Files changed while the dev server started; restarting it to ' + (keeps ? 'include' : 'leave out') + ' the offline queue.');
@@ -356,7 +356,7 @@ export default function svelteRealtime(options) {
 				}
 			}
 			isKitBuild = config.command === 'build' && !!config.plugins?.some(plugin => plugin?.name === 'vite-plugin-sveltekit-compile');
-			const { outsideSource, htmlEntries, watch } = _offlineBrowserInputs(config, root, config.plugins ?? []);
+			const { outsideSource, htmlEntries, watch, componentExtensions } = _offlineBrowserInputs(config, root, config.plugins ?? []);
 			const deps = isDev && !config.isPreview && config.optimizeDeps;
 			const imports = deps && !deps.noDiscovery && deps.disabled !== true && deps.disabled !== 'dev' ? new Set() : undefined;
 			offline = _offlineDecision({
@@ -368,6 +368,7 @@ export default function svelteRealtime(options) {
 				devCanWatch: config.server?.watch !== null,
 				outsideSource,
 				htmlEntries,
+				componentExtensions,
 				vitest: _isVitest(config.plugins),
 				root
 			});
@@ -390,7 +391,7 @@ export default function svelteRealtime(options) {
 				/** @param {string} id */
 				const resolveAdapter = id => provider ? id.replace(/^svelte-adapter-uws\//, provider + '/') : id;
 				_includeGeneratedDeps(config.root, config.optimizeDeps, !!config.resolve?.preserveSymlinks, devtools ? DEVTOOLS_DEPS : CLIENT_DEPS, () => {
-					if (!offline.scanned && imports) _offlineSourceFiles(resolve(root, 'src'), { mode: 'imports', imports });
+					if (!offline.scanned && imports) _offlineSourceFiles(resolve(root, 'src'), { mode: 'imports', imports, componentExtensions });
 					return [..._generatedClientImports(liveDir, dir, reconcileIntervalMs, svelteVersion), ...(imports ?? [])].map(resolveAdapter);
 				}, ADAPTER_CLIENT_DEPS.map(resolveAdapter));
 			}

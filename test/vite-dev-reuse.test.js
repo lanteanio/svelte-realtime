@@ -82,6 +82,21 @@ it('rescans source at watcher readiness without rereading unchanged files, and r
 	expect(readsOf(b)).toBe(0);
 });
 
+it('does not read plain markdown files during source scan unless .md is configured as a Svelte extension', () => {
+	const root = project({
+		'src/routes/+page.svelte': '<h1>App</h1>',
+		'src/docs/guide.md': '# Guide\n\n<script>\n' + OFFLINE_SETUP + '\n</script>\n'
+	});
+	const md = join(root, 'src/docs/guide.md');
+	reads.mockClear();
+	expect(_offlineUsage(root).sourceFiles).toEqual([]);
+	expect(readsOf(md)).toBe(0);
+
+	reads.mockClear();
+	expect(_offlineUsage(root, [], undefined, ['.md']).sourceFiles).toEqual(['docs/guide.md']);
+	expect(readsOf(md)).toBe(1);
+});
+
 it('reads no dependency manifest when a source file already configures the queue', () => {
 	const root = project({
 		'src/hooks.client.js': OFFLINE_SETUP,

@@ -27,7 +27,7 @@ configure({
 
 The Vite plugin includes the queue when it sees offline configuration or cannot resolve the options it scans under `src/` and in dependencies that use this package.
 
-The scan covers standard SvelteKit 2 and 3 browser builds, including the source behind Kit's generated entries. A dynamic import of `svelte-realtime/client` in a Svelte event handler keeps the queue, even when the options come from runtime data. It checks Vite's resolved browser inputs and keeps the queue when it cannot read the entry's source, when a browser build watches for changes, or when development file watching is disabled.
+The scan covers standard SvelteKit 2 and 3 browser builds, including the source behind Kit's generated entries, and any extra Svelte component extensions configured in `svelte.config.js` or `@sveltejs/vite-plugin-svelte` (such as `.md` or `.svelte.md` for mdsvex). Plain Markdown files that are not compiled as Svelte are not scanned. A dynamic import of `svelte-realtime/client` in a Svelte event handler keeps the queue, even when the options come from runtime data. It checks Vite's resolved browser inputs and keeps the queue when it cannot read the entry's source, when a browser build watches for changes, or when development file watching is disabled.
 
 Use `realtime({ offline: true })` in `vite.config.js` to guarantee inclusion when a build plugin, unscanned code, or a runtime-generated option enables the queue. Set `offline: false` to omit it explicitly. A bundle without the queue rejects `configure({ offline })` before applying the options in that call.
 

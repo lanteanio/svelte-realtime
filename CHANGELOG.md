@@ -135,6 +135,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Fixed
 
 - RPC correlation IDs longer than 128 UTF-16 code units are refused with `INVALID_REQUEST` for JSON, binary and batched calls without running the handler, and are never echoed as the reply event.
+- Vite's offline-queue source scan now covers extra Svelte component extensions configured in `svelte.config.js` or `@sveltejs/vite-plugin-svelte` (such as `.md` or `.svelte.md` with mdsvex), so a `.md` page that calls `configure({ offline })` keeps the offline queue in production builds while plain Markdown files that are not compiled as Svelte remain unscanned.
 - The npm README links directly to the 0.6 guides on GitHub's `dev` branch.
 - Socket tests send the adapter's revision 1 `welcome` on each connection, count each incoming frame once across handler changes and verify how strict mode treats early room subscriptions. Smooth test workers now start with strict subscription checks. See [testing local adapter builds](docs/releasing.md#test-and-publish-locally).
 - CI now runs every Redis test suite, including distributed locks, document bursts and replica recovery. To run them locally, set `REDIS_URL` and `POSTGRES_URL` for disposable services and run `npm run test:redis`.

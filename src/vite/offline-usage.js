@@ -13,8 +13,9 @@ const CLIENT_PACKAGE = 'svelte-realtime/client';
  * @param {string} index
  * @param {string} root
  * @param {boolean} required
+ * @param {readonly string[]} [componentExtensions]
  */
-function _uncertainHtmlEntry(index, root, required) {
+function _uncertainHtmlEntry(index, root, required, componentExtensions) {
 	let html;
 	try { html = readFileSync(index, 'utf8'); }
 	catch (error) { return required || error?.code !== 'ENOENT'; }
@@ -30,7 +31,7 @@ function _uncertainHtmlEntry(index, root, required) {
 		if (!src || src.startsWith('//') || /[\\%?#:]|\0/.test(src)) return true;
 		const file = src.startsWith('/') ? resolve(root, src.slice(1)) : resolve(dirname(index), src);
 		const inside = relative(scanned, file);
-		if (isAbsolute(inside) || !_scannedSourcePath(inside) || !existsSync(file)) return true;
+		if (isAbsolute(inside) || !_scannedSourcePath(inside, componentExtensions) || !existsSync(file)) return true;
 	}
 	return false;
 }
@@ -139,7 +140,7 @@ function _uncertainConfigure(code, file, markup, fullSource) {
 	/** @type {any} */
 	let program;
 	try {
-		const typescript = /\.[cm]?tsx?$/.test(file) || /\.(?:svelte|svx)$/.test(file);
+		const typescript = /\.[cm]?tsx?$/.test(file) || fullSource !== undefined || /\.(?:svelte|svx)$/.test(file);
 		const jsx = /\.(?:jsx|tsx)$/.test(file);
 		program = parse(code, {
 			sourceType: 'unambiguous',
@@ -222,6 +223,24 @@ function _uncertainConfigure(code, file, markup, fullSource) {
 }
 
 const SOURCE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx', '.svelte', '.svx']);
+
+/**
+ * Whether `path` ends with a configured extra Svelte component extension
+ * (such as `.md` or `.svelte.md` for mdsvex). Requires a non-empty stem
+ * before the extension so dotfiles like `.md` never match.
+ * @param {string} path
+ * @param {readonly string[] | undefined} componentExtensions
+ * @returns {boolean}
+ */
+function _hasComponentExtension(path, componentExtensions) {
+	if (!componentExtensions?.length) return false;
+	const slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+	const base = slash >= 0 ? path.slice(slash + 1) : path;
+	for (const ext of componentExtensions) {
+		if (base.length > ext.length && base.endsWith(ext)) return true;
+	}
+	return false;
+}
 
 /** @type {((source: string) => any) | null | undefined} */
 let _cachedSvelteParse;
@@ -360,16 +379,18 @@ function _scanFallbackComponent(source) {
  * Svelte component are ignored, so a `.offline` class does not count.
  * @param {string} file
  * @param {string} source
+ * @param {readonly string[]} [componentExtensions] Extra Svelte component extensions (e.g. `.md` for mdsvex)
  * @returns {boolean}
  */
-export function _sourceUsesOffline(file, source) {
+export function _sourceUsesOffline(file, source, componentExtensions) {
 	if (/\.d\.[cm]?ts$/.test(file)) return false;
-	if (!/\.(?:svelte|svx)$/.test(file)) return _uncertainConfigure(source, file);
+	const isSvelte = /\.svelte$/i.test(file);
+	const isPreprocessed = !isSvelte && (/\.svx$/i.test(file) || _hasComponentExtension(file, componentExtensions));
+	if (!isSvelte && !isPreprocessed) return _uncertainConfigure(source, file);
 	// Most components neither reference the client nor load an external
 	// script. Keep the full parser for escaped imports and script sources.
-	if (!source.includes(CLIENT_PACKAGE) && !source.includes('\\') && !/src/i.test(source)) return false;
-	const isSvx = /\.svx$/i.test(file);
-	const parsed = (!isSvx && _parseSvelteComponent(file, source)) || _scanFallbackComponent(source);
+	if (!source.includes(CLIENT_PACKAGE) && !source.includes('\\') && (!/<script/i.test(source) || !/src/i.test(source))) return false;
+	const parsed = (isSvelte && _parseSvelteComponent(file, source)) || _scanFallbackComponent(source);
 	if (parsed.unsafe) return true;
 	return _uncertainConfigure(parsed.scripts.join('\n'), file, parsed.markup, source);
 }
@@ -379,12 +400,14 @@ export function _sourceUsesOffline(file, source) {
  * source extension, not a declaration file, and no dependency or dot folder
  * on the way. The dev server's watcher applies the same rule.
  * @param {string} path Relative to the scanned folder
+ * @param {readonly string[]} [componentExtensions] Extra Svelte component extensions (e.g. `.md` for mdsvex)
  * @returns {boolean}
  */
-export function _scannedSourcePath(path) {
+export function _scannedSourcePath(path, componentExtensions) {
 	const parts = path.split(/[\\/]/);
 	if (parts.some((part) => part === '' || part === '..' || part === 'node_modules' || part.startsWith('.'))) return false;
-	return SOURCE_EXTENSIONS.has(extname(path)) && !/\.d\.[cm]?ts$/.test(path);
+	if (/\.d\.[cm]?ts$/.test(path)) return false;
+	return SOURCE_EXTENSIONS.has(extname(path)) || _hasComponentExtension(path, componentExtensions);
 }
 
 /**
@@ -394,10 +417,10 @@ export function _scannedSourcePath(path) {
  * each; a file reached through a link is named by its path through it.
  * @param {string} directory
  * @param {{ mode?: 'first'|'imports', skip?: (real: string) => boolean, uncertain?: () => void,
- *    imports?: Set<string>, negatives?: Map<string, string> }} [options]
+ *    imports?: Set<string>, negatives?: Map<string, string>, componentExtensions?: readonly string[] }} [options]
  * @returns {string[]}
  */
-export function _offlineSourceFiles(directory, { mode = 'first', skip, uncertain, imports, negatives } = {}) {
+export function _offlineSourceFiles(directory, { mode = 'first', skip, uncertain, imports, negatives, componentExtensions } = {}) {
 	/** @type {string[]} */
 	const found = [];
 	const seen = new Set();
@@ -425,7 +448,7 @@ export function _offlineSourceFiles(directory, { mode = 'first', skip, uncertain
 				catch { uncertain?.(); continue; }
 			}
 			if (isDirectory) pending.push(path);
-			else if (isFile && _scannedSourcePath(entry.name)) {
+			else if (isFile && _scannedSourcePath(entry.name, componentExtensions)) {
 				// Still enumerate new names on watcher readiness. Only an unchanged
 				// file that was read successfully can skip its second read and parse.
 				const before = negatives && mode !== 'imports' ? stamp(path) : undefined;
@@ -433,9 +456,9 @@ export function _offlineSourceFiles(directory, { mode = 'first', skip, uncertain
 				let source;
 				try { source = readFileSync(path, 'utf8'); }
 				catch { uncertain?.(); continue; }
-				if (imports && /plugins\/(cursor|presence)\/client/.test(source)) collectClientImports(imports, directory, path, source);
+				if (imports && /plugins\/(cursor|presence)\/client/.test(source)) collectClientImports(imports, directory, path, source, componentExtensions);
 				if (mode === 'imports') continue;
-				if (!_sourceUsesOffline(path, source)) {
+				if (!_sourceUsesOffline(path, source, componentExtensions)) {
 					if (typeof before === 'string') negatives?.set(path, before);
 					continue;
 				}
@@ -449,10 +472,14 @@ export function _offlineSourceFiles(directory, { mode = 'first', skip, uncertain
 }
 
 // Check only actual imports, never examples in strings or prose.
-/** @param {Set<string>} found @param {string} directory @param {string} file @param {string} source */
-function collectClientImports(found, directory, file, source) {
+/** @param {Set<string>} found @param {string} directory @param {string} file @param {string} source @param {readonly string[]} [componentExtensions] */
+function collectClientImports(found, directory, file, source, componentExtensions) {
 	if (/(?:^|[\\/])(?:server|tests?|__tests__)[\\/]|(?:^|[.\\/])(?:server|test|spec)\.[cm]?[jt]sx?$/.test(relative(directory, file))) return;
-	const scripts = file.endsWith('.svelte') ? _parseSvelteComponent(file, source)?.scripts : [source];
+	const scripts = file.endsWith('.svelte')
+		? _parseSvelteComponent(file, source)?.scripts
+		: (/\.svx$/i.test(file) || _hasComponentExtension(file, componentExtensions))
+			? _scanFallbackComponent(source).scripts
+			: [source];
 	for (const code of scripts ?? []) {
 		try {
 			for (const id of _runtimeImports(code)) {
@@ -683,14 +710,15 @@ export function _realtimeDependents(root) {
  * @param {string} root
  * @param {string[]} [additionalHtml] Framework templates read by the browser build
  * @param {{ imports?: Set<string>, negatives?: Map<string, string>, reuse?: (app: string, manifest: unknown) => DependencyGraph | undefined }} [startup]
+ * @param {readonly string[]} [componentExtensions] Extra Svelte component extensions (e.g. `.md` for mdsvex)
  * @returns {{ sourceFiles: string[], dependents: boolean, dependentFolders: string[], watchFiles: string[] }}
  */
-export function _offlineUsage(root, additionalHtml = [], startup) {
+export function _offlineUsage(root, additionalHtml = [], startup, componentExtensions) {
 	const entries = [...new Set([join(resolve(root), 'index.html'), ...additionalHtml])];
-	let sourceUncertain = entries.some(entry => _uncertainHtmlEntry(entry, root, additionalHtml.includes(entry)));
+	let sourceUncertain = entries.some(entry => _uncertainHtmlEntry(entry, root, additionalHtml.includes(entry), componentExtensions));
 	const negatives = startup && (startup.negatives ??= new Map());
 	const sourceFiles = _offlineSourceFiles(join(resolve(root), 'src'), {
-		mode: 'first', imports: startup?.imports, negatives, uncertain: () => { sourceUncertain = true; }
+		mode: 'first', imports: startup?.imports, negatives, componentExtensions, uncertain: () => { sourceUncertain = true; }
 	});
 	// The watcher looks again when this match disappears. Until then no
 	// dependency can change the decision, including a linked workspace.
@@ -709,9 +737,10 @@ export function _offlineUsage(root, additionalHtml = [], startup) {
 /**
  * Whether the project at `root` can configure the client offline queue.
  * @param {string} root
+ * @param {readonly string[]} [componentExtensions] Extra Svelte component extensions (e.g. `.md` for mdsvex)
  * @returns {boolean}
  */
-export function _projectUsesOffline(root) {
-	const usage = _offlineUsage(root);
+export function _projectUsesOffline(root, componentExtensions) {
+	const usage = _offlineUsage(root, [], undefined, componentExtensions);
 	return usage.sourceFiles.length > 0 || usage.dependents;
 }
