@@ -223,6 +223,8 @@ The server checks each socket's outbound queue during culling. As the queue appr
 
 Slower delivery also extends a shooter's rewind reach to match the measured cadence. With `cells: true`, a budget requires `perViewer: true`.
 
+For sustained updates, see [buffer sizing](production-limits.md#maxbackpressure-default-1mb) and [TLS termination](production-limits.md#tls-termination-for-heavy-websocket-traffic).
+
 ## Choose the center
 
 A subscriber's own entity is the default center. A spectator can call `view.reportCenter(x, y)` to follow a camera, then `view.clearCenter()` to revert. Reports use a volatile send, ignore unchanged points and take effect even while the scene is still.

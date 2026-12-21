@@ -28,6 +28,9 @@ by default. A full buffer can silently drop messages. In development,
 
 For high-frequency streams, wrap the source in `live.breaker()` or limit
 the publish rate with `ctx.publishThrottled()` or `ctx.publishDebounced()`.
+See [buffer sizing](production-limits.md#maxbackpressure-default-1mb) and
+[TLS termination](production-limits.md#tls-termination-for-heavy-websocket-traffic)
+for sustained traffic.
 
 ## Batch and queue limits
 

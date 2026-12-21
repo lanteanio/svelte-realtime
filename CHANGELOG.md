@@ -66,6 +66,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `svelte_realtime_assertion_violations_total` carries a `severity` label (`soft` or `fatal`), matching the adapter and extensions counters. Queries on the exact label set need the new `severity` label, while sums such as `sum by (category)` keep working.
 
 - The README opens with the quick start and a working counter. Each feature has its own guide under `docs/`, which ships in the npm package.
+- [Production limits](docs/production-limits.md#maxbackpressure-default-1mb) explains how to size `websocket.maxBackpressure` for sustained Smooth updates and when to [terminate TLS at a reverse proxy](docs/production-limits.md#tls-termination-for-heavy-websocket-traffic).
 - The [security policy](https://github.com/lanteanio/svelte-realtime/blob/dev/SECURITY.md) explains which npm releases receive fixes and how to request a private reporting channel.
 
 - The smooth socket tests exercise both delivery paths on the installed adapter without a separate historical download.
