@@ -10,7 +10,7 @@ import { _canRelayCoalesced, _getBus } from './bus.js';
 import { _IS_DEV } from './env.js';
 import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _topicCoalesce, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish, _hasReplayRedactors } from './replay-routing.js';
-import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
+import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
 import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendRemaining } from './publish-guard.js';
 import { _validUserIdReason } from './validate.js';
 import { _shouldShed } from './admission.js';
@@ -594,10 +594,12 @@ export function _getCtxHelpers(platform) {
 			}
 			// Transform produces the wire data once - applied here, before
 			// fan-out, so every subscriber sees the same projected shape.
+			// Arrays are projected item by item and null/undefined pass through,
+			// matching the initial-load transform contract.
 			let wireData;
 			if (t) {
 				try {
-					wireData = t.transform(data);
+					wireData = data == null ? data : (Array.isArray(data) ? _applyTransform(t.transform, data) : t.transform(data));
 				} catch (err) {
 					if (t.onError) {
 						try { t.onError(err, null, topic); } catch {}
@@ -610,9 +612,10 @@ export function _getCtxHelpers(platform) {
 			}
 			// PII redaction runs immediately after transform and before BOTH
 			// the replay buffer and the fan-out, so raw PII never rests in
-			// the replay store. Fail-closed on throw.
+			// the replay store. Fail-closed on throw; null/undefined pass through
+			// unless a policy conflict must fail closed.
 			const r = t?.redact ? t : (_topicRedact.size || _declaredRedact.size || _declaredRedactPattern.size || _hasReplayRedactors()) ? _resolveRedactor(topic) : null;
-			if (r) {
+			if (r && (wireData != null || r.conflict)) {
 				try {
 					wireData = r.redact(wireData);
 				} catch (err) {
@@ -858,7 +861,7 @@ export function _getCtxHelpers(platform) {
 				let wireData = rawData;
 				if (t) {
 					try {
-						wireData = t.transform(rawData);
+						wireData = rawData == null ? rawData : (Array.isArray(rawData) ? _applyTransform(t.transform, rawData) : t.transform(rawData));
 					} catch (err) {
 						if (t.onError) {
 							try { t.onError(err, null, wireTopic); } catch {}

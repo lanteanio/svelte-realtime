@@ -265,6 +265,27 @@ export function _setReplayRedactorLookup(lookup, hasAny) {
 	_hasReplayRedactorsFn = hasAny;
 }
 
+const _isArray = Array.isArray;
+
+/**
+ * Apply a stream's transform function consistently across initial loads,
+ * automatic reloads, and live publications: `null` and `undefined` pass
+ * through untouched, arrays are projected item by item, and non-array values
+ * are projected as a whole.
+ * @param {Function} transform
+ * @param {any} data
+ * @returns {any}
+ */
+export function _applyTransform(transform, data) {
+	if (data == null) return data;
+	if (_isArray(data)) {
+		const out = new Array(data.length);
+		for (let i = 0; i < data.length; i++) out[i] = transform(data[i]);
+		return out;
+	}
+	return transform(data);
+}
+
 /**
  * Project once at the producer, before redaction, replay and relay. Deferred
  * publications have no application caller to catch errors, so drop on error.
@@ -276,7 +297,7 @@ export function _projectAndRedactOrDrop(topic, data, deferred = true, ownedOutpu
 	if (_hasTransforms()) {
 		try {
 			entry = _resolveTransform(topic, undefined, ownedOutput);
-			if (entry) data = entry.transform(data);
+			if (entry && data != null) data = _isArray(data) ? _applyTransform(entry.transform, data) : entry.transform(data);
 		} catch (error) {
 			if (entry?.onError) { try { entry.onError(error, null, topic); } catch {} }
 			else if (!deferred) throw error;
@@ -287,6 +308,7 @@ export function _projectAndRedactOrDrop(topic, data, deferred = true, ownedOutpu
 }
 
 const _conflictingRedactor = {
+	conflict: true,
 	redact() { throw new LiveError('VALIDATION', 'Redactor conflicts with its topicMetadata family'); },
 	onError: null
 };
@@ -394,6 +416,7 @@ function _matchRedactPattern(logical, isShared) {
 export function _redactOrDrop(topic, data, projection, ownedOutput = false) {
 	const e = projection?.redact ? projection : _resolveRedactor(topic, ownedOutput);
 	if (!e) return data;
+	if (data == null && !e.conflict) return data;
 	try {
 		return e.redact(data);
 	} catch (err) {

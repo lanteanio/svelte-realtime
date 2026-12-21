@@ -76,7 +76,7 @@ import { _installTenantSubscribeGate, _createSubscribeHooks, _forgetGuardedTopic
 import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers, _releaseCursorPublisherTopic } from './server/presence.js';
 import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConfig, _tenantConfigRegistry, _makeTenantScope, _tenantTopic, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _isTenancyEnabled, _validateScope, _isSharedTopic, _sharedTopic, _assertLogicalSharedTopic, _assertPublishSharedTopic, _assertNotSharedPrefix, _publishShared } from './server/tenant.js';
 import { _parseCron, _cronDateParts, _cronFieldMatch } from './server/cron.js';
-import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _redactOrDrop, REDACT_DROP, _resolveTransform, _holdTransforms, _refreshProjectionCache, _resolveRedactor, _declareRedactPattern, _installRedactFamilies, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
+import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _applyTransform, _redactOrDrop, REDACT_DROP, _resolveTransform, _holdTransforms, _refreshProjectionCache, _resolveRedactor, _declareRedactPattern, _installRedactFamilies, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
 import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
@@ -159,7 +159,7 @@ const _MAX_TIMER_DELAY_MS = 2147483647;
 import { _flagRegister, _derivedRegister, _configureDynamicDerived, _effectRegister, _aggregateRegister, installReactiveFamilies } from './server/reactive-families.js';
 import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy, _registerFixedMessageAlias } from './server/dispatch.js';
 export { handleRpc, guard, __directCall, message, createMessage };
-installDispatch({ isLazyResolved: _isLazyResolved, isHmrReloading: _isHmrReloading, trackStreamSub: _trackStreamSub, rollbackStreamSubscribe: _rollbackStreamSubscribe, streamReleaseGeneration: _streamReleaseGeneration, registerStaleWatch: _registerStaleWatch, registerInvalidationWatch: _registerInvalidationWatch, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, hasModuleGuard: (/** @type {string} */ path) => guards.has(path) && guards.get(path) !== _noModuleGuard, resolveAllLazy: _resolveAllLazy, runWithMiddleware: _runWithMiddleware, hasMiddleware: () => _globalMiddleware.length > 0, validate: _validate, callTopicFn: _callTopicFn, applyInitTransform: _applyInitTransform });
+installDispatch({ isLazyResolved: _isLazyResolved, isHmrReloading: _isHmrReloading, trackStreamSub: _trackStreamSub, rollbackStreamSubscribe: _rollbackStreamSubscribe, streamReleaseGeneration: _streamReleaseGeneration, registerStaleWatch: _registerStaleWatch, registerInvalidationWatch: _registerInvalidationWatch, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, hasModuleGuard: (/** @type {string} */ path) => guards.has(path) && guards.get(path) !== _noModuleGuard, resolveAllLazy: _resolveAllLazy, runWithMiddleware: _runWithMiddleware, hasMiddleware: () => _globalMiddleware.length > 0, validate: _validate, callTopicFn: _callTopicFn, applyInitTransform: _applyTransform });
 export { _resetUploadAutoDiscovery };
 export { _armSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning };
 export { _crdtLoadError, _setCrdtRuntime, _resetCrdt };
@@ -1082,7 +1082,7 @@ async function _reportReloadFailure(failure, run, topic) {
  */
 function _publishReload(fn, topic, platform, result) {
 	const initTransform = /** @type {any} */ (fn).__streamTransform;
-	let finalData = (initTransform && result != null) ? _applyInitTransform(initTransform, result) : result;
+	let finalData = initTransform ? _applyTransform(initTransform, result) : result;
 	const redactor = /** @type {any} */ (fn).__streamPiiRedact;
 	if (redactor && finalData != null) {
 		// Fail-closed: a throwing redactor must never broadcast un-redacted
@@ -1090,7 +1090,7 @@ function _publishReload(fn, topic, platform, result) {
 		try { finalData = redactor(finalData); } catch { return; }
 	}
 	const topicRedactor = _resolveRedactor(topic);
-	if (topicRedactor && topicRedactor.redact !== redactor && finalData != null) {
+	if (topicRedactor && topicRedactor.redact !== redactor) {
 		finalData = _redactOrDrop(topic, finalData);
 		if (finalData === REDACT_DROP) return;
 	}
@@ -1348,23 +1348,6 @@ function _stopBackgroundWork() {
 	_stopForgetTimers();
 	_stopAlarmPoll();
 	for (const entry of _topicStaleWatch.values()) clearTimer(entry.timerId);
-}
-
-/**
- * Apply a transform function to initial-load data. Per-item for arrays
- * (covers crud/latest/presence/cursor merge), whole-value for
- * non-arrays (covers set merge).
- * @param {Function} transform
- * @param {any} data
- * @returns {any}
- */
-function _applyInitTransform(transform, data) {
-	if (Array.isArray(data)) {
-		const out = new Array(data.length);
-		for (let i = 0; i < data.length; i++) out[i] = transform(data[i]);
-		return out;
-	}
-	return transform(data);
 }
 
 installCtx({
