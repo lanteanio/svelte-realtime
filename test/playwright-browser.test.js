@@ -1,5 +1,7 @@
 import { EventEmitter } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { chromium, firefox, webkit } from '@playwright/test';
 import { selectedBrowser, playwrightUseOptions, launchSelectedBrowser } from './helpers/playwright-browser.js';
@@ -59,6 +61,15 @@ describe('E2E_BROWSER selection helper', () => {
 		await launchSelectedBrowser({}, { E2E_BROWSER: 'msedge' });
 		expect(crSpy).toHaveBeenLastCalledWith({ headless: true, channel: 'msedge' });
 	});
+
+	it.each(['e2e', 'client-recovery', 'chaos'])('stops the %s suite on a misspelled browser', suite => {
+		const path = file => fileURLToPath(new URL(file, import.meta.url));
+		const result = spawnSync(process.execPath, [path('../node_modules/@playwright/test/cli.js'), 'test', '--list', '--config', path(suite + '/playwright.config.js')], {
+			encoding: 'utf8', timeout: 30000, windowsHide: true, env: { ...process.env, E2E_BROWSER: 'firefoxx' }
+		});
+		expect(result.stdout + result.stderr).toContain("Unsupported E2E_BROWSER='firefoxx'");
+		expect(result.status).toBe(1);
+	}, 40000);
 });
 
 describe('Safari W3C WebDriver smoke runner', () => {

@@ -130,6 +130,28 @@ describe('runtime coverage', () => {
 		browser.workflow.jobs.verify.steps = browser.workflow.jobs.verify.steps.filter(step => step.run !== 'npm run verify:browser');
 		expect(() => validateSupport(browser)).toThrow(/verify:browser/);
 	});
+	it.each(['browsers', 'edge', 'safari'])('refuses a missing, skipped or tolerated %s job', name => {
+		for (const change of [
+			jobs => { delete jobs[name]; },
+			jobs => { jobs[name].if = false; },
+			jobs => { jobs[name]['continue-on-error'] = true; },
+			jobs => { jobs[name].steps.pop(); }
+		]) {
+			const changed = structuredClone(input);
+			change(changed.workflow.jobs);
+			expect(() => validateSupport(changed)).toThrow(/Firefox and WebKit|Browser CI job|CI command/);
+		}
+	});
+	it('refuses a browser job that tests another browser than it names', () => {
+		const matrix = structuredClone(input);
+		matrix.workflow.jobs.browsers.strategy.matrix.browser = ['firefox'];
+		expect(() => validateSupport(matrix)).toThrow(/WebKit/);
+		for (const name of ['browsers', 'edge']) {
+			const changed = structuredClone(input);
+			delete changed.workflow.jobs[name].steps.at(-1).env;
+			expect(() => validateSupport(changed)).toThrow(/must select its browser/);
+		}
+	});
 	it('rejects a newly supported peer major without a runtime combination', () => {
 		const changed = structuredClone(input);
 		changed.pkg.peerDependencies.svelte += ' || ^6.0.0';

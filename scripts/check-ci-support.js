@@ -13,6 +13,8 @@ const load = (file) => JSON.parse(readFileSync(resolve(root, file), 'utf8'));
 const matrixExpression = '${{ fromJSON(needs.support.outputs.node) }}';
 const peersExpression = '${{ fromJSON(needs.support.outputs.peers) }}';
 const peerSchedule = "${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/dev') }}";
+const nightly = "${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}";
+const everyPush = "${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}";
 const majorRange = major => '>=' + major + '.0.0-0 <' + (major + 1) + '.0.0-0';
 const intersects = (left, right) => semver.intersects(left, right, { includePrerelease: true });
 export const targetPackages = { kit: '@sveltejs/kit', svelte: 'svelte', vite: 'vite', adapter: 'svelte-adapter-uws' };
@@ -108,6 +110,12 @@ function requiredCommand(job, command) {
 	return step;
 }
 
+function browserJob(job, condition, commands, browser) {
+	assert.ok(job && !Object.hasOwn(job, 'continue-on-error'), 'Browser CI job must fail on errors');
+	assert.equal(job.if, condition, 'Browser CI job has an unexpected execution condition');
+	for (const command of commands) assert.equal(requiredCommand(job, command).env?.E2E_BROWSER, browser, command + ' must select its browser');
+}
+
 function runtimeJob(job, expression = matrixExpression, condition) {
 	assert.ok(job && !Object.hasOwn(job, 'continue-on-error'), 'Runtime CI job must fail on errors');
 	assert.equal(job.if, condition, 'Runtime CI job has an unexpected execution condition');
@@ -148,6 +156,11 @@ export function validateSupport(input) {
 	assert.ok(onboarding.services?.redis?.ports?.includes('6379:6379'), 'Redis service must expose port 6379');
 	assert.equal(redis.env?.[redisUrlKey], 'redis://127.0.0.1:6379', 'Redis tests must use the onboarding service');
 	assert.ok(onboarding.services.postgres && redis.env.POSTGRES_URL, 'Replica tests need PostgreSQL');
+	const suites = ['npm run verify:browser', 'npm run test:offline-browser'];
+	assert.deepEqual(workflow.jobs.browsers?.strategy?.matrix, { browser: ['firefox', 'webkit'] }, 'Firefox and WebKit must both run');
+	browserJob(workflow.jobs.browsers, everyPush, suites, '${{ matrix.browser }}');
+	browserJob(workflow.jobs.edge, nightly, suites, 'msedge');
+	browserJob(workflow.jobs.safari, everyPush, ['npm run test:safari-smoke']);
 	runtimeJob(chaos.jobs['recovery-chaos']);
 	requiredCommand(chaos.jobs['recovery-chaos'], 'npm run test:lifecycle');
 	requiredCommand(chaos.jobs['recovery-chaos'], 'npm run test:chaos:parallel');
