@@ -1197,11 +1197,11 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 
 - Severity: warn
 - Delivered to: operational event sink
-- Message patterns: <code>An edit accepted by another worker exceeds maxDocumentBytes here. This worker kept its own state, so the replicas of this document differ.</code>
-- Cause: Workers without an admissionStore count maxDocumentBytes on their own replica. Edits accepted on different workers fit separately and exceed the limit together, or the workers use different limits.
+- Message patterns: <code>An edit accepted by another worker exceeds this worker's document size or root-type limit. This worker kept its own state, so the replicas of this document differ.</code>
+- Cause: Workers without an admissionStore enforce maxDocumentBytes and the adapter root-type limit (default 1,024 root types) on their own replica. Edits accepted on different workers fit separately and exceed a size or root-type limit together, or the workers use different limits.
 - Consequence: The receiving worker keeps its own state, so people connected to different workers see different documents. The snapshot of the worker that holds the persist lease is the one stored.
-- Automatic recovery: A later sync applies the peer state once the combined document fits the limit, for example after content was deleted on both sides.
-- Next action: Raise maxDocumentBytes or keep documents well below it, and use the same limits on every worker. Use admissionStore when all workers have to agree on one limit. svelte_realtime_doc_peer_refusals_total counts these refusals by source.
+- Automatic recovery: A later sync applies the peer state once the combined document fits within the document size and root-type limits, for example after content is deleted or reduced on both sides.
+- Next action: Raise maxDocumentBytes or keep documents well below size and root-type limits (store rows in one shared root map instead of a root container per row), and use the same limits on every worker. Use admissionStore when all workers have to agree on one limit. svelte_realtime_doc_peer_refusals_total counts these refusals by source.
 - Owning sources: [src/server/crdt.js](../src/server/crdt.js)
 
 <a id="diagnostic-doc.persist.failed"></a>

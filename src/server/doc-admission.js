@@ -630,7 +630,6 @@ async function load(rec, name, state, limit) {
 			}
 			if (stored.revision === state.revision) return;
 			updates = stored.updates;
-			if (stored.complete && updates.length > 1) updates = [await combine(rec, name, updates)];
 		}
 	} catch (error) {
 		if (!state.closed) reportDocFailure(config, error, name, 'load');
@@ -645,14 +644,22 @@ async function load(rec, name, state, limit) {
 		throw new LiveError('UNAVAILABLE', 'Reopen the document after erasure');
 	}
 	if (stored === null || stored.complete) {
+		if (stored === null) {
+			// Anything the replica already held may be missing from the store: it
+			// was edited before a reload added one, or the store lost its last
+			// commits. The next commit then carries the whole document.
+			state.ahead = state.revision !== null || rec.authority.diff(name, null)?.length > EMPTY_BYTES;
+			return;
+		}
+		const snapshot = updates.length > 1 ? await combine(rec, name, updates) : updates[0];
+		if (state.closed) throw retry('UNAVAILABLE', 'Document was released');
 		// Anything the replica already held may be missing from the store: it
 		// was edited before a reload added one, or the store lost its last
 		// commits. The next commit then carries the whole document.
 		state.ahead = state.revision !== null || rec.authority.diff(name, null)?.length > EMPTY_BYTES;
-		if (stored === null) return;
 		dropCopies(state);
-		if (updates[0].length > maxDocumentBytes) throw rec.refusal('DOCUMENT_TOO_LARGE', maxDocumentBytes, updates[0].length);
-		rec.merge(rec, name, updates[0], true);
+		if (snapshot.length > maxDocumentBytes) throw rec.refusal('DOCUMENT_TOO_LARGE', maxDocumentBytes, snapshot.length);
+		rec.merge(rec, name, snapshot, true);
 	} else {
 		for (const bytes of mergeWithin(updates, maxDocumentBytes)) {
 			const result = rec.authority.admitUpdate(name, bytes, { source: 'cluster' });
@@ -671,7 +678,8 @@ async function combine(rec, name, updates) {
 	try {
 		await whole.acquire(name);
 		for (const bytes of updates) {
-			if (!whole.admitUpdate(name, bytes, { source: 'cluster' }).ok) throw new Error('Invalid stored document update');
+			const result = whole.admitUpdate(name, bytes, { source: 'cluster' });
+			if (!result.ok) throw rec.refusal(result.code, result.limit, result.actual);
 		}
 		return whole.diff(name, null);
 	} finally { whole.destroy(); }

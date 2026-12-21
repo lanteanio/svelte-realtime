@@ -265,17 +265,17 @@ function _hasCrdtMountRoom(docs, pending, key, mountId) {
 export const _crdtCurrentConfigs = new Map();
 
 /**
- * Each worker counts maxDocumentBytes on its own replica, so two edits that
- * both fit can exceed it together. The replicas then differ, which is never
- * silent.
+ * Each worker counts document size and root-type limits on its own replica, so
+ * two edits that both fit separately can exceed a limit together. The replicas
+ * then differ, which is never silent.
  * @param {string} topic @param {'update' | 'sync-reply'} source @param {string} code
  */
 function _reportPeerRefusal(topic, source, code) {
-	if (code !== 'DOCUMENT_TOO_LARGE' && code !== 'UPDATE_TOO_LARGE') return;
+	if (code !== 'DOCUMENT_TOO_LARGE' && code !== 'UPDATE_TOO_LARGE' && code !== 'ROOT_TYPES_LIMIT_EXCEEDED') return;
 	try { state.metricsInstruments?.docPeerRefusals?.inc({ source }); } catch { /* telemetry is optional */ }
 	emitRuntimeFailure({
 		component: 'server.crdt', event: 'doc.cluster.peer-refused', severity: 'warn',
-		message: 'An edit accepted by another worker exceeds maxDocumentBytes here. This worker kept its own state, so the replicas of this document differ.',
+		message: 'An edit accepted by another worker exceeds this worker\'s document size or root-type limit. This worker kept its own state, so the replicas of this document differ.',
 		attributes: { source, code }
 	}, { topic });
 }

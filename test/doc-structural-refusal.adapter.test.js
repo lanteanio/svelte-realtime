@@ -1,10 +1,12 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync } from 'fs';
 import { resolve } from 'path';
 import { pathToFileURL } from 'url';
 import { compileModule } from 'svelte/compiler';
 import * as Y from 'yjs';
 import { installLossyWebSocket } from './helpers/lossy-websocket.js';
+import { mockWs } from './helpers/mock-ws.js';
+import { mockPlatform } from './helpers/mock-platform.js';
 
 const lossy = installLossyWebSocket();
 const { createTestServer } = await import('svelte-adapter-uws/testing');
@@ -21,6 +23,7 @@ const {
 	_setCrdtRuntime
 } = await import('../src/server.js');
 const { state } = await import('../src/server/state.js');
+const { setOperationalEventSink } = await import('../src/shared/diagnostic.js');
 const { __rpc, status } = await import('../src/client.js');
 const { DOC_REFUSAL_TOPIC, DOC_REFUSAL_EVENT, DOC_RESYNC_EVENT } = await import('../src/shared/doc-refusal.js');
 
@@ -448,10 +451,120 @@ describe('live.doc structural refusals on real server and client', () => {
 			params: { limit: 1024, actual: 1025 }
 		});
 	});
+
+	it('reports real UPDATE_TOO_COMPLEX and ROOT_TYPES_LIMIT_EXCEEDED codes through admissionStore live edits', async () => {
+		const log = [];
+		const admissionStore = {
+			async load(_topic, { since }) {
+				if (!log.length) return null;
+				const at = log.findIndex((entry) => entry.revision === since);
+				return {
+					revision: log.at(-1).revision,
+					complete: at === -1,
+					updates: log.slice(at + 1).map((entry) => entry.update.slice())
+				};
+			},
+			async commit(_topic, { expected, revision, update }) {
+				if ((log.at(-1)?.revision ?? null) !== expected) return false;
+				log.push({ revision, update: update.slice() });
+				return true;
+			}
+		};
+		const base = declare({ admissionStore });
+		const { view: ann } = await mountDoc(base, 'doc');
+		const bob = await connectPeer(base);
+		const annRoot = ann.map('root');
+
+		// 1. UPDATE_TOO_COMPLEX via mounted writer + direct RPC
+		ann.transact(() => {
+			for (let i = 0; i < 5000; i++) annRoot.set('k' + i, i);
+		});
+		await until(() => ann.lastRefusal?.code === 'UPDATE_TOO_COMPLEX', 'admissionStore UPDATE_TOO_COMPLEX');
+		expect(ann.lastRefusal.params).toMatchObject({ limit: 4096 });
+		await until(() => ann.synced && annRoot.size === 0, 'admissionStore view reload after complex refusal');
+		expect(log).toHaveLength(0);
+
+		const bigDoc = new Y.Doc();
+		bigDoc.transact(() => {
+			const m = bigDoc.getMap('root');
+			for (let i = 0; i < 5000; i++) m.set('x' + i, i);
+		});
+		const rpcComplex = await bob.rpcUpdate(Y.encodeStateAsUpdate(bigDoc));
+		bigDoc.destroy();
+		expect(rpcComplex).toMatchObject({ ok: false, code: 'UPDATE_TOO_COMPLEX', params: { limit: 4096 } });
+
+		// 2. ROOT_TYPES_LIMIT_EXCEEDED via direct RPC and mounted writer
+		const manyRoots = new Y.Doc();
+		manyRoots.transact(() => {
+			for (let i = 0; i < 1025; i++) manyRoots.getMap('r' + i).set('a', 1);
+		});
+		const rpcRoots = await bob.rpcUpdate(Y.encodeStateAsUpdate(manyRoots));
+		manyRoots.destroy();
+		expect(rpcRoots).toMatchObject({ ok: false, code: 'ROOT_TYPES_LIMIT_EXCEEDED', params: { limit: 1024, actual: 1025 } });
+		expect(log).toHaveLength(0);
+
+		// Normal edit still commits through admissionStore after both refusals
+		annRoot.set('ok', 1);
+		await until(() => bob.doc.getMap('root').get('ok') === 1, 'bob to receive admissionStore edit after refusals');
+		expect(log).toHaveLength(1);
+	}, 20000);
+
+	it.each([
+		['single-update', () => {
+			const oversized = new Y.Doc();
+			oversized.transact(() => {
+				for (let i = 0; i < 1025; i++) oversized.getMap('s' + i).set('k', 1);
+			});
+			const u = Y.encodeStateAsUpdate(oversized);
+			oversized.destroy();
+			return { revision: 'r1', complete: true, updates: [u] };
+		}],
+		['multi-update', () => {
+			const d1 = new Y.Doc();
+			d1.transact(() => {
+				for (let i = 0; i < 600; i++) d1.getMap('a' + i).set('k', 1);
+			});
+			const u1 = Y.encodeStateAsUpdate(d1);
+			d1.destroy();
+
+			const d2 = new Y.Doc();
+			d2.transact(() => {
+				for (let i = 0; i < 425; i++) d2.getMap('b' + i).set('k', 1);
+			});
+			const u2 = Y.encodeStateAsUpdate(d2);
+			d2.destroy();
+			return { revision: 'r2', complete: true, updates: [u1, u2] };
+		}]
+	])('fails admissionStore %s cold load over maxRootTypes with ROOT_TYPES_LIMIT_EXCEEDED instead of UNAVAILABLE', async (_label, makeStored) => {
+		const stored = makeStored();
+		const events = [];
+		const restore = setOperationalEventSink((event) => events.push(event));
+		try {
+			const base = declare({
+				admissionStore: {
+					load: async () => stored,
+					commit: async () => true
+				}
+			});
+			const peer = await connectPeer(base);
+			expect(peer.reply).toMatchObject({
+				ok: false,
+				code: 'ROOT_TYPES_LIMIT_EXCEEDED',
+				params: { limit: 1024, actual: 1025 }
+			});
+			expect(events.filter((e) => e.event === 'doc.admission.failed')).toEqual([]);
+		} finally {
+			restore();
+		}
+	});
 });
 
 describe('live.doc authority answer classification', () => {
 	let prevMetrics;
+
+	beforeEach(() => {
+		prevMetrics = state.metricsInstruments;
+	});
 
 	afterEach(() => {
 		state.metricsInstruments = prevMetrics;
@@ -460,7 +573,6 @@ describe('live.doc authority answer classification', () => {
 	});
 
 	it('sends document-resync for UNLOADED and DESTROYED, stays silent on DUPLICATE, and refuses unknown ok:false codes', async () => {
-		prevMetrics = state.metricsInstruments;
 		const metricIncs = [];
 		const noop = () => ({ inc() {}, dec() {}, set() {}, observe() {} });
 		live.metrics({
@@ -556,5 +668,143 @@ describe('live.doc authority answer classification', () => {
 		expect(future.notices).toMatchObject([
 			{ event: DOC_REFUSAL_EVENT, data: { mountId: 7, code: 'UNAVAILABLE', params: { limit: 10, actual: 11 } } }
 		]);
+	});
+
+	it('sends document-resync when queued admission scratch authority returns UNLOADED or DESTROYED', async () => {
+		let scratchCode = 'UNLOADED';
+		let created = 0;
+		const structural = buildStructuralRuntime();
+		_resetCrdt();
+		_setCrdtRuntime({
+			...structural,
+			createCrdtAuthority(options) {
+				const idx = ++created;
+				const base = structural.createCrdtAuthority(options);
+				if (idx === 1) return base;
+				return {
+					...base,
+					admitUpdate(topic, bytes, opts) {
+						if (opts?.source === 'client') {
+							return { ok: false, applied: false, bytes: null, code: scratchCode };
+						}
+						return base.admitUpdate(topic, bytes, opts);
+					}
+				};
+			}
+		});
+
+		const base = declare({ validate: () => true });
+		const ws = new lossy.Native(server.wsUrl);
+		const replies = new Map();
+		const notices = [];
+		ws.addEventListener('message', (e) => {
+			if (typeof e.data !== 'string') return;
+			const msg = JSON.parse(e.data);
+			if (msg.topic === '__rpc') replies.set(msg.event, msg.data);
+			if (msg.topic === DOC_REFUSAL_TOPIC) notices.push(msg);
+		});
+		await new Promise((done, fail) => {
+			ws.addEventListener('open', done, { once: true });
+			ws.addEventListener('error', fail, { once: true });
+		});
+		peers.push({ close: () => ws.close() });
+
+		const rpcCall = async (op, args, id) => {
+			const before = notices.length;
+			ws.send(JSON.stringify({ rpc: base + '/__doc/' + op, id, args }));
+			await until(() => replies.has(id), 'reply ' + id);
+			await sleep(20);
+			return { reply: replies.get(id), notices: notices.slice(before) };
+		};
+
+		const sample = new Y.Doc();
+		sample.getMap('root').set('k', 1);
+		const bytes = Array.from(Y.encodeStateAsUpdate(sample));
+		sample.destroy();
+
+		expect((await rpcCall('sync', [[0], 9], 'qs1')).reply?.ok).toBe(true);
+
+		scratchCode = 'UNLOADED';
+		const unloaded = await rpcCall('update', [bytes, 9], 'qu-unloaded');
+		expect(unloaded.reply).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+		expect(unloaded.notices).toMatchObject([
+			{ event: DOC_RESYNC_EVENT, data: { mountId: 9, code: 'UNAVAILABLE' } }
+		]);
+
+		// Re-sync re-arms resync notice, then DESTROYED also sends document-resync
+		expect((await rpcCall('sync', [[0], 9], 'qs2')).reply?.ok).toBe(true);
+		scratchCode = 'DESTROYED';
+		const destroyed = await rpcCall('update', [bytes, 9], 'qu-destroyed');
+		expect(destroyed.reply).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+		expect(destroyed.notices).toMatchObject([
+			{ event: DOC_RESYNC_EVENT, data: { mountId: 9, code: 'UNAVAILABLE' } }
+		]);
+	});
+
+	it('reports cluster peer refusals for ROOT_TYPES_LIMIT_EXCEEDED on both update and sync-reply paths', async () => {
+		const topic = 'cluster-peer-roots-' + ++docSeq;
+		const doc = live.doc({ topic, guard: () => true });
+
+		const platform = mockPlatform();
+		const relay = { onMessage: vi.fn(), relayUpdate: vi.fn(), requestSync: vi.fn(), sendSyncReply: vi.fn() };
+		platform.crdt = relay;
+		const ctx = { platform, ws: mockWs({ id: 'peer-test' }), user: { id: 'peer-test' }, abortSignal: new AbortController().signal };
+
+		const synced = await doc.__docSync(ctx, [0], 1);
+		expect(synced).toMatchObject({ topic });
+
+		// Seed local replica with 600 distinct root maps (well within the 1,024 limit)
+		const localDoc = new Y.Doc();
+		localDoc.transact(() => {
+			for (let i = 0; i < 600; i++) localDoc.getMap('l' + i).set('v', i);
+		});
+		const localBytes = Y.encodeStateAsUpdate(localDoc);
+		localDoc.destroy();
+		await doc.__docUpdate(ctx, localBytes, 1);
+
+		// Build a peer update with 425 different root maps (combined 1,025 > 1,024)
+		const peerDoc = new Y.Doc();
+		peerDoc.transact(() => {
+			for (let i = 0; i < 425; i++) peerDoc.getMap('p' + i).set('v', i);
+		});
+		const peerBytes = Y.encodeStateAsUpdate(peerDoc);
+		peerDoc.destroy();
+
+		const inc = vi.fn();
+		const events = [];
+		const restore = setOperationalEventSink((event) => events.push(event));
+		state.metricsInstruments = { docPeerRefusals: { inc } };
+		try {
+			const handlers = relay.onMessage.mock.calls[0][0];
+			const declKey = 'topic:' + topic;
+			handlers.onUpdate(declKey, topic, peerBytes);
+			handlers.onSyncReply(declKey, topic, peerBytes);
+
+			expect(inc.mock.calls).toEqual([[{ source: 'update' }], [{ source: 'sync-reply' }]]);
+			const refused = events.filter((e) => e.event === 'doc.cluster.peer-refused');
+			expect(refused).toHaveLength(2);
+			expect(refused[0]).toMatchObject({
+				component: 'server.crdt',
+				severity: 'warn',
+				attributes: { source: 'update', code: 'ROOT_TYPES_LIMIT_EXCEEDED' }
+			});
+			expect(refused[1]).toMatchObject({
+				component: 'server.crdt',
+				severity: 'warn',
+				attributes: { source: 'sync-reply', code: 'ROOT_TYPES_LIMIT_EXCEEDED' }
+			});
+			expect(JSON.stringify(refused)).not.toContain(topic);
+		} finally {
+			restore();
+		}
+
+		// Local replica kept its own 600 root maps and did not absorb the peer's maps
+		const afterSync = await doc.__docSync(ctx, [0], 1);
+		const checkDoc = new Y.Doc();
+		Y.applyUpdate(checkDoc, Uint8Array.from(afterSync.diff));
+		expect(checkDoc.getMap('l0').get('v')).toBe(0);
+		expect(checkDoc.getMap('l599').get('v')).toBe(599);
+		expect(checkDoc.getMap('p0').get('v')).toBeUndefined();
+		checkDoc.destroy();
 	});
 });

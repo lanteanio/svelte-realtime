@@ -393,10 +393,10 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'Inspect the original error with onError. Check shared storage and the validator before retrying. Resync to confirm the committed state.'
 	}),
 	'doc.cluster.peer-refused': Object.freeze({
-		cause: 'Workers without an admissionStore count maxDocumentBytes on their own replica. Edits accepted on different workers fit separately and exceed the limit together, or the workers use different limits.',
+		cause: 'Workers without an admissionStore enforce maxDocumentBytes and the adapter root-type limit (default 1,024 root types) on their own replica. Edits accepted on different workers fit separately and exceed a size or root-type limit together, or the workers use different limits.',
 		consequence: 'The receiving worker keeps its own state, so people connected to different workers see different documents. The snapshot of the worker that holds the persist lease is the one stored.',
-		automaticRecovery: 'A later sync applies the peer state once the combined document fits the limit, for example after content was deleted on both sides.',
-		nextAction: 'Raise maxDocumentBytes or keep documents well below it, and use the same limits on every worker. Use admissionStore when all workers have to agree on one limit. svelte_realtime_doc_peer_refusals_total counts these refusals by source.'
+		automaticRecovery: 'A later sync applies the peer state once the combined document fits within the document size and root-type limits, for example after content is deleted or reduced on both sides.',
+		nextAction: 'Raise maxDocumentBytes or keep documents well below size and root-type limits (store rows in one shared root map instead of a root container per row), and use the same limits on every worker. Use admissionStore when all workers have to agree on one limit. svelte_realtime_doc_peer_refusals_total counts these refusals by source.'
 	}),
 	'doc.persist.failed': registryGuidance(REALTIME_ERROR_IDS.DOC_PERSIST),
 	'room.history.capture-failed': registryGuidance(REALTIME_ERROR_IDS.ROOM_HISTORY_CAPTURE),

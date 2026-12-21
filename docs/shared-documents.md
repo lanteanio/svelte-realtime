@@ -168,7 +168,7 @@ These are six alternating rounds of `node bench/doc-admission.mjs --shared` in a
 
 When `platform.crdt` is present, `validate` also needs [atomic storage](crdt-cluster.md#atomic-document-admission) on every worker. Without it the first sync fails with `UNAVAILABLE`, the server reports `deployment.capability.missing` with the declaration's name and `onError` receives the error.
 
-`maxDocumentBytes` works on a cluster with `persist` alone. Each worker then counts its own replica. Two edits accepted at the same moment on different workers can fit separately and exceed the limit together. Each worker refuses the other's edit and the replicas differ from then on. The receiving worker reports this as `doc.cluster.peer-refused` and counts it in `svelte_realtime_doc_peer_refusals_total`. Use atomic storage when all workers have to agree on one limit.
+`maxDocumentBytes` and the adapter's root-type limit work on a cluster with `persist` alone. Each worker then counts its own replica. Two edits accepted at the same moment on different workers can fit separately and exceed a size or root-type limit together. Each worker refuses the other's edit and the replicas differ from then on. The receiving worker reports this as `doc.cluster.peer-refused` and counts it in `svelte_realtime_doc_peer_refusals_total`. Use atomic storage when all workers have to agree on one limit.
 
 ## Running across a cluster
 
