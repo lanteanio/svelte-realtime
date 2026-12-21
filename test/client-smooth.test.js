@@ -1274,4 +1274,113 @@ describe('SmoothEntity shoot', () => {
 			api._setSmoothRuntime(null);
 		}
 	}, 20000);
+
+	it('sends __smooth/leave via .send() 5 s after destroy, waits for an in-flight join, and cancels on disconnect', async () => {
+		const { createSmoothView } = await loadSmoothModule();
+		vi.useFakeTimers();
+		let currentPhase = 'open';
+		const statusSubs = new Set();
+		const status = {
+			subscribe(fn) {
+				statusSubs.add(fn);
+				fn(currentPhase);
+				return () => statusSubs.delete(fn);
+			}
+		};
+		const setPhase = (p) => { currentPhase = p; for (const fn of statusSubs) fn(p); };
+		const leaveSend = vi.fn();
+		const leaveFire = vi.fn();
+		const syncCalls = [];
+		const sync = vi.fn((room, opts) => {
+			syncCalls.push({ room, opts });
+			return Promise.resolve({ topic: 'shape:' + room, you: 'ann', t: Date.now(), ack: 0, states: [] });
+		});
+		const rpc = (path) => {
+			if (path.endsWith('/sync')) return sync;
+			if (path.endsWith('/leave')) return { send: leaveSend, fireAndForget: leaveFire };
+			return { fireAndForget: vi.fn(), send: vi.fn() };
+		};
+		const transports = [];
+		const adapter = {
+			createSmoothChannel({ transport }) {
+				transports.push(transport);
+				return mockChannel();
+			}
+		};
+		const shape = generatedFactory(createSmoothView, adapter, status, rpc);
+		try {
+			// 1. Destroyed after join: waits 5 s, then calls _leave.send() (not fireAndForget)
+			const v1 = shape.smooth('r1', {});
+			await transports[0].sync();
+			const id1 = syncCalls[0].opts.__smoothView;
+			v1.destroy();
+			await vi.advanceTimersByTimeAsync(4999);
+			expect(leaveSend).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(leaveSend).toHaveBeenCalledTimes(1);
+			expect(leaveSend).toHaveBeenLastCalledWith('r1', { __smoothView: id1 });
+			expect(leaveFire).not.toHaveBeenCalled();
+			expect(statusSubs.size).toBe(0);
+
+			// 2. Destroyed while its first join is still running: waits for join, THEN waits 5 s
+			let resolveJoin;
+			sync.mockImplementationOnce((room, opts) => {
+				syncCalls.push({ room, opts });
+				return new Promise((r) => { resolveJoin = () => r({ topic: 'shape:' + room, you: 'ann', t: Date.now(), ack: 0, states: [] }); });
+			});
+			const v2 = shape.smooth('r2', {});
+			const pendingJoin = transports[1].sync();
+			const id2 = syncCalls[1].opts.__smoothView;
+			v2.destroy();
+			await vi.advanceTimersByTimeAsync(10000);
+			expect(leaveSend).toHaveBeenCalledTimes(1); // still waiting for in-flight join
+			resolveJoin();
+			await pendingJoin;
+			await vi.advanceTimersByTimeAsync(4999);
+			expect(leaveSend).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(leaveSend).toHaveBeenCalledTimes(2);
+			expect(leaveSend).toHaveBeenLastCalledWith('r2', { __smoothView: id2 });
+
+			// 3. Disconnecting before the 5 s timer fires cancels the leave and releases listeners
+			const v3 = shape.smooth('r3', {});
+			await transports[2].sync();
+			v3.destroy();
+			await vi.advanceTimersByTimeAsync(2000);
+			setPhase('disconnected');
+			await vi.advanceTimersByTimeAsync(10000);
+			expect(leaveSend).toHaveBeenCalledTimes(2);
+			expect(statusSubs.size).toBe(0);
+
+			// 4. Going to background ('suspended') keeps the socket up and still sends the leave
+			setPhase('open');
+			const v4 = shape.smooth('r4', {});
+			await transports[3].sync();
+			const id4 = syncCalls[3].opts.__smoothView;
+			v4.destroy();
+			setPhase('suspended');
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(leaveSend).toHaveBeenCalledTimes(3);
+			expect(leaveSend).toHaveBeenLastCalledWith('r4', { __smoothView: id4 });
+
+			// 5. Destroyed before any sync ever started sends nothing
+			setPhase('open');
+			const v5 = shape.smooth('r5', {});
+			v5.destroy();
+			await vi.advanceTimersByTimeAsync(10000);
+			expect(leaveSend).toHaveBeenCalledTimes(3);
+
+			// 6. Synced on an old socket, then reconnected without resyncing yet -> destroy sends nothing
+			setPhase('open');
+			const v6 = shape.smooth('r6', {});
+			await transports[5].sync();
+			setPhase('disconnected');
+			setPhase('open');
+			v6.destroy();
+			await vi.advanceTimersByTimeAsync(10000);
+			expect(leaveSend).toHaveBeenCalledTimes(3);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });

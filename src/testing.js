@@ -926,6 +926,7 @@ export function createTestEnv(options) {
 				if (fn.__smoothCenter) __register(path + '/__smooth/center', fn.__smoothCenter, moduleName);
 				if (fn.__smoothAction) __register(path + '/__smooth/action', fn.__smoothAction, moduleName);
 				if (fn.__smoothShoot) __register(path + '/__smooth/shoot', fn.__smoothShoot, moduleName);
+				if (fn.__smoothLeave) __register(path + '/__smooth/leave', fn.__smoothLeave, moduleName);
 			} else if (fn?.__isDoc) {
 				const path = moduleName + '/' + name;
 				if (fn.__docSync) __register(path + '/__doc/sync', fn.__docSync, moduleName);

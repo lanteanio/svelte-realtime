@@ -345,6 +345,52 @@ const _SMOOTH_RESYNC_WINDOW_MS = 1000;
 const _SMOOTH_SYNC_MAX_PER_WINDOW = 5;
 
 /**
+ * Carry unexpired sync-rate windows briefly across empty-room teardown so
+ * rapid join/leave cycles cannot bypass `_SMOOTH_SYNC_MAX_PER_WINDOW`.
+ * Bounded and pruned lazily; closed sockets delete their rate before forget.
+ * @type {Map<string, { windowStart: number, count: number }>}
+ */
+const _SMOOTH_CARRIED_SYNC_RATE_CAP = 4096;
+const _smoothCarriedSyncRates = new Map();
+
+function _smoothCarrySyncRates(rec) {
+	if (!rec.syncRate || rec.syncRate.size === 0) return;
+	const now = wallEpoch();
+	let swept = false;
+	for (const [identity, entry] of rec.syncRate) {
+		const elapsed = now - entry.windowStart;
+		if (elapsed < 0 || elapsed >= _SMOOTH_RESYNC_WINDOW_MS) continue;
+		const carriedKey = rec.name + '\u0000' + identity;
+		if (!_smoothCarriedSyncRates.has(carriedKey) && _smoothCarriedSyncRates.size >= _SMOOTH_CARRIED_SYNC_RATE_CAP) {
+			if (!swept) {
+				swept = true;
+				for (const [k, existing] of _smoothCarriedSyncRates) {
+					const age = now - existing.windowStart;
+					if (age >= _SMOOTH_RESYNC_WINDOW_MS || age < 0) _smoothCarriedSyncRates.delete(k);
+				}
+			}
+			while (_smoothCarriedSyncRates.size >= _SMOOTH_CARRIED_SYNC_RATE_CAP) {
+				_smoothCarriedSyncRates.delete(_smoothCarriedSyncRates.keys().next().value);
+			}
+		}
+		_smoothCarriedSyncRates.set(carriedKey, entry);
+	}
+}
+
+function _smoothPruneSyncRate(rec, key, force) {
+	if (!rec.syncRate) return;
+	if (force) {
+		rec.syncRate.delete(key);
+		return;
+	}
+	const entry = rec.syncRate.get(key);
+	if (entry !== undefined) {
+		const elapsed = wallEpoch() - entry.windowStart;
+		if (elapsed >= _SMOOTH_RESYNC_WINDOW_MS || elapsed < 0) rec.syncRate.delete(key);
+	}
+}
+
+/**
  * The reserved wire-topic prefix (`__smooth:`), captured from the loaded
  * runtime so the cluster relay handlers - which receive the wire topic, not the
  * bare name - can resolve a record back through `_smoothTopics` by stripping it.
@@ -540,6 +586,19 @@ function _warnLegacyFanout() {
 export function _purgeSmoothUser(tenantId, identity) {
 	let count = 0;
 	const sharedIdentity = _sharedParticipantKeyFromAuthKey(tenantId, identity);
+	if (_smoothCarriedSyncRates.size > 0) {
+		for (const carriedKey of [..._smoothCarriedSyncRates.keys()]) {
+			const sep = carriedKey.indexOf('\u0000');
+			if (sep <= 0) continue;
+			const topicName = carriedKey.slice(0, sep);
+			const idKey = carriedKey.slice(sep + 1);
+			if ((_isSharedTopic(topicName) && idKey === sharedIdentity)
+				|| (_topicInTenant(tenantId, topicName) && idKey === identity)) {
+				_smoothCarriedSyncRates.delete(carriedKey);
+				count++;
+			}
+		}
+	}
 	for (const [name, rec] of _smoothTopics) {
 		let targetKey;
 		if (_isSharedTopic(name)) targetKey = sharedIdentity;
@@ -577,11 +636,13 @@ export function _purgeSmoothUser(tenantId, identity) {
 		rec.displaced?.delete(targetKey);
 		if (rec.displaced?.size === 0) rec.displaced = null;
 		const ws = rec.registry.get(targetKey);
+		// Defensive like the interest/lagComp purges below: a record shape
+		// missing the throttle map must not abort the rest of the erasure.
+		const hadSyncRate = rec.syncRate ? rec.syncRate.delete(targetKey) : false;
 		if (ws !== undefined) {
 			_smoothUnregisterSocket(rec, targetKey);
-			// Defensive like the interest/lagComp purges below: a record shape
-			// missing the throttle map must not abort the rest of the erasure.
-			if (rec.syncRate) rec.syncRate.delete(targetKey);
+			count++;
+		} else if (hadSyncRate && !rec.authority?.get(targetKey)) {
 			count++;
 		}
 		for (const key of rec.surrogates.keys()) {
@@ -656,6 +717,7 @@ export function _resetSmooth() {
 	_smoothAcquisitions = new WeakMap();
 	_smoothTopics.clear();
 	_smoothLiteralTopics.clear();
+	_smoothCarriedSyncRates.clear();
 	_smoothSeqFloor = 0;
 	_refusedByReason.clear();
 	_smoothFailureReports = new WeakMap();
@@ -775,6 +837,10 @@ export function _smoothRestoreForReload(entries) {
 						}
 					}
 					member.keys.clear();
+					member.joins = null;
+					member.openViews = null;
+					member.legacyJoined = false;
+					member.pendingLeave = false;
 					_smoothUntrack(rec, ws, member);
 				} else {
 					_smoothAttachSocket(rec, ws);
@@ -1714,7 +1780,7 @@ function _smoothTrack(rec, ws) {
 	const members = rec.closeMembers ??= new Map();
 	let member = members.get(ws);
 	if (!member) {
-		member = { keys: new Set(), joins: null, wire: false };
+		member = { keys: new Set(), joins: null, wire: false, openViews: null, legacyJoined: false, pendingLeave: false };
 		members.set(ws, member);
 		_smoothAttachSocket(rec, ws);
 	}
@@ -1722,10 +1788,20 @@ function _smoothTrack(rec, ws) {
 }
 
 function _smoothUntrack(rec, ws, member) {
-	if (member.wire || member.keys.size || member.joins?.size || rec.closeMembers.get(ws) !== member) return;
+	if (member.wire || member.keys.size || member.joins?.size || member.openViews?.size || member.legacyJoined || member.pendingLeave || rec.closeMembers.get(ws) !== member) return;
 	rec.closeMembers.delete(ws);
 	const rooms = _smoothSocketRooms.get(ws);
 	if (rooms && rooms.delete(rec) && !rooms.size) _smoothSocketRooms.delete(ws);
+}
+
+function _smoothUnsubscribeTopic(rec, ws, topic) {
+	if (!ws || _smoothClosedWs.has(ws)) return;
+	_forgetGuardedTopic(ws, topic);
+	if (rec.caps.unsubscribe) {
+		try { rec.platform.unsubscribe(ws, topic); return; } catch { /* closing socket */ }
+	}
+	try { if (releaseSubscription(ws, topic)) return; } catch { /* freed handle */ }
+	try { ws.unsubscribe(topic); } catch { /* freed handle */ }
 }
 
 function _smoothPruneKey(rec, key, ws) {
@@ -1897,7 +1973,7 @@ function _smoothFinishHandover(rec, key, handover) {
 		}
 	} else if (handover.ws !== null && rec.authority.get(key)?.ws === handover.ws) {
 		_smoothRemoveEntity(rec, key, handover.ws);
-		if (handover.closing && rec.syncRate) rec.syncRate.delete(key);
+		_smoothPruneSyncRate(rec, key, handover.closing);
 		try { _smoothRelayRemove(rec, key); } catch { /* publish failure */ }
 	}
 	if (_smoothCanForget(rec, cluster)) _smoothForget(rec);
@@ -3661,7 +3737,24 @@ function _smoothSyncRoster(rec, identity, initial, ws) {
  */
 function _smoothSyncAdmit(rec, identity) {
 	const now = wallEpoch();
+	if (rec.syncRate.size >= 1024 && !rec.syncRate.has(identity)
+		&& (rec.syncRateSweepAt === undefined || now - rec.syncRateSweepAt >= _SMOOTH_RESYNC_WINDOW_MS || now < rec.syncRateSweepAt)) {
+		rec.syncRateSweepAt = now;
+		for (const [k, existing] of rec.syncRate) {
+			const age = now - existing.windowStart;
+			if (age >= _SMOOTH_RESYNC_WINDOW_MS || age < 0) rec.syncRate.delete(k);
+		}
+	}
 	let entry = rec.syncRate.get(identity);
+	if (entry === undefined && _smoothCarriedSyncRates.size > 0) {
+		const carriedKey = rec.name + '\u0000' + identity;
+		const carried = _smoothCarriedSyncRates.get(carriedKey);
+		if (carried !== undefined) {
+			_smoothCarriedSyncRates.delete(carriedKey);
+			entry = carried;
+			rec.syncRate.set(identity, entry);
+		}
+	}
 	const elapsed = entry === undefined ? Infinity : now - entry.windowStart;
 	if (entry === undefined || elapsed >= _SMOOTH_RESYNC_WINDOW_MS || elapsed < 0) {
 		entry = { windowStart: now, count: 0 };
@@ -5191,6 +5284,12 @@ function _smoothLeaveRoom(rec, ws, closing) {
 	}
 	member.joins = null;
 	member.wire = false;
+	member.openViews?.clear();
+	member.openViews = null;
+	member.legacyJoined = false;
+	member.pendingLeave = false;
+	rec.views.delete(ws);
+	if (!closing) _smoothUnsubscribeTopic(rec, ws, rec.wireTopic);
 	const keys = [...member.keys];
 	for (const key of keys) {
 		if (_smoothRemoveStandby(rec, key, ws)) {
@@ -5205,7 +5304,7 @@ function _smoothLeaveRoom(rec, ws, closing) {
 		if (rec.registry.get(key) === ws) {
 			wasRegistered = true;
 			_smoothUnregisterSocket(rec, key);
-			if (closing && rec.syncRate) rec.syncRate.delete(key);
+			_smoothPruneSyncRate(rec, key, closing);
 			if (rec.interest) rec.interest.releaseSubscriber(key);
 			if (rec.cells) _releaseCellSubs(rec, key);
 			departures?.add(key);
@@ -5221,13 +5320,15 @@ function _smoothLeaveRoom(rec, ws, closing) {
 				_smoothStartHandover(rec, key, sentinel, false, closing);
 			} else {
 				_smoothRemoveEntity(rec, key, ws);
-				if (closing && rec.syncRate) rec.syncRate.delete(key);
+				_smoothPruneSyncRate(rec, key, closing);
 				try { _smoothRelayRemove(rec, key); }
 				catch (error) { failure ??= { error }; }
 			}
 		} else if (wasRegistered && ownedEntity === undefined && (!cluster || _smoothOwnerValid(rec)) && _smoothHasLiveStandby(rec, key, ws)) {
 			// An observer tab left while another tab of the same identity is open.
 			_smoothStartHandover(rec, key, null, false, closing);
+		} else if (!rec.registry.has(key) && !ownedEntity) {
+			_smoothPruneSyncRate(rec, key, closing);
 		}
 	}
 	if (member.keys.size) member.keys.clear();
@@ -5303,6 +5404,7 @@ function _smoothForget(rec) {
 	// A parked join still owns this record. Its finalizer reclaims an empty
 	// record after all concurrent joins have settled.
 	if (rec.syncPending > 0) return;
+	_smoothCarrySyncRates(rec);
 	_smoothClearHandovers(rec);
 	rec.standby = null;
 	rec.displaced = null;
@@ -6994,6 +7096,9 @@ export const _smoothRegister = function smooth(config) {
 			if (_smoothCanForget(rec)) _smoothForget(rec);
 			throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during smooth sync');
 		}
+		let syncMember = null;
+		let viewEntry = null;
+		let syncCommitted = false;
 		const superseded = () => {
 			// A delayed reply or retry can also race a newer tab on this edge.
 			const current = rec.registry.get(key);
@@ -7002,8 +7107,23 @@ export const _smoothRegister = function smooth(config) {
 		};
 		const assertCurrent = () => {
 			if (superseded()) throw new LiveError('UNAVAILABLE', 'Smooth sync superseded by a newer view');
+			if (view && viewEntry && syncMember.openViews?.get(view) !== viewEntry) throw new LiveError('UNAVAILABLE', 'Smooth view left during sync');
 		};
 		assertCurrent();
+		if (ctx.ws) {
+			syncMember = _smoothTrack(rec, ctx.ws);
+			if (view && syncMember) {
+				const openViews = syncMember.openViews ??= new Map();
+				viewEntry = openViews.get(view);
+				if (!viewEntry) {
+					viewEntry = { order, committed: false, pending: 1 };
+					openViews.set(view, viewEntry);
+				} else {
+					if (order > viewEntry.order) viewEntry.order = order;
+					viewEntry.pending++;
+				}
+			}
+		}
 		let join = rec.syncJoins.get(ctx.ws);
 		if (!join && rec.authority.get(key)?.ws !== ctx.ws && rec.registry.get(key) !== ctx.ws) {
 			const retained = !!(ctx.ws && typeof ctx.ws.isSubscribed === 'function' && ctx.ws.isSubscribed(rec.wireTopic));
@@ -7141,8 +7261,9 @@ export const _smoothRegister = function smooth(config) {
 							await _awaitCellSync(rec, placement, states);
 							_refreshCellPlayer(rec, key, initial, states, placement, before);
 						}
-						_commitCellSync(rec, key, ctx.ws, placement, order, current() && !superseded());
+						_commitCellSync(rec, key, ctx.ws, placement, order, current() && !superseded() && !(view && viewEntry && syncMember.openViews?.get(view) !== viewEntry));
 					}
+					assertCurrent();
 					const ack = _smoothCommitParticipant(rec, key, ctx.ws, initial, view, order);
 					if (rec.pendingSnapshot !== null) rec.pendingSnapshot.delete(key);
 					// New entities already arm their announcement. An existing entity may
@@ -7151,6 +7272,12 @@ export const _smoothRegister = function smooth(config) {
 					if (!_smoothOwnerValid(rec)) throw new LiveError('UNAVAILABLE', 'Smooth owner lease expired during sync; retry');
 					if (ctx.ws) _smoothRegisterSocket(rec, key, ctx.ws, order);
 					if (join) join.retained = true;
+					syncCommitted = true;
+					if (viewEntry) viewEntry.committed = true;
+					if (syncMember) {
+						if (!view) syncMember.legacyJoined = true;
+						syncMember.pendingLeave = false;
+					}
 					const epoch = rec.ownerEpoch, generation = rec.ownerGeneration;
 					_setResponseFence(ctx, () => _smoothTopics.get(name) === rec && rec.ownerGeneration === generation && _smoothOwnerValid(rec, epoch));
 					return { topic: name, t: wallEpoch(), you: key, ack, states, ...(rec.lagComp !== null && { lc: 1 }), ...(rec.cells && { cells: 1 }) };
@@ -7179,9 +7306,10 @@ export const _smoothRegister = function smooth(config) {
 						? _updateCellSubs(rec, key, ctx.ws, p.x, p.y, true)
 						: _placeCellSubscriber(rec, key, ctx.ws, valid, true, observer);
 					if (placement?.ready) await _awaitCellSync(rec, placement, states);
-					_commitCellSync(rec, key, ctx.ws, placement, order, valid() && !superseded());
+					_commitCellSync(rec, key, ctx.ws, placement, order, valid() && !superseded() && !(view && viewEntry && syncMember.openViews?.get(view) !== viewEntry));
 					if (p) rec.cells.lastPos.set(key, { x: p.x, y: p.y });
 				}
+				assertCurrent();
 				if (!valid()) throw new LiveError('UNAVAILABLE', 'Smooth owner changed during sync; retry');
 				if (observer) rec.cells?.lastPos.delete(key);
 				if (ctx.ws) {
@@ -7198,6 +7326,12 @@ export const _smoothRegister = function smooth(config) {
 					for (let i = 0; i < reply.states.length; i++) rec.shadow.set(reply.states[i].key, reply.states[i].state);
 				}
 				if (join) join.retained = true;
+				syncCommitted = true;
+				if (viewEntry) viewEntry.committed = true;
+				if (syncMember) {
+					if (!view) syncMember.legacyJoined = true;
+					syncMember.pendingLeave = false;
+				}
 				remoteCommitted = true;
 				_setResponseFence(ctx, () => _smoothTopics.get(name) === rec && valid());
 				return {
@@ -7219,8 +7353,9 @@ export const _smoothRegister = function smooth(config) {
 					await _awaitCellSync(rec, placement, states);
 					_refreshCellPlayer(rec, key, initial, states, placement, before);
 				}
-				_commitCellSync(rec, key, ctx.ws, placement, order, !_staleSmoothView(rec, ctx.ws, view, order));
+				_commitCellSync(rec, key, ctx.ws, placement, order, !_staleSmoothView(rec, ctx.ws, view, order) && !(view && viewEntry && syncMember.openViews?.get(view) !== viewEntry));
 			}
+			assertCurrent();
 			const ack = _smoothCommitParticipant(rec, key, ctx.ws, initial, view, order);
 			// Interest topics need the identity -> socket map even single-instance (the
 			// cluster path keeps it for ack routing; interest reuses it as the
@@ -7232,6 +7367,12 @@ export const _smoothRegister = function smooth(config) {
 			// rejoin an idle world, which must resume even without a new command.
 			if (rec.world !== null && initial !== _SMOOTH_OBSERVER) _armSmoothTick(rec);
 			if (join) join.retained = true;
+			syncCommitted = true;
+			if (viewEntry) viewEntry.committed = true;
+			if (syncMember) {
+				if (!view) syncMember.legacyJoined = true;
+				syncMember.pendingLeave = false;
+			}
 			return {
 				topic: name,
 				t: wallEpoch(),
@@ -7259,6 +7400,19 @@ export const _smoothRegister = function smooth(config) {
 					if (rec.joiningSockets.size === 0) rec.joiningSockets = null;
 				}
 			}
+			let shouldCompleteLeave = false;
+			if (viewEntry && syncMember && view) {
+				viewEntry.pending--;
+				if (!viewEntry.committed && viewEntry.pending <= 0 && syncMember.openViews?.get(view) === viewEntry) {
+					syncMember.openViews.delete(view);
+					if (syncMember.openViews.size === 0) syncMember.openViews = null;
+				}
+				if (!syncCommitted && syncMember.pendingLeave && !syncMember.legacyJoined && !syncMember.openViews?.size && ctx.ws && !_smoothClosedWs.has(ctx.ws)) {
+					syncMember.pendingLeave = false;
+					shouldCompleteLeave = true;
+				}
+				if (!shouldCompleteLeave) _smoothUntrack(rec, ctx.ws, syncMember);
+			}
 			rec.syncPending--;
 			if (join && --join.pending === 0) {
 				// A sibling sync on this socket can have succeeded while this one
@@ -7274,7 +7428,13 @@ export const _smoothRegister = function smooth(config) {
 					}
 				}
 				rec.syncJoins.delete(ctx.ws);
-				if (!join.retained && !rec.authority.get(key) && !rec.registry.has(key)) rec.syncRate.delete(key);
+				if (!join.retained && !rec.authority.get(key) && !rec.registry.has(key)) {
+					_smoothPruneSyncRate(rec, key, Boolean(ctx.ws && _smoothClosedWs.has(ctx.ws)));
+				}
+			}
+			if (shouldCompleteLeave) {
+				joinDrained = true;
+				_smoothLeaveRoom(rec, ctx.ws, false);
 			}
 			const cluster = rec.platform && rec.platform.smooth;
 			if (remoteCorr !== undefined && !remoteCommitted && !rec.owned && cluster && !rec.registry.has(key) && !joinDrained) {
@@ -7293,7 +7453,7 @@ export const _smoothRegister = function smooth(config) {
 					}
 				}
 			}
-			if (_smoothCanForget(rec, cluster)) _smoothForget(rec);
+			if (_smoothTopics.get(rec.name) === rec && _smoothCanForget(rec, cluster)) _smoothForget(rec);
 		}
 	});
 
@@ -7594,6 +7754,70 @@ export const _smoothRegister = function smooth(config) {
 		}
 		const rewindAt = _smoothRewindAt(m.nowMono, m.reach, m.rewindAge);
 		await _smoothResolveShot(rec, name, shooterKey, shooterEntity, ctx.platform, m.cmd, rewindAt, m.nowMono, m);
+	});
+
+	// Explicit view leave: one-way, no declaration guard (a caller whose room
+	// access was revoked must still be able to leave; module _guard still runs).
+	// Drops only the named view id for this connection; when its last open view
+	// of the room has gone, ends room membership and unsubscribes the room topic
+	// without resetting the re-sync rate limit.
+	smoothExport.__smoothLeave = live.volatile(async (ctx, ...args) => {
+		if (!ctx.ws || _smoothClosedWs.has(ctx.ws)) return;
+		const view = args[argCount]?.__smoothView;
+		if (!_validView(view)) return;
+		const roomArgs = args.slice(0, argCount);
+		const name = resolveName(ctx, roomArgs);
+		assertLiteralTopic(ctx, name);
+		const rec = _smoothTopics.get(name);
+		if (!rec) {
+			if (_smoothPrefix !== null && typeof ctx.ws.isSubscribed === 'function') {
+				const wireTopic = _smoothPrefix + name;
+				try {
+					if (ctx.ws.isSubscribed(wireTopic)) {
+						_forgetGuardedTopic(ctx.ws, wireTopic);
+						if (ctx.platform && typeof ctx.platform.unsubscribe === 'function') {
+							ctx.platform.unsubscribe(ctx.ws, wireTopic);
+						} else if (!releaseSubscription(ctx.ws, wireTopic)) {
+							ctx.ws.unsubscribe(wireTopic);
+						}
+					}
+				} catch { /* closing socket */ }
+			}
+			return;
+		}
+		if (rec.cfg !== cfg) return;
+		const member = rec.closeMembers?.get(ctx.ws);
+		const leaving = member?.openViews?.get(view);
+		if (!leaving) return;
+		member.openViews.delete(view);
+		if (member.openViews.size === 0) member.openViews = null;
+		let hasCommitted = member.legacyJoined;
+		let hasPending = false;
+		if (member.openViews) {
+			for (const entry of member.openViews.values()) {
+				if (entry.committed) hasCommitted = true;
+				if (entry.pending > 0) hasPending = true;
+			}
+		}
+		if (hasCommitted) {
+			member.pendingLeave = false;
+			if (rec.views.get(ctx.ws)?.id === view) {
+				rec.views.delete(ctx.ws);
+				const key = _getSurfaceIdentityKey(ctx, isShared);
+				if (rec.authority.get(key)?.ws === ctx.ws || rec.registry.get(key) === ctx.ws) {
+					const cluster = rec.platform && rec.platform.smooth;
+					_smoothSendResyncTo(rec, ctx.ws, false, Boolean(cluster && !_smoothOwnerValid(rec)));
+				}
+			}
+			return;
+		}
+		if (hasPending) {
+			member.pendingLeave = true;
+			if (rec.views.get(ctx.ws)?.id === view) rec.views.delete(ctx.ws);
+			return;
+		}
+		const failure = _smoothLeaveRoom(rec, ctx.ws, false);
+		if (failure) throw failure.error;
 	});
 
 	return smoothExport;

@@ -220,7 +220,7 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 			const name = match[1];
 			handledNames.add(name);
 			if (!exports.some(e => e.includes(`export const ${name}:`))) {
-				exports.push(`  export const ${name}: { _command: ${RPC_STUB}, _sync: ${RPC_STUB}, _center: ${RPC_STUB}, _action: ${RPC_STUB}, _shoot: ${RPC_STUB}, status: import('svelte-realtime/client').CurrentReadable<string>, smooth: import('svelte-realtime/smooth').SmoothFactory };`);
+				exports.push(`  export const ${name}: { _command: ${RPC_STUB}, _sync: ${RPC_STUB}, _center: ${RPC_STUB}, _action: ${RPC_STUB}, _shoot: ${RPC_STUB}, _leave: ${RPC_STUB}, status: import('svelte-realtime/client').CurrentReadable<string>, smooth: import('svelte-realtime/smooth').SmoothFactory };`);
 			}
 		}
 

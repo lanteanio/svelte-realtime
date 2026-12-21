@@ -533,6 +533,9 @@ function bindCommands(adapter, network, target, status, events, options) {
 	};
 }
 
+/** How long a destroyed smooth view waits before telling the server it left. */
+const SMOOTH_LEAVE_DELAY_MS = 5000;
+
 /** @internal Construct the view used by a generated smooth factory. */
 export function createSmoothView(adapter, network, rpc, target, status, events, options) {
 	const { binaryCommands, center, ...opts } = options;
@@ -549,14 +552,20 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 		? cellKeys(events, () => channel?.resync())
 		: null;
 	let syncGeneration = 0;
+	let everSynced = false;
 	let inFlightSync = null;
 	let wireTopic = null;
 	let phase = 'idle';
+	let wasUp = false;
 	let pendingCenterAfterSync = false;
+	let leaveTimer = null;
+	let leaveCancelled = false;
+	let stopLeaveStatus = null;
 	const syncArgs = commands ? { ...identity, commandIngress: 2 } : identity;
 	const transport = {
 		async sync() {
 			if (disposed) return null;
+			everSynced = true;
 			const generation = ++syncGeneration;
 			const ticket = commands?.beforeSync();
 			const run = rpc._sync(...room, syncArgs);
@@ -603,7 +612,15 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 		}
 	}
 	const stopStatus = status && typeof status.subscribe === 'function'
-		? status.subscribe((s) => { phase = s; })
+		? status.subscribe((s) => {
+			if (s === 'disconnected' || s === 'failed' || (wasUp && s === 'connecting')) {
+				everSynced = false;
+				wasUp = false;
+			} else if (s === 'open' || s === 'suspended') {
+				wasUp = true;
+			}
+			phase = s;
+		})
 		: null;
 	let resyncEventsLive = false;
 	const stopResyncEvents = events && typeof events.subscribe === 'function'
@@ -618,6 +635,12 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 	function report(point) {
 		if (!disposed && !commands?.center(point)) rpc._center.fireAndForget(...room, point, identity);
 	}
+	function cancelLeave() {
+		leaveCancelled = true;
+		if (leaveTimer !== null) { clearTimer(leaveTimer); leaveTimer = null; }
+		stopLeaveStatus?.();
+		stopLeaveStatus = null;
+	}
 	function dispose() {
 		if (disposed) return;
 		disposed = true;
@@ -625,6 +648,37 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 		stopStatus?.();
 		keys?.destroy();
 		commands?.destroy();
+		if (!everSynced || typeof rpc._leave?.send !== 'function') return;
+		if (phase === 'disconnected' || phase === 'failed') return;
+		let leaveWasUp = wasUp || phase === 'open' || phase === 'suspended';
+		let leaveLive = false;
+		if (status && typeof status.subscribe === 'function') {
+			stopLeaveStatus = status.subscribe((s) => {
+				if (!leaveLive) return;
+				if (s === 'disconnected' || s === 'failed' || (leaveWasUp && s === 'connecting')) {
+					cancelLeave();
+				} else if (s === 'open' || s === 'suspended') {
+					leaveWasUp = true;
+				}
+			});
+			leaveLive = true;
+		}
+		const sendLeave = () => {
+			leaveTimer = null;
+			stopLeaveStatus?.();
+			stopLeaveStatus = null;
+			if (leaveCancelled) return;
+			rpc._leave.send(...room, identity);
+		};
+		const scheduleLeave = () => {
+			if (leaveCancelled) return;
+			leaveTimer = setTimer(sendLeave, SMOOTH_LEAVE_DELAY_MS);
+		};
+		if (inFlightSync !== null) {
+			inFlightSync.then(scheduleLeave, scheduleLeave);
+		} else {
+			scheduleLeave();
+		}
 	}
 	try {
 		channel = adapter.createSmoothChannel({ ...opts, transport, ...(keys && { resolveEntityKey: keys.resolveEntityKey }) });

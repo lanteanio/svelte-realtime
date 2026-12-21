@@ -189,6 +189,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			smLines.push(`  _center: __rpc(${JSON.stringify(modulePath + '/' + name + '/__smooth/center')}),`);
 			smLines.push(`  _action: __rpc(${JSON.stringify(modulePath + '/' + name + '/__smooth/action')}),`);
 			smLines.push(`  _shoot: __rpc(${JSON.stringify(modulePath + '/' + name + '/__smooth/shoot')}),`);
+			smLines.push(`  _leave: __rpc(${JSON.stringify(modulePath + '/' + name + '/__smooth/leave')}),`);
 			smLines.push(`  status: status,`);
 			smLines.push(`  smooth(...args) {`);
 			smLines.push(`    const target = { path: ${JSON.stringify(modulePath + '/' + name + '/__smooth/command')}, room: args.slice(0, -1) };`);

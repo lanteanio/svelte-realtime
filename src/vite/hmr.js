@@ -203,7 +203,9 @@ export async function _loadRegistryDirect(server, liveDir, dir) {
 					if (fn.__smoothCommand) __register(rel + '/' + name + '/__smooth/command', fn.__smoothCommand, rel);
 					if (fn.__smoothSync) __register(rel + '/' + name + '/__smooth/sync', fn.__smoothSync, rel);
 					if (fn.__smoothCenter) __register(rel + '/' + name + '/__smooth/center', fn.__smoothCenter, rel);
+					if (fn.__smoothAction) __register(rel + '/' + name + '/__smooth/action', fn.__smoothAction, rel);
 					if (fn.__smoothShoot) __register(rel + '/' + name + '/__smooth/shoot', fn.__smoothShoot, rel);
+					if (fn.__smoothLeave) __register(rel + '/' + name + '/__smooth/leave', fn.__smoothLeave, rel);
 				} else if (/** @type {any} */ (fn)?.__isDoc) {
 					// A document export carries its three send handlers; the
 					// replica authority hangs off the handlers' first use, and
