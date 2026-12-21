@@ -32,11 +32,11 @@ Storage claim failures do not run callbacks. Precise timers retry their same gen
 
 The leader starts with `due(nowMs)`, then passes the last row's `at` as `fireAt` and its wire topic as `topic`. For equal deadlines, return the topics that sort strictly after the cursor, even if the store has already removed the cursor row. This lets recovery pass rows whose handler is missing or whose claim fails.
 
-Each poll reads at most 50 pages. At that limit the next poll resumes with the same cutoff and cursor, so newly due alarms cannot keep extending the sweep. An empty page or a failed read starts the next poll at the beginning with a fresh cutoff. Changing the store or leader, losing leadership or reloading the registry also resets the cursor.
+Each poll reads at most 50 pages. At that limit the next poll resumes with the same cutoff and cursor, so newly due alarms cannot keep extending the sweep. When the resumed poll reaches an empty page, it reads on once to the alarms that came due since that cutoff. The poll after that starts at the beginning with a fresh cutoff, as it does after a failed read. Changing the store or leader, losing leadership or reloading the registry also resets the cursor.
 
 The worker checks leadership before each page and claim. Replacing a store lets the current page finish against its original store. Disabling recovery or losing leadership stops new claims. A claim already in progress settles against the store that granted it.
 
-One-argument `due(nowMs)` stores still work. A page with a repeated deadline and topic ends the sweep. If the store always returns a limited first page and ignores `after`, retained rows can still hide later alarms.
+One-argument `due(nowMs)` stores still work. The worker skips rows it has already read in this poll and stops when a page brings nothing new. If the store always returns a limited first page and ignores `after`, a full page of retained rows can still hide later alarms.
 
 ## Migration
 

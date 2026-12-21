@@ -247,7 +247,7 @@ describe('live.alarm', () => {
 			});
 			afterEach(() => { restoreSink(); resetRuntimeEnv(); });
 
-			it('continues past 50 pages at one deadline and returns to the head after the last page', async () => {
+			it('continues past 50 pages at one deadline, reads on to newly due alarms and returns to the head', async () => {
 				store.seed('@t/acme/room', 11, { ...meta, tenantId: 'beta' });
 				store.seed('@s/room', 11, { ...meta, tenantId: 'acme' });
 				store.seed('tail', 12, meta);
@@ -260,18 +260,31 @@ describe('live.alarm', () => {
 				store.seed('later', ++now, meta);
 				await _pollAlarms();
 				expect(store.due.mock.calls[50]).toEqual([100, { after: { fireAt: 10, topic: 'old:099' } }]);
-				expect(claim.mock.calls).toEqual([['tail', '1']]);
-				expect(fire).toHaveBeenCalledTimes(1);
+				expect(claim.mock.calls).toEqual([['tail', '1'], ['later', '1']]);
+				expect(fire).toHaveBeenCalledTimes(2);
 				expect(fire.mock.calls[0][0].alarm).toMatchObject({ at: 12, recovered: true });
 
 				store.due.mockClear();
 				await _pollAlarms();
 				expect(store.due.mock.calls[0]).toEqual([101]);
-				expect(claim).toHaveBeenLastCalledWith('head', '1');
-				await _pollAlarms();
-				expect(claim.mock.calls).toEqual([['tail', '1'], ['head', '1'], ['later', '1']]);
+				expect(claim.mock.calls).toEqual([['tail', '1'], ['later', '1'], ['head', '1']]);
 				expect(fire).toHaveBeenCalledTimes(3);
 				expect(store.rows.size).toBe(103);
+			});
+
+			it('returns to the head when newly due rows fill the rest of a resumed poll', async () => {
+				await _pollAlarms();
+				now++;
+				store.seed('head', 9, meta);
+				for (let i = 0; i < 101; i++) {
+					store.seed('new:' + String(i).padStart(3, '0'), now, { ...meta, alarmId: 'unavailable' });
+				}
+				await _pollAlarms();
+				expect(store.due).toHaveBeenCalledTimes(100);
+				expect(fire).not.toHaveBeenCalled();
+				await _pollAlarms();
+				expect(store.due.mock.calls[100]).toEqual([101]);
+				expect(fire).toHaveBeenCalledOnce();
 			});
 
 			it.each(['store replacement', 'leader replacement', 'leadership loss', 'leader error', 'HMR'])(
@@ -341,12 +354,21 @@ describe('live.alarm', () => {
 				expect(fire).toHaveBeenCalledOnce();
 			});
 
-			it('stops at a repeated page boundary even if the store appends another row', async () => {
-				let id = 0;
-				const head = { topic: 'head', at: 5, generation: '1' };
-				store.due.mockImplementation(() => [head, { ...head, topic: 'tail:' + id++ }]);
+			it('drains a store without cursors past a retained row and stops when a page repeats', async () => {
+				store = memStore();
+				const due = store.due;
+				store.due = vi.fn(cutoff => due(cutoff).sort((a, b) => a.at - b.at).slice(0, 2));
+				store.seed('retained', 10, { ...meta, alarmId: 'unavailable' });
+				for (let i = 0; i < 60; i++) store.seed('due:' + i, 11, meta);
+				configureAlarm({ store });
 				await _pollAlarms();
-				expect(store.due).toHaveBeenCalledTimes(2);
+				expect(store.due).toHaveBeenCalledTimes(50);
+				expect(fire).toHaveBeenCalledTimes(50);
+				await _pollAlarms();
+				expect(store.due.mock.calls[50]).toEqual([100]);
+				expect(store.due).toHaveBeenCalledTimes(61);
+				expect(fire).toHaveBeenCalledTimes(60);
+				expect([...store.rows.keys()]).toEqual(['retained']);
 			});
 
 			it('checks a replacement leader before requesting another page', async () => {

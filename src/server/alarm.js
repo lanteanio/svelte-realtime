@@ -734,7 +734,12 @@ async function _pollAlarmRows() {
 
 	// Keep the cutoff across ticks so newly due alarms cannot keep extending
 	// the tail while earlier rows wait for the next sweep.
-	const pollNow = sweep.cutoff ?? wallEpoch();
+	let pollNow = sweep.cutoff ?? wallEpoch();
+	// Rows that came due since then would wait one more poll, so a resumed sweep
+	// reads on to them once. The next poll must start at the head after that, or
+	// if the store ignores the cursor.
+	let extend = sweep.cutoff !== undefined;
+	let carry = true;
 	/** @type {Set<string>} */
 	const seen = new Set();
 	let cursor = sweep.after;
@@ -755,9 +760,13 @@ async function _pollAlarmRows() {
 			}, { error: err });
 			break;
 		}
-		if (!Array.isArray(due) || due.length === 0) break;
+		if (!Array.isArray(due) || due.length === 0) {
+			if (!extend) break;
+			extend = carry = false;
+			pollNow = wallEpoch();
+			continue;
+		}
 
-		let repeated = false;
 		/** @type {{ fireAt: number, topic: string } | null} */
 		let nextCursor = null;
 
@@ -768,7 +777,7 @@ async function _pollAlarmRows() {
 			if (typeof wireTopic === 'string' && wireTopic.length > 0 && rowAt !== null) {
 				const seenKey = rowAt + '\0' + wireTopic;
 				if (seen.has(seenKey)) {
-					repeated = true;
+					carry = false;
 					continue;
 				}
 				seen.add(seenKey);
@@ -858,11 +867,11 @@ async function _pollAlarmRows() {
 			await _settleAlarm(store, wireTopic, row.generation, claimed.attempt, succeeded);
 		}
 
-		if (repeated || !nextCursor) break;
+		if (!nextCursor) break;
 		cursor = nextCursor;
 	}
 	if (_alarmSweep === sweep) {
-		_alarmSweep = page === maxPages ? { after: cursor, cutoff: pollNow } : {};
+		_alarmSweep = carry && page === maxPages ? { after: cursor, cutoff: pollNow } : {};
 	}
 }
 
