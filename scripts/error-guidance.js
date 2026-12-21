@@ -698,10 +698,16 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'Paginate, stream, or trim the response. If it is legitimately large, raise the adapter `maxPayloadLength` on purpose.'
 	}),
 	'rpc.response.undelivered': Object.freeze({
-		cause: 'Sending an RPC response hits backpressure, or the send throws because the socket closed mid-call. Emitted only in development.',
-		consequence: 'On backpressure the response is buffered and may arrive late. If the socket closed, the client does not get it and its call rejects on disconnect or timeout. Delivery metrics record the outcome.',
+		cause: 'Sending an RPC response hits backpressure, or the transport throws because the socket closed mid-call or refused the correlation id. Emitted only in development; responses that cannot be serialized as JSON emit `rpc.response.unserializable` instead.',
+		consequence: 'On backpressure the response is buffered and may arrive late. If the socket closed or refused the id, the client does not get it and its call rejects on disconnect or timeout. Delivery metrics record the outcome.',
 		automaticRecovery: 'None for this response. Buffered data drains when the socket allows; a closed socket\'s response is discarded.',
 		nextAction: 'Usually a normal disconnect during a call. If it is frequent, check for slow consumers, oversized responses, and the backpressure and delivery metrics.'
+	}),
+	'rpc.response.unserializable': Object.freeze({
+		cause: 'An RPC, stream loader, binary RPC or upload handler returned a value that JSON cannot represent, such as a BigInt, a circular reference or an object whose `toJSON` throws.',
+		consequence: 'The affected call is answered with INTERNAL_ERROR and its request id instead of hanging until timeout; sibling calls and streams in the same batch keep their results. A stream whose answer was replaced gives up its topic membership so later publishes do not reach the socket for it. The `onError` option, if set, receives the path and serialization error. The value itself is never logged.',
+		automaticRecovery: 'None on the server. The caller receives INTERNAL_ERROR immediately; in development the `location` attribute names the first failing position in the response.',
+		nextAction: 'Convert BigInt values to strings or numbers, break circular references, or fix throwing `toJSON` methods in the handler, loader or transform named by `path`.'
 	}),
 	'rpc.schema.migration-missing': Object.freeze({
 		cause: 'A versioned response is migrated from an older client schema version, and no migration function exists for one version step. Emitted only in development.',

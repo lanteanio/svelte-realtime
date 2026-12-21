@@ -11,6 +11,7 @@ import { monotonicNow, randomUuid } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { CALL_HANDLER, CALL_ONE_WAY, CALL_PATH, ON_CALL_REFUSED, _assertRegistrationRevision } from './registration.js';
 import { reportObserverFailure } from './runtime-failure.js';
+import { _serializationError, _reportUnserializableResponse } from './response-serialize.js';
 import { _bindResponseFence, _fenceResponse, _responseFenceFailure } from './response-fence.js';
 import { _subscribeTracked } from './membership.js';
 import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, TENANT_GUARD_REQUIRED, TENANT_GUARD_CLIENT_MESSAGE } from './subscribe-gate.js';
@@ -1013,7 +1014,7 @@ async function _executePlainRpc(ws, msg, platform, options, fn, user, route, con
 	await _settled;
 	_exitInFlight();
 	if (result === null) return;
-	try { _respond(ws, platform, id, result, undefined, path); }
+	try { _respond(ws, platform, id, result, undefined, path, false, options, ctx); }
 	catch { _reportDispatchFailure(); }
 }
 
@@ -1065,9 +1066,10 @@ async function _streamLoadFailed(fn, err, ctx, topic) {
  */
 function _executeRpc(ws, msg, platform, options) {
 	if (_tryExecutePlainRpc(ws, msg, platform, options)) return;
-	_executeSingleRpc(ws, msg, platform, options).then(result => {
+	const track = (msg.stream === true || options?.onError) ? {} : undefined;
+	_executeSingleRpc(ws, msg, platform, options, track).then(result => {
 		try {
-			_respond(ws, platform, msg.id, result, undefined, msg.rpc);
+			_respond(ws, platform, msg.id, result, undefined, msg.rpc, false, options, undefined, track);
 		} catch {
 			_reportDispatchFailure();
 		}
@@ -1313,7 +1315,7 @@ async function _executeBatch(ws, msg, platform, options) {
 
 	/** @type {Array<{ id: string, ok: boolean, data?: any, code?: string, error?: string }>} */
 	let results;
-	/** @type {Array<{ rollbackStream?: () => void }> | undefined} */
+	/** @type {Array<{ rollbackStream?: () => void, ctx?: any, requestId?: string }> | undefined} */
 	let streamTracks;
 
 	if (sequential) {
@@ -1327,9 +1329,9 @@ async function _executeBatch(ws, msg, platform, options) {
 			}
 			// An entry a middleware answered early may still be running; the
 			// next entry starts only after it ends.
-			/** @type {{ pending?: Promise<void>, rollbackStream?: () => void }} */
+			/** @type {{ pending?: Promise<void>, rollbackStream?: () => void, ctx?: any, requestId?: string }} */
 			const track = {};
-			if (call.stream === true) (streamTracks ||= [])[i] = track;
+			if (call.stream === true || options?.onError) (streamTracks ||= [])[i] = track;
 			results[i] = await _executeSingleRpc(ws, call, platform, options, track);
 			if (track.pending) await track.pending;
 		}
@@ -1337,7 +1339,7 @@ async function _executeBatch(ws, msg, platform, options) {
 		results = await Promise.all(batch.map((call, i) => {
 			const invalid = _invalidBatchEntry(call, _batchMetricsStart);
 			if (invalid) return invalid;
-			const track = call.stream === true ? {} : undefined;
+			const track = (call.stream === true || options?.onError) ? {} : undefined;
 			if (track) (streamTracks ||= [])[i] = track;
 			return _executeSingleRpc(ws, call, platform, options, track);
 		}));
@@ -1353,7 +1355,8 @@ async function _executeBatch(ws, msg, platform, options) {
 		});
 	}
 	_respond(ws, platform, '__batch', { batch: results }, undefined,
-		state.metricsInstruments ? batch.map(call => typeof call?.id === 'string' ? call.rpc : null) : undefined, true);
+		state.metricsInstruments ? batch.map(call => typeof call?.id === 'string' ? call.rpc : null) : undefined, true,
+		options, batch, streamTracks);
 }
 
 /** @param {any} ws @param {any} platform @param {any} options @param {number} started */
@@ -2243,6 +2246,10 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		_recordRpcMetrics(path, 'INTERNAL_ERROR', _metricsStart, ws);
 		return { id, ..._contextFailure(path, requestId, err, options) };
 	}
+	if (track) {
+		track.requestId = requestId;
+		if (options?.onError) track.ctx = ctx;
+	}
 	if (accepts && _ingressData.has(msg)) _ingressData.set(ctx, _ingressData.get(msg));
 	const smoothVersion = _smoothSyncHandlers.get(fn);
 	if (smoothVersion) _smoothSyncOrders.set(ctx, syncOrder || ++_smoothSequence);
@@ -2565,7 +2572,7 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 			if (_dep) answer = { ...answer, deprecation: _dep };
 		}
 		_bindResponseFence(ctx, answer, requestId);
-		_respond(ws, platform, id, answer, requestId, path);
+		_respond(ws, platform, id, answer, requestId, path, false, options, ctx);
 		_recordRpcMetrics(path, answer.ok === false ? (answer.code || 'UNKNOWN') : '', _metricsStart, ws);
 	} catch (err) {
 		_recordRpcMetrics(path, err instanceof LiveError ? err.code : 'INTERNAL_ERROR', _metricsStart, ws);
@@ -2575,7 +2582,7 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 			if ('params' in err || 'details' in err || 'retryAfter' in err) Object.assign(result, copyErrorMetadata(err));
 			const issues = copyErrorIssues(err);
 			if (issues !== undefined) result.issues = issues;
-			_respond(ws, platform, id, result, requestId, path);
+			_respond(ws, platform, id, result, requestId, path, false, options, ctx);
 		} else {
 			if (options?.onError) {
 				try { options.onError(path, err, ctx); } catch {}
@@ -2652,39 +2659,67 @@ function _migrateItem(item, fromVersion, toVersion, migrateFns) {
 	return result;
 }
 
-function _respond(ws, platform, correlationId, payload, requestId, paths, isBatch = false) {
+/** @param {any} obj @param {string} key @returns {string | undefined} */
+function _safeStringProp(obj, key) {
+	if (!obj || typeof obj !== 'object') return undefined;
+	try {
+		const value = obj[key];
+		return typeof value === 'string' ? value : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** @param {any} payload @param {string} correlationId @returns {string | undefined} */
+function _safeFallbackId(payload, correlationId) {
+	if (!payload || typeof payload !== 'object') return undefined;
+	try {
+		if (!('id' in payload)) return undefined;
+		return typeof payload.id === 'string' ? payload.id : correlationId;
+	} catch {
+		return correlationId;
+	}
+}
+
+function _respond(ws, platform, correlationId, payload, requestId, paths, isBatch = false, options = undefined, ctxOrBatch = undefined, trackOrTracks = undefined) {
 	const source = payload;
 	if (requestId && payload && payload.ok === false && payload.requestId === undefined) {
 		payload = { ...payload, requestId };
 	}
 	// The first response on a connection carries the upload frame cap, so a
 	// client that called anything before uploading sizes chunk 0 from it.
+	let cap = 0;
 	if (state.uploadEndpoints) {
-		const cap = _takeUploadCapAnnouncement(ws, platform);
+		cap = _takeUploadCapAnnouncement(ws, platform);
 		if (cap > 0) payload = { ...payload, __cap: cap };
 	}
 	if (_IS_DEV) {
-		// Estimate size without double-serialization.
-		const data = payload.data;
-		if ((Array.isArray(data) && data.length > 5000) || (typeof data === 'string' && data.length > 800_000)) {
-			console.warn(formatDiagnostic({
-				source: 'svelte-realtime',
-				component: 'server.rpc',
-				event: 'rpc.response.large',
-				severity: 'warn',
-				message: 'An RPC response may exceed maxPayloadLength.',
-				attributes: {
-					correlationId,
-					length: data.length,
-					help: 'https://svti.me/adapter-config'
-				}
-			}));
-		}
+		// Estimate size without double-serialization. Guard against hostile
+		// Proxies or throwing getters so they still enter the recovery catch.
+		try {
+			const data = payload?.data;
+			if ((Array.isArray(data) && data.length > 5000) || (typeof data === 'string' && data.length > 800_000)) {
+				console.warn(formatDiagnostic({
+					source: 'svelte-realtime',
+					component: 'server.rpc',
+					event: 'rpc.response.large',
+					severity: 'warn',
+					message: 'An RPC response may exceed maxPayloadLength.',
+					attributes: {
+						correlationId,
+						length: data.length,
+						help: 'https://svti.me/adapter-config'
+					}
+				}));
+			}
+		} catch {}
 	}
 	const trackDelivery = state.metricsInstruments !== null && paths !== undefined;
 	const closedBefore = trackDelivery ? platform.closedWsAborts : undefined;
 	/** @type {'delivered' | 'backpressure' | 'closed' | 'exception'} */
 	let outcome = 'exception';
+	/** @type {Array<'delivered' | 'backpressure' | 'closed' | 'exception'> | undefined} */
+	let memberOutcomes;
 	try {
 		payload = _fenceResponse(source, payload, requestId ?? correlationId, isBatch);
 		const result = platform.send(ws, '__rpc', correlationId, payload);
@@ -2705,26 +2740,136 @@ function _respond(ws, platform, correlationId, payload, requestId, paths, isBatc
 			}));
 		}
 	} catch (err) {
-		if (trackDelivery && _rpcClosedSockets.has(ws)) outcome = 'closed';
-		// uWS throws when accessing a closed WebSocket - expected during mid-RPC disconnect.
-		if (_IS_DEV) {
-			console.warn(formatDiagnostic({
-				source: 'svelte-realtime',
-				component: 'server.rpc',
-				event: 'rpc.response.undelivered',
-				severity: 'warn',
-				message: 'An RPC response was not delivered.',
-				attributes: {
-					correlationId,
-					reason: 'send-threw',
-					error: diagnosticError(err)
+		let handled = false;
+		if (!_rpcClosedSockets.has(ws)) {
+			const members = isBatch && Array.isArray(payload?.batch) ? payload.batch : null;
+			if (members) {
+				const batchCalls = Array.isArray(ctxOrBatch) ? ctxOrBatch : null;
+				const tracks = Array.isArray(trackOrTracks) ? trackOrTracks : null;
+				// Snapshot every passing member as plain JSON so the retry send
+				// cannot invoke stateful getters or toJSON methods a second time.
+				const replaced = new Array(members.length);
+				/** @type {Array<{ index: number, path: string, requestId: string, error: unknown, value: any, ctx: any }>} */
+				const failures = [];
+				for (let i = 0; i < members.length; i++) {
+					const member = members[i];
+					try {
+						const json = JSON.stringify(member);
+						if (typeof json !== 'string') throw new TypeError('Value has no JSON representation');
+						replaced[i] = JSON.parse(json);
+					} catch (memberErr) {
+						tracks?.[i]?.rollbackStream?.();
+						const memberId = typeof batchCalls?.[i]?.id === 'string'
+							? batchCalls[i].id
+							: (_safeStringProp(member, 'id') ?? '');
+						const memberReqId = tracks?.[i]?.requestId
+							?? _safeStringProp(member, 'requestId')
+							?? _operationRequestId(memberId);
+						replaced[i] = {
+							id: memberId,
+							ok: false,
+							code: 'INTERNAL_ERROR',
+							error: 'Internal server error',
+							requestId: memberReqId
+						};
+						const memberPath = typeof batchCalls?.[i]?.rpc === 'string'
+							? batchCalls[i].rpc
+							: (Array.isArray(paths) && typeof paths[i] === 'string' ? paths[i] : '__batch__');
+						failures.push({
+							index: i,
+							path: memberPath,
+							requestId: memberReqId,
+							error: memberErr,
+							value: member,
+							ctx: tracks?.[i]?.ctx ?? null
+						});
+					}
 				}
-			}));
+				const retryPayload = cap > 0 ? { batch: replaced, __cap: cap } : { batch: replaced };
+				let retryResult;
+				let retryThrew = false;
+				try {
+					retryResult = platform.send(ws, '__rpc', correlationId, retryPayload);
+				} catch {
+					retryThrew = true;
+				}
+				const retryDropped = retryThrew || retryResult === 2 || (trackDelivery && platform.closedWsAborts > closedBefore);
+				if (failures.length > 0) {
+					if (trackDelivery) {
+						const retryOutcome = retryThrew
+							? (_rpcClosedSockets.has(ws) ? 'closed' : 'exception')
+							: (_rpcClosedSockets.has(ws) || platform.closedWsAborts > closedBefore ? 'closed'
+								: retryResult === 0 || retryResult === 2 ? 'backpressure' : 'delivered');
+						const failedIndices = new Set(failures.map(f => f.index));
+						memberOutcomes = members.map((_, i) => failedIndices.has(i) ? 'exception' : retryOutcome);
+					}
+					for (const f of failures) {
+						_reportUnserializableResponse('server.rpc', f.path, f.requestId, f.error, f.value, options?.onError, f.ctx);
+					}
+					handled = true;
+				} else if (!retryDropped) {
+					// A stateful toJSON/getter threw on the first send and serialized cleanly on retry.
+					if (trackDelivery) outcome = retryResult === 0 ? 'backpressure' : 'delivered';
+					handled = true;
+				}
+			} else if (!isBatch) {
+				const resolvedRequestId = requestId
+					?? _safeStringProp(ctxOrBatch, 'requestId')
+					?? trackOrTracks?.requestId
+					?? _safeStringProp(payload, 'requestId')
+					?? _operationRequestId(correlationId);
+				const fallbackId = _safeFallbackId(payload, correlationId);
+				/** @type {Record<string, any>} */
+				const fallback = fallbackId !== undefined
+					? { id: fallbackId, ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error', requestId: resolvedRequestId }
+					: { ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error', requestId: resolvedRequestId };
+				if (cap > 0) fallback.__cap = cap;
+				let fallbackResult;
+				let fallbackThrew = false;
+				try {
+					fallbackResult = platform.send(ws, '__rpc', correlationId, fallback);
+				} catch {
+					fallbackThrew = true;
+				}
+				const fallbackDropped = fallbackThrew || fallbackResult === 2 || (trackDelivery && platform.closedWsAborts > closedBefore);
+				const serErr = fallbackDropped ? _serializationError(payload) : undefined;
+				if (!fallbackDropped || serErr !== undefined) {
+					trackOrTracks?.rollbackStream?.();
+					const path = typeof paths === 'string' ? paths : '__unknown__';
+					const ctx = ctxOrBatch !== undefined ? ctxOrBatch : (trackOrTracks?.ctx ?? null);
+					_reportUnserializableResponse('server.rpc', path, resolvedRequestId, serErr ?? err, payload, options?.onError, ctx);
+					handled = true;
+				} else {
+					trackOrTracks?.rollbackStream?.();
+				}
+			}
+		}
+		if (!handled) {
+			if (trackDelivery && _rpcClosedSockets.has(ws)) outcome = 'closed';
+			// uWS throws when accessing a closed WebSocket - expected during mid-RPC disconnect.
+			if (_IS_DEV && !_rpcClosedSockets.has(ws)) {
+				console.warn(formatDiagnostic({
+					source: 'svelte-realtime',
+					component: 'server.rpc',
+					event: 'rpc.response.undelivered',
+					severity: 'warn',
+					message: 'An RPC response was not delivered.',
+					attributes: {
+						correlationId,
+						reason: 'send-threw',
+						error: diagnosticError(err)
+					}
+				}));
+			}
 		}
 	} finally {
 		if (trackDelivery) {
 			if (Array.isArray(paths)) {
-				for (const path of paths) _recordRpcDelivery(path, outcome);
+				if (memberOutcomes) {
+					for (let i = 0; i < paths.length; i++) _recordRpcDelivery(paths[i], memberOutcomes[i] ?? outcome);
+				} else {
+					for (const path of paths) _recordRpcDelivery(path, outcome);
+				}
 			} else _recordRpcDelivery(paths, outcome);
 		}
 	}

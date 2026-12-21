@@ -15,6 +15,7 @@ import { _getAuthenticatedId } from './identity.js';
 import { _checkRegistryRateLimit } from './rate-limit.js';
 import { hasPlatformCapability } from './platform-contract.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
+import { _serializationError, _reportUnserializableResponse } from './response-serialize.js';
 
 const textDecoder = new TextDecoder();
 
@@ -368,7 +369,17 @@ export function _takeUploadCapAnnouncement(ws, platform) {
 	return _uploadMaxFrameSize;
 }
 
-function _respondUpload(ws, platform, streamId, payload) {
+/**
+ * Send an upload response envelope. Returns false when the payload could not
+ * be serialized as JSON and was replaced with an INTERNAL_ERROR reply.
+ * @param {any} ws
+ * @param {import('svelte-adapter-uws').Platform} platform
+ * @param {number} streamId
+ * @param {Record<string, any>} payload
+ * @param {{ path?: string, onError?: (path: string, error: unknown, ctx: any) => void, ctx?: any }} [failureCtx]
+ * @returns {boolean}
+ */
+function _respondUpload(ws, platform, streamId, payload, failureCtx) {
 	_captureUploadMaxFrameSize(platform);
 	const requestId = _streamIdHex(streamId);
 	let envelope = payload && payload.ok === false && payload.requestId === undefined
@@ -380,10 +391,37 @@ function _respondUpload(ws, platform, streamId, payload) {
 		willInform = true;
 	}
 	try {
-		platform.send(ws, '__upload', _streamIdHex(streamId), envelope);
+		platform.send(ws, '__upload', requestId, envelope);
 		if (willInform) _informedAboutUploadCap.add(ws);
-	} catch {
-		// Closed connection - same swallow as _respond
+		return true;
+	} catch (err) {
+		if (payload && payload.flow === 1) return true;
+		const fallback = willInform
+			? { ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error', requestId, __cap: _uploadMaxFrameSize }
+			: { ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error', requestId };
+		let fallbackResult;
+		let fallbackThrew = false;
+		try {
+			fallbackResult = platform.send(ws, '__upload', requestId, fallback);
+			if (willInform && fallbackResult !== 2) _informedAboutUploadCap.add(ws);
+		} catch {
+			fallbackThrew = true;
+		}
+		const fallbackDropped = fallbackThrew || fallbackResult === 2;
+		const serErr = fallbackDropped ? _serializationError(envelope) : undefined;
+		if (!fallbackDropped || serErr !== undefined) {
+			_reportUnserializableResponse(
+				'server.upload',
+				failureCtx?.path ?? '__upload__',
+				requestId,
+				serErr ?? err,
+				envelope,
+				failureCtx?.onError,
+				failureCtx?.ctx ?? null
+			);
+			return false;
+		}
+		return true;
 	}
 }
 
@@ -686,6 +724,8 @@ function _createUploadEntry(ws, perWs, streamId, platform, path) {
 		_diag: false,
 		_diagPath: '',
 		_diagStart: 0,
+		_onError: undefined,
+		_ctx: null,
 		fail(code, error, metadata = undefined) {
 			if (upload.phase === 'settled') return;
 			upload.phase = 'settled';
@@ -707,7 +747,7 @@ function _createUploadEntry(ws, perWs, streamId, platform, path) {
 			const result = { ok: false, code, error };
 			if (metadata !== undefined) Object.assign(result, copyErrorMetadata(metadata));
 			if (issues !== undefined) result.issues = issues;
-			_respondUpload(ws, platform, streamId, result);
+			_respondUpload(ws, platform, streamId, result, { path: typeof path === 'string' ? path : '__upload__', onError: upload._onError, ctx: upload._ctx });
 			_cleanupUpload(ws, perWs, streamId, upload);
 		}
 	};
@@ -1057,6 +1097,8 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 		ctx.abortSignal = upload.ctrl.signal;
 		ctx.signal = ctx.abortSignal;
 		ctx.upload = { id: _streamIdHex(streamId) };
+		upload._onError = options?.onError;
+		upload._ctx = ctx;
 
 		const runChain = async () => {
 			const modulePath = /** @type {any} */ (fn).__modulePath || path.substring(0, path.lastIndexOf('/'));
@@ -1176,9 +1218,9 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 				upload.phase = 'settled';
 				_clearUploadTimers(upload);
 				answeredByServer = true;
-				upload.recordOutcome('');
-				if (upload._diag) _uploadStreamEnded(upload, 'completed', null);
-				_respondUpload(ws, platform, streamId, { ok: true, data: result });
+				const serialized = _respondUpload(ws, platform, streamId, { ok: true, data: result }, { path, onError: options?.onError, ctx });
+				upload.recordOutcome(serialized ? '' : 'INTERNAL_ERROR');
+				if (upload._diag) _uploadStreamEnded(upload, serialized ? 'completed' : 'handler-failed', serialized ? null : 'INTERNAL_ERROR');
 			}
 		};
 		// The handler's answer goes out as soon as it returns, so middleware
@@ -1251,7 +1293,7 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 				if ('params' in err || 'details' in err || 'retryAfter' in err) Object.assign(result, copyErrorMetadata(err));
 				const issues = copyErrorIssues(err);
 				if (issues !== undefined) result.issues = issues;
-				_respondUpload(ws, platform, streamId, result);
+				_respondUpload(ws, platform, streamId, result, { path, onError: options?.onError, ctx });
 			} else {
 				if (options?.onError) {
 					try { options.onError(path, err, ctx); } catch {}

@@ -1664,11 +1664,23 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Severity: warn
 - Delivered to: console only (never sent to the operational event sink)
 - Message patterns: <code>An RPC response was not delivered.</code>
-- Cause: Sending an RPC response hits backpressure, or the send throws because the socket closed mid-call. Emitted only in development.
-- Consequence: On backpressure the response is buffered and may arrive late. If the socket closed, the client does not get it and its call rejects on disconnect or timeout. Delivery metrics record the outcome.
+- Cause: Sending an RPC response hits backpressure, or the transport throws because the socket closed mid-call or refused the correlation id. Emitted only in development; responses that cannot be serialized as JSON emit `rpc.response.unserializable` instead.
+- Consequence: On backpressure the response is buffered and may arrive late. If the socket closed or refused the id, the client does not get it and its call rejects on disconnect or timeout. Delivery metrics record the outcome.
 - Automatic recovery: None for this response. Buffered data drains when the socket allows; a closed socket's response is discarded.
 - Next action: Usually a normal disconnect during a call. If it is frequent, check for slow consumers, oversized responses, and the backpressure and delivery metrics.
 - Owning sources: [src/server/dispatch.js](../src/server/dispatch.js)
+
+<a id="diagnostic-rpc.response.unserializable"></a>
+### `rpc.response.unserializable`
+
+- Severity: error
+- Delivered to: operational event sink
+- Message patterns: <code>A handler returned a value that cannot be serialized as JSON; the client received an internal error.</code>
+- Cause: An RPC, stream loader, binary RPC or upload handler returned a value that JSON cannot represent, such as a BigInt, a circular reference or an object whose `toJSON` throws.
+- Consequence: The affected call is answered with INTERNAL_ERROR and its request id instead of hanging until timeout; sibling calls and streams in the same batch keep their results. A stream whose answer was replaced gives up its topic membership so later publishes do not reach the socket for it. The `onError` option, if set, receives the path and serialization error. The value itself is never logged.
+- Automatic recovery: None on the server. The caller receives INTERNAL_ERROR immediately; in development the `location` attribute names the first failing position in the response.
+- Next action: Convert BigInt values to strings or numbers, break circular references, or fix throwing `toJSON` methods in the handler, loader or transform named by `path`.
+- Owning sources: [src/server/response-serialize.js](../src/server/response-serialize.js)
 
 <a id="diagnostic-rpc.schema.migration-missing"></a>
 ### `rpc.schema.migration-missing`
