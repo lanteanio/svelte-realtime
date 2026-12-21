@@ -1463,7 +1463,7 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Delivered to: operational event sink
 - Message patterns: <code>A watcher of a published event failed after the event was sent.</code>
 - Cause: A server-side watcher of a published event threw after the event was sent: usually a reducer of `live.aggregate` that cannot read the event data, or an aggregate output the platform cannot send.
-- Consequence: Subscribers received the event. The aggregate that failed, and watchers of the same event that run after it, missed it.
+- Consequence: Subscribers received the event. The aggregate that failed missed it. Other aggregates, effects and derived streams still ran.
 - Automatic recovery: The next event runs the watchers again.
 - Next action: Let reducers accept any data a handler can publish, and check that an aggregate privacy strategy has its `privacySecret`.
 - Owning sources: [src/server/reactive.js](../src/server/reactive.js)

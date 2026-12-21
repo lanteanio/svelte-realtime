@@ -274,4 +274,31 @@ describe('reactive delivery', () => {
 		platform.publish('pump', 'x', {});
 		await expect.poll(() => runs, { timeout: 5000 }).toBe(20);
 	});
+
+	it('starts a new chain for a timer created inside a derived stream', async () => {
+		let runs = 0;
+		__registerDerived('echo', live.derived(['ping'], async () => {
+			if (++runs < 20) setTimeout(() => platform.publish('ping', 'x', {}), 1);
+			await null;
+			return runs;
+		}));
+		_activateDerived(platform);
+		platform.publish('ping', 'x', {});
+		await expect.poll(() => runs, { timeout: 2000 }).toBe(20);
+	});
+
+	it.each(['effect', 'derived'])('gives a debounced %s the hops of the independent publish it was merged with', async (kind) => {
+		const done = [];
+		// The eighth stage publishes to a handler that has one hop left.
+		for (let i = 0; i < 8; i++) {
+			__registerEffect('m/stage' + i, live.effect(['stage' + i], (_event, _data, p) => p.publish(i < 7 ? 'stage' + (i + 1) : 'changed', 'x', {})));
+		}
+		if (kind === 'effect') __registerEffect('m/digest', live.effect(['changed'], (_event, _data, p) => p.publish('digest', 'x', {}), { debounce: 50 }));
+		else __registerDerived('digest', live.derived(['changed'], () => 1, { debounce: 50 }));
+		__registerEffect('m/done', live.effect(['digest'], (event) => { done.push(event); }));
+		_activateDerived(platform);
+		platform.publish('changed', 'x', {});
+		platform.publish('stage0', 'x', {});
+		await expect.poll(() => done.length, { timeout: 2000 }).toBe(1);
+	});
 });

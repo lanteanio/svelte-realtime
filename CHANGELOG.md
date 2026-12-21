@@ -128,6 +128,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Socket tests send the adapter's revision 1 `welcome` on each connection, count each incoming frame once across handler changes and verify how strict mode treats early room subscriptions. Smooth test workers now start with strict subscription checks. See [testing local adapter builds](docs/releasing.md#test-and-publish-locally).
 - CI now runs every Redis test suite, including distributed locks, document bursts and replica recovery. To run them locally, set `REDIS_URL` and `POSTGRES_URL` for disposable services and run `npm run test:redis`.
 - [Piped streams](docs/pipes.md) reload the full list on a version change so filters, joins, sorting and limits still apply after reconnecting.
+
 - An effect that times out while the queue is still above half capacity no longer reports that the queue has recovered.
 
 - Effects keep each matching publish in order. A stalled or debounced derived stream no longer holds up its siblings. A throwing reducer still lets effects and derived streams handle the source event. [Chained publishes](docs/effects.md#chained-publishes) stop triggering watchers after nine rounds per process and report `reactive.chain.stopped`.
