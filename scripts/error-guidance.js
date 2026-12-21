@@ -239,6 +239,12 @@ export const CODE_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None. Rate-limit buckets refill as their window passes; CRDT document mount capacity frees only when mounts close or the socket disconnects. Refused calls are not retried.',
 		nextAction: 'Wait for `retryAfter` before retrying when present, or close unused document stores when the document mount limit is reached. If legitimate traffic is refused, tune points and window or look for clients calling or mounting in a loop.'
 	}),
+	ROOT_TYPES_LIMIT_EXCEEDED: Object.freeze({
+		cause: 'A CRDT update or persisted snapshot would exceed the adapter authority\'s distinct root-type limit (default 1,024 root types per document), typically from creating one named root map or array per row.',
+		consequence: 'The authority refuses the bytes and leaves accepted state intact. RPC callers receive ROOT_TYPES_LIMIT_EXCEEDED with `limit` and `actual` in `params`. A mounted writer receives the refusal in `lastRefusal`.',
+		automaticRecovery: 'The mounted writer discards the refused local replica and reloads accepted state. A persisted snapshot above the limit cannot open until reduced within the limit.',
+		nextAction: 'Store rows inside one shared root map keyed by id (for example `doc.map(\'rows\').set(id, row)`) instead of creating a separate root container per row.'
+	}),
 	SERVICE_UNAVAILABLE: Object.freeze({
 		cause: 'A function wrapped with `live.breaker` is called while its circuit breaker is open and no `fallback` is configured.',
 		consequence: 'The call throws a SERVICE_UNAVAILABLE LiveError without running the wrapped function, and the client receives an RpcError. A `breaker.open` operational event is emitted once per open period.',
@@ -298,6 +304,12 @@ export const CODE_GUIDANCE = Object.freeze({
 		consequence: 'The pending call rejects with an UNKNOWN RpcError using the reply\'s `error` text, or the message `Unknown error` or `Upload failed`. Only the reply\'s `params` and `details` are carried onto the error, plus `issues` on a single RPC; other reply fields are not.',
 		automaticRecovery: 'None.',
 		nextAction: 'Inspect the raw reply frame in the browser network panel and check the server version. Make sure every error reply includes a code, by throwing a LiveError in handlers.'
+	}),
+	UPDATE_TOO_COMPLEX: Object.freeze({
+		cause: 'A CRDT update exceeds the adapter authority\'s structural complexity limits (such as 4,096 structs in one client transaction or 256 concurrent inserts targeting the same position on adapter builds that enforce those caps).',
+		consequence: 'The authority refuses the update and leaves accepted state intact. RPC callers receive UPDATE_TOO_COMPLEX with `limit` and `actual` in `params`. A mounted writer receives the refusal in `lastRefusal`.',
+		automaticRecovery: 'The mounted writer discards the refused local replica and reloads accepted state so subsequent edits build on accepted clocks.',
+		nextAction: 'Split large imports, bulk mutations, or offline catch-up writes into smaller transactions.'
 	}),
 	UPDATE_TOO_LARGE: Object.freeze({
 		cause: 'An update exceeds the document update budget or its encoded RPC exceeds the adapter WebSocket payload limit.',

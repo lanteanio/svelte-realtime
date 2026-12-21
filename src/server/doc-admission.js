@@ -427,6 +427,7 @@ function tryEdits(rec, name, state, config, edits, count) {
 	for (let i = 0; i < count; i++) {
 		const result = scratch.admitUpdate(name, edits[i].bytes, { source: 'client' });
 		if (!result.ok) {
+			if (result.code === 'UNLOADED' || result.code === 'DESTROYED') throw retry('UNAVAILABLE', 'Document was released');
 			held = i;
 			error = rec.refusal(result.code, result.limit, result.actual);
 			break;

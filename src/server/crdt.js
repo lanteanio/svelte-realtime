@@ -654,8 +654,14 @@ function _docRefusalError(code, limit, actual) {
 	if (code === 'DOCUMENT_TOO_LARGE') {
 		return new LiveError('DOCUMENT_TOO_LARGE', 'Document exceeds its retained byte limit', metadata);
 	}
+	if (code === 'ROOT_TYPES_LIMIT_EXCEEDED') {
+		return new LiveError('ROOT_TYPES_LIMIT_EXCEEDED', 'Document exceeds its root type limit', metadata);
+	}
+	if (code === 'UPDATE_TOO_COMPLEX') {
+		return new LiveError('UPDATE_TOO_COMPLEX', 'Document update exceeds its complexity limit', metadata);
+	}
 	if (code === 'MALFORMED_UPDATE') return new LiveError('MALFORMED_UPDATE', 'Document update is malformed');
-	return new LiveError('UNAVAILABLE', 'Document is unavailable');
+	return new LiveError('UNAVAILABLE', 'Document is unavailable', metadata);
 }
 
 /**
@@ -1353,8 +1359,13 @@ export function _crdtRegister(kind, config) {
 			_refuseDocUpdate(ctx, rec, name, mountId, _docRefusalError('UPDATE_TOO_LARGE', rec.maxUpdateBytes, bytes.length));
 		}
 		const admitted = rec.authority.admitUpdate(name, bytes, { source: 'client' });
-		if (!admitted.ok && isDocRefusal(admitted.code)) {
-			_refuseDocUpdate(ctx, rec, name, mountId, _docRefusalError(admitted.code, admitted.limit, admitted.actual));
+		if (!admitted.ok) {
+			const error = _docRefusalError(admitted.code, admitted.limit, admitted.actual);
+			if (admitted.code === 'UNLOADED' || admitted.code === 'DESTROYED') {
+				_notifyDocRefusal(ctx.ws, ctx.platform, rec, name, mountId, error, true);
+				throw error;
+			}
+			_refuseDocUpdate(ctx, rec, name, mountId, error);
 		}
 		if (!admitted.applied) return;
 		const out = admitted.bytes;

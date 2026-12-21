@@ -9,5 +9,9 @@ export const DEFAULT_DOC_FRAME_BYTES = 1048576;
 
 /** @param {unknown} code */
 export function isDocRefusal(code) {
-	return code === 'UPDATE_TOO_LARGE' || code === 'DOCUMENT_TOO_LARGE' || code === 'MALFORMED_UPDATE';
+	return code === 'UPDATE_TOO_LARGE'
+		|| code === 'DOCUMENT_TOO_LARGE'
+		|| code === 'ROOT_TYPES_LIMIT_EXCEEDED'
+		|| code === 'UPDATE_TOO_COMPLEX'
+		|| code === 'MALFORMED_UPDATE';
 }

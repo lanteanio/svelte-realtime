@@ -6,7 +6,7 @@ The helpers share a namespace per tenant and one for the untenanted scope. Use o
 
 Set `maxUpdateBytes` (positive safe integer, defaults to the smaller of 256 KiB and the document limit) and `maxDocumentBytes` (safe integer of at least two bytes, defaults to 1 MiB) to set per-declaration limits. The document limit also covers pending state and snapshots loaded from persistence or other workers.
 
-During sync the server tells the client the update limit and the adapter's configured WebSocket payload limit. If the reply omits them, the client uses 256 KiB for the update and 1 MiB for the encoded frame. A transaction or reconnect upload above either limit is discarded locally with `UPDATE_TOO_LARGE` before it is sent. The view's `lastRefusal` exposes this error and the authority's `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, and `MALFORMED_UPDATE` refusals. The affected replica reloads accepted state.
+During sync the server tells the client the update limit and the adapter's configured WebSocket payload limit. If the reply omits them, the client uses 256 KiB for the update and 1 MiB for the encoded frame. A transaction or reconnect upload above either limit is discarded locally with `UPDATE_TOO_LARGE` before it is sent. A realtime document also inherits the adapter CRDT authority's structural limits: at most 1,024 distinct root types per document (`ROOT_TYPES_LIMIT_EXCEEDED`), and on adapter builds that enforce structural complexity caps, at most 4,096 structs per client update and 256 concurrent inserts at one position (`UPDATE_TOO_COMPLEX`). To stay within those limits, store rows in one shared root map keyed by id (for example `doc.map('cards').set(id, card)`) instead of creating a root container per row, and split bulk imports or large mutations into smaller transactions. The view's `lastRefusal` exposes client-side size refusals and the authority's `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `ROOT_TYPES_LIMIT_EXCEEDED`, `UPDATE_TOO_COMPLEX`, and `MALFORMED_UPDATE` refusals. The affected replica reloads accepted state.
 
 In development, a document keeps its replica across a hot reload when the
 topic string or resolver source stays the same. Editing the resolver source
@@ -154,7 +154,7 @@ The server combines a mount's waiting edits into one candidate per turn. Rapid b
 | --- | --- |
 | Unexpected exception | The error stays on the server. The writer receives `INTERNAL`. |
 | Transient admission failures (`OVERLOADED`, `UNAVAILABLE`) or missing earlier edits | A state-vector resync preserves local edits. An application `LiveError` with the same code still refuses the edit. |
-| `VALIDATION`, `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE` or `MALFORMED_UPDATE` | The client discards optimistic changes, reloads the accepted version and exposes `lastRefusal`. |
+| `VALIDATION`, `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `ROOT_TYPES_LIMIT_EXCEEDED`, `UPDATE_TOO_COMPLEX` or `MALFORMED_UPDATE` | The client discards optimistic changes, reloads the accepted version and exposes `lastRefusal`. |
 
 Validation and incremental store admission reuse a separate checking replica per document. Only the incremental update commits. For a single-key edit the store received about 25 bytes in this benchmark.
 
