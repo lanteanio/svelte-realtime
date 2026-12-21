@@ -102,6 +102,9 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `svelte-realtime/package.json` is exported, so `require.resolve('svelte-realtime/package.json')` and JSON imports of the manifest resolve.
 - Smooth view options are declared one by one, so a misspelled option is a type error. The validator of `live.validated()` and of the `args` option of `live.stream()` must be a Standard Schema, a Zod `safeParse()` or a Valibot `_run()` validator at the type level too, the shapes accepted at runtime.
 - Under TypeScript `strict: true`, inline `live()` handlers with an unannotated leading rest parameter (such as `live((...args) => ...)` or `live((...[ctx, a]) => ...)`) require an explicit tuple annotation starting with `LiveContext` (for example `(...args: [LiveContext, ...any[]])` or `(...[ctx, id]: [LiveContext, string])`), or a separately declared handler, so inline default parameters can infer from their initializers. See [inline RPC rest parameters](docs/0.6-upgrade.md#inline-rpc-rest-parameters).
+- `loadMore()` on `crud` streams with `prepend: true` appends older pages at the tail (on `latest` with `prepend: true`, at the front) and grows the active `max` window to retain fetched pages until the next full snapshot, `refreshed` event or session reset.
+- `undo()` and `redo()` do nothing while a `mutate()` is pending, and `canUndo` and `canRedo` read `false` until pending mutations settle.
+- Keyed snapshots with repeated keys collapse to one row at the first position with the last value, respecting `rowVersion` on `crud` streams.
 
 ### Security
 
@@ -145,6 +148,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Connections that close while an async `access`, `live.gate`, room guard, middleware, or `open` hook is still awaiting now end with `CONNECTION_CLOSED` without running `onSubscribe`, stream loaders, `staleAfterMs`/`invalidateOn` watchers, room presence/owner/enumeration tracking, or push route registration, and without emitting spurious tenant-guard warnings. `createTestEnv()` `reconnect()` now clears closed-socket marks so streams, smooth rooms, documents, and enumerable room lists continue working after `disconnect()` and `reconnect()`.
 - Inline `live()` handlers preserve [inferred default argument types](docs/vite.md#generated-imports) after up to 16 leading required client arguments. For `live(async (ctx, a: string, b = 5) => a.length + b)`, generated clients accept an omitted `b` or a number, reject a string, and keep the numeric return type.
+- Optimistic confirmation matches by event kind and queue order so a write never confirms a pending delete, overlapping same-key mutations confirm one-by-one without snapping back, multi-row relative mutators do not double-apply on partial echoes, and event-shaped changes on `set` and `latest` streams confirm only when a server event matches both event name and data.
 
 - The first `onConnect` callback waits for a hidden tab to become visible. A later disconnect and reconnect still drains queued calls in the background without repeating the callback on visibility changes.
 

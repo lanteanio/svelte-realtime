@@ -470,7 +470,7 @@ describe('loadMore() ordering and max window for prepend and merge: latest', () 
 		for (const cb of statusCallbacks) cb('disconnected');
 		for (const cb of statusCallbacks) cb('open');
 		await new Promise((r) => setTimeout(r, 250));
-		const resub = sendQueuedFn.mock.calls.at(-1)[0];
+		const resub = sendQueuedFn.mock.calls.map((c) => c[0]).findLast((f) => f && f.rpc === 'pag/latest-reconn');
 		answerRpc(resub.id, {
 			ok: true,
 			topic: 't-latest-reconn',
@@ -575,6 +575,104 @@ describe('keyed-stream snapshot deduplication and non-object guards', () => {
 			lenCtx.unsub();
 		} finally {
 			warn.mockRestore();
+		}
+	});
+});
+
+describe('multi-writer unkeyed confirmation and partial multi-row replay', () => {
+	it('latest stream: another writer\'s message does not hide a pending event-shaped optimistic message', async () => {
+		const ctx = await openStream('opt/lat-mw', 't-lat-mw', ['a'], { merge: 'latest', max: 10 });
+		const d = deferred();
+		const m = ctx.store.mutate(() => d.promise, { event: 'msg', data: { text: 'mine', n: 1 } });
+		try {
+			emit('t-lat-mw', { event: 'msg', data: { text: 'other', n: 2 } });
+			expect(ctx.last()).toEqual(['a', { text: 'other', n: 2 }, { text: 'mine', n: 1 }]);
+			emit('t-lat-mw', { event: 'msg', data: { text: 'mine', n: 1 } });
+			expect(ctx.last()).toEqual(['a', { text: 'other', n: 2 }, { text: 'mine', n: 1 }]);
+			d.resolve('ok');
+			await m;
+			expect(ctx.last()).toEqual(['a', { text: 'other', n: 2 }, { text: 'mine', n: 1 }]);
+		} finally {
+			d.resolve('ok');
+			await Promise.allSettled([m]);
+			ctx.unsub();
+		}
+	});
+
+	it('set stream: another writer\'s set does not hide a pending event-shaped optimistic set', async () => {
+		const ctx = await openStream('opt/set-mw', 't-set-mw', 0, { merge: 'set' });
+		const d = deferred();
+		const m = ctx.store.mutate(() => d.promise, { event: 'set', data: 5 });
+		try {
+			emit('t-set-mw', { event: 'set', data: 7 });
+			expect(ctx.last()).toBe(5);
+			emit('t-set-mw', { event: 'set', data: 5 });
+			expect(ctx.last()).toBe(5);
+			d.resolve('ok');
+			await m;
+			expect(ctx.last()).toBe(5);
+		} finally {
+			d.resolve('ok');
+			await Promise.allSettled([m]);
+			ctx.unsub();
+		}
+	});
+
+	it('set stream: a superseded pending event-shaped set yields to the server value on silent settle', async () => {
+		const ctx = await openStream('opt/set-mw-silent', 't-set-mw-silent', 0, { merge: 'set' });
+		const d = deferred();
+		const m = ctx.store.mutate(() => d.promise, { event: 'set', data: 5 });
+		try {
+			emit('t-set-mw-silent', { event: 'set', data: 7 });
+			expect(ctx.last()).toBe(5);
+			d.resolve('ok');
+			await m;
+			expect(ctx.last()).toBe(7);
+		} finally {
+			d.resolve('ok');
+			await Promise.allSettled([m]);
+			ctx.unsub();
+		}
+	});
+
+	it('multi-row relative increment does not double-apply on partial server echoes', async () => {
+		const ctx = await openStream('opt/multi-inc', 't-multi-inc', [{ id: 1, n: 0 }, { id: 2, n: 0 }]);
+		const d = deferred();
+		const m = ctx.store.mutate(() => d.promise, (rows) => rows.map((r) => ({ ...r, n: r.n + 1 })));
+		try {
+			expect(ctx.last()).toEqual([{ id: 1, n: 1 }, { id: 2, n: 1 }]);
+			emit('t-multi-inc', { event: 'updated', data: { id: 1, n: 1 } });
+			expect(ctx.last()).toEqual([{ id: 1, n: 1 }, { id: 2, n: 1 }]);
+			emit('t-multi-inc', { event: 'updated', data: { id: 2, n: 1 } });
+			expect(ctx.last()).toEqual([{ id: 1, n: 1 }, { id: 2, n: 1 }]);
+			d.resolve('ok');
+			await m;
+			expect(ctx.last()).toEqual([{ id: 1, n: 1 }, { id: 2, n: 1 }]);
+		} finally {
+			d.resolve('ok');
+			await Promise.allSettled([m]);
+			ctx.unsub();
+		}
+	});
+
+	it('multi-row delete preserves a recreated row for a key already confirmed while another key is still pending', async () => {
+		const ctx = await openStream('opt/multi-del-recreate', 't-multi-del-recreate', [{ id: 1, v: 0 }, { id: 2, v: 0 }]);
+		const d = deferred();
+		const m = ctx.store.mutate(() => d.promise, (rows) => rows.filter((r) => r.id !== 1 && r.id !== 2));
+		try {
+			expect(ctx.last()).toEqual([]);
+			emit('t-multi-del-recreate', { event: 'deleted', data: { id: 1 } });
+			// Another user recreates row 1 while row 2's delete has not echoed yet.
+			emit('t-multi-del-recreate', { event: 'created', data: { id: 1, v: 9 } });
+			expect(ctx.last()).toEqual([{ id: 1, v: 9 }]);
+			emit('t-multi-del-recreate', { event: 'deleted', data: { id: 2 } });
+			d.resolve('ok');
+			await m;
+			expect(ctx.last()).toEqual([{ id: 1, v: 9 }]);
+		} finally {
+			d.resolve('ok');
+			await Promise.allSettled([m]);
+			ctx.unsub();
 		}
 	});
 });

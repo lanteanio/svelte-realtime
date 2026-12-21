@@ -68,7 +68,7 @@ Replace whole items instead: `draft[i] = { ...draft[i], name: 'x' }`. A change t
 
 For example, if A and B both fail, neither placeholder survives. The user sees the latest server state.
 
-Server events with a key matching a queue entry's optimistic key absorb the entry, so the typical "client generates UUID, server confirms with same id" flow does not flicker.
+A server event with a matching key confirms the earliest pending change of the same kind (a write by `created` or `updated`, a delete by `deleted`), and a delete is never confirmed by a write, so the typical "client generates UUID, server confirms with same id" flow does not flicker and overlapping edits do not snap back. On unkeyed `set` and `latest` streams, an event-shaped change is confirmed only by a server event with the same event name and equal data, so another writer's event does not hide your pending value.
 
 On success, the store applies a change to the server state only if no relevant server event arrived during the call. For a keyed change, that means an event for the same key. For a function, it means an event touching an edited row. Any event counts on a `set` or `latest` stream.
 

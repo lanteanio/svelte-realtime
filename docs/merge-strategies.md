@@ -9,7 +9,7 @@ and channels reject unknown names when you declare them.
 
 Handles `created`, `updated`, `deleted` events. The store maintains an array, keyed by `id` (configurable with `key`).
 
-Set `max` to cap the buffer size and drop the oldest items when exceeded (useful for live feeds with `prepend: true`). The cap applies to snapshots, hydration, live events, and pagination.
+Set `max` to cap the buffer size and drop the oldest items when exceeded (useful for live feeds with `prepend: true`). The cap applies to snapshots, hydration and live events. `loadMore()` on a `latest` stream or a crud stream with `prepend: true` grows the window to keep every fetched page, and the next snapshot, `refreshed` event or reset returns it to `max`.
 
 Keyed streams ignore rows missing their key field and report the stream path and key once in development; explicit `null` keys remain valid.
 <!-- doc-code: ambient names="live" -->

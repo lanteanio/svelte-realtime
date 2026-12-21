@@ -58,21 +58,29 @@ export function isStaleRow(field, incoming, held, isDelete = false) {
 /**
  * Rebuild a key->index lookup Map from the given array. No-op for merge
  * strategies that do not maintain an index (`set`, `latest`).
+ * Returns a bitmask: bit 1 = missing/non-object key encountered, bit 2 = duplicate key encountered.
  *
  * @param {any} value - the array to index (or non-array, in which case we just clear)
  * @param {Map<any, number>} index - the Map to rebuild in place
  * @param {string} merge - merge strategy
  * @param {string} defaultKey - the user-configured key
+ * @returns {number}
  */
 export function rebuildIndex(value, index, merge, defaultKey) {
 	index.clear();
-	if (!Array.isArray(value)) return;
-	if (merge === 'set' || merge === 'latest') return;
+	if (!Array.isArray(value)) return 0;
+	if (merge === 'set' || merge === 'latest') return 0;
 	const k = mergeKeyField(merge, defaultKey);
+	let flags = 0;
 	for (let i = 0; i < value.length; i++) {
 		const item = value[i];
-		if (item != null && item[k] !== undefined) {
-			index.set(item[k], i);
+		if (item != null && typeof item === 'object' && item[k] !== undefined) {
+			const kv = item[k];
+			if (index.has(kv)) flags |= 2;
+			index.set(kv, i);
+		} else {
+			flags |= 1;
 		}
 	}
+	return flags;
 }

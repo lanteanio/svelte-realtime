@@ -25,6 +25,6 @@ Import from `svelte-realtime/client`.
 | `hasMore` | Whether more pages are available |
 | `cursor` | Retained opaque server cursor for the next page, or `null` |
 | `enableHistory(maxSize?)` | Start tracking for undo/redo |
-| `undo()` / `redo()` | Navigate history |
-| `canUndo` / `canRedo` | Whether undo/redo is available. Reactive in Svelte 5 templates and runes. |
+| `undo()` / `redo()` | Navigate history. Does nothing while a `mutate()` is pending. |
+| `canUndo` / `canRedo` | Whether undo/redo is available. Reads `false` while a `mutate()` is pending. Reactive in Svelte 5 templates and runes. |
 | `when(condition)` | Conditional subscription |
