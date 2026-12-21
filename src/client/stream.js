@@ -3651,6 +3651,77 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		fetchAndSubscribe();
 	}
 
+	// A circuit breaker answered with its fallback instead of the loader. What
+	// the page shows stays, and the stream asks again until the loader answers.
+	let _fallbackPending = false;
+	let _fallbackRetries = 0;
+	/** @type {any} */
+	let _fallbackTimer = null;
+	const _FALLBACK_RETRY_CODES = ['SERVICE_UNAVAILABLE', 'INTERNAL_ERROR', 'INTERNAL', 'LOCK_EXECUTION_TIMEOUT', 'UNAVAILABLE', 'OVERLOADED', 'RATE_LIMITED', 'TIMEOUT'];
+
+	function _cancelFallbackRetry() {
+		if (_fallbackTimer === null) return;
+		clearTimer(_fallbackTimer);
+		_fallbackTimer = null;
+	}
+
+	function _endFallback() {
+		_cancelFallbackRetry();
+		_fallbackPending = false;
+		_fallbackRetries = 0;
+	}
+
+	/** After 1.5 to 3 seconds first, later each time, at most 30 seconds apart. */
+	function _scheduleFallbackRetry() {
+		_cancelFallbackRetry();
+		if (!subCount || !clientState.socketUp || _closedForGoodNow()) return;
+		const delay = Math.min(1500 * 2 ** _fallbackRetries++, 15000);
+		_fallbackTimer = setTimer(() => {
+			_fallbackTimer = null;
+			if (fetching || _gapTimer !== null || _overflowRetryTimer !== null) _scheduleFallbackRetry();
+			else fetchAndSubscribe();
+		}, delay + delay * randomFloat());
+	}
+
+	/**
+	 * The breaker let one of these questions through and the loader failed, or
+	 * nobody answered. The page is no worse off than before: go on asking.
+	 * @param {any} err
+	 */
+	function _continueFallback(err) {
+		if (!_fallbackPending || !subCount || !clientState.socketUp || _closedForGoodNow()) return false;
+		if (!_FALLBACK_RETRY_CODES.includes(err?.code)) {
+			_endFallback();
+			return false;
+		}
+		// A gap notice received meanwhile has its own timer for a full load.
+		if (_resnapshotOwed && _gapTimer !== null) return true;
+		if (bufferWeight < 0) {
+			_recoverAnswerOverflow();
+			return true;
+		}
+		initialLoaded = true;
+		_drainBuffer();
+		_finishSubscribe();
+		_scheduleFallbackRetry();
+		return true;
+	}
+
+	/** Apply the events that arrived while an answer without a value was due. */
+	function _drainBuffer() {
+		if (buffer.length === 0) return;
+		for (const evt of buffer) {
+			if (_applicationSeq !== undefined && evt.seq !== undefined && !_acceptApplication(evt)) continue;
+			_applyMerge(evt);
+		}
+		if (_optimisticQueue.length > 0) _recomputeDisplay();
+		else {
+			if (Array.isArray(currentValue)) currentValue = currentValue.slice();
+			store.set(currentValue);
+		}
+		resetBuffer();
+	}
+
 	function _cancelOverflowRetry() {
 		if (_overflowRetryTimer === null) return;
 		clearTimer(_overflowRetryTimer);
@@ -3706,6 +3777,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 */
 	function fetchAndSubscribe() {
 		if (fetching) return;
+		_cancelFallbackRetry();
 		clearHeld();
 		ensureListener();
 		ensureDisconnectListener();
@@ -3718,7 +3790,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_setPhase('attaching');
 		fetching = true;
 		// A resnapshot over a healthy socket keeps its connected status.
-		_trackInFlight(true);
+		if (!_fallbackPending) _trackInFlight(true);
 		// Frames received before this subscribe must not land after its
 		// answer, and an answer need not carry them again (a channel resends
 		// nothing): apply them now, so a resume starts after them.
@@ -3746,6 +3818,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (_resnapshotOwed) {
 			_resnapshotOwed = false;
 			_dropResumeCursors();
+		} else if (_fallbackPending) {
+			// A live event may have set a cursor. The rows before it are missing.
+			_dropCursors();
 		}
 		const request = { rpc: path, id, args: dynamicArgs || [], stream: true, attach: true };
 		const snapshotFromLive = _replayNeedsSnapshot;
@@ -3785,6 +3860,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				return;
 			}
 			const late = new RpcError('TIMEOUT', `Stream '${path}' timed out after ${formatTimeout(timeout)}`);
+			if (_continueFallback(late)) return;
 			if (!_retryResume(late)) {
 				_stopResume();
 				_setError(late);
@@ -3919,9 +3995,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (response.key) key = response.key;
 				if (merge !== prevMerge || key !== prevKey) _syncIndexKind(true);
 				if (response.prepend !== undefined) prepend = response.prepend;
-				const incrementalReply = response.unchanged === true
-					|| ((response.delta === true || response.replay === true) && Array.isArray(response.data))
-					|| ((response.channel || response.degraded) && currentValue !== undefined);
+				const keepsValue = (response.channel || response.degraded)
+					&& (_optimisticQueue.length > 0 ? _serverValue : currentValue) !== undefined;
+				const incrementalReply = response.unchanged === true || keepsValue
+					|| ((response.delta === true || response.replay === true) && Array.isArray(response.data));
 				if (response.max !== undefined) {
 					_configuredMax = response.max;
 					if (incrementalReply && (merge === 'latest' || (merge === 'crud' && prepend))) {
@@ -3938,18 +4015,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (response.unchanged === true) {
 					initialLoaded = true;
 					// Drain anything buffered between listener attach and now
-					if (buffer.length > 0) {
-						for (const evt of buffer) {
-							if (_applicationSeq !== undefined && evt.seq !== undefined && !_acceptApplication(evt)) continue;
-							_applyMerge(evt);
-						}
-						if (_optimisticQueue.length > 0) _recomputeDisplay();
-						else {
-							if (Array.isArray(currentValue)) currentValue = currentValue.slice();
-							store.set(currentValue);
-						}
-						resetBuffer();
-					}
+					_drainBuffer();
 					if (initialLoaded) { resuming = false; resumeRetries = 0; }
 					_finishSubscribe();
 					return;
@@ -3979,12 +4045,13 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						if (applicationAnswer && evt.seq !== undefined) _rememberApplication(evt);
 						_applyMerge(evt);
 					}
-				} else if ((response.channel || response.degraded) && currentValue !== undefined) {
+				} else if (keepsValue) {
 					// Channels have no loader and answer with an empty placeholder, and
 					// degraded snapshots indicate a transient shared-store read failure
-					// (e.g. Redis outage on room presence/owner/rooms): keep the existing
-					// value instead of flashing to empty while recovery pushes the fresh
-					// snapshot once storage answers again.
+					// (e.g. Redis outage on room presence/owner/rooms) or a breaker
+					// fallback: keep the existing value instead of flashing to empty.
+					// Room recovery pushes the fresh snapshot once storage answers
+					// again; after a fallback this stream asks for it.
 					// Derived streams are deliberately not covered: their response
 					// is a fresh compute that runs after the topic subscribe, and a
 					// recompute published before that subscribe (between SSR and
@@ -4024,7 +4091,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					if (response.cursor !== undefined || response.hasMore !== undefined) {
 						_setPage(response.hasMore === undefined ? _hasMore : response.hasMore, response.cursor ?? null);
 					}
-				} else {
+				} else if (!keepsValue) {
 					_setPage(response.hasMore ?? false, response.cursor ?? null);
 				}
 				if (response.schemaVersion !== undefined) _schemaVersion = response.schemaVersion;
@@ -4076,6 +4143,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				}
 				if (earlyEpochs && initialLoaded && subCount > 0) for (const epoch of earlyEpochs) _askEpoch(epoch);
 				_finishSubscribe();
+				if (response.degradedRetry === true) {
+					_fallbackPending = true;
+					_scheduleFallbackRetry();
+				} else _endFallback();
 			},
 			(err) => {
 				fetching = false;
@@ -4094,6 +4165,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				} else {
 					_subscribeDone(ticket);
 				}
+				if (_continueFallback(err)) return;
 				// The stream's own status listener may have shown the close already.
 				// A server can answer a subscribe with CONNECTION_CLOSED too, on a
 				// socket that stays open.
@@ -4171,6 +4243,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_orphanSubscribe(inFlight.id, inFlight.ticket, handedRef, false, _streamTimeout());
 		}
 		_releaseTopicSubscription();
+		_cancelFallbackRetry();
 		_cancelOverflowRetry();
 		_overflowRetries = 0;
 		if (statusUnsub) {
@@ -4210,6 +4283,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * flash - the full `data` reply replaces the value when it lands.
 	 */
 	function _dropResumeCursors() {
+		_dropCursors();
+		_setPage(false, null);
+	}
+
+	function _dropCursors() {
 		_stopResume();
 		resetApplication();
 		_lastSeq = null;
@@ -4217,7 +4295,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_lastReplayEpoch = undefined;
 		_replayNeedsSnapshot = false;
 		_lastVersion = undefined;
-		_setPage(false, null);
 	}
 
 	/**
@@ -4227,6 +4304,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * subscribe() is a true cold start.
 	 */
 	function _resetSession() {
+		_endFallback();
 		_stopResume();
 		holeWait = _HOLE_WAIT_MS;
 		askedAfter = Infinity;
@@ -4344,6 +4422,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// still carries this stream's subscription and frames.
 			if (s !== 'open' && s !== 'suspended') {
 				_endResume();
+				_cancelFallbackRetry();
 				_cancelOverflowRetry();
 				_cancelReconnect();
 				// First step away from a live connection: record when the outage
@@ -4453,6 +4532,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * grace window) only returns to the failed state.
 	 */
 	function _closedForGood() {
+		_cancelFallbackRetry();
 		_cancelOverflowRetry();
 		_cancelReconnect();
 		if (_closedError === null || _error !== _closedError) {

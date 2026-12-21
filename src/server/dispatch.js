@@ -34,6 +34,7 @@ import { _stripAnyTenantTopic, _resolveSurfaceTopic, _tenantKey, _resolveTenant,
 import { _derivedScope } from './derived-topic.js';
 import { _beginRoomClaims, _finishRoomClaims, _claimGateBegin, _claimGateEnd } from './room-owner.js';
 import { _DEGRADED_SNAPSHOT } from './room-instances.js';
+import { _runTracked, _trackFallback } from './breaker.js';
 import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _handleUploadControlFrame, _rejectUploadForProtocol, _takeUploadCapAnnouncement } from './upload.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight, _isRetiredLifecyclePlatform, _observeLifecyclePlatform, _linkLifecyclePlatform } from './lifecycle.js';
 import { protocolMismatchMessage, protocolMismatchReason } from './protocol-policy.js';
@@ -1031,11 +1032,22 @@ function _rpcFailure(ws, path, id, ctx, requestId, metricsStart, options, err) {
 		if (issues !== undefined) result.issues = issues;
 		return result;
 	}
+	_reportUnexpected(path, requestId, ctx, options, err);
+	return { id, ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error' };
+}
+
+/** Tell the operator about an error whose text the client never sees. */
+function _reportUnexpected(path, requestId, ctx, options, err) {
 	if (options?.onError) {
 		try { options.onError(path, err, ctx); } catch {}
 	}
 	_reportRpcError(path, requestId, err);
-	return { id, ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error' };
+}
+
+async function _streamLoadFailed(fn, err, ctx, topic) {
+	const onError = fn.__streamOnError;
+	if (!onError) return;
+	try { await onError(err, ctx, topic); } catch {}
 }
 
 /**
@@ -1985,15 +1997,23 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	}
 
 	let result;
+	const tracked = _trackFallback(fn);
 	try {
 		_assertRegistrationRevision(registrationRevision);
-		result = await fn(ctx, ...streamArgs);
+		result = await _runTracked(tracked, fn, ctx, ...streamArgs);
 	} catch (err) {
-		const streamOnError = /** @type {any} */ (fn).__streamOnError;
-		if (streamOnError) {
-			try { await streamOnError(err, ctx, topic); } catch {}
-		}
+		await _streamLoadFailed(fn, err, ctx, topic);
 		throw err;
+	}
+	if (tracked?.failure) {
+		subscribedRef.failure = tracked.failure;
+		await _streamLoadFailed(fn, tracked.failure.err, ctx, topic);
+	}
+
+	// A fallback is not the next page: the client keeps its rows and its cursor.
+	const breakerFallback = tracked !== null && tracked.fallback;
+	if (breakerFallback && msg.cursor !== undefined) {
+		throw new LiveError('SERVICE_UNAVAILABLE', 'Service is temporarily unavailable, try again shortly');
 	}
 
 	// The loader succeeded: arm the watchdog and invalidation watchers (one
@@ -2041,12 +2061,20 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		if (result.cursor !== undefined) response.cursor = result.cursor;
 	}
 	if (typeof clientSeq === 'number') response.replay = false;
-	if (hasLog) {
-		response.applicationSeq = !replay || !!head;
-		if (!head) response.seq = null;
-	}
-	if (deltaOpts && deltaOpts.version) {
-		try { response.version = await deltaOpts.version(ctx, ...streamArgs); } catch {}
+	if (breakerFallback) {
+		// Nothing to resume from: the client asks again and loads everything.
+		response.seq = null;
+		response.epoch = undefined;
+		/** @type {any} */ (response).degraded = true;
+		/** @type {any} */ (response).degradedRetry = true;
+	} else {
+		if (hasLog) {
+			response.applicationSeq = !replay || !!head;
+			if (!head) response.seq = null;
+		}
+		if (deltaOpts && deltaOpts.version) {
+			try { response.version = await deltaOpts.version(ctx, ...streamArgs); } catch {}
+		}
 	}
 	if (serverVersion !== undefined) response.schemaVersion = serverVersion;
 	if (roomSelf !== undefined) /** @type {any} */ (response).self = roomSelf;
@@ -2192,7 +2220,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 	const smoothVersion = _smoothSyncHandlers.get(fn);
 	if (smoothVersion) _smoothSyncOrders.set(ctx, syncOrder || ++_smoothSequence);
 	_startCall(ctx, conn, route.ticks === 0 ? -1 : arrived + route.ticks);
-	/** @type {{ topic: any, roomClaims?: ReturnType<typeof _beginRoomClaims>, cancelled?: boolean, validate?: () => void, isActive?: (() => boolean) & { publicAttached?: boolean } }} */
+	/** @type {{ topic: any, roomClaims?: ReturnType<typeof _beginRoomClaims>, cancelled?: boolean, failure?: { err: unknown }, validate?: () => void, isActive?: (() => boolean) & { publicAttached?: boolean } }} */
 	const _subscribedRef = { topic: null };
 	// Only a middleware can answer while the chain still runs; the chain's
 	// subscribe bookkeeping is then released when it ends, not here.
@@ -2231,7 +2259,11 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		}
 
 		if (isStreamEntry) {
-			return await _executeStreamRpc(ws, platform, fn, ctx, args, msg, _subscribedRef, registrationRevision);
+			const reply = await _executeStreamRpc(ws, platform, fn, ctx, args, msg, _subscribedRef, registrationRevision);
+			// The page got the fallback of a breaker, so nothing was thrown.
+			const failure = _subscribedRef.failure;
+			if (failure && !(failure.err instanceof LiveError)) _reportUnexpected(path, requestId, ctx, options, failure.err);
+			return reply;
 		} else {
 			// Registry-level rate limit. An outermost `live.rateLimit(...)`
 			// runs its own check immediately and bypasses the registry; an

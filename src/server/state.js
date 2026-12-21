@@ -231,7 +231,9 @@ export const _topicVolatile = new Map();
  *   bindings: Map<any, Map<any, { ctx: any, args: any[], platform: any, fn: any }>>,
  *   token: symbol,
  *   reloading: boolean,
- *   pending: symbol[] | null
+ *   pending: symbol[] | null,
+ *   retryTimer: any,
+ *   retries: number
  * }} InvalidationWatcher
  */
 /** @type {Map<string, { match: (topic: string) => boolean, prefix: string, prefixOnly: boolean, watchers: InvalidationWatcher[] }>} */

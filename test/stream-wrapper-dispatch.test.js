@@ -357,7 +357,11 @@ describe('stream route options through live.breaker', () => {
 			expect(runs).toBe(3);
 			open = true;
 			env.platform.publish('brk-pipe-src', 'updated', {});
-			await expectRows('fb');
+			await new Promise(r => setTimeout(r, 30));
+			// An open breaker fallback does not overwrite already-loaded rows on subscribers.
+			for (const reader of readers) {
+				expect(reader.value.map(item => item.id)).toEqual(['a2']);
+			}
 			expect(runs).toBe(3);
 			expect(failures).toBe(0);
 		} finally { env.cleanup(); }

@@ -1,8 +1,9 @@
 // @ts-check
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { LiveError } from './live-error.js';
 import { LIVE_ERROR_BRAND, hasErrorBrand } from '../shared/error-brand.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
-import { wallEpoch } from '../shared/runtime.js';
+import { clearTimer, randomFloat, setTimer, wallEpoch } from '../shared/runtime.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 import { _RPC_DISCONNECTED, _RPC_DEADLINE, _watchRpcDeadline, _unwatchRpcDeadline, rpcTick } from './rpc-admission.js';
 
@@ -24,6 +25,83 @@ function _isNeutralReply(err) {
 		return (err instanceof LiveError || hasErrorBrand(err, LIVE_ERROR_BRAND))
 			&& !_FAILURE_CODES.has(/** @type {LiveError} */ (err).code);
 	} catch { return false; }
+}
+
+/**
+ * The loader run in progress. A breaker around the loader marks the run when it
+ * answers with its fallback. One that the loader calls in its own body covers
+ * only a part of the answer and marks nothing.
+ * @typedef {{ fn: any, fallback: boolean, failure: { err: unknown } | null }} LoaderRun
+ * @type {AsyncLocalStorage<LoaderRun>}
+ */
+const _loaderRun = new AsyncLocalStorage();
+
+/** @param {any} fn @param {(layer: any) => boolean} test */
+function _someLayer(fn, test) {
+	for (let layer = fn, depth = 0; typeof layer === 'function' && depth < 16; layer = layer.__wrappedFn, depth++) {
+		if (test(layer)) return true;
+	}
+	return false;
+}
+
+/** @param {any} layer */
+const _answersFallback = (layer) => layer.__breakerFallback === true;
+
+/**
+ * Start tracking one run of a loader, or return null when no breaker with a
+ * fallback wraps it. `failure` is set when the loader itself ran and failed.
+ * @param {any} fn
+ * @returns {LoaderRun | null}
+ */
+export function _trackFallback(fn) {
+	return _someLayer(fn, _answersFallback) ? { fn, fallback: false, failure: null } : null;
+}
+
+/**
+ * @param {LoaderRun | null} run
+ * @param {Function} call
+ * @param {...any} args
+ */
+export function _runTracked(run, call, ...args) {
+	return run ? _loaderRun.run(run, /** @type {any} */ (call), ...args) : call(...args);
+}
+
+/**
+ * Whether a failed background run is worth repeating: its loader has a fallback
+ * and the breaker counts this failure. A refusal by the application stands.
+ * @param {any} fn @param {unknown} err
+ */
+export function _retriesFailure(fn, err) {
+	return !_isNeutralReply(err) && _someLayer(fn, _answersFallback);
+}
+
+/**
+ * Repeat a background run whose answer the breaker held back: after 1.5 to 3
+ * seconds first, later each time, and at most 30 seconds apart.
+ * @param {{ retryTimer: any, retries: number }} holder
+ * @param {() => void} run
+ */
+export function _scheduleRetry(holder, run) {
+	_cancelRetry(holder);
+	const delay = Math.min(1500 * 2 ** holder.retries++, 15000);
+	holder.retryTimer = setTimer(() => {
+		holder.retryTimer = null;
+		run();
+	}, delay + delay * randomFloat());
+	holder.retryTimer?.unref?.();
+}
+
+/** @param {any} cb */
+function _isOpen(cb) {
+	try { return cb.isHealthy === false || (typeof cb.isOpen === 'function' && cb.isOpen() === true); }
+	catch { return false; }
+}
+
+/** @param {{ retryTimer: any }} holder */
+export function _cancelRetry(holder) {
+	if (holder.retryTimer === null) return;
+	clearTimer(holder.retryTimer);
+	holder.retryTimer = null;
 }
 
 /** @param {any} cb @param {any} release @param {boolean} admittedHealthy */
@@ -187,7 +265,8 @@ export const _breakerRegister = function breaker(options, fn) {
 		);
 	}
 	let openReported = false;
-	const refused = () => {
+	/** @param {Function} wrapper */
+	const refused = (wrapper) => {
 		if (!openReported) {
 			openReported = true;
 			try {
@@ -199,8 +278,28 @@ export const _breakerRegister = function breaker(options, fn) {
 				});
 			} catch { /* Observability must not prevent the availability response. */ }
 		}
-		if (fallback !== undefined) return typeof fallback === 'function' ? fallback() : fallback;
+		if (fallback !== undefined) {
+			const run = trackedRun(wrapper);
+			if (run) run.fallback = true;
+			return typeof fallback === 'function' ? fallback() : fallback;
+		}
 		throw new LiveError('SERVICE_UNAVAILABLE', 'Service is temporarily unavailable, try again shortly');
+	};
+	/** @param {Function} wrapper */
+	const trackedRun = (wrapper) => {
+		const run = _loaderRun.getStore();
+		return run && _someLayer(run.fn, (layer) => layer === wrapper) ? run : undefined;
+	};
+	/**
+	 * A load that fails and leaves the breaker open, such as a probe, gets the
+	 * same answer as the next one. A plain call keeps its error.
+	 * @param {Function} wrapper @param {unknown} err
+	 */
+	const failed = (wrapper, err) => {
+		const run = fallback !== undefined && _isOpen(cb) ? trackedRun(wrapper) : undefined;
+		if (!run) throw err;
+		run.failure = { err };
+		return refused(wrapper);
 	};
 	// Select the stable breaker API once, outside the operation hot path.
 	/** @param {Function} target */
@@ -210,7 +309,7 @@ export const _breakerRegister = function breaker(options, fn) {
 		try { release = cb.guard(); }
 		catch (err) {
 			if (err?.name !== 'CircuitBrokenError') throw err;
-			return refused();
+			return refused(breakerWrapper);
 		}
 		// Breakers whose guard() returns no release function cannot return a
 		// spent probe slot; snapshot whether admission happened while healthy
@@ -231,11 +330,11 @@ export const _breakerRegister = function breaker(options, fn) {
 			if (attempt && !attempt.settle(err)) throw err;
 			if ((ctx?.[_RPC_DISCONNECTED] || _isNeutralReply(err)) && _releaseNeutral(cb, release, admittedHealthy)) throw err;
 			if (cb.failure) cb.failure(err);
-			throw err;
+			return failed(breakerWrapper, err);
 		}
 	} : async function legacyBreakerWrapper(ctx, ...args) {
 		_flushDue(cb);
-		if (cb.isOpen && cb.isOpen()) return refused();
+		if (cb.isOpen && cb.isOpen()) return refused(legacyBreakerWrapper);
 		openReported = false;
 		const attempt = _watchAttempt(ctx, cb);
 		try {
@@ -246,7 +345,7 @@ export const _breakerRegister = function breaker(options, fn) {
 		} catch (err) {
 			if (attempt && !attempt.settle(err)) throw err;
 			if (cb.failure) cb.failure(err);
-			throw err;
+			return failed(legacyBreakerWrapper, err);
 		}
 	};
 	const wrapper = makeWrapper(fn);
@@ -258,6 +357,7 @@ export const _breakerRegister = function breaker(options, fn) {
 	// deprecation and volatile markers) see through the breaker.
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
 	/** @type {any} */ (wrapper).__breakerRewrap = makeWrapper;
+	/** @type {any} */ (wrapper).__breakerFallback = fallback !== undefined;
 	if (/** @type {any} */ (fn)?.__isAggregate && /** @type {any} */ (fn).__windowStreams) {
 		/** @type {Record<string, Function>} */
 		const wrappedWindows = {};

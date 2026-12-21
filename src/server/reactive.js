@@ -19,7 +19,8 @@ import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advan
 import { _enumGates, _enumGateIntercept, _enumGateInterceptBatch } from './rooms-gate.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
-import { _isRetiredLifecyclePlatform } from './lifecycle.js';
+import { _isRetiredLifecyclePlatform, _isShuttingDown } from './lifecycle.js';
+import { _cancelRetry, _retriesFailure, _runTracked, _scheduleRetry, _trackFallback } from './breaker.js';
 import { _derivedScope, _matchesDerivedScope } from './derived-topic.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { hasPlatformCapability } from './platform-contract.js';
@@ -1542,6 +1543,7 @@ function _reportReactiveCycle(topic) {
 /** @param {any} entry @param {any} platform @param {number} depth */
 function _triggerDerived(entry, platform, depth) {
 	if (!entry.active) return;
+	_cancelRetry(entry);
 	entry.generation++;
 	entry.pending = true;
 	entry._pendingDepth = entry._pendingDepth === undefined ? depth : Math.min(entry._pendingDepth, depth);
@@ -1587,12 +1589,22 @@ export function _stopDerivedEntry(entry) {
 	entry.pending = false;
 	entry._pendingDepth = undefined;
 	entry.blockedPlatform = null;
+	_cancelRetry(entry);
 	if (entry.timer) clearTimer(entry.timer);
 	entry.timer = null;
 	if (entry.running) {
 		entry.abandoned++;
 		_releaseDerivedRun(entry, entry.running, 'skipped');
 	}
+}
+
+/**
+ * Recompute again later when an open breaker answered or its probe failed. The
+ * page would miss the change otherwise: no other source event has to follow.
+ */
+function _retryDerived(entry, platform) {
+	if (!entry.active || entry.pending) return;
+	_scheduleRetry(entry, () => { if (!_isShuttingDown()) _triggerDerived(entry, platform, 1); });
 }
 
 function _derivedTimedOut(entry, run, platform) {
@@ -1611,6 +1623,7 @@ function _derivedTimedOut(entry, run, platform) {
 		message: 'A derived recomputation exceeded its deadline and released its slot.',
 		attributes: { path: entry.id, timeoutMs }
 	});
+	if (_trackFallback(entry.fn)) _retryDerived(entry, platform);
 	if (entry.active && entry.pending && !entry.timer) _recomputeDerived(entry, platform);
 }
 
@@ -1658,6 +1671,7 @@ async function _runDerived(entry, platform, run, frame) {
 	let generation = entry.generation;
 	try {
 		let result;
+		const tracked = _trackFallback(entry.fn);
 		if (entry.args) {
 			// Run under one valid subscriber's detached ctx (ws is null: the output
 			// serves every subscriber). Middleware that throws before calling next
@@ -1678,7 +1692,7 @@ async function _runDerived(entry, platform, run, frame) {
 				entry.pending = false;
 				let entered = false;
 				try {
-					result = await _runWithMiddleware(ctx, () => {
+					result = await _runTracked(tracked, _runWithMiddleware, ctx, () => {
 						if (!_mayFinishDerived(entry, run, generation)) return;
 						entered = true;
 						return entry.fn(ctx, ...entry.args);
@@ -1693,11 +1707,18 @@ async function _runDerived(entry, platform, run, frame) {
 			}
 			_currentDerivedContext(entry, platform, false);
 		} else {
-			result = await entry.fn();
+			result = await _runTracked(tracked, entry.fn);
 		}
+		if (tracked?.failure) throw tracked.failure.err;
 		// A source change invalidates the result immediately, including while
 		// the next debounce timer is waiting. Only the current lifetime can emit.
 		if (entry.generation !== generation || !_mayFinishDerived(entry, run, generation)) return;
+		if (tracked?.fallback) {
+			_retryDerived(entry, platform);
+			return;
+		}
+		_cancelRetry(entry);
+		entry.retries = 0;
 		// Uniform piiRedact: a derived stream recomputes from sources and may
 		// carry PII; redact if its topic declared piiRedact (no-op otherwise).
 		const wire = _projectAndRedactOrDrop(entry.topic, result, true, !!entry.subscribers);
@@ -1707,6 +1728,8 @@ async function _runDerived(entry, platform, run, frame) {
 	} catch (err) {
 		if (entry.running !== run) return;
 		outcome = 'error';
+		if (_retriesFailure(entry.fn, err)) _retryDerived(entry, platform);
+		else entry.retries = 0;
 		_reportReactiveError('derived', err, entry.id);
 		emitOperationalEvent({
 			source: 'svelte-realtime',
@@ -2020,7 +2043,7 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 		timeoutMs: entry.timeoutMs,
 		timer: null,
 		refCount: 1,
-		active: true, generation: 0, running: null, abandoned: 0, pending: false,
+		active: true, generation: 0, running: null, abandoned: 0, pending: false, retryTimer: null, retries: 0,
 		subscribers: new Map([[ctx.ws || null, { ctx: { ws: ctx.ws, user: ctx.ws ? undefined : ctx.user }, tenantId, count: 1 }]]),
 		scope: _derivedScope(scopeCtx, args, /** @type {any} */ (fn).__derivedScopeKey, isShared),
 		tenantId

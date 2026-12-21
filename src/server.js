@@ -150,7 +150,7 @@ _installLifecycle(_stopBackgroundWork, platform => {
 export { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest };
 import { _armSilentTopicWatch, _disarmSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning, installDevWarnings } from './server/dev-warnings.js';
 import { _drainUploadsOnClose, _drainUploadsForTest, _resetUploadAutoDiscovery, installUpload } from './server/upload.js';
-import { _breakerRegister, installBreaker } from './server/breaker.js';
+import { _breakerRegister, _cancelRetry, _retriesFailure, _runTracked, _scheduleRetry, _trackFallback, installBreaker } from './server/breaker.js';
 import { _checkSharedDeadLetters, _webhookRegister, _webhooksOutboundRegister, configureWebhooks, getDeadLetter, replayDeadLetter } from './server/webhooks.js';
 import { createDeadLetterStore } from './server/dead-letter.js';
 export { configureWebhooks, getDeadLetter, replayDeadLetter, createDeadLetterStore };
@@ -993,12 +993,13 @@ function _invalidationScope(topic) {
  * LiveError such as a `live.scoped` predicate that no longer passes), skips
  * that subscriber and tries the next binding; middleware that returns without
  * calling `next` skips the reload; any other loader throw ends the attempt.
- * Resolves `null` when nothing should be published.
+ * Resolves `null` when nothing should be published. `fallback` tells that an
+ * open breaker answered instead of the loader.
  *
  * @param {string} topic
  * @param {Map<any, Map<any, { ctx: any, args: any[], platform: any, fn: any }>>} bindings
  * @param {'invalidateOn' | 'staleAfterMs'} kind
- * @returns {Promise<{ result: any, ctx: any, platform: any, fn: any } | null>}
+ * @returns {Promise<{ result: any, fallback: boolean, ctx: any, platform: any, fn: any } | null>}
  */
 async function _rerunStreamLoader(topic, bindings, kind) {
 	/** @type {{ err: any, ctx: any, fn: any } | null} */
@@ -1020,13 +1021,15 @@ async function _rerunStreamLoader(topic, bindings, kind) {
 				? _rerunCtx(_buildCtx(null, null, binding.platform, _getCtxHelpers(binding.platform), null, undefined, undefined, null), kind)
 				: _rerunCtx(binding.ctx, kind);
 			let entered = false;
+			const tracked = _trackFallback(binding.fn);
 			try {
-				const result = await _runWithMiddleware(ctx, () => {
+				const result = await _runTracked(tracked, _runWithMiddleware, ctx, () => {
 					entered = true;
 					return binding.fn(ctx, ...binding.args);
 				});
+				if (tracked?.failure) throw tracked.failure.err;
 				if (!entered) return null;
-				return { result, ctx, platform: binding.platform, fn: binding.fn };
+				return { result, fallback: tracked !== null && tracked.fallback, ctx, platform: binding.platform, fn: binding.fn };
 			} catch (err) {
 				const isAuthRefusal = (err instanceof LiveError || hasErrorBrand(err, LIVE_ERROR_BRAND))
 					&& (/** @type {any} */ (err).code === 'UNAUTHENTICATED' || /** @type {any} */ (err).code === 'FORBIDDEN');
@@ -1128,7 +1131,7 @@ function _registerInvalidationWatch(topic, fn, ctx, args, platform) {
 		}
 		if (!watcher) {
 			watcher = entry.watchers.find(w => w.topic === topic && w.fn === fn)
-				|| { topic, fn, bindings: new Map(), token: Symbol(), reloading: false, pending: null };
+				|| { topic, fn, bindings: new Map(), token: Symbol(), reloading: false, pending: null, retryTimer: null, retries: 0 };
 			_addReloadBinding(watcher.bindings, ctx, args, platform, fn);
 		}
 		if (!entry.watchers.includes(watcher)) entry.watchers.push(watcher);
@@ -1156,6 +1159,7 @@ function _unregisterInvalidationWatch(topic, fn) {
 			// A running reload still holds this object after the last socket
 			// leaves. A later subscribe gets a fresh watcher and bindings.
 			entry.watchers[idx].bindings.clear();
+			_cancelRetry(entry.watchers[idx]);
 			entry.watchers.splice(idx, 1);
 		}
 		if (entry.watchers.length === 0) _topicInvalidationWatch.delete(key);
@@ -1200,6 +1204,8 @@ const _independentPublish = [];
  * one reload request a single follow-up read, even if the reload fails.
  * Remember only one origin, never a queue of publications. An independent
  * match takes precedence over a nested one, so it can refresh all dependents.
+ * A reload that an open breaker held back publishes nothing and runs again
+ * later, while somebody has the topic open.
  *
  * @param {import('./server/state.js').InvalidationWatcher} watcher
  * @param {symbol[]} [pendingOrigin]
@@ -1214,16 +1220,20 @@ function _invalidationReload(watcher, pendingOrigin) {
 		if (!watcher.pending || origin === _independentPublish) watcher.pending = origin;
 		return;
 	}
+	_cancelRetry(watcher);
 	watcher.reloading = true;
 	/** @type {{ path: symbol[] | null }} */
 	const frame = { path: [...origin, watcher.token] };
 	_invalidationOrigin.run(frame, async () => {
 		/** @type {any} */
 		let run = null;
+		let heldBack = false;
 		try {
 			run = await _rerunStreamLoader(watcher.topic, watcher.bindings, 'invalidateOn');
-			if (run) _publishReload(run.fn, watcher.topic, run.platform, run.result);
+			if (run?.fallback) heldBack = true;
+			else if (run) _publishReload(run.fn, watcher.topic, run.platform, run.result);
 		} catch (failure) {
+			heldBack = failure instanceof _RerunFailure && _retriesFailure(failure.fn, failure.err);
 			await _reportReloadFailure(failure, run, watcher.topic);
 		} finally {
 			// A timer or listener created inside the loader can publish
@@ -1234,7 +1244,11 @@ function _invalidationReload(watcher, pendingOrigin) {
 			watcher.pending = null;
 			// Leave may already have replaced this watcher. Remove by identity.
 			if (watcher.bindings.size === 0) _removeInvalidationWatcher(watcher);
-			else if (pending) _invalidationReload(watcher, pending);
+			else {
+				if (heldBack) _scheduleRetry(watcher, () => _invalidationReload(watcher, origin));
+				else watcher.retries = 0;
+				if (pending) _invalidationReload(watcher, pending);
+			}
 		}
 	});
 }
@@ -1313,7 +1327,7 @@ async function _staleReload(topic) {
 	let run = null;
 	try {
 		run = await _rerunStreamLoader(topic, entry.bindings, 'staleAfterMs');
-		if (run) _publishReload(run.fn, topic, run.platform, run.result);
+		if (run && !run.fallback) _publishReload(run.fn, topic, run.platform, run.result);
 	} catch (failure) {
 		await _reportReloadFailure(failure, run, topic);
 	} finally {
@@ -4842,7 +4856,11 @@ function _unwrapStaticDerivedCompute(fn, seen = new Set()) {
 		if (typeof rewrap === 'function') {
 			seen.add(cur);
 			const inner = _unwrapStaticDerivedCompute(cur.__wrappedFn, seen);
-			return inner === cur.__wrappedFn ? cur : rewrap(inner);
+			if (inner === cur.__wrappedFn) return cur;
+			const outer = rewrap(inner);
+			outer.__wrappedFn = inner;
+			outer.__breakerFallback = cur.__breakerFallback;
+			return outer;
 		}
 		if (cur.__isScoped === true || cur.__isGated === true || cur.__isDerivedWrapper === true) {
 			seen.add(cur);
@@ -5706,7 +5724,7 @@ export function __registerDerived(path, fn) {
 	// leading live.scoped layers on background recompute while keeping them on
 	// the exported stream's subscribe filter and direct calls.
 	const computeFn = _unwrapStaticDerivedCompute(fn);
-	const entry = { id: path, sources, fn: computeFn, _declaration: fn, topic: wireTopic, snapshotEvent, replay, debounce, leaderOnly: Boolean(/** @type {any} */ (fn).__derivedLeaderOnly), timeoutMs, timer: null, active: true, generation: 0, running: null, abandoned: 0, pending: false };
+	const entry = { id: path, sources, fn: computeFn, _declaration: fn, topic: wireTopic, snapshotEvent, replay, debounce, leaderOnly: Boolean(/** @type {any} */ (fn).__derivedLeaderOnly), timeoutMs, timer: null, active: true, generation: 0, running: null, abandoned: 0, pending: false, retryTimer: null, retries: 0 };
 	derivedRegistry.set(path, entry);
 	for (const src of sources) {
 		let set = _derivedBySource.get(src);

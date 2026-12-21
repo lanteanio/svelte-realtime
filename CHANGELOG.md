@@ -158,6 +158,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `room.move()` and `room.reportViewport()` now send without waiting for a reply, including through `room.here()`. A stalled connection no longer lets cursor traffic fill the pending RPC limit or cause unhandled rejections. For a server reply, call `board.move(id, pos)` or `board.reportViewport(id, bounds)` on the [multiplayer export](docs/multiplayer.md#who-can-send).
 
 - The first `onConnect` callback waits for a hidden tab to become visible. A later disconnect and reconnect still drains queued calls in the background without repeating the callback on visibility changes.
+- The fallback of `live.breaker()` no longer empties a page. A stream that reconnects or reloads while the breaker is open keeps its rows and its place in the list, and it loads the real data by itself after the outage. The fallback still fills a page that has nothing to show, `loadMore()` rejects with `SERVICE_UNAVAILABLE`, and `invalidateOn` reloads and derived streams run again later. See [streams during an outage](docs/circuit-breaker.md#streams-during-an-outage).
 
 - Vite keeps the offline queue when a browser alias hides the client import. An explicit `offline: false` still leaves it out.
 - Vite leaves the offline queue out when `offline` appears only in unrelated code, such as a `{ offline: true }` game state, a `player.offline` read, a `.json` data file or another object's `configure()` method. In the source scan, only `configure()` from `svelte-realtime/client` counts.

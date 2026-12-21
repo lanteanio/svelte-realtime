@@ -40,6 +40,18 @@ The first refusal after registration or an admitted operation emits one `breaker
 
 `openObservedAt` gives the epoch timestamp when the wrapper first saw the refusal. The optional `name` appears only in operator events and is trimmed to 120 characters.
 
+## Streams during an outage
+
+On a stream, the fallback fills a page that has nothing to show yet. It never replaces what is on the screen: a page with rows keeps them, together with `hasMore` and its place in the list. The stream stays `connected` and asks again by itself, first after about 2 seconds and later at most 30 seconds apart, until the loader answers. While the breaker is open, these questions do not run the loader. A load that the breaker lets through as a test and that fails gets the same answer, and its error still reaches `onError`.
+
+- `loadMore()` rejects with `SERVICE_UNAVAILABLE` and changes nothing, so it can be called again.
+- A reload through `invalidateOn` and a recomputation of `live.derived` publish nothing while the breaker holds them back. They run again on the server at the same intervals, so the change still reaches open pages. A `staleAfterMs` reload runs again after its usual time.
+- Without a `fallback` the subscription fails with `SERVICE_UNAVAILABLE`, and a failed reload waits for its next trigger.
+
+This applies to a breaker around the loader, also through `pipe()`, `live.validated()` or the `init` of a room. A breaker that the loader calls for one part of its answer, such as `{ orders, recommendations: [] }`, returns its fallback with the other, fresh parts and nothing is repeated.
+
+A fallback meant as a notice, such as `{ available: false }`, is therefore seen only by pages that had no value. To tell open pages about an outage, use [`health` and `degradation`](connection-state.md).
+
 ## Combine with an access check
 
 Put the authorization predicate outside the breaker. A refused caller then never reaches it and never gets the fallback.
