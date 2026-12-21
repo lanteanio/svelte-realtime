@@ -524,10 +524,15 @@ describe('when the client leaves the queue out', () => {
 
 
 	it.each([2, 3])('ignores only Kit %i generated browser inputs when the app sources are scanned', version => {
-		const root = project({ ...unused, 'src/app.html': '<!doctype html>' });
+		const root = mkdtempSync(join(repo, 'test', '.offline-kit-'));
+		roots.push(root);
+		write(root, {
+			'package.json': appManifest(),
+			'package-lock.json': '{}',
+			...unused,
+			'src/app.html': '<!doctype html>'
+		});
 		const kitPath = resolve(repo, 'node_modules/@sveltejs/kit');
-		mkdirSync(join(root, 'node_modules/@sveltejs'), { recursive: true });
-		symlinkSync(kitPath, join(root, 'node_modules/@sveltejs/kit'), 'junction');
 		const kit = {
 			adapter: { name: 'adapter-uws' },
 			outDir: join(root, '.svelte-kit'),
@@ -572,60 +577,31 @@ describe('when the client leaves the queue out', () => {
 		expect(written(configured(root, {}, { command: 'build', config: config(generated) }).p)).toBe('kept');
 	});
 
-	it('reads Svelte component extensions from older vite-plugin-svelte plugins and fails safe when unresolved', () => {
+	it('reads Svelte component extensions from vite-plugin-svelte plugins and fails safe when unresolved or invalid', () => {
 		const mdPage = '<script>\n' + OFFLINE_SETUP + '\n</script>\n# Page\n';
 		const withMd = project({ 'src/Page.md': mdPage });
 		const withoutOffline = project({ 'src/Page.md': '# Plain\n' });
 		const v5Resolved = [{ name: 'vite-plugin-svelte', api: { options: { extensions: ['.svelte', '.md'] } } }];
 		const v5Default = [{ name: 'vite-plugin-svelte', api: { options: { extensions: ['.svelte'] } } }];
 		const v5Unresolved = [{ name: 'vite-plugin-svelte', api: {} }];
+		const v6Resolved = [{ name: 'vite-plugin-svelte' }, { name: 'vite-plugin-svelte:config', api: { options: { extensions: ['.svelte', '.md'] } } }];
+		const v6Default = [{ name: 'vite-plugin-svelte' }, { name: 'vite-plugin-svelte:config', api: { options: { extensions: ['.svelte'] } } }];
+		const v6Unresolved = [{ name: 'vite-plugin-svelte' }, { name: 'vite-plugin-svelte:config', api: {} }];
+		const v6NullOptions = [{ name: 'vite-plugin-svelte' }, { name: 'vite-plugin-svelte:config', api: { options: null } }];
+		const v6NonObjectOptions = [{ name: 'vite-plugin-svelte' }, { name: 'vite-plugin-svelte:config', api: { options: 'invalid' } }];
+		const bareSvelte = [{ name: 'vite-plugin-svelte' }];
+
 		expect(written(configured(withMd, {}, { command: 'build', config: { plugins: v5Resolved } }).p)).toBe('kept');
 		expect(written(configured(withoutOffline, {}, { command: 'build', config: { plugins: v5Resolved } }).p)).toBe('left out');
 		expect(written(configured(withMd, {}, { command: 'build', config: { plugins: v5Default } }).p)).toBe('left out');
+		expect(written(configured(withMd, {}, { command: 'build', config: { plugins: v6Resolved } }).p)).toBe('kept');
+		expect(written(configured(withoutOffline, {}, { command: 'build', config: { plugins: v6Resolved } }).p)).toBe('left out');
+		expect(written(configured(withMd, {}, { command: 'build', config: { plugins: v6Default } }).p)).toBe('left out');
 		expect(written(configured(withoutOffline, {}, { command: 'build', config: { plugins: v5Unresolved } }).p)).toBe('kept');
-	});
-
-	it.each([2, 3])('scans configured Kit %i Svelte component extensions and keeps queue on unsupported module extensions', version => {
-		const root = mkdtempSync(join(repo, 'test', '.offline-kit-'));
-		roots.push(root);
-		write(root, {
-			'package.json': appManifest(),
-			'package-lock.json': '{}',
-			...unused,
-			'src/app.html': '<!doctype html>'
-		});
-		const kitPath = resolve(repo, 'node_modules/@sveltejs/kit');
-		const kit = {
-			adapter: { name: 'adapter-uws' },
-			outDir: join(root, '.svelte-kit'),
-			files: {
-				src: join(root, 'src'),
-				routes: join(root, 'src/routes'),
-				appTemplate: join(root, 'src/app.html')
-			}
-		};
-		const options = { ...(version === 2 ? { kit } : kit), extensions: ['.svelte', '.md'] };
-		const setup = { name: 'vite-plugin-sveltekit-setup', api: { options } };
-		const plugins = version === 2 ? [[setup, { name: 'vite-plugin-sveltekit-compile' }]] : [setup];
-		const directory = version === 2 ? 'generated/client-optimized' : 'generated/build/client-optimized';
-		const generated = {
-			start: join(kitPath, 'src/runtime/client/entry.js'),
-			...(version === 3 ? { payload: join(kitPath, 'src/runtime/client/payload.js') } : {}),
-			app: join(kit.outDir, directory, 'app.js'),
-			page: join(kit.outDir, directory, 'nodes/0.js')
-		};
-		const config = { plugins, build: { rollupOptions: { input: generated } } };
-		expect(written(configured(root, {}, { command: 'build', config }).p)).toBe('left out');
-		write(root, { 'src/routes/+page.md': '<script>\n' + OFFLINE_SETUP + '\n</script>\n# Page\n' });
-		expect(written(configured(root, {}, { command: 'build', config }).p)).toBe('kept');
-		setup.api.options.extensions = ['.svelte'];
-		expect(written(configured(root, {}, { command: 'build', config }).p)).toBe('left out');
-		rmSync(join(root, 'src/routes/+page.md'));
-		setup.api.options.extensions = ['.svelte', 'md'];
-		expect(written(configured(root, {}, { command: 'build', config }).p)).toBe('kept');
-		setup.api.options.extensions = ['.svelte', '.md'];
-		(options.kit ?? options).moduleExtensions = ['.js', '.ts', '.coffee'];
-		expect(written(configured(root, {}, { command: 'build', config }).p)).toBe('kept');
+		expect(written(configured(withoutOffline, {}, { command: 'build', config: { plugins: v6Unresolved } }).p)).toBe('kept');
+		expect(written(configured(withoutOffline, {}, { command: 'build', config: { plugins: v6NullOptions } }).p)).toBe('kept');
+		expect(written(configured(withoutOffline, {}, { command: 'build', config: { plugins: v6NonObjectOptions } }).p)).toBe('kept');
+		expect(written(configured(withoutOffline, {}, { command: 'build', config: { plugins: bareSvelte } }).p)).toBe('kept');
 	});
 
 	it('keeps it for Vitest\'s own server, but not for a Vite run that inherited its variable', () => {

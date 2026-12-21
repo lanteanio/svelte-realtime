@@ -120,26 +120,23 @@ const VALID_COMPONENT_EXTENSION = /^\.[^\\/]+$/;
 function _svelteComponentExtensions(plugins) {
 	/** @type {Set<string>} */
 	const extensions = new Set();
+	let sawSvelte = false;
 	let sawResolvedSvelte = false;
-	let sawUnresolvedVps = false;
 	for (const plugin of plugins) {
 		if (!plugin || typeof plugin !== 'object') continue;
 		const name = plugin.name;
 		if (name !== 'vite-plugin-sveltekit-setup' && name !== 'vite-plugin-svelte:config' && name !== 'vite-plugin-svelte') {
 			continue;
 		}
+		// vite-plugin-svelte v3-v5 sets api.options in its own configResolved,
+		// and v6+ populates api.options on vite-plugin-svelte:config in
+		// configResolved (order: 'pre'). If any Svelte plugin is present without
+		// a resolved options object, keep the queue rather than guessing.
+		sawSvelte = true;
 		const options = plugin.api?.options;
-		if (options === undefined) {
-			// vite-plugin-svelte v3-v5 sets api.options in its own configResolved;
-			// v6+ leaves api unset on the main plugin and exposes api.options on
-			// vite-plugin-svelte:config during config().
-			if (name === 'vite-plugin-svelte' && plugin.api && typeof plugin.api === 'object') {
-				sawUnresolvedVps = true;
-			}
-			continue;
-		}
+		if (!options || typeof options !== 'object' || Array.isArray(options)) continue;
 		sawResolvedSvelte = true;
-		const configured = options?.extensions;
+		const configured = options.extensions;
 		if (configured === undefined) continue;
 		if (!Array.isArray(configured)) return { extensions: [], unknown: true };
 		for (const ext of configured) {
@@ -154,7 +151,7 @@ function _svelteComponentExtensions(plugins) {
 			}
 		}
 	}
-	if (sawUnresolvedVps && !sawResolvedSvelte) return { extensions: [], unknown: true };
+	if (sawSvelte && !sawResolvedSvelte) return { extensions: [], unknown: true };
 	return { extensions: [...extensions], unknown: false };
 }
 
