@@ -10,7 +10,7 @@ import { state, _closedWs } from './state.js';
 import { _isTenancyEnabled, _resolveTenant } from './tenant.js';
 import { _armWireSubscribe } from './reactive.js';
 import { hasPlatformCapability } from './platform-contract.js';
-import { _ensureTopicBroadcastWired } from './topic-broadcast.js';
+import { _ensureTopicBroadcastWired, _tryTopicBroadcast } from './topic-broadcast.js';
 import { close } from '../server.js';
 
 /**
@@ -241,7 +241,7 @@ export function _openPushConnection(ws, ctx) {
 	if (_closedWs.has(ws)) return false;
 	if (!_armWireSubscribe(ctx.platform, ws, true, true)) return false;
 	// Apps can attach the coordinator after realtime().init returns.
-	_ensureTopicBroadcastWired();
+	_tryTopicBroadcast();
 	// Declare the connection's RPC admission slot before any call reads it.
 	// A socket at open is new, so it never inherits a record.
 	_openRpcConnection(typeof ws.getUserData === 'function' ? ws.getUserData() : undefined, ws, true);

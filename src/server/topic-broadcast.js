@@ -7,6 +7,7 @@ import { emitRuntimeFailure } from './runtime-failure.js';
 
 /** @type {WeakSet<object>} */
 const wired = new WeakSet();
+let failureReported = false;
 
 /** @typedef {import('svelte-adapter-uws-extensions/redis/topic-broadcast').TopicBroadcast} TopicBroadcast */
 /** @returns {(import('svelte-adapter-uws').Platform & { topicBroadcast?: TopicBroadcast }) | null} */
@@ -22,17 +23,28 @@ function capturedPlatform() {
 export function _startTopicBroadcast(platform) {
 	function register() {
 		if (platform !== state.cronPlatform || _isShuttingDown(platform)) return;
-		try {
-			_ensureTopicBroadcastWired();
-		} catch (error) {
-			emitRuntimeFailure({
-				component: 'server.push', event: 'topic-broadcast.registration.failed', severity: 'error',
-				message: 'Could not start the topic broadcast coordinator. The next connection or topic broadcast will retry.'
-			}, { error });
-		}
+		_tryTopicBroadcast();
 	}
 	register();
 	setImmediateTimer(register)?.unref?.();
+}
+
+/**
+ * A broken coordinator must not fail init or turn visitors away. Every
+ * connection retries, so one outage is reported once.
+ */
+export function _tryTopicBroadcast() {
+	try {
+		_ensureTopicBroadcastWired();
+		failureReported = false;
+	} catch (error) {
+		if (failureReported) return;
+		failureReported = true;
+		emitRuntimeFailure({
+			component: 'server.push', event: 'topic-broadcast.registration.failed', severity: 'error',
+			message: 'Could not start the topic broadcast coordinator. The next connection or topic broadcast will retry.'
+		}, { error });
+	}
 }
 
 /**

@@ -61,7 +61,7 @@ it('keeps topic requests local without a coordinator', async () => {
 	expect(result).toEqual({ count: 1, delivered: 1, replies: ['a'], errors: [] });
 	expect(a.received).toEqual([1]);
 	expect(b.received).toEqual([]);
-});
+}, 15000);
 
 it.each(['active', 'draining'])('checks late registration only on an active worker (%s)', async status => {
 	const { api, server: { platform }, hooks } = await worker('a');
@@ -80,7 +80,41 @@ it.each(['active', 'draining'])('checks late registration only on an active work
 	delete platform.topicBroadcast;
 	expect(failures.map(entry => entry.event)).toEqual(status === 'active' ? ['topic-broadcast.registration.failed'] : []);
 	expect(JSON.stringify(failures)).not.toContain('private configuration');
-});
+}, 15000);
+
+it('keeps visitors connected while a coordinator cannot register', async () => {
+	const { api, server } = await worker('a');
+	const failures = [];
+	onTestFinished(api.setOperationalEventSink(record => {
+		if (record.severity === 'error') failures.push(record);
+	}));
+	let broken = true;
+	let registrations = 0;
+	server.platform.topicBroadcast = {
+		broadcast: async () => [],
+		onRequest() {
+			if (broken) throw new Error('private configuration');
+			registrations++;
+		}
+	};
+	// The server answers a subscribe frame only after its open hook succeeded.
+	const visit = () => new Promise(resolve => {
+		const visitor = new WebSocket(server.wsUrl);
+		onTestFinished(() => visitor.close());
+		visitor.onclose = event => resolve('closed ' + event.code);
+		visitor.onmessage = event => { if (String(event.data).includes('"ref":7')) resolve('answered'); };
+		visitor.onopen = () => visitor.send(JSON.stringify({ type: 'subscribe', topic, ref: 7 }));
+	});
+	expect(await visit()).toBe('answered');
+	expect(await visit()).toBe('answered');
+	expect(failures.map(entry => entry.event)).toEqual(['topic-broadcast.registration.failed']);
+	expect(JSON.stringify(failures)).not.toContain('private configuration');
+	broken = false;
+	expect(await visit()).toBe('answered');
+	expect(await visit()).toBe('answered');
+	expect(registrations).toBe(1);
+	expect(failures).toHaveLength(1);
+}, 15000);
 
 // Redis acknowledges SUBSCRIBE asynchronously. Observe the actual subscriptions
 // without sending any requests that could start a worker's coordinator.

@@ -740,8 +740,8 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'Inspect the `hook`, `phase`, and `errorName` attributes and fix the throwing gate or return a boolean or string denial reason explicitly.'
 	}),
 	'topic-broadcast.registration.failed': Object.freeze({
-		cause: 'Reading `platform.topicBroadcast` or registering its request handler threw during the check after initialization.',
-		consequence: 'This worker can miss topic requests from other workers until registration succeeds.',
+		cause: 'Reading `platform.topicBroadcast` or registering its request handler threw after initialization or when a visitor connected.',
+		consequence: 'Visitors stay connected, but this worker can miss topic requests from other workers until registration succeeds. A lasting failure is reported once.',
 		automaticRecovery: 'The next Realtime connection or outgoing topic broadcast tries to register the handler again.',
 		nextAction: 'Check the coordinator and its Redis client. Assign the coordinator before `hooks.init(ctx)` or `setCronPlatform(platform)` to surface registration errors during startup.'
 	}),

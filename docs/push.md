@@ -127,7 +127,7 @@ Assign the coordinator before `hooks.init(ctx)` or, with [manual hooks](redis.md
 
 Redis subscribes asynchronously. A worker can miss broadcasts sent before Redis accepts its subscription. Once subscribed, it can receive `live.notify` and answer `live.push` without ever sending either one.
 
-Each configured worker uses one extra Redis connection and sends a periodic heartbeat, even if it only receives broadcasts. Call `await coordinator.destroy()` when replacing the coordinator or shutting down the worker.
+Each configured worker uses one extra Redis connection and sends a periodic heartbeat, even if it only receives broadcasts. Call `await coordinator.destroy()` when replacing the coordinator or shutting down the worker. A worker that dies without it stays listed for three heartbeats, 30 seconds by default. Until then `live.push({ topic })` waits for its answer up to the timeout.
 
 > **Qualify topics with the tenant before sending.** Like publishes from `live.cron`, `live.push({ topic })` and `live.notify({ topic })` use the topic verbatim. They lack the `ctx` that lets `ctx.publish` apply tenant scoping automatically.
 
