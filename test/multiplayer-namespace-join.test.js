@@ -88,13 +88,14 @@ export function lockEffect(board, first) {
 }
 `;
 
-async function setup(docConfig = CONFIG) {
+async function setup(docConfig = CONFIG, preamble = '') {
 	vi.resetModules();
 	vi.useFakeTimers();
-	vi.spyOn(console, 'warn').mockImplementation(() => {});
+	const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 	cleanups = [];
 	env = createTestEnv();
-	const source = `const board = live.multiplayer(${CONFIG});\nconst doc = live.multiplayer(${docConfig.replace("'ns:'", "'doc:'")});`;
+	const prefix = preamble ? preamble + '\n' : '';
+	const source = `${prefix}const board = live.multiplayer(${CONFIG});\nconst doc = live.multiplayer(${docConfig.replace("'ns:'", "'doc:'")});`;
 	env.register('collab', new Function('live', source + '\nreturn { board, doc };')(live));
 	const listeners = new Map(), frames = [];
 	const emit = (topic, event, data) => {
@@ -171,7 +172,7 @@ async function setup(docConfig = CONFIG) {
 		reactions: peer.subscribe('collab/board/__reactions', id)
 	});
 	const sent = path => frames.flatMap(frame => frame.batch || [frame]).filter(frame => frame.rpc === 'collab/board/' + path);
-	return { board, doc, probe, frames, sent, watch, reload };
+	return { board, doc, probe, frames, sent, watch, reload, warn };
 }
 
 it('drops invalid cursor samples and malformed numeric arity before optimistic changes or a namespace send', async () => {
@@ -225,6 +226,81 @@ it('allows valid numeric coordinates and numeric topic arguments on unheld curso
 		['collab/doc/__cursor/move', [42, 10, 20]],
 		['collab/doc/__cursor/reportViewport', ['r', 0, 0, 800, 600]]
 	]);
+});
+
+it('preserves explicit topicArgs after an earlier opaque spread for unheld direct and optimistic cursor sends', async () => {
+	const { doc, frames } = await setup(
+		'{ ...defaults, topic: (_, id) => String(id), topicArgs: 1, cursors: true }',
+		'let defaults = {};'
+	);
+	const peer = env.connect({ id: 'carol' }).subscribe('collab/doc/__cursors', 42);
+	await vi.advanceTimersByTimeAsync(0);
+	const cursorFrames = () => frames.flatMap(frame => frame.batch || [frame]).filter(frame => frame.rpc === 'collab/doc/__cursor/move');
+
+	await doc.move(42, 10, 20);
+	await vi.advanceTimersByTimeAsync(0);
+	expect(cursorFrames().map(f => f.args)).toEqual([[42, 10, 20]]);
+	expect(peer.value).toEqual([expect.objectContaining({ key: 'alice', value: [10, 20] })]);
+
+	const store = doc.data(42);
+	frames.length = 0;
+	const direct = doc.move.createOptimistic(store, [42, 10, 20], () => [{ id: 'direct-opt' }]);
+	expect(store.current).toEqual([{ id: 'direct-opt' }]);
+	await vi.advanceTimersByTimeAsync(0);
+	await direct;
+	expect(cursorFrames().map(f => f.args)).toEqual([[42, 10, 20]]);
+
+	frames.length = 0;
+	const curried = doc.move.createOptimistic(store, () => [{ id: 'curried-opt' }])(42, 10, 20);
+	expect(store.current).toEqual([{ id: 'curried-opt' }]);
+	await vi.advanceTimersByTimeAsync(0);
+	await curried;
+	expect(cursorFrames().map(f => f.args)).toEqual([[42, 10, 20]]);
+
+	frames.length = 0;
+	const before = store.current;
+	await doc.move.createOptimistic(store, [42, 10, 20, 30], () => [{ id: 'bad-arity' }]);
+	await doc.move.createOptimistic(store, () => [{ id: 'bad-arity' }])(42, 10, 20, 30);
+	doc.move.fireAndForget(42, 10, 20, 30);
+	await vi.advanceTimersByTimeAsync(0);
+	expect(store.current).toBe(before);
+	expect(cursorFrames()).toEqual([]);
+});
+
+it('drops cursor samples with throwing getters or proxies without optimistic mutation or wire frames', async () => {
+	const { doc, frames, warn } = await setup("{ topic: (_, id) => 'doc:' + id, topicArgs: 1, cursors: true }");
+	const store = doc.data('r');
+	const room = doc.room('r');
+	cleanups.push(() => room.destroy());
+	const before = store.current;
+	const change = () => [{ id: 'should-not-apply' }];
+	const revocable = Proxy.revocable({ x: 1, y: 2 }, {});
+	revocable.revoke();
+	const samples = [
+		{ get x() { throw new Error('getter-x'); }, y: 2 },
+		{ x: 1, y: 2, get label() { throw new Error('getter-label'); } },
+		{ x: 1, y: 2, nested: { get bad() { throw new Error('getter-nested'); } } },
+		new Proxy({ x: 1, y: 2 }, { getPrototypeOf() { throw new Error('proxy-proto'); } }),
+		new Proxy({ x: 1, y: 2 }, { ownKeys() { throw new Error('proxy-keys'); } }),
+		new Proxy({ x: 1, y: 2 }, { get() { throw new Error('proxy-get'); } }),
+		revocable.proxy
+	];
+	for (const sample of samples) {
+		await expect(doc.move('r', sample)).resolves.toBeUndefined();
+		await expect(doc.reportViewport('r', sample)).resolves.toBeUndefined();
+		expect(() => doc.move.fireAndForget('r', sample)).not.toThrow();
+		expect(() => doc.move.send('r', sample)).not.toThrow();
+		await expect(doc.move.createOptimistic(store, ['r', sample], change)).resolves.toBeUndefined();
+		await expect(doc.move.createOptimistic(store, change)('r', sample)).resolves.toBeUndefined();
+		await expect(doc.reportViewport.createOptimistic(store, ['r', sample], change)).resolves.toBeUndefined();
+		await expect(doc.reportViewport.createOptimistic(store, change)('r', sample)).resolves.toBeUndefined();
+		expect(() => room.move(sample)).not.toThrow();
+		expect(() => room.reportViewport(sample)).not.toThrow();
+	}
+	await vi.advanceTimersByTimeAsync(0);
+	expect(store.current).toBe(before);
+	expect(frames.flatMap(frame => frame.batch || [frame]).some(frame => frame.rpc?.includes('/__cursor/'))).toBe(false);
+	expect(warn).toHaveBeenCalledTimes(1);
 });
 
 it('keeps disabled cursor RPC helpers inert even while the room is joining', async () => {

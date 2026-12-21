@@ -112,6 +112,49 @@ describe('multiplayer sends through the real dispatch path come from members onl
 		expect(warn).toHaveBeenCalledTimes(1);
 	});
 
+	it('drops direct cursor handler samples with throwing getters or proxies and warns once', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		env = createTestEnv();
+		const board = live.multiplayer({
+			topic: (ctx, id) => 'board:' + id,
+			topicArgs: 1,
+			init: async () => [],
+			cursors: true
+		});
+		const published = [];
+		const cap = (topic, event, data) => published.push({ topic, event, data });
+		const ctx = {
+			user: { id: 'alice' },
+			ws: { id: 'ws-alice' },
+			tenantId: null,
+			publish: cap,
+			_publishWire: cap
+		};
+		const revocable = Proxy.revocable({ x: 1, y: 2 }, {});
+		revocable.revoke();
+		const samples = [
+			{ get x() { throw new Error('getter-x'); }, y: 2 },
+			{ x: 1, y: 2, get label() { throw new Error('getter-label'); } },
+			{ x: 1, y: 2, nested: { get bad() { throw new Error('getter-nested'); } } },
+			{ x: 1, y: 2, list: [revocable.proxy] },
+			new Proxy({ x: 1, y: 2 }, { getPrototypeOf() { throw new Error('proxy-proto'); } }),
+			new Proxy({ x: 1, y: 2 }, { ownKeys() { throw new Error('proxy-keys'); } }),
+			new Proxy({ x: 1, y: 2 }, { get() { throw new Error('proxy-get'); } }),
+			revocable.proxy
+		];
+		for (const sample of samples) {
+			await expect(board.__cursorMove(ctx, 'c1', sample)).resolves.toBeUndefined();
+			await expect(board.__cursorReportViewport(ctx, 'c1', sample)).resolves.toBeUndefined();
+		}
+		expect(published).toEqual([]);
+		expect(warn).toHaveBeenCalledTimes(1);
+
+		await board.__cursorMove(ctx, 'c1', { x: 5, y: 6 });
+		expect(published).toHaveLength(1);
+		expect(published[0].data).toMatchObject({ key: 'alice', x: 5, y: 6 });
+		expect(warn).toHaveBeenCalledTimes(1);
+	});
+
 	it('a late joiner loads the lock a member took, and the member\'s later release reaches it', async () => {
 		boardEnv();
 		const alice = env.connect({ id: 'alice', name: 'Alice' });

@@ -1155,7 +1155,7 @@ function _namesFunction(source, name) {
 }
 
 /**
- * @typedef {{ values: Map<string, string | null>, raw: Map<string, string | null>, methods: Map<string, string>, direct: Set<string>, stable: Set<string>, open: boolean, indirect: boolean, options: boolean, lenient: boolean }} ConfigView
+ * @typedef {{ values: Map<string, string | null>, raw: Map<string, string | null>, methods: Map<string, string>, direct: Set<string>, stable: Set<string>, open: boolean, indirect: boolean, options: boolean, wrapped: boolean, lenient: boolean }} ConfigView
  * `values` maps each key the build can see to its value's expression (null when
  * the value is unknown), `raw` to the value as written; `direct` holds the keys
  * written in the object itself rather than spread into it; `stable` the keys no
@@ -1186,7 +1186,7 @@ const _spreadViews = new Map();
 function _readConfig(source, body, depth, opts = {}) {
 	const { withValues = true, guessed = false, functionShorthand = false } = opts;
 	/** @type {ConfigView} */
-	const view = { values: new Map(), raw: new Map(), methods: new Map(), direct: new Set(), stable: new Set(), open: false, indirect: false, options: false, lenient: false };
+	const view = { values: new Map(), raw: new Map(), methods: new Map(), direct: new Set(), stable: new Set(), open: false, indirect: false, options: false, wrapped: false, lenient: false };
 	const opaque = () => { view.open = true; view.stable.clear(); };
 	if (depth > _MAX_RESOLVE_DEPTH) { opaque(); return view; }
 	for (const m of _readMembers(body)) {
@@ -1250,8 +1250,9 @@ function _readConfig(source, body, depth, opts = {}) {
 function _configArgument(source, afterOpen) {
 	const i = _skipBlank(afterOpen, 0);
 	const config = _objectOf(source, afterOpen.slice(i, _expressionEnd(afterOpen, i)));
-	if (config === null) return { values: new Map(), raw: new Map(), methods: new Map(), direct: new Set(), stable: new Set(), open: true, indirect: false, options: false, lenient: false };
+	if (config === null) return { values: new Map(), raw: new Map(), methods: new Map(), direct: new Set(), stable: new Set(), open: true, indirect: false, options: false, wrapped: false, lenient: false };
 	const view = _readConfig(source, config.body, 0, { guessed: config.guessed });
+	view.wrapped = !!config.options;
 	view.options = !!config.options && !view.values.has('topic');
 	view.lenient = view.options && !view.open && !!config.bound;
 	if (config.open) view.open = true;
@@ -1497,7 +1498,7 @@ function _stripComments(str) {
  * @returns {number | undefined}
  */
 function _extractTopicArgs(source, view) {
-	if (view.options || view.open) return undefined;
+	if (view.options || view.wrapped) return undefined;
 	if (view.values.has('topicArgs')) {
 		if (!view.stable.has('topicArgs')) return undefined;
 		const resolved = _resolveWrapped(source, view.values.get('topicArgs'));
@@ -1508,6 +1509,10 @@ function _extractTopicArgs(source, view) {
 		} else {
 			return undefined;
 		}
+	} else if (view.open) {
+		// An earlier opaque spread may supply topicArgs unless a later
+		// property overrides it.
+		return undefined;
 	}
 	if (!view.stable.has('topic')) return undefined;
 	const method = view.methods.get('topic');

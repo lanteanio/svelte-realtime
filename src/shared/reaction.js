@@ -115,60 +115,59 @@ export function sanitizeCursor(args, offset, viewport) {
 		for (let i = offset; i < args.length; i++) if (!Number.isFinite(args[i])) return null;
 		return { value: n === 1 ? sample : args.slice(offset) };
 	}
-	if (n !== 1 || !sample || typeof sample !== 'object' || Array.isArray(sample)) return null;
-	const proto = Object.getPrototypeOf(sample);
-	if (proto !== Object.prototype && proto !== null) return null;
-	const keys = Object.keys(sample);
-	// Construct common point samples directly. Two finite numbers always
-	// fit, and the same prefix can carry additional fields.
-	const pair = keys[0] === 'x' && keys[1] === 'y';
-	/** @type {Record<string, any>} */
-	const frame = {};
-	let used = 0;
-	if (pair) {
-		const { x, y } = sample;
-		if (x !== undefined) {
-			if (!Number.isFinite(x)) return null;
-			frame.x = x;
-			used++;
+	if (n !== 1 || !sample || typeof sample !== 'object') return null;
+	try {
+		if (Array.isArray(sample)) return null;
+		const proto = Object.getPrototypeOf(sample);
+		if (proto !== Object.prototype && proto !== null) return null;
+		const keys = Object.keys(sample);
+		// Construct common point samples directly. Two finite numbers always
+		// fit, and the same prefix can carry additional fields.
+		const pair = keys[0] === 'x' && keys[1] === 'y';
+		/** @type {Record<string, any>} */
+		const frame = {};
+		let used = 0;
+		if (pair) {
+			const { x, y } = sample;
+			if (x !== undefined) {
+				if (!Number.isFinite(x)) return null;
+				frame.x = x;
+				used++;
+			}
+			if (y !== undefined) {
+				if (!Number.isFinite(y)) return null;
+				frame.y = y;
+				used++;
+			}
+			if (keys.length === 2) return used ? frame : null;
 		}
-		if (y !== undefined) {
-			if (!Number.isFinite(y)) return null;
-			frame.y = y;
-			used++;
+		// {"x":...,"y":...} costs 11 bytes plus at most 25 per number.
+		let positioned = used > 0;
+		const budget = { remaining: REACTION_MAX_NODES - used, bytes: pair ? 61 : 2 };
+		for (let i = pair ? 2 : 0; i < keys.length; i++) {
+			const k = keys[i];
+			if (k === 'key' || k === 'viewport' || k === '_p' || k === '_n' || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+			const raw = sample[k];
+			if (raw === undefined) continue;
+			if (_tooLong(k, REACTION_KEY_MAX_BYTES) || --budget.remaining < 0) return null;
+			budget.bytes += _quotedBound(k) + 2;
+			if (k === 'x' || k === 'y' || (viewport && (k === 'width' || k === 'height' || k === 'w' || k === 'h'))) {
+				if (!Number.isFinite(raw)) return null;
+				positioned = true;
+				budget.bytes += 25;
+				frame[k] = raw;
+			} else {
+				const clean = _sanitizeValue(raw, 1, budget);
+				if (clean === _INVALID) return null;
+				frame[k] = clean;
+			}
 		}
-		if (keys.length === 2) return used ? frame : null;
+		if (!positioned) return null;
+		if (budget.bytes > REACTION_MAX_BYTES && _utf8Bytes(JSON.stringify(frame)) > REACTION_MAX_BYTES) return null;
+		return frame;
+	} catch {
+		return null;
 	}
-	// {"x":...,"y":...} costs 11 bytes plus at most 25 per number.
-	let positioned = used > 0;
-	const budget = { remaining: REACTION_MAX_NODES - used, bytes: pair ? 61 : 2 };
-	for (let i = pair ? 2 : 0; i < keys.length; i++) {
-		const k = keys[i];
-		if (k === 'key' || k === 'viewport' || k === '_p' || k === '_n' || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-		const raw = sample[k];
-		if (raw === undefined) continue;
-		if (_tooLong(k, REACTION_KEY_MAX_BYTES) || --budget.remaining < 0) return null;
-		budget.bytes += _quotedBound(k) + 2;
-		if (k === 'x' || k === 'y' || (viewport && (k === 'width' || k === 'height' || k === 'w' || k === 'h'))) {
-			if (!Number.isFinite(raw)) return null;
-			positioned = true;
-			budget.bytes += 25;
-			frame[k] = raw;
-		} else {
-			const clean = _sanitizeValue(raw, 1, budget);
-			if (clean === _INVALID) return null;
-			frame[k] = clean;
-		}
-	}
-	if (!positioned) return null;
-	if (budget.bytes > REACTION_MAX_BYTES) {
-		try {
-			if (_utf8Bytes(JSON.stringify(frame)) > REACTION_MAX_BYTES) return null;
-		} catch {
-			return null;
-		}
-	}
-	return frame;
 }
 
 /**
