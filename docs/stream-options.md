@@ -29,7 +29,9 @@ Pass these options as the third argument of `live.stream(topic, loader, options)
 
 ## Coalesced delivery
 
-Use `coalesceBy` for frequent updates such as prices, cursors or presence. Each socket uses `sendCoalesced` and keeps the latest value for each `(topic, key)` pair. The key sees the original data. `transform` projects the relayed payload. You cannot combine this with `volatile`.
+Use `coalesceBy` for frequent updates such as prices, cursors or presence. Each socket uses `sendCoalesced` and keeps the latest value for each `(topic, key)` pair. The key sees the original data. `transform` and `piiRedact` project the wire payload. You cannot combine this with `volatile`.
+
+[Effects](effects.md), [derived streams](derived-streams.md), [aggregates](aggregates.md) and [outbound webhooks](outbound-webhooks.md) on the topic see every value after `transform` and `piiRedact`, also the ones that a socket skips. An effect on a busy topic therefore runs for every publish. Give it a `debounce` if only the last value matters.
 
 With `relayCoalesced` on the platform (for example a multi-worker cluster or Redis pub/sub), relays can coalesce even without local subscribers for two topic shapes.
 

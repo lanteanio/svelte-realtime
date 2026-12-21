@@ -97,6 +97,21 @@ export function linkPlatformCapabilities(derived, source) {
 	views.delete(derived);
 }
 
+/** Where a platform takes a coalesced value for its watchers. The buses of the extensions use the same name. */
+export const NOTIFY_COALESCED = Symbol.for('svelte-realtime.received-coalesced.v1');
+
+/**
+ * Tell the watchers of a topic about a value that went out as a coalesced one.
+ * @param {any} platform @param {string} topic @param {string} event @param {any} data
+ * @param {boolean} [isOwn] whether the sockets have a copy, so that the watchers can take `data` itself
+ */
+export function _notifyCoalesced(platform, topic, event, data, isOwn) {
+	// A transform of an application can leave the symbol out.
+	for (let at = platform; at; at = parents.get(at)) {
+		if (at[NOTIFY_COALESCED]) return at[NOTIFY_COALESCED](topic, event, data, isOwn);
+	}
+}
+
 /** @param {any} platform @param {string} name */
 function _matchesKind(platform, name) {
 	let value;

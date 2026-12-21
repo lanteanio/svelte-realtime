@@ -12,7 +12,7 @@ import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, 
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish } from './replay-routing.js';
 import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _transformRow, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED, _hasRedactors, _sendProjected, _sendProjectedBatch, _sendProjectedBatched, _projectEvent, _isPageEvent, _pageOf } from './publish-helpers.js';
 import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendRemaining } from './publish-guard.js';
-import { _reactiveHops, _runAtHop } from './reactive-hops.js';
+import { _reactiveHops, _runAtHop, _wireCopy, mayBeWatched } from './reactive-hops.js';
 import { _validUserIdReason } from './validate.js';
 import { _shouldShed } from './admission.js';
 import { NEVER_ABORTED, _RPC_DISCONNECTED, _RPC_DEADLINE, _openCallSignal } from './rpc-admission.js';
@@ -21,7 +21,7 @@ import { _REG_PRECHARGED } from './rate-limit.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { _compensateUnavailable } from './history-compensation.js';
 import { _observeSilentTopicPublish, _activatePublishRateWarning } from './dev-warnings.js';
-import { hasPlatformCapability } from './platform-contract.js';
+import { hasPlatformCapability, _notifyCoalesced } from './platform-contract.js';
 import { _plainValue } from './plain-value.js';
 import { _resolveTenant, _tenantTopic, _makeTenantScope, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _isTenancyEnabled, _validTenantId, _sharedTopic, _assertPublishSharedTopic, _assertNotSharedPrefix, _publishShared } from './tenant.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
@@ -684,8 +684,12 @@ export function _getCtxHelpers(platform) {
 			if ((shouldRelay && !canRelay) || (hasLocal && !_hasSendCoalesced)) {
 				return _publishApplicationEvent(platform, topic, event, wireData, finalOptions, logical);
 			}
+			const frameData = mayBeWatched(topic) ? _wireCopy(wireData) : wireData;
 			if (!hasLocal) {
-				if (canRelay && platform.relayCoalesced(topic, event, wireData, coalesceKey) !== false) return _afterPublish(topic, event, true);
+				if (canRelay && platform.relayCoalesced(topic, event, frameData, coalesceKey) !== false) {
+					_notifyCoalesced(platform, topic, event, wireData, true);
+					return _afterPublish(topic, event, true);
+				}
 				const res = logical !== undefined
 					? _plainPublishScoped(sender, topic, event, wireData, finalOptions, logical)
 					: _plainPublish(sender, topic, event, wireData, finalOptions, typeof topic === 'string' ? topic.charCodeAt(0) : -1);
@@ -694,10 +698,11 @@ export function _getCtxHelpers(platform) {
 			const fullKey = topic + '\0' + (coalesceKey == null ? '' : coalesceKey);
 			let last = true;
 			for (const ws of c.ws) {
-				const res = platform.sendCoalesced(ws, { key: fullKey, topic, event, data: wireData });
+				const res = platform.sendCoalesced(ws, { key: fullKey, topic, event, data: frameData });
 				if (res !== undefined) last = res;
 			}
-			if (canRelay) platform.relayCoalesced(topic, event, wireData, coalesceKey);
+			if (canRelay) platform.relayCoalesced(topic, event, frameData, coalesceKey);
+			_notifyCoalesced(platform, topic, event, wireData, true);
 			return _afterPublish(topic, event, last);
 		};
 		const publish = function publish(topic, event, data, options, sender) {
@@ -926,17 +931,20 @@ export function _getCtxHelpers(platform) {
 						_publishApplicationEvent(platform, wireTopic, event, wireData, entryOptions, logicals?.[i]);
 						continue;
 					}
+					const frameData = mayBeWatched(wireTopic) ? _wireCopy(wireData) : wireData;
 					if (!hasLocal) {
-						if (canRelay && platform.relayCoalesced(wireTopic, event, wireData, coalesceKey) !== false) {
+						if (canRelay && platform.relayCoalesced(wireTopic, event, frameData, coalesceKey) !== false) {
+							_notifyCoalesced(platform, wireTopic, event, wireData, true);
 							if (hasInval) _afterPublish(wireTopic, event, undefined);
 							continue;
 						}
 					} else {
 						const fullKey = wireTopic + '\0' + (coalesceKey == null ? '' : coalesceKey);
 						for (const ws of c.ws) {
-							platform.sendCoalesced(ws, { key: fullKey, topic: wireTopic, event, data: wireData });
+							platform.sendCoalesced(ws, { key: fullKey, topic: wireTopic, event, data: frameData });
 						}
-						if (canRelay) platform.relayCoalesced(wireTopic, event, wireData, coalesceKey);
+						if (canRelay) platform.relayCoalesced(wireTopic, event, frameData, coalesceKey);
+						_notifyCoalesced(platform, wireTopic, event, wireData, true);
 						if (hasInval) _afterPublish(wireTopic, event, undefined);
 						continue;
 					}

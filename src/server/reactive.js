@@ -15,7 +15,7 @@ import { _getCtxHelpers, _buildCtx } from './ctx.js';
 import { _carriesLock, _outsideLocks } from './lock-signal.js';
 import { CALL_PATH } from './registration.js';
 import { _submitWebhookOut } from './webhook-out.js';
-import { _currentHops, _reactiveDepth, _stack, mayBeWatched } from './reactive-hops.js';
+import { _currentHops, _reactiveDepth, _stack, mayBeWatched, _wireCopy } from './reactive-hops.js';
 import { _createLane, _laneSubmit, _workRound, _isAwaited, _needsFrame, _unframed, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
 import { _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
 import { LiveError } from './live-error.js';
@@ -31,7 +31,7 @@ import { _isRetiredLifecyclePlatform, _isShuttingDown } from './lifecycle.js';
 import { _cancelRetry, _retriesFailure, _runTracked, _scheduleRetry, _trackFallback } from './breaker.js';
 import { _derivedScope, _matchesDerivedScope } from './derived-topic.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
-import { hasPlatformCapability } from './platform-contract.js';
+import { hasPlatformCapability, NOTIFY_COALESCED } from './platform-contract.js';
 import { _report } from './reporter.js';
 
 // Seam: the cron leader gate lives in server.js (configureCron). The webhook
@@ -1489,6 +1489,15 @@ function _wrapPlatformPublish(platform) {
 		/** @type {any} */ (platform).deliverReceivedBatch = (batch, opts) =>
 			deliverBatch(captureBatchGaps(batch), opts, null, receive, false);
 	}
+
+	// A coalesced value goes to each socket and to the bus by itself and never
+	// passes a publish. The publisher calls this once per value, and a bus once
+	// per value that it receives. A bus passes the object that its sockets got,
+	// so there the watchers get the copy.
+	platform[NOTIFY_COALESCED] = (topic, event, data, isOwn) => {
+		_noteTopicPublish(topic);
+		if (mayBeWatched(topic)) fireWatchers(topic, event, isOwn ? data : _wireCopy(data));
+	};
 
 	function derivedPublishBatchedLocal(batch, opts, resolve = null) {
 		return deliverBatch(batch, opts, resolve, originalPublishBatched, batchCallsPublish);

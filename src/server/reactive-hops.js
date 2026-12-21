@@ -61,6 +61,18 @@ export function _runAwaited(send, value) {
 	_runAtHop(_AWAITED_HOP, send, value);
 }
 
+/**
+ * A copy of a coalesced value as it goes over the wire. Sockets and buses may
+ * serialize such a value later, for example for a socket that is behind. What a
+ * watcher changes in its data must not reach them, so the two never share it.
+ * @param {any} data
+ */
+export function _wireCopy(data) {
+	if (data === null || typeof data !== 'object') return data;
+	try { return JSON.parse(JSON.stringify(data)); }
+	catch { return data; }
+}
+
 /** Whether an event on this topic has a watcher, or may get one from a module that is still to load. @param {string} topic */
 export function mayBeWatched(topic) {
 	return _lazyWatchers.size !== 0 || _watchedTopics.has(topic);
