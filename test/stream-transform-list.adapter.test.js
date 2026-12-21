@@ -23,6 +23,7 @@ import {
 	_resetLifecycle
 } from '../src/server.js';
 import { _tickCron } from '../src/server/cron-engine.js';
+import { _getCtxHelpers } from '../src/server/ctx.js';
 
 const servers = [];
 const sockets = [];
@@ -44,7 +45,7 @@ afterEach(async () => {
 		if (ws.readyState !== WebSocket.CLOSED) ws.close();
 	}
 	await Promise.all(buses.splice(0).map((b) => b.deactivate().catch(() => {})));
-	await Promise.all(redisClients.splice(0).map((c) => c.close?.().catch?.(() => {})));
+	await Promise.all(redisClients.splice(0).map((c) => c.quit().catch(() => {})));
 	for (const srv of servers.splice(0)) await srv.close();
 	_prepareHmr();
 	_resetCoalesceRegistry();
@@ -296,8 +297,9 @@ describe('stream transform on list and nullish live events (real adapter)', () =
 		const rFrames = client.frames.filter((f) => f.topic === 'nullish:redact' && f.event === 'set');
 		expect(tFrames).toHaveLength(6);
 		expect(rFrames).toHaveLength(6);
-		expect(tFrames.every((f) => f.data == null)).toBe(true);
-		expect(rFrames.every((f) => f.data == null)).toBe(true);
+		// The JSON transport normalizes undefined event data to null.
+		expect(tFrames.map((f) => f.data)).toEqual(Array(6).fill(null));
+		expect(rFrames.map((f) => f.data)).toEqual(Array(6).fill(null));
 		expect(transformSeen).toEqual([]);
 		expect(redactSeen).toEqual([]);
 
@@ -312,7 +314,7 @@ describe('stream transform on list and nullish live events (real adapter)', () =
 		expect(client.frames.some((f) => f.topic === 'nullish:err' && f.event === 'set')).toBe(false);
 	});
 
-	it('runs piiRedact after transform on the whole projected list, preserves raw input for coalesceBy, and sends projected lists to replay and Redis bus', async () => {
+	it('runs piiRedact after transform on the whole projected list, preserves raw input for coalesceBy, and sends projected lists to replay', async () => {
 		const coalesceInputs = [];
 		const redactInputs = [];
 		const replayRedactInputs = [];
@@ -353,43 +355,10 @@ describe('stream transform on list and nullish live events (real adapter)', () =
 			return true;
 		}));
 
-		let busA = null;
-		let busB = null;
-		const redisPayloads = [];
-		const channelPrefix = 'list-transform-' + Math.random().toString(36).slice(2, 10) + ':';
-		let useRealRedis = false;
-		try {
-			const cA = createRedisClient({ url: process.env.REDIS_URL || 'redis://127.0.0.1:6379' });
-			const cB = createRedisClient({ url: process.env.REDIS_URL || 'redis://127.0.0.1:6379' });
-			await cA.ready();
-			await cB.ready();
-			redisClients.push(cA, cB);
-			const spySub = cB.duplicate();
-			await spySub.psubscribe(channelPrefix + '*');
-			spySub.on('pmessage', (_pat, _ch, msg) => redisPayloads.push(msg));
-			redisClients.push({ close: () => spySub.quit() });
-			busA = createPubSubBus(cA, { prefix: channelPrefix, platformContract: TEST_PLATFORM_CONTRACT });
-			busB = createPubSubBus(cB, { prefix: channelPrefix, platformContract: TEST_PLATFORM_CONTRACT });
-			buses.push(busA, busB);
-			useRealRedis = true;
-		} catch {
-			// Fall back when Redis is unavailable.
-		}
-
 		const replay = createReplay({ size: 10 });
-		const serverA = await createTestServer({ handler: realtime({ ...(busA ? { bus: busA } : {}) }) });
+		const serverA = await createTestServer({ handler: realtime() });
 		servers.push(serverA);
 		serverA.platform.replay = replay;
-
-		if (useRealRedis) {
-			const serverB = await createTestServer({
-				handler: {
-					async init({ platform }) { await busB.activate(platform); },
-					async shutdown() { await busB.deactivate(); }
-				}
-			});
-			servers.push(serverB);
-		}
 
 		const clientA = await openClient(serverA.wsUrl);
 		expect((await clientA.rpc('order/coalesced', [], true)).ok).toBe(true);
@@ -423,25 +392,111 @@ describe('stream transform on list and nullish live events (real adapter)', () =
 		expect(JSON.stringify(replayed.data)).not.toContain('RAW-SECRET');
 		expect(JSON.stringify(replayed.data)).not.toContain('a@example.com');
 
-		if (useRealRedis) {
-			await waitFor(() => redisPayloads.some((p) => p.includes('order:replay')), 'Redis bus payload');
-			const redisReplay = redisPayloads.find((p) => p.includes('order:replay'));
-			expect(redisReplay).toBeTruthy();
-			expect(redisReplay).not.toContain('RAW-SECRET');
-			expect(redisReplay).not.toContain('a@example.com');
-			expect(redisReplay).toContain('"id":"u1"');
-			expect(redisReplay).toContain('"email":"***"');
-		}
+	});
+
+	it.skipIf(!process.env.REDIS_URL)('projects a list once before real Redis delivery to a remote client', async () => {
+		const id = Math.random().toString(36).slice(2, 10);
+		const topic = 'order:redis:' + id;
+		const channel = 'list-transform-' + id;
+		const cA = createRedisClient({ url: process.env.REDIS_URL, autoShutdown: false });
+		redisClients.push(cA);
+		const cB = createRedisClient({ url: process.env.REDIS_URL, autoShutdown: false });
+		redisClients.push(cB);
+		expect(await cA.redis.ping()).toBe('PONG');
+		expect(await cB.redis.ping()).toBe('PONG');
+		const busA = createPubSubBus(cA, { channel, systemChannel: false, platformContract: TEST_PLATFORM_CONTRACT });
+		const busB = createPubSubBus(cB, { channel, systemChannel: false, platformContract: TEST_PLATFORM_CONTRACT });
+		buses.push(busA, busB);
+		const redisPayloads = [];
+		const spy = cB.duplicate();
+		spy.on('message', (name, payload) => {
+			if (name === channel) redisPayloads.push(payload);
+		});
+		await spy.subscribe(channel);
+		const redactInputs = [];
+		__register('redis/stream', live.stream(topic, () => [
+			{ record_id: 'initial', email: 'initial@example.com', secret: 'INITIAL-SECRET' }
+		], {
+			merge: 'set',
+			transform: ({ record_id, email }) => ({ id: record_id, email }),
+			piiRedact: (list) => {
+				redactInputs.push(list);
+				expect(Array.isArray(list)).toBe(true);
+				return list.map((row) => ({ ...row, email: '***' }));
+			}
+		}));
+
+		const receiver = await createTestServer({ handler: realtime({ bus: busB }) });
+		servers.push(receiver);
+		const sender = await createTestServer({ handler: {} });
+		servers.push(sender);
+		await Promise.all([busA.activate(sender.platform), busB.activate(receiver.platform)]);
+		const client = await openClient(receiver.wsUrl);
+		const initial = await client.rpc('redis/stream', [], true);
+		expect(initial.ok).toBe(true);
+		expect(initial.data).toEqual([{ id: 'initial', email: '***' }]);
+		redactInputs.length = 0;
+
+		const rawRows = [
+			{ record_id: 'u1', email: 'a@example.com', secret: 'RAW-SECRET-A' },
+			{ record_id: 'u2', email: 'b@example.com', secret: 'RAW-SECRET-B' }
+		];
+		const expected = [{ id: 'u1', email: '***' }, { id: 'u2', email: '***' }];
+		const senderPublish = _getCtxHelpers(busA.wrap(sender.platform)).publish;
+		expect(senderPublish(topic, 'set', rawRows)).toBe(true);
+		await waitFor(() => client.frames.some((f) => f.topic === topic && f.event === 'set'), 'remote Redis frame');
+		await waitFor(() => redisPayloads.some((p) => p.includes(topic)), 'raw Redis payload');
+		expect(client.frames.find((f) => f.topic === topic && f.event === 'set').data).toEqual(expected);
+		expect(redactInputs).toEqual([[{ id: 'u1', email: 'a@example.com' }, { id: 'u2', email: 'b@example.com' }]]);
+		const payload = redisPayloads.find((p) => p.includes(topic));
+		expect(payload).toContain('"id":"u1"');
+		expect(payload).toContain('"email":"***"');
+		expect(payload).not.toContain('RAW-SECRET');
+		expect(payload).not.toContain('a@example.com');
+		expect(JSON.stringify(client.frames)).not.toContain('RAW-SECRET');
+	});
+
+	it('passes a null stale reload through without invoking its transform or redactor again', async () => {
+		let result = [{ id: 'a', secret: 'SECRET' }];
+		let transformCalls = 0;
+		let redactCalls = 0;
+		__register('reload/ordinary', live.stream('reload:ordinary', () => result, {
+			merge: 'set',
+			staleAfterMs: 50,
+			transform: (row) => {
+				transformCalls++;
+				return row === null ? null : { id: row.id };
+			},
+			piiRedact: (list) => {
+				redactCalls++;
+				return list;
+			}
+		}));
+		const server = await createTestServer({ handler: realtime() });
+		servers.push(server);
+		const client = await openClient(server.wsUrl);
+		const initial = await client.rpc('reload/ordinary', [], true);
+		expect(initial.ok).toBe(true);
+		expect(initial.data).toEqual([{ id: 'a' }]);
+		expect(transformCalls).toBe(1);
+		expect(redactCalls).toBe(1);
+		result = null;
+		await waitFor(() => client.frames.some((f) => f.topic === 'reload:ordinary' && f.event === 'refreshed' && f.data === null), 'null stale reload');
+		expect(transformCalls).toBe(1);
+		expect(redactCalls).toBe(1);
+		expect(JSON.stringify(client.frames)).not.toContain('SECRET');
 	});
 
 	it('still fails closed on null and undefined when a topic conflicts with its topicMetadata family redactor', async () => {
 		vi.resetModules();
 		const fresh = await import('../src/server.js');
 		fresh._resetLifecycle();
+		let conflictLoads = 0;
 		// A replay-only family owns `fam:`; a second dynamic stream declares piiRedact on the same namespace.
-		fresh.__register('conflict/compliant', fresh.live.stream((_ctx, id) => `fam:${id}`, () => [], {
+		fresh.__register('conflict/compliant', fresh.live.stream((_ctx, id) => `fam:${id}`, () => ++conflictLoads === 1 ? [] : null, {
 			merge: 'set',
-			replay: true
+			replay: true,
+			staleAfterMs: 25
 		}));
 		fresh.__register('conflict/stream', fresh.live.stream((_ctx, id) => `fam:${id}`, () => [], {
 			merge: 'set',
@@ -486,6 +541,9 @@ describe('stream transform on list and nullish live events (real adapter)', () =
 
 		await new Promise((r) => setTimeout(r, 30));
 		expect(client.frames.some((f) => f.topic === 'fam:room1')).toBe(false);
+		await waitFor(() => conflictLoads >= 2, 'conflicting family stale reload');
+		await new Promise((r) => setTimeout(r, 50));
+		expect(client.frames.filter((f) => f.topic === 'fam:room1' && f.event === 'refreshed')).toEqual([]);
 		expect(await replay.since('fam:room1', 0)).toEqual([]);
 		expect(await replay.seq('fam:room1')).toBe(0);
 	});
