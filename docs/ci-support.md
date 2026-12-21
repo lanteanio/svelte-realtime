@@ -42,6 +42,14 @@ also starts the production server for browser and WebSocket tests.
 [Svelte 4 jobs](svelte-support.md) check a production application, store
 operations, types and updates across two browser tabs.
 
+## Browser jobs
+
+The runtime jobs use Chromium. On every push and every night, Firefox and WebKit
+run the browser suite and the offline queue on the Node baseline, and a macOS
+job clicks the counter app in two windows of Apple's Safari. Edge runs at night
+only. GitHub starts nightly and manual runs only when the workflow file is on
+the default branch.
+
 ## Run one peer job
 
 Install the root dependencies and Playwright Chromium, then run this example
