@@ -101,6 +101,7 @@ export const page = live((ctx, { limit } = { limit: 5 }) => limit);
 export const total = live((ctx, ...values: number[]) => values.length);
 export const join = live((ctx, prefix: string, ...words: string[]) => prefix + words.join());
 export const spreadTyped = live((...args: [LiveContext, string, number?]) => args[1].trim());
+export const spreadVariadic = live((...args: [LiveContext, ...any[]]) => args);
 export const spreadDestructTyped = live((...[ctx, a]: [LiveContext, string]) => (ctx.user?.id ?? '') + a.trim());
 export const wide = live((ctx, p1: number, p2: number, p3: number, p4: number, p5: number, p6: number, p7: number, p8: number, p9: number, p10: number, p11: number, p12: number, p13: number, p14: number, p15: number, p16: number, p17 = 42) => p1 + p17);
 function overloaded(ctx: LiveContext, a: string): number;
@@ -124,7 +125,7 @@ export const total = live.stream('total', () => 1);
 		writeFileSync(join(root, 'consumer.ts'), `
 import { addTodo, whoOwns, countTodos, rename, save, write, feed, groups, paged, rows, byTag, reports, edits, stats, search, tags, derived, alerts } from '$live/nested/todos';
 import { increment, counter, owners, mode } from '$live/counter';
-import { named, inline, inferred, annotated, mixed, optional, page as getPage, total as sum, join, spreadTyped, spreadDestructTyped, wide, over, generic } from '$live/defaults';
+import { named, inline, inferred, annotated, mixed, optional, page as getPage, total as sum, join, spreadTyped, spreadVariadic, spreadDestructTyped, wide, over, generic } from '$live/defaults';
 // @ts-expect-error the type alias for the server module is private
 import type { __Live } from '$live/counter';
 import { addNote, offset, total } from '$live/notes';
@@ -132,14 +133,20 @@ const sums: number[] = [await named('a'), await named('a', 3), await inline('a')
 const mixedResult: number = await mixed(undefined, 'hi');
 const optResult: number = await optional();
 const spreadStr: string = await spreadTyped('ok');
+const spreadVar = await spreadVariadic('a', 1, true);
+const spreadVarEmpty = await spreadVariadic();
 const spreadDestructStr: string = await spreadDestructTyped('ok');
 const wideResult: number = await wide(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
 const wideExplicit: number = await wide(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 7);
 const overNum: number = await over('a');
 const overStr: string = await over(1);
 const genVal = await generic('x');
-void [sums, mixedResult, optResult, spreadStr, spreadDestructStr, wideResult, wideExplicit, overNum, overStr, genVal];
+void [sums, mixedResult, optResult, spreadStr, spreadVar, spreadVarEmpty, spreadDestructStr, wideResult, wideExplicit, overNum, overStr, genVal];
 inferred(); inferred(3); annotated(); annotated(2); optional('x', 2); spreadTyped('ok', 1);
+// @ts-expect-error annotated leading rest tuple checks first client argument
+spreadTyped(123);
+// @ts-expect-error annotated destructured rest tuple checks first client argument
+spreadDestructTyped(123);
 getPage(); getPage({ limit: 2 });
 // @ts-expect-error a destructured default keeps its field type
 getPage({ limit: '2' });
@@ -306,6 +313,34 @@ defaultJs('bad');
 `);
 		realtime.generateTypes({ root });
 		expect(diagnostics(root, 'src/live', { strict: false, allowJs: true, checkJs: false })).toEqual([]);
+	}, 60000);
+
+	it('preserves JS unannotated spread and default handlers when allowJs is enabled with checkJs disabled under strict mode', () => {
+		const root = fixture();
+		source(root, 'jsdefaults.js', `
+import { live } from 'svelte-realtime/server';
+export const optJs = live((ctx, a) => a?.trim());
+export const mixedJs = live((ctx, a = 5, extra) => extra.trim().length + a);
+export const spreadJs = live((...args) => args);
+export const spreadDestructJs = live((...[ctx, a]) => a);
+export const defaultJs = live((ctx, n = 1) => n + 1);
+`);
+		writeFileSync(join(root, 'consumer.ts'), `
+import { optJs, mixedJs, spreadJs, spreadDestructJs, defaultJs } from '$live/jsdefaults';
+optJs(); optJs('ok');
+mixedJs(undefined, 'ok'); mixedJs(3, 'ok');
+spreadJs('a', 1, true);
+spreadDestructJs('ok');
+const n: number = await defaultJs();
+const n2: number = await defaultJs(4);
+void [n, n2];
+// @ts-expect-error mixed default stays numeric in JS under strict consumer
+mixedJs('bad', 'ok');
+// @ts-expect-error default stays numeric in JS under strict consumer
+defaultJs('bad');
+`);
+		realtime.generateTypes({ root });
+		expect(diagnostics(root, 'src/live', { strict: true, allowJs: true, checkJs: false })).toEqual([]);
 	}, 60000);
 
 	it('keeps optional topic arguments and separates the store value from the direct load result', () => {

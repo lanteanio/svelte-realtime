@@ -101,6 +101,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - The package declares `sideEffects` (the CLI, devtools, server modules, the shared runtime clock and the client configure module), so bundlers drop unused client modules.
 - `svelte-realtime/package.json` is exported, so `require.resolve('svelte-realtime/package.json')` and JSON imports of the manifest resolve.
 - Smooth view options are declared one by one, so a misspelled option is a type error. The validator of `live.validated()` and of the `args` option of `live.stream()` must be a Standard Schema, a Zod `safeParse()` or a Valibot `_run()` validator at the type level too, the shapes accepted at runtime.
+- Under TypeScript `strict: true`, inline `live()` handlers with an unannotated leading rest parameter (such as `live((...args) => ...)` or `live((...[ctx, a]) => ...)`) require an explicit tuple annotation starting with `LiveContext` (for example `(...args: [LiveContext, ...any[]])` or `(...[ctx, id]: [LiveContext, string])`), or a separately declared handler, so inline default parameters can infer from their initializers. See [inline RPC rest parameters](docs/0.6-upgrade.md#inline-rpc-rest-parameters).
 
 ### Security
 
