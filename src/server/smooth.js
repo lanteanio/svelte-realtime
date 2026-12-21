@@ -392,6 +392,9 @@ function _smoothCellRecByWire(wireTopic) {
  */
 const _smoothClustersWired = new WeakSet();
 
+/** How long an entity waits without an owner for an older tab to rejoin. */
+const _SMOOTH_HANDOVER_MS = 5000;
+
 /** Check ownership again after each missed reply, through the default 10 s lease. */
 const _SMOOTH_SYNC_TIMEOUT_MS = 2000;
 const _SMOOTH_SYNC_WINDOW_MS = 12000;
@@ -557,6 +560,22 @@ export function _purgeSmoothUser(tenantId, identity) {
 			count++;
 			if (rec.drainHolds.size === 0) rec.drainHolds = null;
 		}
+		const handover = rec.handovers?.get(targetKey);
+		const existingEntity = rec.authority?.get(targetKey);
+		if (handover) {
+			_smoothFinishHandover(rec, targetKey, handover);
+			count++;
+		} else if (existingEntity?.ws?.__smoothHandover) {
+			_smoothRemoveEntity(rec, targetKey, existingEntity.ws);
+			_smoothClearStandby(rec, targetKey, true);
+			try { _smoothRelayRemove(rec, targetKey); } catch { /* publish failure */ }
+			count++;
+		} else if (rec.standby?.has(targetKey)) {
+			_smoothClearStandby(rec, targetKey, true);
+			count++;
+		}
+		rec.displaced?.delete(targetKey);
+		if (rec.displaced?.size === 0) rec.displaced = null;
 		const ws = rec.registry.get(targetKey);
 		if (ws !== undefined) {
 			_smoothUnregisterSocket(rec, targetKey);
@@ -614,6 +633,9 @@ export function _purgeSmoothUser(tenantId, identity) {
 /** Test seam: clear every smooth record, pending sync, and armed tick. */
 export function _resetSmooth() {
 	for (const rec of _smoothTopics.values()) {
+		_smoothClearHandovers(rec);
+		rec.standby = null;
+		rec.displaced = null;
 		_clearCellTabs(rec);
 		_smoothDetachSockets(rec);
 		if (rec.timer !== null) clearTimer(rec.timer);
@@ -652,6 +674,7 @@ export function _smoothDropForReload() {
 	for (let i = 0; i < dropped.length; i++) {
 		const rec = dropped[i];
 		rec.rearm = false;
+		_smoothClearHandovers(rec);
 		_clearCellTabs(rec, true);
 		_smoothDetachSockets(rec);
 		if (rec.timer !== null) { clearTimer(rec.timer); rec.timer = null; }
@@ -692,14 +715,45 @@ export function _smoothRestoreForReload(entries) {
 		const cluster = rec.platform && rec.platform.smooth;
 		// Sockets that closed while this record was out of `_smoothTopics`
 		// missed `_drainSmoothOnClose`; prune them before restoring.
+		const standbyOnly = cluster && !wasOwned && rec.standby ? new Set() : null;
+		if (standbyOnly) {
+			for (const key of rec.standby.keys()) {
+				if (!rec.registry.has(key)) standbyOnly.add(key);
+			}
+		}
+		if (rec.standby) {
+			for (const [key, set] of [...rec.standby]) {
+				for (const ws of [...set]) {
+					if (!_isSmoothSurrogate(ws) && _smoothClosedWs.has(ws)) set.delete(ws);
+				}
+				if (set.size === 0) rec.standby.delete(key);
+			}
+			if (rec.standby.size === 0) rec.standby = null;
+		}
+		const pendingEdgeHandovers = [];
+		if (standbyOnly) {
+			for (const key of standbyOnly) {
+				if (_smoothHasLiveStandby(rec, key, null)) {
+					if (!rec.displaced?.has(key)) pendingEdgeHandovers.push(key);
+				} else {
+					if (rec.displaced?.delete(key) && rec.displaced.size === 0) rec.displaced = null;
+					if (typeof cluster.relayLeave === 'function') cluster.relayLeave(rec.wireTopic, key, cluster.instanceId);
+				}
+			}
+		}
 		for (const [key, ws] of [...rec.registry]) {
 			if (!_smoothClosedWs.has(ws)) continue;
 			_smoothUnregisterSocket(rec, key);
 			if (rec.syncRate) rec.syncRate.delete(key);
 			if (rec.interest) rec.interest.releaseSubscriber(key);
 			if (rec.cells) _releaseCellSubs(rec, key);
-			if (cluster && !wasOwned && typeof cluster.relayLeave === 'function') {
-				cluster.relayLeave(rec.wireTopic, key, cluster.instanceId);
+			if (cluster && !wasOwned) {
+				if (_smoothHasLiveStandby(rec, key, ws)) {
+					if (!rec.displaced?.has(key)) pendingEdgeHandovers.push(key);
+				} else {
+					if (rec.displaced?.delete(key) && rec.displaced.size === 0) rec.displaced = null;
+					if (typeof cluster.relayLeave === 'function') cluster.relayLeave(rec.wireTopic, key, cluster.instanceId);
+				}
 			}
 		}
 		if (rec.closeMembers) {
@@ -708,19 +762,39 @@ export function _smoothRestoreForReload(entries) {
 					member.wire = false;
 					for (const key of member.keys) {
 						if (rec.cells) _releaseSpectator(rec, ws, key);
-						if (rec.authority.get(key)?.ws === ws) {
-							_smoothRemoveEntity(rec, key, ws);
-							if (rec.syncRate) rec.syncRate.delete(key);
-							if (!cluster) _smoothRelayRemove(rec, key);
+						const existing = rec.authority.get(key);
+						if (existing?.ws === ws) {
+							if (_smoothHasLiveStandby(rec, key, ws)) {
+								rec.authority.ensure(key, { __smoothHandover: true }, existing.state);
+								rec.pendingAcks.delete(key);
+							} else {
+								_smoothRemoveEntity(rec, key, ws);
+								if (rec.syncRate) rec.syncRate.delete(key);
+								if (!cluster) _smoothRelayRemove(rec, key);
+							}
 						}
 					}
+					member.keys.clear();
 					_smoothUntrack(rec, ws, member);
 				} else {
 					_smoothAttachSocket(rec, ws);
 				}
 			}
 		}
-		if ((cluster || rec.authority.size === 0) && rec.registry.size === 0 && rec.syncPending === 0) {
+		const pendingReloadHandovers = [];
+		for (const { key } of rec.authority.catalog()) {
+			const entity = rec.authority.get(key);
+			if (!entity?.ws?.__smoothHandover) continue;
+			if (_smoothHasLiveStandby(rec, key, null)) {
+				const savedStandby = [...(rec.standby?.get(key) ?? [])];
+				pendingReloadHandovers.push({ key, ws: entity.ws, state: entity.state, standby: savedStandby });
+			} else {
+				_smoothRemoveEntity(rec, key, entity.ws);
+				if (rec.syncRate) rec.syncRate.delete(key);
+				if (!cluster) _smoothRelayRemove(rec, key);
+			}
+		}
+		if (_smoothCanForget(rec, cluster)) {
 			_smoothDetachSockets(rec);
 			continue;
 		}
@@ -730,10 +804,35 @@ export function _smoothRestoreForReload(entries) {
 		rec.ownerGeneration++;
 		if (rec.eventSeq < _smoothSeqFloor) rec.eventSeq = _smoothSeqFloor;
 		_smoothTopics.set(name, rec);
-		if (!cluster && rec.pendingAcks.size) _flushSmoothAcks(rec);
-		if (wasOwned && cluster && (rec.registry.size > 0 || rec.syncPending > 0)) {
+		if (!cluster) {
+			for (const h of pendingReloadHandovers) _smoothStartHandover(rec, h.key, h.ws, false, true);
+			if (rec.pendingAcks.size) _flushSmoothAcks(rec);
+		} else if (!wasOwned) {
+			for (const key of pendingEdgeHandovers) {
+				if (!rec.registry.has(key) && _smoothHasLiveStandby(rec, key, null) && !rec.displaced?.has(key)) {
+					_smoothStartHandover(rec, key, null, true, true);
+				}
+			}
+		}
+		if (wasOwned && cluster && (rec.registry.size > 0 || rec.syncPending > 0 || pendingReloadHandovers.length > 0)) {
 			_smoothAcquire(rec, cluster, true).then(ok => {
-				if (!ok || _smoothTopics.get(name) !== rec || !_smoothOwnerValid(rec)) return;
+				if (_smoothTopics.get(name) !== rec) return;
+				if (!ok || !_smoothOwnerValid(rec)) {
+					for (const h of pendingReloadHandovers) _smoothClearStandby(rec, h.key, true);
+					if (_smoothCanForget(rec, cluster)) _smoothForget(rec);
+					return;
+				}
+				for (const h of pendingReloadHandovers) {
+					if (rec.authority.get(h.key) !== undefined) continue;
+					const liveStandby = h.standby.filter(ws => _isSmoothSurrogate(ws) || !_smoothClosedWs.has(ws));
+					if (liveStandby.length === 0) continue;
+					for (const ws of liveStandby) _smoothAddStandby(rec, h.key, ws);
+					const sentinel = { __smoothHandover: true };
+					rec.authority.ensure(h.key, sentinel, h.state);
+					if (rec.cells) _trackCellEntity(rec.cells, h.key);
+					rec.pendingJoins.add(h.key);
+					_smoothStartHandover(rec, h.key, sentinel, false, true);
+				}
 				for (const [key, ws] of [...rec.registry]) {
 					if (_smoothClosedWs.has(ws)) {
 						_smoothUnregisterSocket(rec, key);
@@ -755,7 +854,7 @@ export function _smoothRestoreForReload(entries) {
 				}
 				if (!_smoothOwnerValid(rec)) return;
 				if (rec.authority.size > 0) _armSmoothTick(rec);
-				else if (rec.registry.size === 0) _smoothForget(rec);
+				else if (_smoothCanForget(rec, cluster)) _smoothForget(rec);
 			}, () => {});
 		}
 	}
@@ -875,6 +974,9 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 			// Ownership additionally requires a live monotonic duration deadline.
 			cfg,
 			registry: new Map(),
+			standby: null,
+			handovers: null,
+			displaced: null,
 			// In-flight joins share a wire reservation until every attempt settles.
 			syncJoins: new Map(),
 			syncPending: 0,
@@ -1422,7 +1524,8 @@ function _smoothPublishUpdates(rec, list, packCache, local) {
 		for (let i = 0; i < list.length; i++) {
 			const frame = _smoothWireFrame(rec, 'update', { key: list[i].key, data: list[i].state }, packCache);
 			if (frame === _SMOOTH_PACK_FAILED) continue;
-			const excludeWs = local ? (rec.noEcho && list[i].commanded ? list[i].ws : undefined) : list[i].excludeWs;
+			const rawWs = local ? (rec.noEcho && list[i].commanded ? list[i].ws : undefined) : list[i].excludeWs;
+			const excludeWs = rawWs && !rawWs.__smoothHandover && !rawWs.__smoothServer ? rawWs : undefined;
 			entries.push({ data: frame, excludeWs });
 		}
 		if (entries.length === 0 || (platform.smooth && !_smoothOwnerValid(rec))) return;
@@ -1430,7 +1533,8 @@ function _smoothPublishUpdates(rec, list, packCache, local) {
 		return;
 	}
 	for (let i = 0; i < list.length; i++) {
-		const excludeWs = local ? (rec.noEcho && list[i].commanded ? list[i].ws : undefined) : list[i].excludeWs;
+		const rawWs = local ? (rec.noEcho && list[i].commanded ? list[i].ws : undefined) : list[i].excludeWs;
+		const excludeWs = rawWs && !rawWs.__smoothHandover && !rawWs.__smoothServer ? rawWs : undefined;
 		_smoothPublish(rec, 'update', { key: list[i].key, data: list[i].state }, excludeWs, false, packCache);
 	}
 }
@@ -1606,7 +1710,7 @@ function _smoothAttachSocket(rec, ws) {
 }
 
 function _smoothTrack(rec, ws) {
-	if (!ws || _isSmoothSurrogate(ws) || ws.__smoothServer) return;
+	if (!ws || _isSmoothSurrogate(ws) || ws.__smoothServer || ws.__smoothHandover) return;
 	const members = rec.closeMembers ??= new Map();
 	let member = members.get(ws);
 	if (!member) {
@@ -1626,13 +1730,194 @@ function _smoothUntrack(rec, ws, member) {
 
 function _smoothPruneKey(rec, key, ws) {
 	const member = rec.closeMembers?.get(ws);
-	if (!member || rec.registry.get(key) === ws || rec.authority.get(key)?.ws === ws || rec.cells?.tabs.get(key)?.has(ws)) return;
+	if (!member || rec.registry.get(key) === ws || rec.authority.get(key)?.ws === ws || rec.cells?.tabs.get(key)?.has(ws) || rec.standby?.get(key)?.has(ws)) return;
 	member.keys.delete(key);
 	_smoothUntrack(rec, ws, member);
 }
 
+function _smoothCanForget(rec, cluster = rec.platform && rec.platform.smooth) {
+	if (rec.syncPending > 0) return false;
+	if (rec.registry.size > 0) return false;
+	if (rec.standby?.size) return false;
+	if (rec.handovers?.size) return false;
+	if (cluster && !rec.owned) return true;
+	return rec.authority.size === 0;
+}
+
+function _smoothAddStandby(rec, key, ws) {
+	if (!ws || ws.__smoothServer || ws.__smoothHandover) return;
+	if (!_isSmoothSurrogate(ws) && _smoothClosedWs.has(ws)) return;
+	const map = rec.standby ??= new Map();
+	let set = map.get(key);
+	if (!set) map.set(key, set = new Set());
+	set.add(ws);
+	if (!_isSmoothSurrogate(ws)) _smoothTrack(rec, ws)?.keys.add(key);
+}
+
+function _smoothRemoveStandby(rec, key, ws) {
+	const set = rec.standby?.get(key);
+	if (!set || !set.delete(ws)) return false;
+	if (set.size === 0) {
+		rec.standby.delete(key);
+		if (rec.standby.size === 0) rec.standby = null;
+	}
+	if (!_isSmoothSurrogate(ws)) _smoothPruneKey(rec, key, ws);
+	return true;
+}
+
+function _smoothClearStandby(rec, key, dropSurrogates = false) {
+	const set = rec.standby?.get(key);
+	if (!set) return;
+	rec.standby.delete(key);
+	if (rec.standby.size === 0) rec.standby = null;
+	for (const ws of set) {
+		if (_isSmoothSurrogate(ws)) {
+			if (dropSurrogates && rec.authority.get(key)?.ws !== ws) {
+				rec.surrogates.delete(ws.originInstance + '\u0000' + key);
+			}
+		} else {
+			_smoothPruneKey(rec, key, ws);
+		}
+	}
+}
+
+function _smoothHasLiveStandby(rec, key, excludeWs) {
+	const set = rec.standby?.get(key);
+	if (!set) return false;
+	for (const ws of [...set]) {
+		if (ws === excludeWs || (!_isSmoothSurrogate(ws) && _smoothClosedWs.has(ws))) {
+			set.delete(ws);
+			if (!_isSmoothSurrogate(ws)) _smoothPruneKey(rec, key, ws);
+		}
+	}
+	if (set.size === 0) {
+		rec.standby.delete(key);
+		if (rec.standby.size === 0) rec.standby = null;
+		return false;
+	}
+	return true;
+}
+
+function _smoothSendResyncTo(rec, ws, received = false, localEdge = false) {
+	if (!ws || _isSmoothSurrogate(ws) || ws.__smoothServer || ws.__smoothHandover || _smoothClosedWs.has(ws)) return;
+	const platform = rec.platform;
+	if (!localEdge && platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
+	try {
+		if (rec.codec && rec.caps.sendWire) {
+			platform.sendWire(ws, rec.wireTopic, 'resync', {}, rec.codec);
+		} else if (rec.caps.send) {
+			platform.send(ws, rec.wireTopic, 'resync', {}, { compress: false });
+		}
+	} catch { /* closing socket */ }
+}
+
+function _smoothSendResync(rec, key, received) {
+	if (typeof key === 'string') {
+		const seen = new Set();
+		const active = rec.registry.get(key);
+		if (active !== undefined) {
+			seen.add(active);
+			_smoothSendResyncTo(rec, active, received);
+		}
+		const set = rec.standby?.get(key);
+		if (set) {
+			for (const ws of set) {
+				if (seen.has(ws)) continue;
+				seen.add(ws);
+				_smoothSendResyncTo(rec, ws, received);
+			}
+		}
+		return;
+	}
+	const seen = new Set();
+	for (const ws of rec.registry.values()) {
+		if (seen.has(ws)) continue;
+		seen.add(ws);
+		_smoothSendResyncTo(rec, ws, received);
+	}
+	if (rec.standby) {
+		for (const set of rec.standby.values()) {
+			for (const ws of set) {
+				if (seen.has(ws)) continue;
+				seen.add(ws);
+				_smoothSendResyncTo(rec, ws, received);
+			}
+		}
+	}
+}
+
+function _smoothNotifyStandby(rec, key, localEdge) {
+	const set = rec.standby?.get(key);
+	if (!set) return;
+	let hasSurrogate = false;
+	for (const ws of [...set]) {
+		if (_isSmoothSurrogate(ws)) {
+			hasSurrogate = true;
+		} else {
+			_smoothSendResyncTo(rec, ws, false, localEdge);
+		}
+	}
+	if (hasSurrogate && !localEdge) {
+		const cluster = rec.platform && rec.platform.smooth;
+		if (cluster && _smoothOwnerValid(rec) && typeof cluster.relayBroadcast === 'function') {
+			cluster.relayBroadcast(rec.wireTopic, 'resync', { key }, undefined, rec.eventSeq++, rec.ownerEpoch);
+		}
+	}
+}
+
+function _smoothCancelHandover(rec, key) {
+	const handover = rec.handovers?.get(key);
+	if (!handover) return;
+	if (handover.timer !== null) clearTimer(handover.timer);
+	handover.timer = null;
+	rec.handovers.delete(key);
+	if (rec.handovers.size === 0) rec.handovers = null;
+}
+
+function _smoothClearHandovers(rec) {
+	if (!rec.handovers) return;
+	for (const handover of rec.handovers.values()) {
+		if (handover.timer !== null) clearTimer(handover.timer);
+		handover.timer = null;
+	}
+	rec.handovers.clear();
+	rec.handovers = null;
+}
+
+function _smoothFinishHandover(rec, key, handover) {
+	if (rec.handovers?.get(key) !== handover) return;
+	_smoothCancelHandover(rec, key);
+	if (_smoothTopics.get(rec.name) !== rec) return;
+	const cluster = rec.platform && rec.platform.smooth;
+	_smoothClearStandby(rec, key, !handover.localEdge);
+	if (rec.displaced?.delete(key) && rec.displaced.size === 0) rec.displaced = null;
+	if (handover.localEdge) {
+		if (cluster && !_smoothOwnerValid(rec) && !rec.registry.has(key) && !_smoothJoinPending(rec, key) && typeof cluster.relayLeave === 'function') {
+			try { cluster.relayLeave(rec.wireTopic, key, cluster.instanceId); } catch { /* coordinator failure */ }
+		}
+	} else if (handover.ws !== null && rec.authority.get(key)?.ws === handover.ws) {
+		_smoothRemoveEntity(rec, key, handover.ws);
+		if (handover.closing && rec.syncRate) rec.syncRate.delete(key);
+		try { _smoothRelayRemove(rec, key); } catch { /* publish failure */ }
+	}
+	if (_smoothCanForget(rec, cluster)) _smoothForget(rec);
+}
+
+function _smoothStartHandover(rec, key, sentinelWs, localEdge, closing) {
+	_smoothCancelHandover(rec, key);
+	const map = rec.handovers ??= new Map();
+	const handover = { timer: null, ws: sentinelWs, localEdge, closing };
+	map.set(key, handover);
+	handover.timer = setTimer(() => _smoothFinishHandover(rec, key, handover), _SMOOTH_HANDOVER_MS);
+	_smoothNotifyStandby(rec, key, localEdge);
+}
+
 export function _smoothRegisterSocket(rec, key, ws, order = 0) {
 	const previous = rec.registry.get(key);
+	if (previous && previous !== ws) _smoothAddStandby(rec, key, previous);
+	_smoothRemoveStandby(rec, key, ws);
+	const handover = rec.handovers?.get(key);
+	if (handover && (handover.localEdge || handover.ws === null)) _smoothCancelHandover(rec, key);
 	rec.registry.set(key, ws);
 	if (rec.lcDeparted?.size) _smoothRejoinLc(rec, key);
 	if (rec.cells) {
@@ -1715,6 +2000,8 @@ function _smoothRetirePlayer(rec, key) {
 	rec.cells?.lastPos.delete(key);
 	const entity = rec.authority.get(key);
 	if (entity === undefined || entity.ws?.__smoothServer) return 0;
+	_smoothCancelHandover(rec, key);
+	_smoothClearStandby(rec, key, true);
 	const ws = entity.ws;
 	_smoothRemoveEntity(rec, key, ws);
 	if (_isSmoothSurrogate(ws)) rec.surrogates.delete(ws.originInstance + '\u0000' + key);
@@ -1739,6 +2026,17 @@ function _smoothCommitParticipant(rec, key, ws, initial, view, order) {
 function _smoothEnsureJoined(rec, key, ws, initial, view = undefined, order = 0) {
 	const existing = rec.authority.get(key);
 	const previousWs = existing?.ws;
+	if (previousWs && previousWs !== ws && !previousWs.__smoothServer && !previousWs.__smoothHandover) {
+		_smoothAddStandby(rec, key, previousWs);
+		if (_isSmoothSurrogate(previousWs)) {
+			const cluster = rec.platform && rec.platform.smooth;
+			if (cluster && _smoothOwnerValid(rec) && typeof cluster.relayBroadcast === 'function') {
+				cluster.relayBroadcast(rec.wireTopic, '__displaced', { key, origin: previousWs.originInstance }, undefined, rec.eventSeq++, rec.ownerEpoch);
+			}
+		}
+	}
+	_smoothRemoveStandby(rec, key, ws);
+	_smoothCancelHandover(rec, key);
 	if (ws && view !== undefined && order >= (rec.views.get(ws)?.order ?? 0)) {
 		// A newly mounted predictor starts its ids at one, even if its socket
 		// survives. Rebind through the authority's public ownership boundary
@@ -2192,7 +2490,7 @@ function _smoothPublishEvent(rec, cluster, epoch, wire, opts, authorWs, authorKe
 		}
 		if (valid && !valid()) return;
 	}
-	const isServer = !!(authorWs && authorWs.__smoothServer);
+	const isServer = !!(authorWs && (authorWs.__smoothServer || authorWs.__smoothHandover));
 	const isLiveLocal = Boolean(authorWs && !isSurrogate && !isServer && !_smoothClosedWs.has(authorWs));
 	if (rec.cells !== null && !isGlobal) {
 		const entry = _smoothResolveEventCell(rec, authorKey, opts);
@@ -3530,6 +3828,20 @@ function _smoothCompareEpoch(a, b) {
 
 function _smoothDemote(rec) {
 	_clearSmoothSleepers(rec);
+	_smoothClearHandovers(rec);
+	rec.displaced = null;
+	if (rec.standby) {
+		for (const [key, set] of [...rec.standby]) {
+			for (const ws of [...set]) {
+				if (_isSmoothSurrogate(ws)) {
+					set.delete(ws);
+					rec.surrogates.delete(ws.originInstance + '\u0000' + key);
+				}
+			}
+			if (set.size === 0) rec.standby.delete(key);
+		}
+		if (rec.standby.size === 0) rec.standby = null;
+	}
 	rec.owned = false;
 	rec.ownerDeadline = 0;
 	rec.ownerGeneration++;
@@ -3545,7 +3857,7 @@ function _smoothDemote(rec) {
 		rec.tickHealth.achievedHz = null;
 	}
 	_smoothClearSnapshotState(rec);
-	if (rec.registry.size === 0 && rec.syncPending === 0 && _smoothTopics.get(rec.name) === rec) _smoothForget(rec);
+	if (_smoothCanForget(rec) && _smoothTopics.get(rec.name) === rec) _smoothForget(rec);
 }
 
 function _smoothClockFenced(rec) {
@@ -3582,6 +3894,7 @@ function _smoothAcceptEpoch(rec, epoch, owner) {
 	if (order > 0) {
 		if (rec.ownerEpoch !== null && _smoothCompareEpoch(epoch, rec.ownerEpoch) > 0) _smoothDemote(rec);
 		rec.lastSeenEpoch = epoch;
+		rec.displaced = null;
 		rec.cells?.announced?.clear();
 		_clearSmoothSleepers(rec);
 		rec.lastSeenOwner = owner ?? null;
@@ -3657,6 +3970,7 @@ function _smoothPreV1Received(rec, owner) {
 	if (owner !== undefined && owner !== rec.lastSeenOwner) {
 		// The first broadcast identifies the owner of the seeded roster.
 		if (rec.lastSeenOwner !== null) _clearSmoothSleepers(rec);
+		rec.displaced = null;
 		rec.lastSeenOwner = owner;
 		rec.lastSeenSeq = -1;
 	}
@@ -3947,6 +4261,9 @@ function _smoothAcquire(rec, cluster, restoring = false) {
 				// A reacquisition starts with no queued commands or state from the old
 				// tenure. Reconnecting clients rebind from the persisted snapshot.
 				if (rec.ownerEpoch !== null) {
+					_smoothClearHandovers(rec);
+					rec.standby = null;
+					rec.displaced = null;
 					rec.drainHolds = null;
 					rec.authority = rec.runtime.createSmoothAuthority({ apply: _smoothApply(rec.cfg.apply, Boolean(rec.cells)), onMissing: rec.cfg.onMissing,
 						queueCap: rec.cfg.queueCap, maxCommandsPerTick: rec.cfg.maxCommandsPerTick });
@@ -4506,8 +4823,8 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 		}
 	}
 	if (rec.authority.size === 0) {
-		if (rec.registry.size === 0) _smoothForget(rec);
-		else if (cluster && rec.cfg.interest?.observer && !rec.syncPending && _smoothOwnerValid(rec, epoch)) {
+		if (_smoothCanForget(rec, cluster)) _smoothForget(rec);
+		else if (cluster && rec.cfg.interest?.observer && !rec.syncPending && !rec.handovers?.size && _smoothOwnerValid(rec, epoch)) {
 			// A live camera still needs its subscriptions, but the next
 			// player can join on another node without waiting out this lease.
 			_smoothDemote(rec);
@@ -4846,6 +5163,95 @@ function _smoothReportFailure(rec, err, wrapped, phase) {
 }
 
 /**
+ * End one socket's membership in one smooth room (used by socket close and
+ * explicit view leave). Preserves an entity for up to 5 seconds when another
+ * open connection of the same identity is on standby, notifying it to resync.
+ * @param {any} rec
+ * @param {any} ws
+ * @param {boolean} closing
+ * @returns {{ error: unknown } | undefined}
+ */
+function _smoothLeaveRoom(rec, ws, closing) {
+	const member = rec.closeMembers?.get(ws);
+	if (!member || _smoothTopics.get(rec.name) !== rec) return undefined;
+	let failure;
+	const cluster = rec.platform && rec.platform.smooth;
+	// Keep joins indexed until the awaiting handler commits, including the
+	// interval after its reply has removed the correlation from pendingSync.
+	const departures = cluster ? new Set() : null;
+	if (member.joins) for (const [corr, key] of member.joins) {
+		const pending = rec.pendingSync.get(corr);
+		if (pending) {
+			rec.pendingSync.delete(corr);
+			if (pending.timer !== null) clearTimer(pending.timer);
+			if (rec.displaced?.delete(pending.identity) && rec.displaced.size === 0) rec.displaced = null;
+			pending.resolve(null);
+		}
+		departures?.add(key);
+	}
+	member.joins = null;
+	member.wire = false;
+	const keys = [...member.keys];
+	for (const key of keys) {
+		if (_smoothRemoveStandby(rec, key, ws)) {
+			const pendingHandover = rec.handovers?.get(key);
+			if (pendingHandover && !_smoothHasLiveStandby(rec, key, ws)) {
+				_smoothFinishHandover(rec, key, pendingHandover);
+			} else if (departures && !rec.registry.has(key) && !_smoothHasLiveStandby(rec, key, ws)) {
+				departures.add(key);
+			}
+		}
+		let wasRegistered = false;
+		if (rec.registry.get(key) === ws) {
+			wasRegistered = true;
+			_smoothUnregisterSocket(rec, key);
+			if (closing && rec.syncRate) rec.syncRate.delete(key);
+			if (rec.interest) rec.interest.releaseSubscriber(key);
+			if (rec.cells) _releaseCellSubs(rec, key);
+			departures?.add(key);
+		}
+		if (rec.cells) _releaseSpectator(rec, ws, key);
+		const ownedEntity = rec.authority.get(key);
+		if (ownedEntity?.ws === ws) {
+			if (_smoothHasLiveStandby(rec, key, ws)) {
+				const sentinel = { __smoothHandover: true };
+				rec.authority.ensure(key, sentinel, ownedEntity.state);
+				rec.pendingAcks.delete(key);
+				_smoothPruneKey(rec, key, ws);
+				_smoothStartHandover(rec, key, sentinel, false, closing);
+			} else {
+				_smoothRemoveEntity(rec, key, ws);
+				if (closing && rec.syncRate) rec.syncRate.delete(key);
+				try { _smoothRelayRemove(rec, key); }
+				catch (error) { failure ??= { error }; }
+			}
+		} else if (wasRegistered && ownedEntity === undefined && (!cluster || _smoothOwnerValid(rec)) && _smoothHasLiveStandby(rec, key, ws)) {
+			// An observer tab left while another tab of the same identity is open.
+			_smoothStartHandover(rec, key, null, false, closing);
+		}
+	}
+	if (member.keys.size) member.keys.clear();
+	_smoothUntrack(rec, ws, member);
+	if (departures && !_smoothOwnerValid(rec)) {
+		for (const key of departures) {
+			if (!rec.registry.has(key) && !_smoothJoinPending(rec, key)) {
+				if (_smoothHasLiveStandby(rec, key, ws)) {
+					if (!rec.displaced?.has(key)) _smoothStartHandover(rec, key, null, true, closing);
+				} else {
+					if (rec.displaced?.delete(key) && rec.displaced.size === 0) rec.displaced = null;
+					if (typeof cluster.relayLeave === 'function') {
+						try { cluster.relayLeave(rec.wireTopic, key, cluster.instanceId); }
+						catch (error) { failure ??= { error }; }
+					}
+				}
+			}
+		}
+	}
+	if (_smoothCanForget(rec, cluster)) _smoothForget(rec);
+	return failure;
+}
+
+/**
  * Close-path drain: remove every smooth entity owned by a closing socket,
  * broadcast its departure, and drop topic records that emptied out.
  * @param {any} ws
@@ -4856,51 +5262,9 @@ export function _drainSmoothOnClose(ws) {
 	// A publish or relay failure must not strand the remaining identities on
 	// this socket. Surface the first failure after draining all its rooms.
 	let failure;
-	for (const rec of rooms) {
-		const member = rec.closeMembers.get(ws);
-		if (!member || _smoothTopics.get(rec.name) !== rec) continue;
-		const cluster = rec.platform && rec.platform.smooth;
-		// Keep joins indexed until the awaiting handler commits, including the
-		// interval after its reply has removed the correlation from pendingSync.
-		const departures = cluster ? new Set() : null;
-		if (member.joins) for (const [corr, key] of member.joins) {
-			const pending = rec.pendingSync.get(corr);
-			if (pending) {
-				rec.pendingSync.delete(corr);
-				if (pending.timer !== null) clearTimer(pending.timer);
-				pending.resolve(null);
-			}
-			departures?.add(key);
-		}
-		member.joins = null;
-		member.wire = false;
-		for (const key of member.keys) {
-			if (rec.registry.get(key) === ws) {
-				_smoothUnregisterSocket(rec, key);
-				if (rec.syncRate) rec.syncRate.delete(key);
-				if (rec.interest) rec.interest.releaseSubscriber(key);
-				if (rec.cells) _releaseCellSubs(rec, key);
-				departures?.add(key);
-			}
-			if (rec.cells) _releaseSpectator(rec, ws, key);
-			if (rec.authority.get(key)?.ws === ws) {
-				_smoothRemoveEntity(rec, key, ws);
-				if (rec.syncRate) rec.syncRate.delete(key);
-				try { _smoothRelayRemove(rec, key); }
-				catch (error) { failure ??= { error }; }
-			}
-		}
-		if (member.keys.size) member.keys.clear();
-		_smoothUntrack(rec, ws, member);
-		if (departures && !_smoothOwnerValid(rec) && typeof cluster.relayLeave === 'function') {
-			for (const key of departures) {
-				if (!rec.registry.has(key) && !_smoothJoinPending(rec, key)) {
-					try { cluster.relayLeave(rec.wireTopic, key, cluster.instanceId); }
-					catch (error) { failure ??= { error }; }
-				}
-			}
-		}
-		if (rec.registry.size === 0 && (cluster && !rec.owned || rec.authority.size === 0)) _smoothForget(rec);
+	for (const rec of [...rooms]) {
+		const err = _smoothLeaveRoom(rec, ws, true);
+		if (err) failure ??= err;
 	}
 	if (failure) throw failure.error;
 }
@@ -4939,6 +5303,9 @@ function _smoothForget(rec) {
 	// A parked join still owns this record. Its finalizer reclaims an empty
 	// record after all concurrent joins have settled.
 	if (rec.syncPending > 0) return;
+	_smoothClearHandovers(rec);
+	rec.standby = null;
+	rec.displaced = null;
 	if (rec.entityPhase) _resetPhases(rec);
 	_clearCellTabs(rec);
 	_smoothDetachSockets(rec);
@@ -5023,6 +5390,7 @@ function _smoothSendSyncFrame(rec, send) {
 // One reservation and correlation span all attempts. Keep it cancellable by
 // close and reload even while a retry waits for the shared acquisition.
 async function _smoothRequestSync(rec, cluster, identity, corr, ws, assertActive) {
+	if (rec.displaced?.delete(identity) && rec.displaced.size === 0) rec.displaced = null;
 	const deadline = monotonicNow() + _SMOOTH_SYNC_WINDOW_MS;
 	const pending = { resolve: null, timer: null, ws, identity, acquiring: false };
 	const wait = (acquiring, ms) => new Promise((resolve, reject) => {
@@ -5082,7 +5450,7 @@ function _smoothHoldSync(rec, cluster, identity, origin, corr, answer) {
 			} finally {
 				if (rec.heldSync === held) rec.heldSync = null;
 				rec.syncPending--;
-				if (!rec.syncPending && !rec.registry.size && (!rec.owned || !rec.authority.size) && _smoothTopics.get(rec.name) === rec) {
+				if (_smoothCanForget(rec, cluster) && _smoothTopics.get(rec.name) === rec) {
 					_smoothForget(rec);
 				}
 			}
@@ -5212,6 +5580,7 @@ function _ensureSmoothCluster(smooth) {
 			if (!pending || pending.acquiring || !Array.isArray(payload?.states)) return;
 			rec.pendingSync.delete(corr);
 			if (pending.timer !== null) clearTimer(pending.timer);
+			if (rec.displaced?.delete(pending.identity) && rec.displaced.size === 0) rec.displaced = null;
 			if (rec.cells?.sleepers && !rec.owned) {
 				if (Number.isFinite(payload.t)) rec.cells.ownerOffset = payload.t - wallEpoch();
 				// The owner sends its full roster. Seed off-screen sleepers too,
@@ -5301,6 +5670,17 @@ function _ensureSmoothCluster(smooth) {
 			if (accepted === null) return;
 			if (seq <= rec.lastSeenSeq) return;
 			rec.lastSeenSeq = seq;
+			if (event === 'resync') {
+				if (!rec.owned) _smoothSendResync(rec, data?.key, accepted);
+				return;
+			}
+			if (event === '__displaced') {
+				if (!rec.owned && data?.origin === smooth.instanceId && typeof data.key === 'string') {
+					(rec.displaced ??= new Set()).add(data.key);
+					if (rec.handovers?.get(data.key)?.localEdge) _smoothCancelHandover(rec, data.key);
+				}
+				return;
+			}
 			if (rec.interest !== null && !rec.owned) {
 				if (event === 'update' && data && rec.registry.size > 0) {
 					// Buffer into the shadow catalog (the non-owner's running view) and
@@ -5364,7 +5744,8 @@ function _ensureSmoothCluster(smooth) {
 			}
 		},
 		// Owner: a remote client left. Drop its surrogate entity and broadcast
-		// the removal so every instance forgets it.
+		// the removal so every instance forgets it, unless another open
+		// connection of the same identity is waiting to take over.
 		onLeave: (wireTopic, identity, originInstance) => {
 			const rec = _smoothRecByWire(wireTopic);
 			if (!rec || rec.platform?.smooth !== smooth) return;
@@ -5374,12 +5755,27 @@ function _ensureSmoothCluster(smooth) {
 			const surrogate = rec.surrogates.get(key);
 			if (surrogate === undefined) return;
 			rec.surrogates.delete(key);
+			if (_smoothRemoveStandby(rec, identity, surrogate)) {
+				const pendingHandover = rec.handovers?.get(identity);
+				if (pendingHandover && !_smoothHasLiveStandby(rec, identity, surrogate)) {
+					_smoothFinishHandover(rec, identity, pendingHandover);
+					return;
+				}
+			}
+			const existing = rec.authority.get(identity);
+			if (existing?.ws === surrogate && _smoothHasLiveStandby(rec, identity, surrogate)) {
+				const sentinel = { __smoothHandover: true };
+				rec.authority.ensure(identity, sentinel, existing.state);
+				rec.pendingAcks.delete(identity);
+				_smoothStartHandover(rec, identity, sentinel, false, true);
+				return;
+			}
 			const removed = rec.authority.removeWs(surrogate);
 			for (let i = 0; i < removed.length; i++) {
 				if (rec.lcState) _smoothDepartLc(rec, removed[i]);
 				_smoothRelayRemove(rec, removed[i]);
 			}
-			if (rec.authority.size === 0 && rec.registry.size === 0) _smoothForget(rec);
+			if (_smoothCanForget(rec)) _smoothForget(rec);
 		},
 		// Owner: a non-owner forwarded a client's shot. Resolve it against the ring
 		// using the EDGE-measured durations (reach width + rewind age) applied to the
@@ -5975,6 +6371,11 @@ function _smoothWorld(rec) {
 					updates[index] = null;
 					removedUpdate = true;
 				}
+			}
+			_smoothCancelHandover(rec, key);
+			_smoothClearStandby(rec, key, true);
+			if (_isSmoothSurrogate(existing.ws)) {
+				rec.surrogates.delete(existing.ws.originInstance + '\u0000' + key);
 			}
 			_smoothRemoveEntity(rec, key, existing.ws);
 			if (rec.interest || rec.cells) _smoothUnregisterSocket(rec, key);
@@ -6590,7 +6991,7 @@ export const _smoothRegister = function smooth(config) {
 		const rec = _smoothRecord(name, cfg, ctx.platform, rt, _platformSource(ctx));
 		const key = _getSurfaceIdentityKey(ctx, isShared);
 		if (ctx.ws && _smoothClosedWs.has(ctx.ws)) {
-			if (rec.authority.size === 0 && rec.registry.size === 0) _smoothForget(rec);
+			if (_smoothCanForget(rec)) _smoothForget(rec);
 			throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during smooth sync');
 		}
 		const superseded = () => {
@@ -6667,7 +7068,7 @@ export const _smoothRegister = function smooth(config) {
 			// entry minted after it would be orphaned in `rec.syncRate` forever, one
 			// per attacker socket, keyed by a guest id nothing can re-derive.
 			if (ctx.ws && _smoothClosedWs.has(ctx.ws)) {
-				if (rec.authority.size === 0 && rec.registry.size === 0 && rec.timer === null) _smoothForget(rec);
+				if (rec.timer === null && _smoothCanForget(rec)) _smoothForget(rec);
 				throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during smooth sync');
 			}
 			if (_smoothTopics.get(name) !== rec) {
@@ -6880,11 +7281,19 @@ export const _smoothRegister = function smooth(config) {
 				const liveRec = _smoothTopics.get(name);
 				const stillJoining = _smoothJoinPending(rec, key) ||
 					(liveRec && liveRec !== rec && (liveRec.registry.has(key) || _smoothJoinPending(liveRec, key)));
-				if (!stillJoining && typeof cluster.relayLeave === 'function') {
-					_smoothSendSyncFrame(rec, () => cluster.relayLeave(rec.wireTopic, key, cluster.instanceId));
+				if (!stillJoining) {
+					if (_smoothHasLiveStandby(rec, key, ctx.ws)) {
+						if (!rec.displaced?.has(key)) _smoothStartHandover(rec, key, null, true, true);
+					} else {
+						_smoothCancelHandover(rec, key);
+						if (rec.displaced?.delete(key) && rec.displaced.size === 0) rec.displaced = null;
+						if (typeof cluster.relayLeave === 'function') {
+							_smoothSendSyncFrame(rec, () => cluster.relayLeave(rec.wireTopic, key, cluster.instanceId));
+						}
+					}
 				}
 			}
-			if (rec.syncPending === 0 && rec.registry.size === 0 && (!rec.owned && cluster || rec.authority.size === 0)) _smoothForget(rec);
+			if (_smoothCanForget(rec, cluster)) _smoothForget(rec);
 		}
 	});
 

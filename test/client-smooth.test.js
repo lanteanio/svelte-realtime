@@ -1084,4 +1084,194 @@ describe('SmoothEntity shoot', () => {
 		expect(subscribed).toBe(false);
 		view.destroy();
 	});
+
+	it('answers a server resync event in open and suspended tabs, falling back to transport.sync when channel.resync ignores suspended', async () => {
+		const { createSmoothView } = await loadSmoothModule();
+		let currentPhase = 'open';
+		const statusSubs = new Set();
+		const eventSubs = new Set();
+		const status = {
+			subscribe(fn) {
+				statusSubs.add(fn);
+				fn(currentPhase);
+				return () => statusSubs.delete(fn);
+			}
+		};
+		const events = {
+			subscribe(fn) {
+				eventSubs.add(fn);
+				// Stale replay on attach must be ignored.
+				fn({ topic: '__smooth:shape:arena', event: 'resync', data: {} });
+				return () => eventSubs.delete(fn);
+			}
+		};
+		const setPhase = (p) => { currentPhase = p; for (const fn of statusSubs) fn(p); };
+		const emit = (ev) => { for (const fn of eventSubs) fn(ev); };
+
+		let transport;
+		const ch = mockChannel();
+		ch.topic = '__smooth:shape:arena';
+		ch.resync = vi.fn(() => {
+			if (currentPhase === 'open') Promise.resolve().then(() => transport.sync());
+			// Simulate an adapter whose channel.resync() no-ops while suspended.
+		});
+		const sync = vi.fn(async () => ({ topic: 'shape:arena', you: 'ann', t: Date.now(), ack: 0, states: [] }));
+		const centerSend = vi.fn();
+		const rpc = (path) => path.endsWith('/sync') ? sync : { fireAndForget: path.endsWith('/center') ? centerSend : vi.fn(), send: vi.fn() };
+		const adapter = {
+			createSmoothChannel({ transport: t }) {
+				transport = t;
+				return ch;
+			}
+		};
+		const shape = generatedFactory(createSmoothView, adapter, status, rpc, {}, events);
+		const view = shape.smooth('arena', {});
+
+		// Initial replay ignored
+		await Promise.resolve();
+		expect(ch.resync).not.toHaveBeenCalled();
+		expect(sync).not.toHaveBeenCalled();
+
+		// Unrelated topic ignored
+		emit({ topic: '__smooth:shape:other', event: 'resync', data: {} });
+		await Promise.resolve();
+		expect(ch.resync).not.toHaveBeenCalled();
+
+		// Matching topic in 'open' calls channel.resync()
+		emit({ topic: '__smooth:shape:arena', event: 'resync', data: {} });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(ch.resync).toHaveBeenCalledTimes(1);
+		expect(sync).toHaveBeenCalledTimes(1);
+
+		// Reported center is re-sent only after the resync reply completes, not on a frame while sync is in flight
+		view.reportCenter(42, 99);
+		expect(centerSend).toHaveBeenCalledTimes(1);
+		let finishDeferredSync;
+		sync.mockImplementationOnce(() => new Promise((resolve) => { finishDeferredSync = () => resolve({ topic: 'shape:arena', you: 'ann', t: Date.now(), ack: 0, states: [] }); }));
+		emit({ topic: '__smooth:shape:arena', event: 'resync', data: {} });
+		await Promise.resolve();
+		// Frame while sync is still in flight must NOT flush center early
+		ch.frame?.({ x: 0, y: 0 }, new Map());
+		expect(centerSend).toHaveBeenCalledTimes(1);
+		finishDeferredSync();
+		await Promise.resolve();
+		await Promise.resolve();
+		ch.frame?.({ x: 0, y: 0 }, new Map());
+		expect(centerSend).toHaveBeenCalledTimes(2);
+		expect(ch.resync).toHaveBeenCalledTimes(2);
+		expect(sync).toHaveBeenCalledTimes(2);
+
+		// Matching topic in 'suspended' falls back to transport.sync() when channel.resync() is a no-op
+		setPhase('suspended');
+		emit({ topic: '__smooth:shape:arena', event: 'resync', data: {} });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(ch.resync).toHaveBeenCalledTimes(3);
+		expect(sync).toHaveBeenCalledTimes(3);
+
+		// Disconnected does not trigger resync
+		setPhase('disconnected');
+		emit({ topic: '__smooth:shape:arena', event: 'resync', data: {} });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(ch.resync).toHaveBeenCalledTimes(3);
+		expect(sync).toHaveBeenCalledTimes(3);
+
+		// Destroyed view unsubscribes and ignores further events
+		view.destroy();
+		setPhase('open');
+		emit({ topic: '__smooth:shape:arena', event: 'resync', data: {} });
+		await Promise.resolve();
+		expect(ch.resync).toHaveBeenCalledTimes(3);
+		expect(eventSubs.size).toBe(0);
+		expect(statusSubs.size).toBe(0);
+	});
+
+	it('reclaims entity over the real binary-negotiated adapter when a second tab closes', async () => {
+		const { createSmoothView } = await loadSmoothModule();
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const runtime = await import('svelte-adapter-uws/plugins/smooth');
+		const adapter = await import('svelte-adapter-uws/plugins/smooth/client');
+		const network = await import('svelte-adapter-uws/client');
+		const client = await import('../src/client.js');
+		const api = await import('../src/server.js');
+		const hooks = api.realtime();
+		const server = await createTestServer({
+			handler: {
+				...hooks,
+				upgrade(req) {
+					const url = new URL(req.url, 'http://localhost');
+					return { id: url.searchParams.get('id') || 'ann' };
+				}
+			}
+		});
+		const wait = (check) => vi.waitFor(check, { timeout: 5000, interval: 10 });
+		let view, connection, tab2, bob;
+		try {
+			api._setSmoothRuntime(runtime);
+			const shape = api.live.smooth({
+				topic: (_ctx, room) => 'real-handover:' + room,
+				topicArgs: 1,
+				tickMs: 20,
+				initial: { x: 0, y: 0 },
+				apply: (state, cmd) => ({ x: state.x + (cmd.dx || 0), y: state.y })
+			});
+			for (const op of ['Sync', 'Command', 'Action', 'Center']) {
+				api.__register('board/shape/__smooth/' + op.toLowerCase(), shape['__smooth' + op], 'board');
+			}
+
+			// Bob observes over a real WebSocket
+			bob = new WebSocket(server.wsUrl + '?id=bob');
+			const bobFrames = [];
+			bob.addEventListener('message', ({ data }) => { if (typeof data === 'string') bobFrames.push(JSON.parse(data)); });
+			await new Promise((resolve, reject) => { bob.addEventListener('open', resolve, { once: true }); bob.addEventListener('error', reject, { once: true }); });
+			bob.send(JSON.stringify({ rpc: 'board/shape/__smooth/sync', id: 'bob-1', args: ['arena', { __smoothView: crypto.randomUUID() }] }));
+			await wait(() => expect(bobFrames.some((f) => f.topic === '__rpc' && f.event === 'bob-1' && f.data?.ok)).toBe(true));
+
+			// Tab 1 uses the real compiled createSmoothView + real adapter channel (binary wire)
+			connection = network.connect({ url: server.wsUrl + '?id=ann' });
+			const factory = generatedFactory(createSmoothView, adapter, client.status, client.__rpc, network, client.__events);
+			view = factory.smooth('arena', {
+				mode: 'pull',
+				cmdRate: 0,
+				initial: { x: 0, y: 0 },
+				apply: (state, cmd) => ({ x: state.x + (cmd.dx || 0), y: state.y })
+			});
+			await wait(() => expect(view.self).toBe('ann'));
+			view.command({ dx: 20 });
+			view.sample();
+			await wait(() => expect(bobFrames.some((f) => f.event === 'update' && f.data?.key === 'ann' && f.data?.data?.x === 20)).toBe(true));
+
+			// Tab 2 joins as 'ann' and takes ownership
+			tab2 = new WebSocket(server.wsUrl + '?id=ann');
+			const tab2Frames = [];
+			tab2.addEventListener('message', ({ data }) => { if (typeof data === 'string') tab2Frames.push(JSON.parse(data)); });
+			await new Promise((resolve, reject) => { tab2.addEventListener('open', resolve, { once: true }); tab2.addEventListener('error', reject, { once: true }); });
+			tab2.send(JSON.stringify({ rpc: 'board/shape/__smooth/sync', id: 'tab2-1', args: ['arena', { __smoothView: crypto.randomUUID() }] }));
+			await wait(() => expect(tab2Frames.some((f) => f.topic === '__rpc' && f.event === 'tab2-1' && f.data?.ok)).toBe(true));
+
+			const bobBefore = bobFrames.length;
+			const { _smoothTopics } = await import('../src/server/smooth.js');
+			const rec = _smoothTopics.get('real-handover:arena');
+			// Close Tab 2 -> server sends JSON-fallback 'resync' over Tab 1's binary-negotiated socket
+			await new Promise((resolve) => { tab2.addEventListener('close', resolve, { once: true }); tab2.close(); });
+			// Wait until Tab 1's resync completes and clears the handover
+			await wait(() => expect(rec.handovers).toBeNull());
+			expect(rec.authority.get('ann')?.state).toEqual({ x: 20, y: 0 });
+			// Tab 1's next command counts from 20 -> 25
+			view.command({ dx: 5 });
+			view.sample();
+			await wait(() => expect(bobFrames.slice(bobBefore).some((f) => f.event === 'update' && f.data?.key === 'ann' && f.data?.data?.x === 25)).toBe(true));
+			expect(bobFrames.slice(bobBefore).filter((f) => f.event === 'remove' && f.data?.key === 'ann')).toEqual([]);
+		} finally {
+			view?.destroy();
+			if (tab2 && tab2.readyState !== WebSocket.CLOSED) tab2.close();
+			if (bob && bob.readyState !== WebSocket.CLOSED) bob.close();
+			connection?.close();
+			await server.close();
+			api._resetSmooth();
+			api._setSmoothRuntime(null);
+		}
+	}, 20000);
 });

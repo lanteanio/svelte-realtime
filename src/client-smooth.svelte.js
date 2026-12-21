@@ -140,7 +140,10 @@ class SmoothView {
 					this.#pendingCenterResend = this.#lastCenterX !== undefined;
 				}
 				this.#status = s;
-				if (refocused && !this.#pendingCenterResend && this.#centerTimer === null) this.#flushCenter(false);
+				if (refocused) {
+					if (this.#pendingCenterResend) this._resendCenterAfterFrame();
+					else if (this.#centerTimer === null) this.#flushCenter(false);
+				}
 			}));
 		}
 		// Expose this channel's telemetry to the devtools "smooth" tab (dev only -
@@ -275,6 +278,7 @@ class SmoothView {
 		this.#sentCenterX = x;
 		this.#sentCenterY = y;
 		if (this.#minIntervalMs) {
+			this.#cancelCenterTimer();
 			this.#centerTimer = setTimer(() => {
 				this.#centerTimer = null;
 				this.#flushCenter(false);
@@ -310,6 +314,11 @@ class SmoothView {
 	onEvent(handler) {
 		if (!this.#eventHandlers.includes(handler)) this.#eventHandlers = [...this.#eventHandlers, handler];
 		return () => { this.#eventHandlers = this.#eventHandlers.filter(current => current !== handler); };
+	}
+
+	/** @internal Re-send any reported center on the next delivered frame. */
+	_markCenterResend() {
+		if (this.#lastCenterX !== undefined) this.#pendingCenterResend = true;
 	}
 
 	/** @internal @param {() => void} release */
@@ -531,7 +540,7 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 	// A new predictor starts at one, even when the previous view used this
 	// same socket. Keep this identity across resyncs of the same view.
 	const view = randomUuid();
-	let disposed = false, channel;
+	let disposed = false, channel, viewRef;
 	const commands = binaryCommands?.version === 2
 		? bindCommands(adapter, network, { ...target, view }, status, events, binaryCommands)
 		: null;
@@ -540,18 +549,33 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 		? cellKeys(events, () => channel?.resync())
 		: null;
 	let syncGeneration = 0;
+	let inFlightSync = null;
+	let wireTopic = null;
+	let phase = 'idle';
+	let pendingCenterAfterSync = false;
 	const syncArgs = commands ? { ...identity, commandIngress: 2 } : identity;
 	const transport = {
 		async sync() {
 			if (disposed) return null;
 			const generation = ++syncGeneration;
 			const ticket = commands?.beforeSync();
-			const basis = await rpc._sync(...room, syncArgs);
-			if (!disposed && generation === syncGeneration) {
-				keys?.sync(basis);
-				commands?.afterSync(ticket, basis);
+			const run = rpc._sync(...room, syncArgs);
+			inFlightSync = run;
+			try {
+				const basis = await run;
+				if (!disposed && generation === syncGeneration) {
+					if (typeof basis?.topic === 'string' && basis.topic) wireTopic = '__smooth:' + basis.topic;
+					keys?.sync(basis);
+					commands?.afterSync(ticket, basis);
+					if (pendingCenterAfterSync && basis != null) {
+						pendingCenterAfterSync = false;
+						viewRef?._markCenterResend();
+					}
+				}
+				return basis;
+			} finally {
+				if (inFlightSync === run) inFlightSync = null;
 			}
-			return basis;
 		},
 		sendCommand(batch) {
 			if (!disposed && !commands?.batch(batch)) rpc._command.fireAndForget(...room, batch, identity);
@@ -561,12 +585,44 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 		},
 		...(binaryCommands === true && { ingress: { ...target, view } })
 	};
+	function triggerResync() {
+		if (disposed || inFlightSync !== null) return;
+		if (phase !== 'open' && phase !== 'suspended' && phase !== 'idle') return;
+		pendingCenterAfterSync = true;
+		const before = syncGeneration;
+		channel?.resync();
+		// A hidden tab has status 'suspended', where older adapters ignore
+		// channel.resync(). Send the sync directly so the server keeps the
+		// entity alive until the tab comes to the front.
+		if (phase === 'suspended') {
+			Promise.resolve().then(() => {
+				if (!disposed && inFlightSync === null && syncGeneration === before && phase === 'suspended') {
+					transport.sync().catch(() => {});
+				}
+			});
+		}
+	}
+	const stopStatus = status && typeof status.subscribe === 'function'
+		? status.subscribe((s) => { phase = s; })
+		: null;
+	let resyncEventsLive = false;
+	const stopResyncEvents = events && typeof events.subscribe === 'function'
+		? events.subscribe((ev) => {
+			if (!resyncEventsLive || disposed || ev === null || typeof ev !== 'object') return;
+			if (ev.event !== 'resync' || typeof ev.topic !== 'string') return;
+			const targetTopic = channel?.topic || wireTopic;
+			if (targetTopic && ev.topic === targetTopic) triggerResync();
+		})
+		: null;
+	resyncEventsLive = true;
 	function report(point) {
 		if (!disposed && !commands?.center(point)) rpc._center.fireAndForget(...room, point, identity);
 	}
 	function dispose() {
 		if (disposed) return;
 		disposed = true;
+		stopResyncEvents?.();
+		stopStatus?.();
 		keys?.destroy();
 		commands?.destroy();
 	}
@@ -575,6 +631,7 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 		const result = opts.mode === 'pull'
 			? SmoothEntity.pull(channel, status, report, center, events)
 			: new SmoothEntity(channel, status, report, center, events);
+		viewRef = result;
 		result._ownTransport(dispose);
 		return Object.assign(result, {
 			sendAction(data) {

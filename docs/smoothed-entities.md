@@ -109,6 +109,34 @@ Choose one mode per view. The default push mode schedules frames for you and exp
 - **One controller.** Each identity has one entity per topic. Keys follow presence rules, with `identify`-style user keys and per-connection guest keys. The last view to sync owns the entity, so opening a second tab transfers control.
 
   The server silently ignores commands from the previous view. If that view fills its unacknowledged command window, recovery sync takes control back. Send commands from only one view per identity.
+
+  When the controlling connection closes while another open tab of the same identity is still in the room, the server keeps the entity and its state for up to five seconds and prompts the older tabs to resync. The first tab that rejoins takes over from the kept state without peers seeing the entity disappear; if none rejoins in five seconds, the entity is removed.
+- **Entity lifetime and keeping state.** An entity ends as soon as the controlling connection closes and no other open tab of the user takes it over. There is no reconnect grace window as for room presence: after a connection drop or a page reload, peers see the entity disappear and the next join starts from `initial`. `snapshot: true` only restores state when another server takes over the room on a cluster; it does not restore state when a client reconnects.
+
+  To keep state across reconnects, store it in your application (for example in a bounded `Map` updated from `onTick`) and return it synchronously from `initial(key)` (never a Promise):
+
+  <!-- doc-code: ambient names="live" -->
+  ```js
+  const MAX_SAVED = 10000;
+  const saved = new Map();
+
+  function spawn(key) {
+    return { x: 0, y: 0, score: 0 };
+  }
+
+  export const arena = live.smooth({
+    topic: (ctx, id) => 'arena:' + id,
+    apply: (state, cmd) => ({ ...state, x: state.x + (cmd.dx || 0), y: state.y + (cmd.dy || 0) }),
+    initial: (key) => saved.get(key) ?? spawn(key),
+    onTick(world) {
+      for (const { key, state } of world.catalog()) {
+        saved.delete(key);
+        saved.set(key, state);
+        if (saved.size > MAX_SAVED) saved.delete(saved.keys().next().value);
+      }
+    }
+  });
+  ```
 - **Side effects in `apply` must guard on `ctx.firstTime`** - reconciliation replays commands, and the flag is true only on a command's first application. Randomness inside `apply` must come from `ctx.rng` (reseeded per command id, identical on prediction, replay, and the server); `Math.random()` there is the documented mistake that turns every random command into a misprediction.
 
   `ctx.key` names the entity whose command is being applied - the attribution handle for authoritative side effects (who fired the shot, whose action to log): the server sets it for every application, and the owner's own prediction reports the same key (null until the first sync reply announces the identity).
