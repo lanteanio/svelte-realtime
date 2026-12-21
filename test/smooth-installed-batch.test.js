@@ -23,6 +23,9 @@ async function until(check) {
 	}
 }
 
+// No other timer comes near this. The runtime subtracts the time that passed
+// before it armed the tick, so the delay it asks for is a little shorter.
+const TICK_MS = 100_000;
 let sequence = 0;
 let server, clients, ticks, enqueues;
 beforeEach(async () => {
@@ -32,7 +35,7 @@ beforeEach(async () => {
 	// Hold only the realtime smooth tick. Socket I/O and adapter timers stay real.
 	setRuntimeEnv({ timers: {
 		set(callback, ms, ...args) {
-			if (ms !== 37) return setTimeout(callback, ms, ...args);
+			if (!(ms > TICK_MS / 2)) return setTimeout(callback, ms, ...args);
 			const handle = { unref() {} };
 			ticks.set(handle, () => callback(...args));
 			return handle;
@@ -105,7 +108,7 @@ describe('smooth wire delivery with adapter ' + manifest.version, () => {
 		}
 		const name = 'installed' + ++sequence;
 		const shape = live.smooth({
-			topic: 'installed:' + name, tickMs: 37,
+			topic: 'installed:' + name, tickMs: TICK_MS,
 			initial: { x: 0, y: 0 },
 			apply: (state, command) => ({ x: state.x + command.dx, y: 0 }),
 			...(interest ? { interest: { radius: 100, position: state => state } } : {})
