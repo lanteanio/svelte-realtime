@@ -1685,7 +1685,6 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			}
 		} else {
 			_subscribeDenial = _subscribeTracked(ws, topic);
-			if (!_subscribeDenial && _closedWs.has(ws)) _subscribeDenial = 'CONNECTION_CLOSED';
 		}
 		if (_guard) {
 			const unguarded = _endGuardedSubscribe(ws, topic, _guard, _subscribeDenial);
