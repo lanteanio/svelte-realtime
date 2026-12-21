@@ -95,7 +95,7 @@ import { installRevoke, configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_R
 export { configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_REASONS, _resetRevocationRegistry };
 import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-admission.js';
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
-import { installPush, pushHooks, _openPushConnection, _resetPushRegistry, _pushRegistry, _wsToPushUserId, _deregisterPushSession } from './server/push.js';
+import { installPush, pushHooks, _openPushConnection, _resetPushRegistry } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig, _closeRateLimitGuest } from './server/rate-limit.js';
 import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _hasNestedStream, ROUTE_WRAPPER } from './server/stream-declaration.js';
 import { ON_CALL_REFUSED } from './server/registration.js';
@@ -258,7 +258,7 @@ const textDecoder = new TextDecoder();
 //
 // See docs/capacity.md for the full taxonomy.
 
-/** Max distinct userIds tracked in the per-process push registry. WARN-then-skip on cap: new registrations are dropped (the connection still works, it just can't be the target of `live.push({ userId })` until existing entries clear). Matches the cluster-scale convention from svelte-adapter-uws-extensions (`MAX_REGISTRY_SESSIONS_PER_INSTANCE`). */
+/** Max tracked connections in the per-process revocation and push registry. Warns once and closes further identified connections with code `1013` (`revocation_registry_full`) until existing connections close. Matches the cluster-scale convention from svelte-adapter-uws-extensions (`MAX_REGISTRY_SESSIONS_PER_INSTANCE`). */
 export const MAX_PUSH_REGISTRY = 10_000_000;
 
 /** Threshold for the per-process topic-subscribers index. WARN-ONLY: the map keeps growing because eviction would corrupt subscribe / unsubscribe routing. Surfaces a structured warning the first time the threshold is crossed. Matches svelte-adapter-uws `TOPIC_SEQS_WARN_THRESHOLD`. */
@@ -6415,23 +6415,10 @@ function _closeConnectionState(ws, ctx, forTest) {
 	// documents run their final persist-on-empty store and unload.
 	_drainCrdtOnClose(ws);
 
-	// Drain the push registry so a single `export { close }` re-export from
-	// hooks.ws.js covers BOTH the stream-subscription cleanup that has
-	// always lived here AND the per-userId push-registry cleanup that
-	// previously required wiring `pushHooks.close` separately. Idempotent
-	// against repeat calls - a second pass through finds the entry
-	// already removed.
-	const pushUserId = _wsToPushUserId.get(ws);
-	if (pushUserId != null) {
-		_wsToPushUserId.delete(ws);
-		const pushEntry = _pushRegistry.get(pushUserId);
-		// open retires superseded ownership. A tracked current owner must
-		// still have its route; an older socket's later close is untracked.
-		assert(pushEntry !== undefined, 'realtime/push-registry.entry-tracked', { userIdLen: pushUserId.length });
-		if (pushEntry && pushEntry.ws === ws) _pushRegistry.delete(pushUserId);
-	}
-	// Same drain for the sessionId push registry (independent of the userId one).
-	_deregisterPushSession(ws);
+	// Drain the connection registry (shared by live.push, live.notify, and
+	// live.revoke) so a single `export { close }` re-export from hooks.ws.js
+	// covers both stream subscriptions and connection routing. Idempotent
+	// against repeat calls.
 	_deregisterRevocationConnection(ws);
 }
 

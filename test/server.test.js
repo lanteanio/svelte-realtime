@@ -17262,7 +17262,7 @@ describe('assert() helper', () => {
 // - Capacity caps ------------------------------------------------------------
 
 describe('capacity caps', () => {
-	describe('MAX_PUSH_REGISTRY (WARN-then-skip)', () => {
+	describe('MAX_PUSH_REGISTRY (WARN-then-close-1013)', () => {
 		let warnSpy;
 
 		beforeEach(() => {
@@ -17281,7 +17281,7 @@ describe('capacity caps', () => {
 			expect(MAX_PUSH_REGISTRY).toBe(10_000_000);
 		});
 
-		it('skips registration once the cap is hit and warns once', () => {
+		it('rejects additional identified connections once the cap is hit and warns once', () => {
 			_setCapsForTest({ pushRegistry: 3 });
 			const platform = mockPlatform();
 			const ctx = { platform };
@@ -17294,23 +17294,24 @@ describe('capacity caps', () => {
 			pushHooks.open(mockWs({ user_id: 'u4' }), ctx);
 			pushHooks.open(mockWs({ user_id: 'u5' }), ctx);
 
-			expect(warnSpy.mock.calls.map(([message]) => message)).toEqual(expect.arrayContaining([
-				expect.stringContaining('push registry reached MAX_PUSH_REGISTRY=3'),
+			expect(warnSpy.mock.calls.map(([message]) => message)).toEqual([
 				expect.stringContaining('revocation registry reached MAX_PUSH_REGISTRY=3')
-			]));
-			expect(warnSpy).toHaveBeenCalledTimes(2);
+			]);
+			expect(warnSpy).toHaveBeenCalledTimes(1);
 		});
 
-		it('replaces an existing userId without checking the cap (last-write-wins)', () => {
+		it('re-opening an already-tracked socket replaces cleanly at capacity while rejecting an extra socket', () => {
 			_setCapsForTest({ pushRegistry: 2 });
 			const platform = mockPlatform();
 			const ctx = { platform };
 
-			pushHooks.open(mockWs({ user_id: 'u1' }), ctx);
+			const ws1 = mockWs({ user_id: 'u1' });
+			pushHooks.open(ws1, ctx);
 			pushHooks.open(mockWs({ user_id: 'u2' }), ctx);
-			pushHooks.open(mockWs({ user_id: 'u1' }), ctx); // re-register existing
+			pushHooks.open(ws1, ctx); // re-register existing socket
+			expect(warnSpy).not.toHaveBeenCalled();
 
-			// The push route is replaced. Only the independent socket count is full.
+			pushHooks.open(mockWs({ user_id: 'u1' }), ctx); // 3rd distinct socket hits cap
 			expect(warnSpy).toHaveBeenCalledTimes(1);
 			expect(warnSpy.mock.calls[0][0]).toContain('revocation registry reached MAX_PUSH_REGISTRY=2');
 		});
@@ -17322,13 +17323,13 @@ describe('capacity caps', () => {
 
 			pushHooks.open(mockWs({ user_id: 'u1' }), ctx);
 			pushHooks.open(mockWs({ user_id: 'u2' }), ctx);
-			expect(warnSpy).toHaveBeenCalledTimes(2);
+			expect(warnSpy).toHaveBeenCalledTimes(1);
 
 			_resetPushRegistry();
 
 			pushHooks.open(mockWs({ user_id: 'u3' }), ctx);
 			pushHooks.open(mockWs({ user_id: 'u4' }), ctx);
-			expect(warnSpy).toHaveBeenCalledTimes(4);
+			expect(warnSpy).toHaveBeenCalledTimes(2);
 		});
 	});
 

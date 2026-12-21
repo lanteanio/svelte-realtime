@@ -32,7 +32,6 @@ Categories are stable strings prefixed `realtime/<module>.<invariant>` (so the P
 | Category                                              | Where                                       |
 | ----------------------------------------------------- | ------------------------------------------- |
 | `realtime/subscription.bookkeeping.ws-was-tracked`    | Subscribe rollback: forward/reverse subscription indexes agree (**hard tier**: terminates the worker) |
-| `realtime/push-registry.entry-tracked`                | Close hook: registry entry exists for userId |
 | `realtime/lock.waiter.shape`                          | Dequeued lock waiter has resolve+reject     |
 | `realtime/optimistic.queue.serverValue-iff-nonempty`  | Server-merge path: `_serverValue` set when queue non-empty |
 | `realtime/optimistic.queue.drain-precondition`        | `_drainQueue` called only with empty queue  |

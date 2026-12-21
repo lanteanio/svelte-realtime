@@ -87,6 +87,8 @@ Message text on the wrapped `TIMEOUT` is preserved verbatim from the underlying 
 
 Multi-device users see most-recent-connection-wins routing within each instance, and cluster-wide most-recent-wins via the registry's Redis hash when cluster routing is configured (see [Cluster routing](#cluster-routing) below).
 
+When the newest connection closes on this instance, the next newest open connection for that `userId` takes over automatically. Note that an older connection can already be dead on the network before the adapter closes it (default `idleTimeout` is 120 seconds); if the newer tab closes during that window, `live.push` targets the dead older connection and rejects with `TIMEOUT` instead of `NOT_FOUND`.
+
 Older connections still receive topic publishes via their own subscriptions; only push routing flips. Anonymous connections (identify returning null/undefined) are silently skipped at registration so they cannot be push targets.
 
 ## Routing by session
@@ -105,7 +107,7 @@ A push/notify target names exactly one of `{ userId }`, `{ sessionId }`, or `{ t
 
 The userId and sessionId registries are independent: one connection can register under both, either, or neither, and the same `pushHooks.open` / `pushHooks.close` maintain both.
 
-Session routing is **resume-aware** by the same last-write-wins lifecycle as userId - a session that reconnects with the same id flips the target to its live socket, so a push always reaches the session's current connection. `NOT_FOUND` is thrown when no connection is registered for the sessionId.
+Session routing is **resume-aware** by the same most-recent-open-connection lifecycle as userId - a session that opens another tab or reconnects with the same id routes to the newest socket, and when that socket closes the next newest open socket for that session takes over. `NOT_FOUND` is thrown only when no open connection remains for the sessionId.
 
 To reach a session on another instance with `live.push({ sessionId })`, use a remote registry that registers session keys and implements `requestSession`. The extensions string-key registry registers those keys when you supply `sessionIdentify`.
 

@@ -1,6 +1,7 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { live, pushHooks, _resetForget, _resetPushRegistry } from '../src/server.js';
-import { _pushRegistry, _pushSessionRegistry, _wsToPushUserId, _wsToPushSessionId, _purgePushUser } from '../src/server/push.js';
+import { _purgePushUser } from '../src/server/push.js';
+import { _revocationByUserId, _revocationBySessionId, _latestPushUser, _latestPushSession } from '../src/server/revoke.js';
 import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
 import { state } from '../src/server/state.js';
 
@@ -28,16 +29,14 @@ describe('push erasure uses registration identity', () => {
 		broken = true;
 		for (const { ws } of [olderA, currentA, currentB, other]) ws.getUserData.mockImplementation(() => { throw new Error('closed'); });
 		const removed = mode === 'direct' ? _purgePushUser('a', 'same') : (await live.forget('same', { tenantId: 'a' })).surfaces.push;
-		expect(removed).toBe(2);
-		expect(_pushRegistry.get('same').ws).toBe(currentB.ws);
-		expect(_pushRegistry.get('other').ws).toBe(other.ws);
-		expect([..._pushSessionRegistry.keys()].sort()).toEqual(['b', 'other']);
-		expect(_wsToPushSessionId.has(olderA.ws)).toBe(false);
-		expect(_wsToPushSessionId.has(currentA.ws)).toBe(false);
-		expect(_wsToPushSessionId.get(currentB.ws)).toBe('b');
+		expect(removed).toBe(3);
+		expect(_latestPushUser('same')?.ws).toBe(currentB.ws);
+		expect(_latestPushUser('other')?.ws).toBe(other.ws);
+		expect([..._revocationBySessionId.keys()].sort()).toEqual(['b', 'other']);
+		expect(_latestPushSession('b')?.ws).toBe(currentB.ws);
 		expect(_purgePushUser('b', 'same')).toBe(2);
-		expect(_pushRegistry.has('same')).toBe(false);
-		expect(_pushSessionRegistry.has('b')).toBe(false);
+		expect(_revocationByUserId.has('same')).toBe(false);
+		expect(_revocationBySessionId.has('b')).toBe(false);
 	});
 
 	it('keeps captured scope when user data and the tenant resolver change', () => {
@@ -46,7 +45,7 @@ describe('push erasure uses registration identity', () => {
 		member.data.tenant = 'a';
 		_setTenantResolver(() => 'a');
 		expect(_purgePushUser('a', 'same')).toBe(0);
-		expect(_pushRegistry.get('same').ws).toBe(member.ws);
+		expect(_latestPushUser('same')?.ws).toBe(member.ws);
 		_resetTenantResolver();
 		expect(_purgePushUser(null, 'same')).toBe(0);
 		expect(_purgePushUser('b', 'same')).toBe(2);
@@ -55,61 +54,70 @@ describe('push erasure uses registration identity', () => {
 	it('matches the null tenant exactly even without a resolver', () => {
 		const member = open('same', 'session', null);
 		expect(_purgePushUser('a', 'same')).toBe(0);
-		expect(_pushRegistry.get('same').ws).toBe(member.ws);
+		expect(_latestPushUser('same')?.ws).toBe(member.ws);
 		_setTenantResolver(() => 'a');
 		expect(_purgePushUser('a', 'same')).toBe(0);
-		expect(_pushSessionRegistry.get('session').ws).toBe(member.ws);
+		expect(_latestPushSession('session')?.ws).toBe(member.ws);
 		expect(_purgePushUser(null, 'same')).toBe(2);
 	});
 
-	it('preserves a session replaced by another tenant', () => {
+	it('preserves routes held by another tenant on colliding userId and sessionId', () => {
 		_setTenantResolver(user => user.tenant);
 		open('same', 'shared-session', 'a');
 		const otherTenant = open('same', 'shared-session', 'b');
 		open('same', 'own-session', 'a');
-		expect(_purgePushUser('a', 'same')).toBe(2);
-		expect(_pushRegistry.has('same')).toBe(false);
-		expect([..._pushSessionRegistry.keys()]).toEqual(['shared-session']);
-		expect(_pushSessionRegistry.get('shared-session').ws).toBe(otherTenant.ws);
-		expect(_purgePushUser('b', 'same')).toBe(1);
+		expect(_purgePushUser('a', 'same')).toBe(3);
+		expect(_latestPushUser('same')?.ws).toBe(otherTenant.ws);
+		expect([..._revocationBySessionId.keys()]).toEqual(['shared-session']);
+		expect(_latestPushSession('shared-session')?.ws).toBe(otherTenant.ws);
+		expect(_purgePushUser('b', 'same')).toBe(2);
+		expect(_revocationByUserId.has('same')).toBe(false);
+		expect(_revocationBySessionId.size).toBe(0);
 	});
 
-	it('attributes a session even when the user registry is full', () => {
+	it('replaces a re-opened socket cleanly at capacity while rejecting an extra socket', () => {
 		_setTenantResolver(user => user.tenant);
 		const limit = state.maxPushRegistry;
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		try {
-			// Revocation and push routes share the cap and a new socket over it is
-			// refused, so the user registry fills first when a socket changes identity.
 			state.maxPushRegistry = 1;
 			const member = open('retained', null, 'a');
 			member.data.userId = 'same';
 			member.data.sessionId = 'session';
 			pushHooks.open(member.ws, { platform: strictPlatform });
-			expect(_pushRegistry.has('same')).toBe(false);
-			expect(_pushSessionRegistry.get('session').ws).toBe(member.ws);
-			expect(_purgePushUser('a', 'same')).toBe(1);
-			expect(_pushRegistry.has('retained')).toBe(true);
-			expect(_pushSessionRegistry.has('session')).toBe(false);
+			expect(_revocationByUserId.has('retained')).toBe(false);
+			expect(_latestPushUser('same')?.ws).toBe(member.ws);
+			expect(_latestPushSession('session')?.ws).toBe(member.ws);
+
+			const extraEnd = vi.fn();
+			const extra = { getUserData: () => ({ userId: 'overflow', sessionId: 'overflow-s', tenant: 'a' }), end: extraEnd };
+			pushHooks.open(extra, { platform: strictPlatform });
+			expect(extraEnd).toHaveBeenCalledWith(1013, 'revocation_registry_full');
+			expect(_revocationByUserId.has('overflow')).toBe(false);
+			expect(_revocationBySessionId.has('overflow-s')).toBe(false);
+
+			expect(_purgePushUser('a', 'same')).toBe(2);
+			expect(_revocationByUserId.has('same')).toBe(false);
+			expect(_revocationBySessionId.has('session')).toBe(false);
 		} finally {
 			state.maxPushRegistry = limit;
 			warn.mockRestore();
 		}
 	});
 
-	it('keeps close bookkeeping for a socket registered again in another tenant', () => {
+	it('replaces old tenant and session ownership when a socket re-opens in another tenant', () => {
 		_setTenantResolver(user => user.tenant);
 		const member = open('same', 'old-session', 'a');
 		member.data.tenant = 'b';
 		member.data.sessionId = 'new-session';
 		pushHooks.open(member.ws, { platform: strictPlatform });
-		expect(_purgePushUser('a', 'same')).toBe(1);
-		expect(_pushRegistry.get('same').ws).toBe(member.ws);
-		expect(_wsToPushUserId.get(member.ws)).toBe('same');
-		expect(_wsToPushSessionId.get(member.ws)).toBe('new-session');
+		expect(_revocationBySessionId.has('old-session')).toBe(false);
+		expect(_purgePushUser('a', 'same')).toBe(0);
+		expect(_latestPushUser('same')?.ws).toBe(member.ws);
+		expect(_latestPushSession('new-session')?.ws).toBe(member.ws);
 		pushHooks.close(member.ws);
-		expect(_pushRegistry.has('same')).toBe(false);
-		expect(_pushSessionRegistry.size).toBe(0);
+		expect(_revocationByUserId.has('same')).toBe(false);
+		expect(_revocationBySessionId.size).toBe(0);
 	});
 
 	it.each(['tenant', 'session', 'user-data'])('does not partially replace registrations when %s validation fails', mode => {
@@ -122,9 +130,7 @@ describe('push erasure uses registration identity', () => {
 			candidate.getUserData = () => { throw new Error('unavailable'); };
 		}
 		expect(() => pushHooks.open(candidate, { platform: strictPlatform })).toThrow();
-		expect(_pushRegistry.get('same').ws).toBe(original.ws);
-		expect(_pushSessionRegistry.get('session').ws).toBe(original.ws);
-		expect(_wsToPushUserId.has(candidate)).toBe(false);
-		expect(_wsToPushSessionId.has(candidate)).toBe(false);
+		expect(_latestPushUser('same')?.ws).toBe(original.ws);
+		expect(_latestPushSession('session')?.ws).toBe(original.ws);
 	});
 });

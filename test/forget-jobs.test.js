@@ -8,9 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash, createHmac } from 'node:crypto';
 import {
 	live, configureForget, configureWebhooks, createForgetJobStore, createDeadLetterStore, listForgetJobs, resumeForgetJobs,
-	abandonForgetJob, _resetForget, setOperationalEventSink
+	abandonForgetJob, _resetForget, _resetPushRegistry, setOperationalEventSink
 } from '../src/server.js';
-import { _pushRegistry } from '../src/server/push.js';
 import { _crdtDecls } from '../src/server/crdt.js';
 import { _resetReplayRouting } from '../src/server/replay-routing.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
@@ -60,7 +59,7 @@ beforeEach(() => {
 });
 afterEach(() => {
 	_resetForget();
-	_pushRegistry.clear();
+	_resetPushRegistry();
 	_crdtDecls.clear();
 	configureWebhooks({ deadLetter: false });
 	restoreSink();

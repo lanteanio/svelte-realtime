@@ -6,7 +6,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { live, configureForget, createForgetJobStore, setBus, realtime, pushHooks, _resetForget, _resetPushRegistry } from '../src/server.js';
-import { _pushRegistry, _wsToPushUserId } from '../src/server/push.js';
+import { _revocationByUserId, _revocationBySessionId, _latestPushUser } from '../src/server/revoke.js';
 import { _presenceRef, _rateLimits, state } from '../src/server/state.js';
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
 import { _tenantKey, _tenantTopic, _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
@@ -48,7 +48,7 @@ describe('live.forget - input validation', () => {
 		configureForget({ store: { purgeUser }, jobs: true });
 		registerPush('anon');
 		await expect(live.forget('anon', { tenantId: null, onForget })).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
-		expect(_pushRegistry.has('anon')).toBe(true);
+		expect(_revocationByUserId.has('anon')).toBe(true);
 		expect(purgeUser).not.toHaveBeenCalled();
 		expect(onForget).not.toHaveBeenCalled();
 	});
@@ -82,13 +82,13 @@ describe('live.forget - worker erasure in a cluster', () => {
 		setBus(bus);
 		registerPush('u1');
 		await expect(live.forget('u1', { scope: 'cluster' })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
-		expect(_pushRegistry.has('u1')).toBe(true);
+		expect(_revocationByUserId.has('u1')).toBe(true);
 		await expect(live.forget('u1')).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
-		expect(_pushRegistry.has('u1')).toBe(true);
+		expect(_revocationByUserId.has('u1')).toBe(true);
 		await expect(live.forget('u1', { scope: 'worker' })).resolves.toEqual({
 			ok: true, at: expect.any(Number), rowsAffected: 1, surfaces: expect.objectContaining({ push: 1 })
 		});
-		expect(_pushRegistry.has('u1')).toBe(false);
+		expect(_revocationByUserId.has('u1')).toBe(false);
 	});
 
 	it.each([
@@ -114,7 +114,7 @@ describe('live.forget - worker erasure in a cluster', () => {
 		expect(begin).toHaveBeenCalledWith(expect.objectContaining({ id: result.job }));
 		expect(purgeUser).toHaveBeenCalledTimes(1);
 		expect(onForget).toHaveBeenCalledTimes(1);
-		expect(_pushRegistry.has('u1')).toBe(false);
+		expect(_revocationByUserId.has('u1')).toBe(false);
 	});
 
 	it.each([{ scope: 'worker' }])('requires a configured generation token with options %j', async (options) => {
@@ -129,9 +129,9 @@ describe('live.forget - worker erasure in a cluster', () => {
 		registerPush('u1');
 		const aggregateErasure = await store.issueErasure();
 		await expect(live.forget('u1', options)).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
-		expect(_pushRegistry.has('u1')).toBe(true);
+		expect(_revocationByUserId.has('u1')).toBe(true);
 		await expect(live.forget('u1', { ...options, aggregateErasure })).resolves.toMatchObject({ ok: true, surfaces: { push: 1 } });
-		expect(_pushRegistry.has('u1')).toBe(false);
+		expect(_revocationByUserId.has('u1')).toBe(false);
 	});
 
 	it('finishes an admitted job and requires coordination for later calls', async () => {
@@ -156,8 +156,8 @@ describe('live.forget - worker erasure in a cluster', () => {
 		await expect(live.forget('u2', { tenantId: null, scope: 'worker' })).resolves.toMatchObject({ ok: true, surfaces: { push: 1 } });
 		expect(purgeUser).toHaveBeenCalledTimes(2);
 		expect(onForget).toHaveBeenCalledTimes(1);
-		expect(_pushRegistry.has('u1')).toBe(false);
-		expect(_pushRegistry.has('u2')).toBe(false);
+		expect(_revocationByUserId.has('u1')).toBe(false);
+		expect(_revocationByUserId.has('u2')).toBe(false);
 	});
 });
 
@@ -175,7 +175,7 @@ describe('live.forget - tenantId under a tenant resolver', () => {
 		await expect(live.forget('u1', {})).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
 		await expect(live.forget('u1', { tenantId: undefined })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
 		// Nothing was erased by the rejected calls.
-		expect(_pushRegistry.has('u1')).toBe(true);
+		expect(_revocationByUserId.has('u1')).toBe(true);
 	});
 
 	it('accepts an explicit null tenantId as the untenanted scope', async () => {
@@ -196,14 +196,14 @@ describe('live.forget - tenantId under a tenant resolver', () => {
 });
 
 describe('live.forget - push registry', () => {
-	it('drops the user entry and its ws reverse mapping', async () => {
-		const ws = registerPush('u1');
+	it('drops the user entry and leaves other users intact', async () => {
+		registerPush('u1');
 		registerPush('u2');
 
 		const res = await live.forget('u1');
-		expect(_pushRegistry.has('u1')).toBe(false);
-		expect(_wsToPushUserId.has(ws)).toBe(false);
-		expect(_pushRegistry.has('u2')).toBe(true);
+		expect(_revocationByUserId.has('u1')).toBe(false);
+		expect(_latestPushUser('u1')).toBeUndefined();
+		expect(_revocationByUserId.has('u2')).toBe(true);
 		expect(res.surfaces.push).toBe(1);
 	});
 
@@ -752,7 +752,7 @@ describe('live.forget - onForget audit hook', () => {
 		registerPush('u1');
 		const res = await live.forget('u1', { onForget: () => { throw new Error('hook boom'); } });
 		expect(res.ok).toBe(true);
-		expect(_pushRegistry.has('u1')).toBe(false);
+		expect(_revocationByUserId.has('u1')).toBe(false);
 	});
 });
 
@@ -934,13 +934,12 @@ describe('live.forget - tenant scoping of push, smooth and dead-letter', () => {
 
 		const resA = await live.forget('u1', { tenantId: 'a' });
 		expect(resA.surfaces.push).toBe(0);
-		expect(_pushRegistry.get('u1')?.ws).toBe(wsB);
-		expect(_wsToPushUserId.get(wsB)).toBe('u1');
+		expect(_latestPushUser('u1')?.ws).toBe(wsB);
 
 		const resB = await live.forget('u1', { tenantId: 'b' });
 		expect(resB.surfaces.push).toBe(1);
-		expect(_pushRegistry.has('u1')).toBe(false);
-		expect(_wsToPushUserId.has(wsB)).toBe(false);
+		expect(_revocationByUserId.has('u1')).toBe(false);
+		expect(_latestPushUser('u1')).toBeUndefined();
 	});
 
 	it('smooth: only records whose topic is inside the tenant scope are purged', async () => {
@@ -1066,7 +1065,6 @@ describe('live.forget - cascade.crdt whole-document drop', () => {
 
 describe('live.forget - cross-socket push sessions', () => {
 	it('drains session entries the user holds on sockets other than the routing socket', async () => {
-		const { _pushSessionRegistry } = await import('../src/server/push.js');
 		// A session the user registered from ANOTHER socket (superseded routing).
 		registerPush('u1', { sessionId: 'sess-other' });
 		registerPush('u1');
@@ -1075,11 +1073,9 @@ describe('live.forget - cross-socket push sessions', () => {
 
 		const res = await live.forget('u1');
 
-		expect(_pushRegistry.has('u1')).toBe(false);
-		expect(_pushSessionRegistry.has('sess-other')).toBe(false);
-		expect(_pushSessionRegistry.has('sess-stranger')).toBe(true);
+		expect(_revocationByUserId.has('u1')).toBe(false);
+		expect(_revocationBySessionId.has('sess-other')).toBe(false);
+		expect(_revocationBySessionId.has('sess-stranger')).toBe(true);
 		expect(res.surfaces.push).toBe(2);
-
-		_pushSessionRegistry.clear();
 	});
 });

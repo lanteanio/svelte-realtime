@@ -19,7 +19,7 @@ import {
 	_lazyQueue,
 	state
 } from './state.js';
-import { _pushRegistry, _pushSessionRegistry } from './push.js';
+import { _revocationByUserId, _revocationBySessionId } from './revoke.js';
 import { _throttles, _debounces } from './publish-helpers.js';
 import { _tenantConfigRegistry } from './tenant.js';
 import { _isShuttingDown, inFlightCount } from './lifecycle.js';
@@ -121,7 +121,7 @@ export function introspect(options = {}) {
 		handlers,
 		topics: _topicSnapshot(options.topics === true),
 		transport,
-		push: { users: _pushRegistry.size, sessions: _pushSessionRegistry.size },
+		push: { users: _revocationByUserId.size, sessions: _revocationBySessionId.size },
 		cron,
 		reactive: {
 			derived: derivedRegistry.size,

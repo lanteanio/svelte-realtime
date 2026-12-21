@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import { live, configureForget, startForgetCluster, pushHooks, _resetPushRegistry, realtime } from '../src/server.js';
 import { _setForgetClusterActive } from '../src/server/aggregate-generation.js';
-import { _pushRegistry } from '../src/server/push.js';
+import { _revocationByUserId } from '../src/server/revoke.js';
 import { state } from '../src/server/state.js';
 
 let client;
@@ -94,7 +94,7 @@ it('retains the first successful steps and their counts when retrying an incompl
 	expect(Object.keys(error)).not.toContain('workers');
 	register();
 	await client.drain();
-	expect(_pushRegistry.has('target')).toBe(true);
+	expect(_revocationByUserId.has('target')).toBe(true);
 	expect((await client.status(error.job)).workers.local).toMatchObject({
 		status: 'completed', rowsAffected: 3, surfaces: { durable: 2, push: 1 }
 	});
@@ -149,7 +149,7 @@ it('fails closed before any local change if the intent cannot be committed', asy
 	await open(store);
 	register();
 	await expect(live.forget('target')).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE', job: expect.any(String) });
-	expect(_pushRegistry.has('target')).toBe(true);
+	expect(_revocationByUserId.has('target')).toBe(true);
 });
 
 it('refuses a local-only roster and a response missing a participant', async () => {

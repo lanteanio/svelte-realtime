@@ -298,8 +298,8 @@ describe('tenant ownership during socket cleanup', () => {
 				assert.equal(_rpcAdmissionSnapshot().active, 1);
 				assert.equal(_rpcAdmissionSnapshot().openSignals, ${mode === 'queued-only' ? 1 : 0});
 				assert.equal(platform.sent.find(row => row.event === 'queued')?.data.code, 'CONNECTION_CLOSED');
-				const { _pushRegistry, _pushSessionRegistry } = await import(new URL('./server/push.js', ${JSON.stringify(serverUrl)}));
-				assert.equal(_pushRegistry.size, 0); assert.equal(_pushSessionRegistry.size, 0);
+				const { _revocationByUserId, _revocationBySessionId } = await import(new URL('./server/revoke.js', ${JSON.stringify(serverUrl)}));
+				assert.equal(_revocationByUserId.size, 0); assert.equal(_revocationBySessionId.size, 0);
 				release();
 				for (let i = 0; i < 5; i++) await flush();
 				assert.deepEqual([_rpcAdmissionSnapshot().active, _rpcAdmissionSnapshot().queued, _rpcAdmissionSnapshot().openSignals], [0, 0, 0]);
@@ -437,8 +437,8 @@ describe('tenant ownership during socket cleanup', () => {
 			assert.equal(signal.aborted, true); assert.equal(stopped, true);
 			assert.equal(_smoothTopics.has('@t/original/entities'), false);
 			assert.equal(authority.has('@t/original/document'), false);
-			const { _pushRegistry, _pushSessionRegistry } = await import(new URL('./server/push.js', ${JSON.stringify(serverUrl)}));
-			assert.equal(_pushRegistry.size, 0); assert.equal(_pushSessionRegistry.size, 0);
+			const { _revocationByUserId, _revocationBySessionId } = await import(new URL('./server/revoke.js', ${JSON.stringify(serverUrl)}));
+			assert.equal(_revocationByUserId.size, 0); assert.equal(_revocationBySessionId.size, 0);
 			assert.equal(_rpcAdmissionSnapshot().active, 0);
 			assert.equal(platform.published.some(row => row.topic.includes('@t/other/') || row.topic === 'manual'), false);
 			api._resetSmooth(); api._resetCrdt();
@@ -467,8 +467,8 @@ describe('tenant ownership during socket cleanup', () => {
 					for (let i = 0; i < 5; i++) await flush();
 					assert.deepEqual(seen, [{ tenantId: 'original', topic: '@t/original/updates' }]);
 					assert.deepEqual(platform.published.map(row => row.topic), ['@t/original/departures', '@t/original/app-departures']);
-					${action === 'close' ? `const { _pushRegistry, _pushSessionRegistry } = await import(new URL('./server/push.js', ${JSON.stringify(serverUrl)}));
-					assert.equal(_pushRegistry.size, 0); assert.equal(_pushSessionRegistry.size, 0);` : ''}
+					${action === 'close' ? `const { _revocationByUserId, _revocationBySessionId } = await import(new URL('./server/revoke.js', ${JSON.stringify(serverUrl)}));
+					assert.equal(_revocationByUserId.size, 0); assert.equal(_revocationBySessionId.size, 0);` : ''}
 				`));
 			});
 		}
@@ -485,8 +485,8 @@ describe('tenant ownership during socket cleanup', () => {
 			broken = true;
 			api.close(ws, { platform });
 			for (let i = 0; i < 5; i++) await flush();
-			const { _pushRegistry, _pushSessionRegistry } = await import(new URL('./server/push.js', ${JSON.stringify(serverUrl)}));
-			assert.equal(_pushRegistry.size, 0); assert.equal(_pushSessionRegistry.size, 0);
+			const { _revocationByUserId, _revocationBySessionId } = await import(new URL('./server/revoke.js', ${JSON.stringify(serverUrl)}));
+			assert.equal(_revocationByUserId.size, 0); assert.equal(_revocationBySessionId.size, 0);
 			assert.equal(invoked, 0); assert.equal(platform.published.length, 0);
 			assert.equal(JSON.stringify(diagnostics).includes('private/tenant-value'), false);
 			assert.equal(diagnostics.some(record => record.event === 'close.tenant.failed'), true);

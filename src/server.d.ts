@@ -1844,10 +1844,11 @@ export function shortCodes(config?: { secret?: string; length?: number; rounds?:
 export const MAX_AGGREGATE_BUCKETS: number;
 
 /**
- * Maximum entries in the per-userId connection registry that backs
- * `live.push({ userId })` / `live.notify`. Saturation behaviour is
- * WARN-once and skip new registrations; existing entries continue to
- * route. Default 10,000,000.
+ * Maximum tracked connections in the per-process connection registry that
+ * backs `live.revoke`, `live.push`, and `live.notify`. At the cap, logs a
+ * warning once and closes additional identified connections with WebSocket
+ * close code `1013` (`revocation_registry_full`) until existing connections
+ * close. Default 10,000,000.
  */
 export const MAX_PUSH_REGISTRY: number;
 

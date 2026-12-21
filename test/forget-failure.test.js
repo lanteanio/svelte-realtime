@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { live, configureForget, configureWebhooks, _resetForget, __registerAggregate, _activateDerived, _resetAggregates } from '../src/server.js';
-import { _pushRegistry } from '../src/server/push.js';
+import { live, configureForget, configureWebhooks, _resetForget, _resetPushRegistry, __registerAggregate, _activateDerived, _resetAggregates } from '../src/server.js';
 import { aggregateRegistry } from '../src/server/state.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { _crdtDecls } from '../src/server/crdt.js';
@@ -21,7 +20,7 @@ afterEach(() => {
 	_resetForget();
 	_resetAggregates();
 	configureWebhooks({ deadLetter: false });
-	_pushRegistry.clear();
+	_resetPushRegistry();
 	_crdtDecls.clear();
 	restoreSink();
 });

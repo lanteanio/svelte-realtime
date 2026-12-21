@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import { live, realtime, configureForget, configureWebhooks, createForgetJobStore, resumeForgetJobs, pushHooks, __register, handleRpc, _resetForget, _resetPushRegistry, _resetCrdt, _prepareHmr } from '../src/server.js';
-import { _pushRegistry } from '../src/server/push.js';
+import { _revocationByUserId } from '../src/server/revoke.js';
 import { _crdtDecls } from '../src/server/crdt.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
 import { state } from '../src/server/state.js';
@@ -43,7 +43,7 @@ describe('forget scope with configured tenant-qualified stores', () => {
 			await expect(live.forget('member', options)).rejects.toMatchObject({
 				code: 'INVALID_REQUEST', message: expect.stringContaining('tenantId')
 			});
-			expect(_pushRegistry.has('member')).toBe(true);
+			expect(_revocationByUserId.has('member')).toBe(true);
 			expect(purge).not.toHaveBeenCalled();
 		}
 	});
@@ -54,7 +54,7 @@ describe('forget scope with configured tenant-qualified stores', () => {
 		await expect(live.forget('member', { tenantId: null })).resolves.toMatchObject({
 			ok: true, surfaces: { push: 1 }
 		});
-		expect(_pushRegistry.has('member')).toBe(false);
+		expect(_revocationByUserId.has('member')).toBe(false);
 		expect(purge.mock.calls).toEqual([kind === 'durable' ? [null, 'member', true] : [null, 'member']]);
 	});
 

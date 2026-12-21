@@ -1,9 +1,8 @@
 // @ts-check
-import { _registerRevocationConnection, _deregisterRevocationConnection, _purgeRevocationUser, _resetRevocationSockets } from './revoke.js';
+import { _registerRevocationConnection, _deregisterRevocationConnection, _purgeRevocationUser, _resetRevocationSockets, _latestPushUser, _latestPushSession } from './revoke.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
 import { _openRpcConnection } from './rpc-admission.js';
-import { assert } from '../shared/assert.js';
 import { _validIdReason, _MAX_USER_ID_LENGTH } from './validate.js';
 import { _IS_DEV } from './env.js';
 import { state, _closedWs } from './state.js';
@@ -12,56 +11,6 @@ import { _armWireSubscribe } from './reactive.js';
 import { hasPlatformCapability } from './platform-contract.js';
 import { _ensureTopicBroadcastWired, _tryTopicBroadcast } from './topic-broadcast.js';
 import { close } from '../server.js';
-
-/**
- * Per-userId connection registry. Source of truth for `live.push({ userId })`
- * routing. Populated by `pushHooks.open`, drained by `pushHooks.close`.
- * Stores the platform alongside the ws so the wrapper can call
- * `platform.request(ws, ...)` without separate threading.
- *
- * Last-write-wins on multi-device: a second connection by the same user
- * replaces the first as the push target. Older connections still receive
- * topic publishes via their own subscriptions; only push routing flips.
- * Cluster-wide push (any instance routing to any user's ws) is a separate
- * primitive in the extensions package.
- * @type {Map<string, { ws: any, platform: any, tenantId: string | null }>}
- */
-export const _pushRegistry = new Map();
-
-/**
- * Reverse index from the current route-owning ws to its userId. Used by
- * `pushHooks.close` to deregister without re-running identify(ws),
- * which may not be reliable on close (some platforms clear userData).
- * Replacing a route retires the previous socket's reverse ownership, so its
- * later close cannot claim a route the newest socket already closed.
- * WeakMap so sockets remain GC-eligible if close is missed.
- * @type {WeakMap<object, string>}
- */
-export const _wsToPushUserId = new WeakMap();
-
-/**
- * Per-sessionId connection registry. Source of truth for
- * `live.push({ sessionId })` routing. Independent of the userId registry: a
- * connection may carry a userId, a sessionId, both, or neither. Resume-aware
- * by the same last-write-wins lifecycle as the userId registry - a session that
- * reconnects with the same id re-runs `pushHooks.open` and the entry flips to the
- * live socket. Cluster-wide sessionId routing is a separate extensions primitive.
- * @type {Map<string, { ws: any, platform: any, tenantId: string | null, userId: string | null }>}
- */
-export const _pushSessionRegistry = new Map();
-
-/**
- * Reverse index from ws back to its registered sessionId (mirror of
- * `_wsToPushUserId`). WeakMap so sockets stay GC-eligible if close is missed.
- * @type {WeakMap<object, string>}
- */
-export const _wsToPushSessionId = new WeakMap();
-
-/** One-shot flag for the MAX_PUSH_REGISTRY warning (userId). Reset by `_resetPushRegistry`. */
-let _pushRegistryWarnFired = false;
-
-/** One-shot flag for the MAX_PUSH_REGISTRY warning (sessionId). Reset by `_resetPushRegistry`. */
-let _pushSessionRegistryWarnFired = false;
 
 /** One-shot flag for cross-tenant push route collision warning. Reset by `_resetPushRegistry`. */
 let _pushCrossTenantWarnFired = false;
@@ -271,85 +220,18 @@ export function _openPushConnection(ws, ctx) {
 		return _registerRevocationConnection(ws, platform, null, null, tenant);
 	}
 	const tenantId = _isTenancyEnabled() ? _resolveTenant(ws.getUserData?.()) : null;
+	// Look up the prior newest route before registering so dev cross-tenant
+	// collision checks compare against the route this socket supersedes.
+	const checkCollision = _IS_DEV && _isTenancyEnabled() && !_pushCrossTenantWarnFired;
+	const rawPrevUser = checkCollision && userId != null && userId !== '' ? _latestPushUser(userId) : undefined;
+	const rawPrevSession = checkCollision && sessionId != null && sessionId !== '' ? _latestPushSession(sessionId) : undefined;
+	const prevUser = rawPrevUser && rawPrevUser.ws === ws ? rawPrevUser.uPrev : rawPrevUser;
+	const prevSession = rawPrevSession && rawPrevSession.ws === ws ? rawPrevSession.sPrev : rawPrevSession;
 	if (!_registerRevocationConnection(ws, platform, userId || null, sessionId || null, tenantId)) {
-		// Revocation cap rejected and closed this socket: never clobber a live
-		// push route with the closed socket or bind ingress policy onto it.
-		if (userId != null && userId !== '' && _pushRegistry.size >= state.maxPushRegistry && !_pushRegistry.has(userId) && !_pushRegistryWarnFired) {
-			_pushRegistryWarnFired = true;
-			console.warn(
-				"[svelte-realtime] push registry reached MAX_PUSH_REGISTRY=" + state.maxPushRegistry +
-				"; new userIds will not be registered for `live.push({ userId })` until existing entries clear.\n" +
-				"  This usually indicates push registrations are not being released on disconnect.\n" +
-				"  Check that hooks.ws.js wires `pushHooks.close` and that the upstream identify(ws) is stable per-user.\n" +
-				"  See: https://svti.me/push-registry"
-			);
-		}
-		if (sessionId != null && sessionId !== '' && _pushSessionRegistry.size >= state.maxPushRegistry && !_pushSessionRegistry.has(sessionId) && !_pushSessionRegistryWarnFired) {
-			_pushSessionRegistryWarnFired = true;
-			console.warn(
-				"[svelte-realtime] push session registry reached MAX_PUSH_REGISTRY=" + state.maxPushRegistry +
-				"; new sessionIds will not be registered for `live.push({ sessionId })` until existing entries clear.\n" +
-				"  This usually indicates push registrations are not being released on disconnect.\n" +
-				"  Check that hooks.ws.js wires `pushHooks.close` and that the upstream sessionIdentify(ws) is stable per-session.\n" +
-				"  See: https://svti.me/push-registry"
-			);
-		}
 		return false;
 	}
-
-	// Anonymous connections may still register a session below.
-	if (userId != null && userId !== '') {
-		if (_pushRegistry.size >= state.maxPushRegistry && !_pushRegistry.has(userId)) {
-			if (!_pushRegistryWarnFired) {
-				_pushRegistryWarnFired = true;
-				console.warn(
-					"[svelte-realtime] push registry reached MAX_PUSH_REGISTRY=" + state.maxPushRegistry +
-					"; new userIds will not be registered for `live.push({ userId })` until existing entries clear.\n" +
-					"  This usually indicates push registrations are not being released on disconnect.\n" +
-					"  Check that hooks.ws.js wires `pushHooks.close` and that the upstream identify(ws) is stable per-user.\n" +
-					"  See: https://svti.me/push-registry"
-				);
-			}
-		} else {
-			const previous = _pushRegistry.get(userId);
-			if (previous && previous.ws !== ws) {
-				if (_isTenancyEnabled() && previous.tenantId !== tenantId) _warnCrossTenantPushCollision('userId');
-				if (_wsToPushUserId.get(previous.ws) === userId) {
-					_wsToPushUserId.delete(previous.ws);
-				}
-			}
-			_pushRegistry.set(userId, { ws, platform, tenantId });
-			_wsToPushUserId.set(ws, userId);
-		}
-	}
-
-	// sessionId registration (independent of userId). Resume-aware by the same
-	// last-write-wins lifecycle: a session reconnecting with the same id re-runs
-	// open and the entry flips to the live socket.
-	if (sessionId != null && sessionId !== '') {
-		if (_pushSessionRegistry.size >= state.maxPushRegistry && !_pushSessionRegistry.has(sessionId)) {
-			if (!_pushSessionRegistryWarnFired) {
-				_pushSessionRegistryWarnFired = true;
-				console.warn(
-					"[svelte-realtime] push session registry reached MAX_PUSH_REGISTRY=" + state.maxPushRegistry +
-					"; new sessionIds will not be registered for `live.push({ sessionId })` until existing entries clear.\n" +
-					"  This usually indicates push registrations are not being released on disconnect.\n" +
-					"  Check that hooks.ws.js wires `pushHooks.close` and that the upstream sessionIdentify(ws) is stable per-session.\n" +
-					"  See: https://svti.me/push-registry"
-				);
-			}
-		} else {
-			const previous = _pushSessionRegistry.get(sessionId);
-			if (previous && previous.ws !== ws) {
-				if (_isTenancyEnabled() && previous.tenantId !== tenantId) _warnCrossTenantPushCollision('sessionId');
-				if (_wsToPushSessionId.get(previous.ws) === sessionId) {
-					_wsToPushSessionId.delete(previous.ws);
-				}
-			}
-			_pushSessionRegistry.set(sessionId, { ws, platform, tenantId, userId: userId || null });
-			_wsToPushSessionId.set(ws, sessionId);
-		}
-	}
+	if (prevUser && prevUser.ws !== ws && prevUser.tenantId !== tenantId) _warnCrossTenantPushCollision('userId');
+	if (prevSession && prevSession.ws !== ws && prevSession.tenantId !== tenantId) _warnCrossTenantPushCollision('sessionId');
 	return true;
 }
 
@@ -407,62 +289,24 @@ export const pushHooks = {
 			return;
 		}
 		// Direct one-arg call (legacy, tests, custom flows): drain the
-		// push registries only. The stream-subscription bookkeeping path
-		// requires `ctx.platform` for `__onUnsubscribe` callbacks; without
-		// it, the safe behavior is "do what the original signature did."
-		const userId = _wsToPushUserId.get(ws);
-		if (userId != null) {
-			_wsToPushUserId.delete(ws);
-			const entry = _pushRegistry.get(userId);
-			// open retires superseded ownership. A tracked current owner must
-			// still have its route; an older socket's later close is untracked.
-			assert(entry !== undefined, 'realtime/push-registry.entry-tracked', { userIdLen: userId.length });
-			if (entry && entry.ws === ws) _pushRegistry.delete(userId);
-		}
-		_deregisterPushSession(ws);
+		// tracked connection registry only. The stream-subscription bookkeeping
+		// path requires `ctx.platform` for `__onUnsubscribe` callbacks.
 		_deregisterRevocationConnection(ws);
 	}
 };
 
 /**
- * Right-to-erasure (`live.forget`): drop a user's push-registry entry, its ws
- * reverse mapping, and EVERY session entry the user's sockets hold. The userId
- * registry is the durable-in-memory routing record keyed by raw userId (no
- * tenant segment - it relies on globally-unique userIds). Erasure matches the
- * tenant captured and validated at registration, including an exact null
- * scope. Later identity changes or a failed socket read cannot grant access
- * to another tenant's routes. Session entries retain their own user and tenant
- * attribution, including sessions on older sockets whose user route was
- * replaced or could not be registered because the user registry was full.
- *
- * Returns the number of routing/session entries removed so the forget cascade
- * can total a per-surface count.
+ * Right-to-erasure (`live.forget`): drop all tracked connections of
+ * `(tenantId, userId)` from the connection registry without closing live
+ * sockets. Returns the number of distinct routing keys removed for that
+ * tenant and user (userId plus distinct sessionIds) so the forget cascade
+ * totals routes removed.
  * @param {string | null} tenantId
  * @param {string} userId
  * @returns {number}
  */
 export function _purgePushUser(tenantId, userId) {
-	_purgeRevocationUser(tenantId, userId, readLiveIdentity);
-	let count = 0;
-	const entry = _pushRegistry.get(userId);
-	if (entry && entry.tenantId === tenantId) {
-		_pushRegistry.delete(userId);
-		count++;
-		if (_wsToPushUserId.get(entry.ws) === userId) _wsToPushUserId.delete(entry.ws);
-	}
-	// O(sessions) over the bounded registry, only on erasure.
-	for (const [sessionId, sessionEntry] of _pushSessionRegistry) {
-		if (sessionEntry.userId === userId && sessionEntry.tenantId === tenantId) {
-			_pushSessionRegistry.delete(sessionId);
-			if (_wsToPushSessionId.get(sessionEntry.ws) === sessionId) _wsToPushSessionId.delete(sessionEntry.ws);
-			// The same socket may have registered a newer route in another scope.
-			if (_wsToPushUserId.get(sessionEntry.ws) === userId && _pushRegistry.get(userId)?.ws !== sessionEntry.ws) {
-				_wsToPushUserId.delete(sessionEntry.ws);
-			}
-			count++;
-		}
-	}
-	return count;
+	return _purgeRevocationUser(tenantId, userId, readLiveIdentity);
 }
 
 // Only for sockets still open after their indexed routes were erased.
@@ -471,24 +315,6 @@ function readLiveIdentity(ws, field) {
 	if (field === 'userId') return _getPushIdentify()(ws) || null;
 	if (field === 'sessionId') return _getPushSessionIdentify()(ws) || null;
 	return _isTenancyEnabled() ? _resolveTenant(ws.getUserData?.()) : null;
-}
-
-/**
- * Deregister a socket's sessionId push entry. Shared by `pushHooks.close`
- * (the direct one-arg path) and the realtime `close` drain in server.js, so a
- * single `export const close = pushHooks.close` covers the session registry too.
- * Idempotent: a second pass finds nothing tracked.
- * @param {any} ws
- */
-export function _deregisterPushSession(ws) {
-	const sessionId = _wsToPushSessionId.get(ws);
-	if (sessionId == null) return;
-	_wsToPushSessionId.delete(ws);
-	const entry = _pushSessionRegistry.get(sessionId);
-	// open retires superseded session ownership, just like the user route.
-	// A tracked current session owner must still have its entry.
-	assert(entry !== undefined, 'realtime/push-session-registry.entry-tracked', { sessionIdLen: sessionId.length });
-	if (entry && entry.ws === ws) _pushSessionRegistry.delete(sessionId);
 }
 
 /**
@@ -603,16 +429,19 @@ const _livePush = async function push(target, event, data, options) {
 	// path below. Without a requestSession-capable registry this stays local-only.
 	if (targetKey === 'sessionId') {
 		const sessionId = /** @type {any} */ (target).sessionId;
-		const localSessionEntry = _pushSessionRegistry.get(sessionId);
 		if (_remoteRegistry && typeof _remoteRegistry.requestSession === 'function') {
 			try {
 				return await _remoteRegistry.requestSession(sessionId, event, data, options || undefined);
 			} catch (err) {
-				if (!(localSessionEntry && _isRegistryOfflineError(err))) throw _translatePushError(err);
-				// fall through to the (fresher) local entry below
+				if (!_isRegistryOfflineError(err)) throw _translatePushError(err);
+				// Re-read the local route after the remote call rejects so a
+				// connection that closed in the meantime is not targeted.
+				const localFallback = _latestPushSession(sessionId);
+				if (!localFallback) throw _translatePushError(err);
+				return _localPushRequest(localFallback, event, data, options, 'sessionId', sessionId);
 			}
 		}
-		return _localPushRequest(localSessionEntry, event, data, options, 'sessionId', sessionId);
+		return _localPushRequest(_latestPushSession(sessionId), event, data, options, 'sessionId', sessionId);
 	}
 
 	// topic target: broadcast a request to every subscriber of the topic and
@@ -641,19 +470,19 @@ const _livePush = async function push(target, event, data, options) {
 	// pub/sub event has not yet propagated to this instance's index),
 	// fall back to the local entry so the just-opened user does not see
 	// a NOT_FOUND for their own push.
-	const localEntry = _pushRegistry.get(userId);
 	if (_remoteRegistry) {
 		try {
 			return await _remoteRegistry.request(userId, event, data, options || undefined);
 		} catch (err) {
-			if (localEntry && _isRegistryOfflineError(err)) {
-				// fall through to local fast path below
-			} else {
-				throw _translatePushError(err);
-			}
+			if (!_isRegistryOfflineError(err)) throw _translatePushError(err);
+			// Re-read the local route after the remote call rejects so a
+			// connection that closed in the meantime is not targeted.
+			const localFallback = _latestPushUser(userId);
+			if (!localFallback) throw _translatePushError(err);
+			return _localPushRequest(localFallback, event, data, options, 'userId', userId);
 		}
 	}
-	return _localPushRequest(localEntry, event, data, options, 'userId', userId);
+	return _localPushRequest(_latestPushUser(userId), event, data, options, 'userId', userId);
 };
 
 /**
@@ -898,20 +727,22 @@ const _liveNotify = function notify(target, event, data) {
 	// fallback as the userId notify path below.
 	if (targetKey === 'sessionId') {
 		const sessionId = /** @type {any} */ (target).sessionId;
-		const sessionEntry = _pushSessionRegistry.get(sessionId);
 		if (_remoteRegistry && typeof _remoteRegistry.requestSession === 'function') {
 			try {
 				const p = _remoteRegistry.requestSession(sessionId, event, data, { timeoutMs: _NOTIFY_INTERNAL_TIMEOUT_MS });
-				if (sessionEntry) {
-					p.catch((err) => { if (_isRegistryOfflineError(err)) _deliverLocalNotify(sessionEntry); });
-				} else {
-					p.catch(() => { /* silent: fire-and-forget contract */ });
-				}
+				p.catch((err) => {
+					if (_isRegistryOfflineError(err)) {
+						const fallback = _latestPushSession(sessionId);
+						if (fallback) _deliverLocalNotify(fallback);
+					}
+				});
 			} catch {
-				if (sessionEntry) _deliverLocalNotify(sessionEntry);
+				const fallback = _latestPushSession(sessionId);
+				if (fallback) _deliverLocalNotify(fallback);
 			}
 			return Promise.resolve();
 		}
+		const sessionEntry = _latestPushSession(sessionId);
 		if (sessionEntry) _deliverLocalNotify(sessionEntry);
 		// Offline + no session entry: silent no-op (fire-and-forget contract).
 		return Promise.resolve();
@@ -956,28 +787,23 @@ const _liveNotify = function notify(target, event, data) {
 	// (offline, timeout, client handler throw, remote registry error)
 	// is silent. The local fallback on registry-offline is a UX-only
 	// optimization for the brief propagation race after a fresh open.
-	const localEntry = _pushRegistry.get(userId);
 	if (_remoteRegistry) {
 		try {
 			const p = _remoteRegistry.request(userId, event, data, { timeoutMs: _NOTIFY_INTERNAL_TIMEOUT_MS });
-			if (localEntry) {
-				// Brief registry-offline race after a fresh local open:
-				// the cluster pub/sub event has not yet propagated, the
-				// cluster rejects with "is offline", but the local
-				// registry already has a valid entry. Fall back so the
-				// user does not silently drop their own first notify.
-				p.catch((err) => {
-					if (_isRegistryOfflineError(err)) _deliverLocalNotify(localEntry);
-				});
-			} else {
-				p.catch(() => { /* silent: fire-and-forget contract */ });
-			}
+			p.catch((err) => {
+				if (_isRegistryOfflineError(err)) {
+					const fallback = _latestPushUser(userId);
+					if (fallback) _deliverLocalNotify(fallback);
+				}
+			});
 		} catch {
-			// Sync throw from registry shape; try local as best-effort.
-			if (localEntry) _deliverLocalNotify(localEntry);
+			// Sync throw from registry shape; try newest live local route as best-effort.
+			const fallback = _latestPushUser(userId);
+			if (fallback) _deliverLocalNotify(fallback);
 		}
 		return Promise.resolve();
 	}
+	const localEntry = _latestPushUser(userId);
 	if (localEntry) _deliverLocalNotify(localEntry);
 	// Offline + no cluster routing: silent no-op. The caller chose
 	// notify; "we couldn't reach the user" isn't an error in this
@@ -1015,13 +841,9 @@ const _liveNotify = function notify(target, event, data) {
  */
 export function _resetPushRegistry() {
 	_resetRevocationSockets();
-	_pushRegistry.clear();
-	_pushSessionRegistry.clear();
 	state.pushIdentify = null;
 	state.pushSessionIdentify = null;
 	_remoteRegistry = null;
-	_pushRegistryWarnFired = false;
-	_pushSessionRegistryWarnFired = false;
 	_pushCrossTenantWarnFired = false;
 }
 

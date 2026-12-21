@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createHash, createHmac } from 'node:crypto';
-import { configureForget, live, _resetForget } from '../src/server.js';
-import { _pushRegistry } from '../src/server/push.js';
+import { configureForget, live, pushHooks, _resetForget, _resetPushRegistry } from '../src/server.js';
+import { _revocationByUserId } from '../src/server/revoke.js';
 
 const userId = 'account@example.test';
 const keyA = 'a'.repeat(32);
@@ -13,8 +13,8 @@ async function record(options = {}) {
 	await live.forget(userId, { ...options, onForget(value) { result = value; } });
 	return result;
 }
-beforeEach(() => { _resetForget(); _pushRegistry.clear(); });
-afterEach(() => { _resetForget(); _pushRegistry.clear(); });
+beforeEach(() => { _resetForget(); _resetPushRegistry(); });
+afterEach(() => { _resetForget(); _resetPushRegistry(); });
 
 it('preserves the default pseudonymous identifier and audit record shape', async () => {
 	const audit = await record();
@@ -75,10 +75,10 @@ it('uses literal UTF-8 and exact byte-view contents as the HMAC key', async () =
 it('rejects invalid call keys before any in-memory or durable erasure even without a hook', async () => {
 	const purgeUser = vi.fn(async () => 0);
 	configureForget({ store: { purgeUser } });
-	_pushRegistry.set(userId, { ws: {}, platform: {} });
+	pushHooks.open({ getUserData: () => ({ userId }) }, { platform: { authorizeWireSubscribe: () => 'strict' } });
 	for (const hashKey of ['', 'short-secret', new Uint8Array(31), 42, {}, [], true]) {
 		await expect(live.forget(userId, { tenantId: null, hashKey })).rejects.toMatchObject({ code: 'INVALID_REQUEST', message: expect.stringContaining('hashKey') });
-		expect(_pushRegistry.has(userId)).toBe(true);
+		expect(_revocationByUserId.has(userId)).toBe(true);
 	}
 	expect(purgeUser).not.toHaveBeenCalled();
 });

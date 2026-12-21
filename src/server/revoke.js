@@ -2,9 +2,10 @@
 //
 // Server-initiated connection revocation (`live.revoke`).
 //
-// Tracks every live WebSocket connection by userId, sessionId, and tenantId
-// (multi-socket: unlike `live.push`, which is last-write-wins for request/reply,
-// revocation evicts EVERY active tab and device matching the target).
+// Tracks every live WebSocket connection by userId, sessionId, and tenantId.
+// Shared by `live.revoke` (which evicts every active tab and device matching
+// the target) and `live.push` / `live.notify` (which target the newest open
+// connection in O(1) and fall back to the next newest open connection on close).
 //
 // Wire contract (svelte-adapter-uws PROTOCOL.md section 3.7, appendix C.7):
 // - Revocation is a WebSocket close with application code 4403 and a single
@@ -52,21 +53,24 @@ const _MAX_COMMAND_ID_LENGTH = 128;
 /**
  * @typedef {'session_revoked' | 'user_banned' | 'tenant_suspended' | 'replaced' | 'policy'} RevocationReason
  * @typedef {{ userId?: string, sessionId?: string, tenantId?: string }} RevocationTarget
- * @typedef {{ ws: any, platform: any, userId: string | null, sessionId: string | null, tenantId: string | null }} RevocationRecord
+ * @typedef {{ ws: any, platform: any, userId: string | null, sessionId: string | null, tenantId: string | null, uPrev: RevocationRecord | null, uNext: RevocationRecord | null, sPrev: RevocationRecord | null, sNext: RevocationRecord | null }} RevocationRecord
  * @typedef {{ v: 1, id: string, originProcessId: string, target: RevocationTarget, reason: RevocationReason, excludeSessionId?: string }} RevocationCommand
  * @typedef {{ publish: (command: RevocationCommand) => void | Promise<void>, subscribe: (onCommand: (command: RevocationCommand) => void) => void | (() => void) | Promise<void | (() => void)> }} RevocationTransport
  */
 
 /**
- * Per-userId set of active connections for revocation. Unlike `_pushRegistry`,
- * retains every open tab and device for the user.
+ * Per-userId index of active connections for revocation and push routing.
+ * Stores a single `RevocationRecord` directly for the common 1-connection case,
+ * or a `Set<RevocationRecord>` with an intrusive doubly-linked tail pointer
+ * (`tail`) for O(1) newest-open lookup and O(1) removal in any close order.
  * @type {Map<string, RevocationRecord | Set<RevocationRecord>>}
  */
 export const _revocationByUserId = new Map();
 
 /**
- * Per-sessionId set of active connections for revocation. Multiple tabs sharing
- * one session id are all evicted together when the session is revoked.
+ * Per-sessionId index of active connections for revocation and push routing.
+ * Multiple tabs sharing one session id are tracked in open order with O(1)
+ * newest-open lookup and evicted together when the session is revoked.
  * @type {Map<string, RevocationRecord | Set<RevocationRecord>>}
  */
 export const _revocationBySessionId = new Map();
@@ -172,13 +176,104 @@ function _indexRemove(index, key, rec) {
 }
 
 /**
+ * Add a record to an ordered multi-value Map<string, RevocationRecord | Set<RevocationRecord>>,
+ * maintaining O(1) newest-record (`tail`) access across arbitrary close orders.
+ * @param {Map<string, RevocationRecord | Set<RevocationRecord>>} index
+ * @param {string} key
+ * @param {RevocationRecord} rec
+ * @param {'uPrev' | 'sPrev'} prevKey
+ * @param {'uNext' | 'sNext'} nextKey
+ */
+function _indexAddOrdered(index, key, rec, prevKey, nextKey) {
+	const value = index.get(key);
+	if (!value) {
+		index.set(key, rec);
+	} else if (value instanceof Set) {
+		const tail = /** @type {any} */ (value).tail;
+		rec[prevKey] = tail;
+		if (tail) tail[nextKey] = rec;
+		/** @type {any} */ (value).tail = rec;
+		value.add(rec);
+	} else {
+		value[nextKey] = rec;
+		rec[prevKey] = value;
+		const set = new Set([value, rec]);
+		/** @type {any} */ (set).tail = rec;
+		index.set(key, set);
+	}
+}
+
+/**
+ * Remove a record from an ordered multi-value Map<string, RevocationRecord | Set<RevocationRecord>>,
+ * updating `tail` in O(1) and unwrapping back to a bare record when one remains.
+ * @param {Map<string, RevocationRecord | Set<RevocationRecord>>} index
+ * @param {string} key
+ * @param {RevocationRecord} rec
+ * @param {'uPrev' | 'sPrev'} prevKey
+ * @param {'uNext' | 'sNext'} nextKey
+ */
+function _indexRemoveOrdered(index, key, rec, prevKey, nextKey) {
+	const value = index.get(key);
+	if (value === rec) {
+		index.delete(key);
+		rec[prevKey] = null;
+		rec[nextKey] = null;
+	} else if (value instanceof Set) {
+		const prev = rec[prevKey];
+		const next = rec[nextKey];
+		if (prev) prev[nextKey] = next;
+		if (next) next[prevKey] = prev;
+		else if (/** @type {any} */ (value).tail === rec) /** @type {any} */ (value).tail = prev;
+		rec[prevKey] = null;
+		rec[nextKey] = null;
+		value.delete(rec);
+		if (value.size === 0) {
+			index.delete(key);
+		} else if (value.size === 1) {
+			const remaining = /** @type {any} */ (value).tail ?? value.values().next().value;
+			if (remaining) {
+				remaining[prevKey] = null;
+				remaining[nextKey] = null;
+				index.set(key, remaining);
+			} else {
+				index.delete(key);
+			}
+		}
+	}
+}
+
+/**
+ * Return the most recently opened active connection record for `userId`, or
+ * `undefined` when no connection is tracked. O(1) for both 1 and N connections.
+ * @param {string} userId
+ * @returns {RevocationRecord | undefined}
+ */
+export function _latestPushUser(userId) {
+	const value = _revocationByUserId.get(userId);
+	if (!value) return undefined;
+	return value instanceof Set ? /** @type {any} */ (value).tail : value;
+}
+
+/**
+ * Return the most recently opened active connection record for `sessionId`, or
+ * `undefined` when no connection is tracked. O(1) for both 1 and N connections.
+ * @param {string} sessionId
+ * @returns {RevocationRecord | undefined}
+ */
+export function _latestPushSession(sessionId) {
+	const value = _revocationBySessionId.get(sessionId);
+	if (!value) return undefined;
+	return value instanceof Set ? /** @type {any} */ (value).tail : value;
+}
+
+/**
  * Remove a tracked record from every local revocation index.
  * @param {RevocationRecord} rec
  */
 function _removeRecord(rec) {
 	_wsToRevocationRecord.delete(rec.ws);
-	if (rec.userId !== null) _indexRemove(_revocationByUserId, rec.userId, rec);
-	if (rec.sessionId !== null) _indexRemove(_revocationBySessionId, rec.sessionId, rec);
+	if (rec.userId !== null) _indexRemoveOrdered(_revocationByUserId, rec.userId, rec, 'uPrev', 'uNext');
+	if (rec.sessionId !== null) _indexRemoveOrdered(_revocationBySessionId, rec.sessionId, rec, 'sPrev', 'sNext');
 	if (rec.tenantId !== null) _indexRemove(_revocationByTenantId, rec.tenantId, rec);
 }
 
@@ -354,10 +449,10 @@ export function _registerRevocationConnection(ws, platform, userId, sessionId, t
 	}
 
 	/** @type {RevocationRecord} */
-	const rec = { ws, platform, userId: uid, sessionId: sid, tenantId: tid };
+	const rec = { ws, platform, userId: uid, sessionId: sid, tenantId: tid, uPrev: null, uNext: null, sPrev: null, sNext: null };
 	_wsToRevocationRecord.set(ws, rec);
-	if (uid !== null) _indexAdd(_revocationByUserId, uid, rec);
-	if (sid !== null) _indexAdd(_revocationBySessionId, sid, rec);
+	if (uid !== null) _indexAddOrdered(_revocationByUserId, uid, rec, 'uPrev', 'uNext');
+	if (sid !== null) _indexAddOrdered(_revocationBySessionId, sid, rec, 'sPrev', 'sNext');
 	if (tid !== null) _indexAdd(_revocationByTenantId, tid, rec);
 	return true;
 }
@@ -390,18 +485,24 @@ export function _deregisterRevocationConnection(ws) {
  * @returns {number}
  */
 export function _purgeRevocationUser(tenantId, userId, readIdentity) {
-	const set = _revocationByUserId.get(userId);
-	if (!set) return 0;
-	let removed = 0;
-	for (const rec of set instanceof Set ? [...set] : [set]) {
+	const source = _revocationByUserId.get(userId);
+	if (!source) return 0;
+	const touchedSessions = new Set();
+	let removedRecords = 0;
+	for (const rec of source instanceof Set ? [...source] : [source]) {
 		if (rec.tenantId !== tenantId) continue;
+		if (rec.sessionId !== null) touchedSessions.add(rec.sessionId);
 		_removeRecord(rec);
 		const ref = new WeakRef(rec.ws);
 		_erased.set(ref, readIdentity);
 		_erasedHandles.set(rec.ws, ref);
-		removed++;
+		removedRecords++;
 	}
-	return removed;
+	if (removedRecords === 0) return 0;
+	// Count distinct routing keys removed in this tenant (userId plus distinct
+	// sessionIds), matching the `surfaces.push` erasure contract without
+	// depending on whether another tenant holds a colliding id.
+	return 1 + touchedSessions.size;
 }
 
 /**
@@ -518,7 +619,7 @@ function _normalizeOptions(options, targetKind, caller) {
  * @returns {number} Number of live sockets closed on this worker
  */
 function _applyLocalRevoke(target, reason, excludeSessionId) {
-	/** @type {Set<RevocationRecord> | undefined} */
+	/** @type {RevocationRecord | Set<RevocationRecord> | undefined} */
 	let source;
 	if (target.kind === 'userId') source = _revocationByUserId.get(/** @type {string} */ (target.userId));
 	else if (target.kind === 'sessionId') source = _revocationBySessionId.get(/** @type {string} */ (target.sessionId));
@@ -539,7 +640,7 @@ function _applyLocalRevoke(target, reason, excludeSessionId) {
 			if (readIdentity(ws, target.kind) !== target[target.kind]) continue;
 			if (target.kind !== 'tenantId' && target.tenantId !== undefined && readIdentity(ws, 'tenantId') !== target.tenantId) continue;
 			const sessionId = target.sessionId ?? (excludeSessionId === undefined ? null : readIdentity(ws, 'sessionId'));
-			candidates.push({ ws, platform: null, userId: null, sessionId, tenantId: target.tenantId ?? null });
+			candidates.push({ ws, platform: null, userId: null, sessionId, tenantId: target.tenantId ?? null, uPrev: null, uNext: null, sPrev: null, sNext: null });
 		} catch { /* No match without a live, resolved identity. */ }
 	}
 	let closed = 0;

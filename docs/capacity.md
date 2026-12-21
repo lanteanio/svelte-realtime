@@ -9,7 +9,7 @@ Internal maps, sets and arrays that grow with caller activity have limits or war
 
 | Cap                                  | Default     | Behavior     | Notes                                                               |
 | ------------------------------------ | ----------- | ------------ | ------------------------------------------------------------------- |
-| `MAX_PUSH_REGISTRY`                  | 10,000,000  | WARN+skip    | Per-userId connection registry for `live.push({ userId })`.         |
+| `MAX_PUSH_REGISTRY`                  | 10,000,000  | REJECT       | Tracked connection registry for `live.push`, `live.notify`, and `live.revoke`. |
 | `TOPIC_WS_COUNTS_WARN_THRESHOLD`     | 1,000,000   | WARN-only    | Per-topic subscriber index. Eviction would corrupt routing.         |
 | `SILENT_TOPIC_WARN_DEDUP_MAX`        | 1,000,000   | FIFO-evict   | Dev-mode silent-topic warning dedup set.                            |
 | `PUBLISH_RATE_WARN_DEDUP_MAX`        | 1,000,000   | FIFO-evict   | Dev-mode publish-rate warning dedup set.                            |
@@ -26,11 +26,9 @@ For tools and dashboards, import the first five constants from `svelte-realtime/
 
 ## MAX_PUSH_REGISTRY (10,000,000)
 
-`pushHooks.open` adds the socket, platform and tenant ID to a per-process map keyed by `userId`. `pushHooks.close` removes the entry.
+`pushHooks.open` tracks each identified connection in one per-process registry shared by `live.push`, `live.notify` and `live.revoke`. `pushHooks.close` removes it.
 
-A full push registry warns once and skips new user IDs until space opens up. Skipping a push registration leaves an admitted connection usable, but `live.push({ userId })` cannot target it.
-
-The revocation registry checks the same limit first. If it is full, it closes new connections that require tracking with code `1013`. Check that `hooks.ws.js` calls `pushHooks.close` on disconnect.
+A full registry warns once and closes new connections that require tracking with code `1013` (`revocation_registry_full`) until existing connections close. Check that `hooks.ws.js` calls `pushHooks.close` on disconnect.
 
 ## TOPIC_WS_COUNTS_WARN_THRESHOLD (1,000,000)
 
