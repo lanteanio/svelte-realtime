@@ -204,43 +204,66 @@ describe('live.upload timeout, chunkTimeoutMs, pendingChunks cap, and reauthEver
 		expect(uploadResponses(platform, 1)[0]?.data).toMatchObject({ ok: false, code: 'TIMEOUT' });
 	});
 
-	it('pauses chunkTimeoutMs while credit window is exhausted and clears it on EOF', async () => {
+	it('pauses chunkTimeoutMs while credit window is exhausted, fires once credit resumes, and clears it on EOF', async () => {
 		vi.useFakeTimers();
 		installFakeRuntimeClock();
 
-		const allowConsume = deferred();
-		const allowFinish = deferred();
-		const started = deferred();
-		__register('up/slow', live.upload(async (ctx) => {
-			started.resolve();
-			await allowConsume.promise;
-			let total = 0;
-			for await (const chunk of ctx.stream) total += chunk.byteLength;
-			await allowFinish.promise;
-			return total;
+		const allowConsume1 = deferred();
+		const started1 = deferred();
+		__register('up/slow-stall', live.upload(async (ctx) => {
+			started1.resolve();
+			await allowConsume1.promise;
+			for await (const _ of ctx.stream) {}
+			return 'never';
 		}, { maxBufferedChunks: 1, chunkTimeoutMs: 50, timeout: 5000 }));
 
 		// Credit mode starts with creditEnd = 1 (chunk 0 uses the sole credit).
-		handleRpc(ws, uploadChunk({ streamId: 1, seq: 0, path: 'up/slow', size: 3, last: false, credit: true }), platform);
-		await started.promise;
-		// Handler hasn't consumed chunk 0 -> credit window is full -> chunkTimeoutMs must NOT fire!
+		handleRpc(ws, uploadChunk({ streamId: 1, seq: 0, path: 'up/slow-stall', size: 3, last: false, credit: true }), platform);
+		await started1.promise;
+		// Handler hasn't consumed chunk 0 -> credit window is full -> chunkTimeoutMs must NOT fire.
 		await vi.advanceTimersByTimeAsync(150);
 		expect(uploadResponses(platform, 1)).toHaveLength(0);
 
-		// Handler consumes chunk 0 -> server grants credit -> client sends final chunk.
-		allowConsume.resolve();
+		// Handler consumes chunk 0 -> server grants credit -> client stays silent -> chunkTimeoutMs MUST fire.
+		allowConsume1.resolve();
 		await vi.advanceTimersByTimeAsync(10);
 		expect(creditFrames(platform, 1).length).toBeGreaterThanOrEqual(1);
-		handleRpc(ws, uploadChunk({ streamId: 1, seq: 1, path: 'up/slow', size: 4, last: true, credit: true }), platform);
-
-		// Post-EOF handler work lasts 150ms (> chunkTimeoutMs=50ms) and must NOT trigger chunk timeout.
-		await vi.advanceTimersByTimeAsync(150);
 		expect(uploadResponses(platform, 1)).toHaveLength(0);
-
-		allowFinish.resolve();
-		await vi.advanceTimersByTimeAsync(10);
+		await vi.advanceTimersByTimeAsync(50);
 		expect(uploadResponses(platform, 1)).toHaveLength(1);
-		expect(uploadResponses(platform, 1)[0].data).toMatchObject({ ok: true, data: 7 });
+		expect(uploadResponses(platform, 1)[0].data).toMatchObject({ ok: false, code: 'TIMEOUT', error: expect.stringContaining('chunkTimeoutMs') });
+
+		// Second stream: once credit resumes and the client sends EOF, post-EOF handler work
+		// longer than chunkTimeoutMs must NOT trigger a chunk timeout.
+		const allowConsume2 = deferred();
+		const allowFinish2 = deferred();
+		const started2 = deferred();
+		__register('up/slow-eof', live.upload(async (ctx) => {
+			started2.resolve();
+			await allowConsume2.promise;
+			let total = 0;
+			for await (const chunk of ctx.stream) total += chunk.byteLength;
+			await allowFinish2.promise;
+			return total;
+		}, { maxBufferedChunks: 1, chunkTimeoutMs: 50, timeout: 5000 }));
+
+		handleRpc(ws, uploadChunk({ streamId: 2, seq: 0, path: 'up/slow-eof', size: 3, last: false, credit: true }), platform);
+		await started2.promise;
+		await vi.advanceTimersByTimeAsync(150);
+		expect(uploadResponses(platform, 2)).toHaveLength(0);
+
+		allowConsume2.resolve();
+		await vi.advanceTimersByTimeAsync(10);
+		expect(creditFrames(platform, 2).length).toBeGreaterThanOrEqual(1);
+		handleRpc(ws, uploadChunk({ streamId: 2, seq: 1, path: 'up/slow-eof', size: 4, last: true, credit: true }), platform);
+
+		await vi.advanceTimersByTimeAsync(150);
+		expect(uploadResponses(platform, 2)).toHaveLength(0);
+
+		allowFinish2.resolve();
+		await vi.advanceTimersByTimeAsync(10);
+		expect(uploadResponses(platform, 2)).toHaveLength(1);
+		expect(uploadResponses(platform, 2)[0].data).toMatchObject({ ok: true, data: 7 });
 	});
 
 	it('enforces maxBufferedChunks when draining pendingChunks on upload start', async () => {
@@ -455,6 +478,39 @@ describe('prototype-safe combineCounts, combineMerge, and dead-letter summary', 
 		expect(toctouLarge['1']).toBe('b');
 		expect(toctouLarge.e).toBe(5);
 
+		// Stateful Proxy that lies to hasOwnProperty on first check and reveals __proto__ during Object.assign.
+		let lieCalls = 0;
+		const lyingProxy = new Proxy({}, {
+			ownKeys() { return ['__proto__']; },
+			getOwnPropertyDescriptor(_t, prop) {
+				if (prop !== '__proto__') return undefined;
+				if (lieCalls++ === 0) return undefined;
+				return { value: evilProto, enumerable: true, configurable: true, writable: true };
+			},
+			get(_t, prop) { return prop === '__proto__' ? evilProto : undefined; }
+		});
+		const fromLyingProxy = combineMerge({ a: 1 }, { b: 2 }, { c: 3 }, { d: 4 }, { e: 5 }, lyingProxy);
+		expect(Object.getPrototypeOf(fromLyingProxy)).toBe(Object.prototype);
+		expect(/** @type {any} */ (fromLyingProxy).polluted).toBeUndefined();
+		expect(Object.getOwnPropertyDescriptor(fromLyingProxy, '__proto__')?.value).toBe(evilProto);
+
+		// Non-enumerable own __proto__ on a bucket must not leak onto the merged object.
+		const nonEnumProto = { f: 6 };
+		Object.defineProperty(nonEnumProto, '__proto__', { value: evilProto, enumerable: false, configurable: true, writable: true });
+		const fromNonEnum = combineMerge({ a: 1 }, { b: 2 }, { c: 3 }, { d: 4 }, { e: 5 }, nonEnumProto);
+		expect(Object.getPrototypeOf(fromNonEnum)).toBe(Object.prototype);
+		expect(Object.hasOwn(fromNonEnum, '__proto__')).toBe(false);
+		expect(fromNonEnum.f).toBe(6);
+
+		// combineCounts handles null-prototype buckets and skips inherited keys on prototype chains.
+		const nullBucket = Object.assign(Object.create(null), { a: 2, toString: 3 });
+		const inherited = Object.create({ leaked: 99 });
+		inherited.a = 5;
+		const fromProtoChain = combineCounts(nullBucket, inherited);
+		expect(Object.getPrototypeOf(fromProtoChain)).toBe(Object.prototype);
+		expect(fromProtoChain).toStrictEqual({ a: 7, toString: 3 });
+		expect(Object.hasOwn(fromProtoChain, 'leaked')).toBe(false);
+
 		const dlq = createDeadLetterStore();
 		dlq.add({ webhookId: 'w', topic: 'toString', event: 'e', data: 1, attempts: 1, error: 'x', failedAt: 10 });
 		dlq.add({ webhookId: 'w', topic: 'toString', event: 'e', data: 2, attempts: 1, error: 'x', failedAt: 20 });
@@ -480,7 +536,7 @@ describe('linear-time invalidation matching and revocation cap fail-closed', () 
 	it('evaluates multi-wildcard invalidateOn patterns in linear time without backtracking', async () => {
 		let reloads = 0;
 		const stream = live.stream('watch:1', async () => ++reloads, {
-			invalidateOn: ['a*b*c*d*e*f*g']
+			invalidateOn: ['a*b*c*d*e*f*g', 'a*a*a*a*a*a*b*c']
 		});
 		__register('inv/watch', stream);
 		const ws = mockWs({ id: 'u1' });
@@ -494,6 +550,8 @@ describe('linear-time invalidation matching and revocation cap fail-closed', () 
 
 		const t0 = performance.now();
 		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p1', args: ['a' + 'b'.repeat(20000) + '!'] }), platform);
+		// Forces multi-second catastrophic backtracking on regex matchers while exercising the full inner loop.
+		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p1b', args: ['a'.repeat(120) + 'xc'] }), platform);
 		await flush();
 		const elapsed = performance.now() - t0;
 		expect(elapsed).toBeLessThan(200);
@@ -519,6 +577,43 @@ describe('linear-time invalidation matching and revocation cap fail-closed', () 
 		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p4', args: ['c:a-b-c-d'] }), platform);
 		await vi.waitFor(() => expect(transformed).toHaveLength(1));
 		expect(transformed[0]).toEqual({});
+
+		// Adjacent placeholders in projected topic factories still verify in linear time
+		// without backtracking (e.g. `(ctx, a, b) => 'room' + a + b`).
+		const adjSeen = [];
+		const adjStream = live.stream((_ctx, a, b) => `room${a}${b}`, async () => [], {
+			transform: (data) => { adjSeen.push(data); return { ...data, adj: true }; }
+		});
+		const dupSeen = [];
+		const dupStream = live.stream((_ctx, a) => `dup:${a}${a}`, async () => [], {
+			transform: (data) => { dupSeen.push(data); return { ...data, dup: true }; }
+		});
+		const mixedAdjSeen = [];
+		const mixedAdjStream = live.stream((_ctx, a, b, c) => `adj:${a}${b}:${c}`, async () => [], {
+			transform: (data) => { mixedAdjSeen.push(data); return { ...data, mixed: true }; }
+		});
+		__register('inv/adj', adjStream);
+		__register('inv/dup', dupStream);
+		__register('inv/mixed-adj', mixedAdjStream);
+
+		const t2 = performance.now();
+		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p5', args: ['room' + 'a'.repeat(20000) + '/'] }), platform);
+		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p6', args: ['rooma'] }), platform);
+		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p7', args: ['dup:abc'] }), platform);
+		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p8', args: ['dup:abac'] }), platform);
+		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p9', args: ['adj:a:c'] }), platform);
+		await flush();
+		expect(performance.now() - t2).toBeLessThan(200);
+		expect(adjSeen).toEqual([]);
+		expect(dupSeen).toEqual([]);
+		expect(mixedAdjSeen).toEqual([]);
+
+		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p10', args: ['roomhello'] }), platform);
+		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p11', args: ['dup:abab'] }), platform);
+		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p12', args: ['adj:ab:c'] }), platform);
+		await vi.waitFor(() => expect(adjSeen).toHaveLength(1));
+		await vi.waitFor(() => expect(dupSeen).toHaveLength(1));
+		await vi.waitFor(() => expect(mixedAdjSeen).toHaveLength(1));
 	});
 
 	it('closes untrackable sockets fail-closed when revocation registry hits MAX_PUSH_REGISTRY without clobbering live push routes', async () => {

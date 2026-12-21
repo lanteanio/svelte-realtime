@@ -119,6 +119,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Tenant connections receive `FORBIDDEN` for bare wire subscriptions. Move shared data to `scope: 'shared'` (`@s/`) or set `realtime({ allowUnscopedTopics: true })` and [authorize legacy names](docs/multi-tenancy.md#bare-topic-names).
 - Idle uploads now abort with `TIMEOUT` after two minutes while the sender has credit. Raise `chunkTimeoutMs` on `live.upload` for longer pauses, or set it to `Infinity` to restore [unlimited waiting](docs/uploads.md#upload-deadlines).
 - Reconnecting clients could receive fields omitted by a stream's `transform` or custom `piiRedact`. Return original rows from `delta.diff` and original event payloads from `delta.fromSeq`. Realtime now projects them before redaction. See [stream projections](docs/0.6-upgrade.md#stream-projections).
+- `live.upload({ reauthEvery })` holds chunks crossing the re-authorization threshold (and any following chunks) before delivering them to `ctx.stream` and withholds flow-control credits while async re-authorization is in flight. `live.upload({ timeout })` is enforced on the server as a total upload deadline, and `maxBufferedChunks` is enforced when draining chunks queued during upload authorization.
 
 - Lobby updates received together from another instance now respect each viewer's `enumerable` predicate. Effects, derived streams and aggregates on the receiving instance also observe these updates.
 
@@ -165,6 +166,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Smooth hit tests at an exact recorded instant use that sample even when the next one follows an absence or a teleport. Previously these shots could miss.
 - Smooth interest queries include entities on a rounded cell boundary just as a flat scan does. The spatial index spreads regularly spaced arenas across its buckets and preserves catalog order within a cell.
 
+- `combineCounts`, `combineMerge` and in-memory dead-letter `summary()` handle `Object.prototype` property names (`toString`, `constructor`, `valueOf`, `__proto__`) without prototype collision or hijacking while returning plain objects with fast properties, and `combineMerge` preserves enumerable symbols and callable fields.
 - The first `onConnect` callback waits for a hidden tab to become visible. A later disconnect and reconnect still drains queued calls in the background without repeating the callback on visibility changes.
 - The fallback of `live.breaker()` no longer empties a page. A stream that reconnects or reloads while the breaker is open keeps its rows and its place in the list, and it loads the real data by itself after the outage. The fallback still fills a page that has nothing to show, `loadMore()` rejects with `SERVICE_UNAVAILABLE`, and `invalidateOn` reloads and derived streams run again later. See [streams during an outage](docs/circuit-breaker.md#streams-during-an-outage).
 

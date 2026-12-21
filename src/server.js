@@ -2176,30 +2176,66 @@ function _coalesceTopicVerifier(factory, pattern, wholeArgument = false) {
 				return values;
 			};
 		} else {
-			// Ambiguous or adjacent placeholders inside a single segment: extract
-			// greedily in linear time without backtracking, refusing empty separators.
+			// Ambiguous or adjacent placeholders inside a single segment: group adjacent
+			// placeholders into runs separated by non-empty literals and scan strictly
+			// left-to-right in linear time without regex backtracking.
 			const lead = literals[0] || '';
 			const trail = literals[literals.length - 1] || '';
-			const hasAdjacent = literals.slice(1, -1).some(sep => sep.length === 0);
-			extract = hasAdjacent ? () => null : (topic) => {
+			/** @type {{ positions: number[], sepAfter: string | null }[]} */
+			const runs = [];
+			let curPositions = [positions[0]];
+			for (let i = 1; i < positions.length; i++) {
+				const sep = literals[i];
+				if (sep.length === 0) {
+					curPositions.push(positions[i]);
+				} else {
+					runs.push({ positions: curPositions, sepAfter: sep });
+					curPositions = [positions[i]];
+				}
+			}
+			runs.push({ positions: curPositions, sepAfter: null });
+			extract = (topic) => {
 				if (lead.length > 0 && !topic.startsWith(lead)) return null;
 				const endLimit = topic.length - trail.length;
 				if (endLimit <= lead.length) return null;
 				if (trail.length > 0 && !topic.endsWith(trail)) return null;
 				const values = new Array(positions.length);
+				let outIdx = 0;
 				let pos = lead.length;
-				for (let i = 0; i < positions.length - 1; i++) {
-					const sep = literals[i + 1];
-					const idx = topic.indexOf(sep, pos + 1);
-					if (idx === -1 || idx + sep.length >= endLimit) return null;
-					const seg = topic.slice(pos, idx);
-					if (!seg || seg.includes('/') || seg.includes(':')) return null;
-					values[i] = seg;
-					pos = idx + sep.length;
+				for (let r = 0; r < runs.length; r++) {
+					const run = runs[r];
+					const k = run.positions.length;
+					let segEnd;
+					if (run.sepAfter !== null) {
+						const idx = topic.indexOf(run.sepAfter, pos + k);
+						if (idx === -1 || idx + run.sepAfter.length >= endLimit) return null;
+						segEnd = idx;
+					} else {
+						if (endLimit - pos < k) return null;
+						segEnd = endLimit;
+					}
+					const seg = topic.slice(pos, segEnd);
+					if (seg.length < k || seg.includes('/') || seg.includes(':')) return null;
+					if (k === 1) {
+						values[outIdx++] = seg;
+					} else {
+						const firstPos = run.positions[0];
+						let allSame = true;
+						for (let j = 1; j < k; j++) {
+							if (run.positions[j] !== firstPos) { allSame = false; break; }
+						}
+						if (allSame) {
+							if (seg.length % k !== 0) return null;
+							const unit = seg.slice(0, seg.length / k);
+							if (unit.repeat(k) !== seg) return null;
+							for (let j = 0; j < k; j++) values[outIdx++] = unit;
+						} else {
+							for (let j = 0; j < k - 1; j++) values[outIdx++] = seg[j];
+							values[outIdx++] = seg.slice(k - 1);
+						}
+					}
+					if (run.sepAfter !== null) pos = segEnd + run.sepAfter.length;
 				}
-				const lastVal = topic.slice(pos, endLimit);
-				if (!lastVal || lastVal.includes('/') || lastVal.includes(':')) return null;
-				values[positions.length - 1] = lastVal;
 				return values;
 			};
 		}
@@ -4047,18 +4083,29 @@ export const combineMin = (...buckets) => {
 	for (const b of buckets) { if (b == null || Number.isNaN(b)) continue; if (!seen || b < best) { best = b; seen = true; } }
 	return seen ? best : 0;
 };
+const _hasOwn = Object.prototype.hasOwnProperty;
+function _combineMergeSafe(buckets) {
+	let merged = {};
+	for (let i = 0; i < buckets.length; i++) {
+		const b = buckets[i];
+		if (b != null) merged = { ...merged, ...b };
+	}
+	return merged;
+}
 export const combineCounts = (...buckets) => {
-	const merged = Object.create(null);
+	const merged = {};
 	for (let i = 0; i < buckets.length; i++) {
 		const b = buckets[i];
 		if (b == null || (typeof b !== 'object' && typeof b !== 'function')) continue;
-		const keys = Object.keys(b);
-		for (let j = 0; j < keys.length; j++) {
-			const k = keys[j];
-			merged[k] = (merged[k] ?? 0) + b[k];
+		for (const k in b) {
+			if (!_hasOwn.call(b, k)) continue;
+			const prev = merged[k];
+			const v = (prev !== undefined && _hasOwn.call(merged, k) ? prev : 0) + b[k];
+			if (k === '__proto__') Object.defineProperty(merged, k, { value: v, enumerable: true, configurable: true, writable: true });
+			else merged[k] = v;
 		}
 	}
-	return Object.setPrototypeOf(merged, Object.prototype);
+	return merged;
 };
 export const combineMerge = (...buckets) => {
 	const len = buckets.length;
@@ -4068,12 +4115,15 @@ export const combineMerge = (...buckets) => {
 	if (len === 3) return { ...buckets[0], ...buckets[1], ...buckets[2] };
 	if (len === 4) return { ...buckets[0], ...buckets[1], ...buckets[2], ...buckets[3] };
 	if (len === 5) return { ...buckets[0], ...buckets[1], ...buckets[2], ...buckets[3], ...buckets[4] };
-	const merged = Object.create(null);
+	let merged = {};
 	for (let i = 0; i < len; i++) {
 		const b = buckets[i];
-		if (b != null) Object.assign(merged, b);
+		if (b == null) continue;
+		if (_hasOwn.call(b, '__proto__')) merged = { ...merged, ...b };
+		else Object.assign(merged, b);
 	}
-	return Object.setPrototypeOf(merged, Object.prototype);
+	if (Object.getPrototypeOf(merged) !== Object.prototype) return _combineMergeSafe(buckets);
+	return merged;
 };
 
 

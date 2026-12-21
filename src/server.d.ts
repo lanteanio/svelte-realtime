@@ -1555,7 +1555,9 @@ export interface LiveOptions {
 	 * `live.stream()` and `live.binary()` it is the call's budget on the
 	 * server too: `ctx.abortSignal` fires within one 250 ms tick after it,
 	 * where a function without one uses `realtime({ rpc: { timeout } })`
-	 * (default 30000). A per-call `.with({ timeout })` changes only the
+	 * (default 30000). For `live.upload()` it is enforced on the server as a
+	 * total upload deadline (unset by default; fires `TIMEOUT` and aborts
+	 * `ctx.abortSignal`). A per-call `.with({ timeout })` changes only the
 	 * client's budget; the budget is not sent with the call.
 	 */
 	timeout?: number;
@@ -2095,7 +2097,8 @@ export interface UploadContext<UserData = RegisteredUser> extends Omit<LiveConte
 	stream: AsyncIterable<Uint8Array>;
 	/**
 	 * Aborts on client cancel, WS disconnect, `maxSize` exceeded,
-	 * `maxBufferedChunks` overflow, or a `reauthEvery` rejection.
+	 * `maxBufferedChunks` overflow, `timeout` or `chunkTimeoutMs` expiration,
+	 * or a `reauthEvery` rejection.
 	 */
 	abortSignal: AbortSignal;
 	/** @deprecated Use `abortSignal`. */

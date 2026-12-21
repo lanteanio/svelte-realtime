@@ -37,7 +37,7 @@ export const avatar = live.upload(async (ctx, name, mime) => {
 The handler signature is `(ctx, ...args)` like a regular RPC. `ctx` carries the usual fields plus these upload fields:
 
 - `ctx.stream` - `AsyncIterable<Uint8Array>` yielding chunks in arrival order.
-- `ctx.abortSignal` - `AbortSignal` that aborts on client cancel, WS disconnect, `maxSize` exceeded, a sender exceeding its `maxBufferedChunks` credit, or a `reauthEvery` rejection. Wire cleanup and cancellable work to it.
+- `ctx.abortSignal` - `AbortSignal` that aborts on client cancel, WS disconnect, `maxSize` exceeded, a sender exceeding its `maxBufferedChunks` credit, `timeout` or `chunkTimeoutMs` expiration, or a `reauthEvery` rejection. Wire cleanup and cancellable work to it.
 - `ctx.signal` - deprecated alias for `ctx.abortSignal`. It replaces the point-to-point `ctx.signal(userId, event, data)` method inside upload handlers. Send point-to-point events from a regular `live()` handler.
 - `ctx.upload` - `{ id }` for log correlation.
 
@@ -45,7 +45,7 @@ The handler signature is `(ctx, ...args)` like a regular RPC. `ctx` carries the 
 
 Guards and global middleware run before the first chunk reaches the handler. By default this is the only check. For revocable sessions, set `reauthEvery` to a byte count. The module guard rechecks the live `ctx` each time that many more bytes arrive.
 
-Concurrent checks coalesce off the receive path. EOF and a success response wait for required checks. A denial aborts with `UNAUTHENTICATED` or `FORBIDDEN` and sets `ctx.abortSignal.aborted`. Your application still owns any side effects and chunks already delivered.
+Chunks crossing the threshold and any following chunks are held before reaching `ctx.stream` until the check settles, and flow-control credits are withheld while a check is in flight. EOF and a success response wait for required checks. A denial aborts with `UNAUTHENTICATED` or `FORBIDDEN`, releases held byte quotas and sets `ctx.abortSignal.aborted`. Your application still owns any side effects and chunks already delivered before the threshold.
 
 ## Admission limits
 
