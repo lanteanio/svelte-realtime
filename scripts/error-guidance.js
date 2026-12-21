@@ -351,9 +351,9 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'Check store availability and the implementation of `due(nowMs)`.'
 	}),
 	'alarm.lazy.failed': Object.freeze({
-		cause: 'Resolving lazy live modules threw during an alarm recovery poll.',
-		consequence: 'This recovery poll is skipped without crashing the process. Local timers continue.',
-		automaticRecovery: 'The next recovery poll retries after lazy modules load.',
+		cause: 'Loading a live module threw or took longer than 10 seconds during an alarm recovery poll.',
+		consequence: 'The alarms of that module stay in the store and the others fire. If the message says that the poll was skipped, a module with a cron job, effect, derived stream, aggregate, webhook or room action failed and no recovered alarm fires until it loads. Local timers continue.',
+		automaticRecovery: 'Every recovery poll tries a failed module again. A module that is still loading is picked up when it finishes.',
 		nextAction: 'Inspect server logs for the module load error and fix the broken live module.'
 	}),
 	'alarm.leader.failed': Object.freeze({

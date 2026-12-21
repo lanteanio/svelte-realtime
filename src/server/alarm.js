@@ -53,6 +53,22 @@ let _alarmPlatformWarnFired = false;
 let _alarmDueWarnFired = false;
 const _alarmUnresolvedWarned = new Set();
 const _MAX_UNRESOLVED_WARNINGS = 256;
+/** @type {Map<string, Function>} Modules whose current loader has already been reported. */
+const _alarmFailedModules = new Map();
+/** @type {Set<Function>} Loaders that a poll gave up on and that have not settled. */
+const _alarmHungLoaders = new Set();
+const _ALARM_LOAD_MS = 10_000;
+/** @type {((path: string) => Promise<Function | null>) | null} */
+let _resolveRegistryEntry = null;
+
+/**
+ * Connect registry lazy-entry resolution without creating a circular import
+ * between alarm.js and server.js.
+ * @param {{ resolveRegistryEntry: (path: string) => Promise<Function | null> }} seams
+ */
+export function installAlarms(seams) {
+	_resolveRegistryEntry = seams.resolveRegistryEntry;
+}
 
 /**
  * Optional durable store seam (default null = in-memory live timers). A durable
@@ -706,14 +722,62 @@ function _canRecoverAlarms() {
 	}
 }
 
+/** Checked before awaiting, so a poll without lazy modules stays synchronous here. */
+function _hasLazyDeclarations() {
+	for (const entry of registry.values()) if (/** @type {any} */ (entry)?.__lazy) return true;
+	return false;
+}
+
+/**
+ * Load every live module that nobody has used on this worker yet. A stream can
+ * have moved to another path, and two of them can share an alarm id, so the
+ * path of the row alone is not enough. A module that fails or does not finish
+ * loading is reported once and must not hold up the alarms of the others.
+ */
+async function _loadLazyDeclarations() {
+	/** @type {Set<string>} */
+	const skip = new Set();
+	// The iterator also visits entries registered while a module loads.
+	for (const [path, value] of registry) {
+		const entry = /** @type {any} */ (value);
+		if (!entry?.__lazy) continue;
+		const module = entry.__modulePathHint || path.slice(0, path.lastIndexOf('/'));
+		if (skip.has(module)) continue;
+		if (_alarmHungLoaders.has(entry)) { skip.add(module); continue; }
+		const load = /** @type {(path: string) => Promise<any>} */ (_resolveRegistryEntry)(path);
+		let timer;
+		try {
+			await Promise.race([load, new Promise((_, reject) => {
+				timer = setTimer(() => {
+					// Later polls do not wait for it again until it settles.
+					_alarmHungLoaders.add(entry);
+					const settled = () => { _alarmHungLoaders.delete(entry); };
+					load.then(settled, settled);
+					reject(new Error('The module did not finish loading.'));
+				}, _ALARM_LOAD_MS);
+			})]);
+			_alarmFailedModules.delete(module);
+		} catch (error) {
+			skip.add(module);
+			if (_alarmFailedModules.get(module) !== entry) {
+				_alarmFailedModules.set(module, entry);
+				emitRuntimeFailure({
+					component: 'server.alarm', event: 'alarm.lazy.failed', severity: 'error',
+					message: 'A lazy live module failed to load during alarm recovery. Its alarms were retained.'
+				}, { path, error });
+			}
+		} finally { clearTimer(timer); }
+		if (_isShuttingDown() || _isHmrReloading()) return;
+	}
+}
+
 async function _pollAlarmRows() {
 	if (_isShuttingDown()) return;
 	const store = _alarmStore;
 	if (!store || typeof store.due !== 'function') return;
 	const sweep = _alarmSweep;
 	const epoch = _alarmEpoch;
-	// Resolve lazy stream modules so `registry.get(path).__streamOptions.alarm` is
-	// populated before we decide a row is stale (mirrors the cron tick).
+	// Drain deferred reactive/cron/room-action registrations before recovery.
 	if (!_isLazyResolved()) {
 		try { await _resolveAllLazy(); }
 		catch (err) {
@@ -737,6 +801,7 @@ async function _pollAlarmRows() {
 	const seen = new Set();
 	let cursor = sweep.after;
 	const maxPages = 50;
+	let loadedRevision = -1;
 
 	let page = 0;
 	pages: for (; page < maxPages; page++) {
@@ -788,12 +853,25 @@ async function _pollAlarmRows() {
 			// Invalid persisted scope must never consume a row or run in another tenant.
 			try { _alarmTenant(wireTopic, meta); }
 			catch { continue; }
+			if (rowAt !== null && wallEpoch() < rowAt) continue;
+			// Only an alarm that another worker left behind gets here.
+			if (loadedRevision !== state.registrationRevision) {
+				const lazy = _hasLazyDeclarations();
+				if (lazy) await _loadLazyDeclarations();
+				loadedRevision = state.registrationRevision;
+				if (lazy) {
+					if (_isShuttingDown() || _isHmrReloading() || epoch !== _alarmEpoch) return;
+					const current = _pending.get(wireTopic);
+					if (current?.store === store && current.generation === row.generation) continue;
+				}
+			}
 			const path = meta && meta.path;
 			const alarmId = meta && meta.alarmId;
 			let fn;
 			let duplicateId = false;
 			if (typeof alarmId === 'string') {
-				for (const candidate of registry.values()) {
+				for (const raw of registry.values()) {
+					const candidate = /** @type {any} */ (raw)?.__lazy ? /** @type {any} */ (raw).__loaded : raw;
 					const options = /** @type {any} */ (candidate)?.__streamOptions?.alarm;
 					if (!options || options.id !== alarmId) continue;
 					if (fn && fn !== candidate) { duplicateId = true; break; }
@@ -804,7 +882,10 @@ async function _pollAlarmRows() {
 			// their legacy path resolver. Once a row carries an id, that identity is
 			// authoritative: falling back to a reused path when the id is absent in
 			// this release could execute retained work in the wrong handler.
-			if (typeof alarmId !== 'string' && typeof path === 'string') fn = registry.get(path);
+			if (typeof alarmId !== 'string' && typeof path === 'string') {
+				const raw = registry.get(path);
+				fn = /** @type {any} */ (raw)?.__lazy ? /** @type {any} */ (raw).__loaded : raw;
+			}
 			const alarmOpts = fn && /** @type {any} */ (fn).__streamOptions
 				&& /** @type {any} */ (fn).__streamOptions.alarm;
 			const onAlarm = alarmOpts && alarmOpts.onAlarm;
@@ -925,6 +1006,8 @@ export function _resetAlarms() {
 	_alarmPlatformWarnFired = false;
 	_alarmDueWarnFired = false;
 	_alarmUnresolvedWarned.clear();
+	_alarmFailedModules.clear();
+	_alarmHungLoaders.clear();
 }
 
 /**

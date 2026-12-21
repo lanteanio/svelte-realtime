@@ -983,10 +983,10 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 
 - Severity: error
 - Delivered to: operational event sink
-- Message patterns: <code>A lazy live module failed to load during alarm recovery. This poll was skipped.</code>
-- Cause: Resolving lazy live modules threw during an alarm recovery poll.
-- Consequence: This recovery poll is skipped without crashing the process. Local timers continue.
-- Automatic recovery: The next recovery poll retries after lazy modules load.
+- Message patterns: <code>A lazy live module failed to load during alarm recovery. Its alarms were retained.</code>; <code>A lazy live module failed to load during alarm recovery. This poll was skipped.</code>
+- Cause: Loading a live module threw or took longer than 10 seconds during an alarm recovery poll.
+- Consequence: The alarms of that module stay in the store and the others fire. If the message says that the poll was skipped, a module with a cron job, effect, derived stream, aggregate, webhook or room action failed and no recovered alarm fires until it loads. Local timers continue.
+- Automatic recovery: Every recovery poll tries a failed module again. A module that is still loading is picked up when it finishes.
 - Next action: Inspect server logs for the module load error and fix the broken live module.
 - Owning sources: [src/server/alarm.js](../src/server/alarm.js)
 

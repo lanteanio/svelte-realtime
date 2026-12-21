@@ -122,7 +122,7 @@ import { _startTopicBroadcast } from './server/topic-broadcast.js';
 export { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError };
 export { setOperationalEventSink, emitOperationalEvent } from './shared/diagnostic.js';
 export { sourceGap } from './server/source-gap.js';
-import { configureAlarm, _resetAlarms, _resumeAlarms, _stopAlarmPoll } from './server/alarm.js';
+import { configureAlarm, _resetAlarms, _resumeAlarms, _stopAlarmPoll, installAlarms } from './server/alarm.js';
 export { configureAlarm, _resetAlarms };
 import { normalizeProtocolPolicy } from './server/protocol-policy.js';
 import { configureForget, _resetForget, installForget, listForgetJobs, resumeForgetJobs, abandonForgetJob, _stopForgetTimers, _restartForgetTimers } from './server/forget.js';
@@ -160,6 +160,7 @@ import { _flagRegister, _derivedRegister, _configureDynamicDerived, _effectRegis
 import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy, _registerFixedMessageAlias } from './server/dispatch.js';
 export { handleRpc, guard, __directCall, message, createMessage };
 installDispatch({ isLazyResolved: _isLazyResolved, isHmrReloading: _isHmrReloading, trackStreamSub: _trackStreamSub, rollbackStreamSubscribe: _rollbackStreamSubscribe, streamReleaseGeneration: _streamReleaseGeneration, registerStaleWatch: _registerStaleWatch, registerInvalidationWatch: _registerInvalidationWatch, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, hasModuleGuard: (/** @type {string} */ path) => guards.has(path) && guards.get(path) !== _noModuleGuard, resolveAllLazy: _resolveAllLazy, runWithMiddleware: _runWithMiddleware, hasMiddleware: () => _globalMiddleware.length > 0, validate: _validate, callTopicFn: _callTopicFn, applyInitTransform: _applyTransform });
+installAlarms({ resolveRegistryEntry: _resolveRegistryEntry });
 export { _resetUploadAutoDiscovery };
 export { _armSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning };
 export { _crdtLoadError, _setCrdtRuntime, _resetCrdt };

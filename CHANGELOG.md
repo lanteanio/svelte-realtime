@@ -153,6 +153,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Optimistic confirmation matches by event kind and queue order so a write never confirms a pending delete, overlapping same-key mutations confirm one-by-one without snapping back, multi-row relative mutators do not double-apply on partial echoes, and event-shaped changes on `set` and `latest` streams confirm only when a server event matches both event name and data.
 
 - After a user or session closes its newest tab, `live.push()` and `live.notify()` reach the next newest open tab. They used to report `NOT_FOUND` or drop the event. `live.forget()` counts the user id and every session id it removes, even if another tenant uses the same user id.
+- Durable alarms of a stopped or restarted worker fire on time in a built app, even if no browser has opened that stream or room on the leader. The leader loads the unused live modules when it finds such an alarm, and reports two declarations with the same `alarm.id`. See [keeping alarms across restarts](docs/room-alarms.md#keep-alarms-across-restarts).
+- Alarms set by a room action store the `alarm.id` of the room. [Before you rename such a room](docs/durable-alarms.md#renaming-an-alarmed-stream), wait for the alarms that an older release wrote without it.
 - The first `onConnect` callback waits for a hidden tab to become visible. A later disconnect and reconnect still drains queued calls in the background without repeating the callback on visibility changes.
 
 - Vite keeps the offline queue when a browser alias hides the client import. An explicit `offline: false` still leaves it out.

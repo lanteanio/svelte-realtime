@@ -50,7 +50,7 @@ For [recovery pagination](#recovery-pages), Redis and PostgreSQL require the fir
 
 ## Renaming an alarmed stream
 
-Give every durable alarm a stable `alarm.id` before renaming its stream RPC path. The id is persisted beside the legacy path, and recovery resolves the id first, so an in-flight row survives a forward rename and rollback. Stage the id on every worker and keep the pre-rename release deployable until every alarm row written without the id has fired, been cancelled, or been explicitly drained. There is no framework maximum: a durable store may retain a future alarm indefinitely, and a pre-id worker can only understand the old path. An unresolved or duplicate id is retained, not claimed and dropped, and emits `alarm.recovery.unresolved` for operator disposition.
+Give every durable alarm a stable `alarm.id` before renaming its stream RPC path. The id is persisted beside the legacy path, and recovery resolves the id first, so an in-flight row survives a forward rename and rollback. Stage the id on every worker and keep the pre-rename release deployable until every alarm row written without the id has fired, been cancelled, or been explicitly drained. Up to `0.6.0-next.93` an alarm that a room action set was written without the id even if the room declares one, so wait for those rows too. There is no framework maximum: a durable store may retain a future alarm indefinitely, and a pre-id worker can only understand the old path. An unresolved or duplicate id is retained, not claimed and dropped, and emits `alarm.recovery.unresolved` for operator disposition.
 
 ## Retained executions and explicit retry
 

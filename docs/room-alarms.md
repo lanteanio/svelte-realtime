@@ -30,7 +30,7 @@ Exactly one pending alarm per room: `setAlarm` replaces the previous one, and a 
 
 By default alarms are in-memory: they survive the room going idle within the process but not a restart. For durability across restarts and a single claim per scheduled attempt across a cluster, `configureAlarm({ store, leader })` plugs in a durable store + a leader gate (the same leader primitive cron uses).
 
-The owning instance still fires precisely via its in-memory timer; the elected leader also runs a recovery poll that sweeps the store for alarms an instance left behind when it restarted before its timer ran, and fires those. An atomic generation-checked claim prevents the two paths from starting the same attempt:
+The owning instance still fires precisely via its in-memory timer; the elected leader also runs a recovery poll that sweeps the store for alarms an instance left behind when it restarted before its timer ran, and fires those. For such an alarm the leader first loads the live modules that nobody has used on it yet, so it fires even if no browser has opened that stream or room. An atomic generation-checked claim prevents the two paths from starting the same attempt:
 
 ```js
 // hooks.ws.js init - durable + cluster single-fire

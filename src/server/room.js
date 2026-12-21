@@ -1034,6 +1034,7 @@ export const _roomRegister = function room(config) {
 					_bindAlarmCtx(ctx, {
 						wireTopic: wireRoomTopic,
 						onAlarm: alarmCfg.onAlarm,
+						alarmId: alarmCfg.id,
 						path: roomBasePath ? roomBasePath + '/__data' : undefined,
 						tenantId: isShared ? null : ctx.tenantId,
 						misfireMs: alarmCfg.misfireMs
