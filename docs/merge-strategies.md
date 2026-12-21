@@ -153,8 +153,10 @@ or `prototype`, it makes a copy without those keys. Other rows keep their
 identity. The original data stays unchanged.
 
 This check applies to the initial load, `loadMore()`, `hydrate()` and live
-events. `JSON.parse` creates plain objects. If you pass class instances or
-objects from another realm to `hydrate()`, the client keeps them as they are.
+events. `createTestEnv()` applies the same check to keyed stream snapshots
+and live events. `JSON.parse` creates plain objects. If you pass class
+instances or objects from another realm to `hydrate()`, the client keeps
+them as they are.
 
 Nested values stay as `JSON.parse` returned them. There, `__proto__` is
 an ordinary own property and leaves the prototype unchanged. The client

@@ -2,9 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import ts from 'typescript';
+import { get } from 'svelte/store';
+import { connect } from 'svelte-adapter-uws/client';
+import { createTestServer } from 'svelte-adapter-uws/testing';
+import { __stream } from '../src/client.js';
 import { createTestContext, createTestEnv } from '../src/testing.js';
 import { subscribeAt } from '../src/testing-client.js';
-import { live, LiveError, __registerWebhookOut, _unregisterForTest } from '../src/server.js';
+import { live, LiveError, __register, __registerWebhookOut, _prepareHmr, _resetLifecycle, _unregisterForTest, realtime } from '../src/server.js';
 import { _topicWsCounts, _topicStaleWatch, webhookOutRegistry } from '../src/server/state.js';
 import { runLiveSim, runSmoothSim, runCrdtConvergence } from '../src/sim.js';
 import { now as runtimeNow } from '../src/shared/runtime.js';
@@ -466,5 +470,168 @@ describe('testing-client and sim resilience polish', () => {
 		})).rejects.toThrow('custom-adapter-probe');
 		expect(invoked).toBe(true);
 		await expect(runCrdtConvergence({ seed: 'bad-override', createTestServer: /** @type {any} */ (123) })).rejects.toThrow(TypeError);
+	});
+});
+
+describe('createTestEnv() stream snapshot reserved-key parity', () => {
+	/** @type {any} */
+	let server = null;
+	/** @type {any} */
+	let connection = null;
+	/** @type {Array<() => void>} */
+	const stops = [];
+
+	afterEach(async () => {
+		for (const stop of stops.splice(0)) stop();
+		connection?.close();
+		await server?.close();
+		server = null;
+		connection = null;
+		_prepareHmr();
+	});
+
+	async function startRealServer() {
+		_resetLifecycle();
+		const hooks = realtime();
+		server = await createTestServer({ handler: hooks });
+		connection = connect({ url: server.wsUrl });
+		return server;
+	}
+
+	it('strips top-level __proto__, constructor and prototype on the first snapshot for crud, presence, cursor and default streams, matching the real client', async () => {
+		const cases = [
+			{
+				label: 'crud',
+				merge: 'crud',
+				key: 'id',
+				dirtyJson: '{"id":"r1","__proto__":{"polluted":1},"constructor":"evil","prototype":"evil","title":"one","meta":{"__proto__":{"kept":1}}}',
+				clean: { id: 'r2', title: 'two' },
+				liveEvent: 'updated',
+				liveJson: '{"id":"r1","__proto__":{"polluted":2},"constructor":"evil2","prototype":"evil2","title":"one-updated","meta":{"__proto__":{"kept":2}}}'
+			},
+			{
+				label: 'default-crud',
+				merge: undefined,
+				key: 'id',
+				dirtyJson: '{"id":"d1","__proto__":{"polluted":1},"constructor":"evil","prototype":"evil","title":"default","meta":{"__proto__":{"kept":1}}}',
+				clean: { id: 'd2', title: 'clean' },
+				liveEvent: 'updated',
+				liveJson: '{"id":"d1","__proto__":{"polluted":2},"constructor":"evil2","prototype":"evil2","title":"default-updated","meta":{"__proto__":{"kept":2}}}'
+			},
+			{
+				label: 'presence',
+				merge: 'presence',
+				key: 'key',
+				dirtyJson: '{"key":"u1","__proto__":{"polluted":1},"constructor":"evil","prototype":"evil","name":"Alice","meta":{"__proto__":{"kept":1}}}',
+				clean: { key: 'u2', name: 'Bob' },
+				liveEvent: 'join',
+				liveJson: '{"key":"u1","__proto__":{"polluted":2},"constructor":"evil2","prototype":"evil2","name":"Alice2","meta":{"__proto__":{"kept":2}}}'
+			},
+			{
+				label: 'cursor',
+				merge: 'cursor',
+				key: 'key',
+				dirtyJson: '{"key":"c1","__proto__":{"polluted":1},"constructor":"evil","prototype":"evil","x":10,"meta":{"__proto__":{"kept":1}}}',
+				clean: { key: 'c2', x: 20 },
+				liveEvent: 'update',
+				liveJson: '{"key":"c1","__proto__":{"polluted":2},"constructor":"evil2","prototype":"evil2","x":99,"meta":{"__proto__":{"kept":2}}}'
+			}
+		];
+
+		const realSrv = await startRealServer();
+
+		for (const c of cases) {
+			const topic = `parity-reserved-${c.label}`;
+			const path = `parity/${c.label}`;
+			const streamOpts = c.merge ? { merge: /** @type {any} */ (c.merge), key: c.key } : {};
+			const realDirty = JSON.parse(c.dirtyJson);
+			__register(path, live.public(live.stream(topic, async () => [realDirty, c.clean], streamOpts)));
+
+			const realStore = __stream(path, c.merge ? { merge: /** @type {any} */ (c.merge), key: c.key } : { merge: 'crud', key: 'id' });
+			stops.push(realStore.subscribe(() => {}));
+			await vi.waitFor(() => expect(Array.isArray(get(realStore))).toBe(true));
+			const realSnapshot = get(realStore);
+
+			const env = makeEnv();
+			const envDirty = JSON.parse(c.dirtyJson);
+			const envClean = { ...c.clean };
+			env.register('parity', {
+				[c.label]: live.public(live.stream(topic, async () => [envDirty, envClean], streamOpts))
+			});
+			const envClient = env.connect({ id: 'u1' });
+			const envStream = envClient.subscribe(path);
+			const envSnapshot = await envStream.waitFor((v) => Array.isArray(v));
+
+			// First snapshot parity: no top-level reserved keys, exact key & value match with the real client
+			expect(Object.hasOwn(envSnapshot[0], '__proto__')).toBe(false);
+			expect(Object.hasOwn(envSnapshot[0], 'constructor')).toBe(false);
+			expect(Object.hasOwn(envSnapshot[0], 'prototype')).toBe(false);
+			expect(Object.keys(envSnapshot[0])).toEqual(Object.keys(realSnapshot[0]));
+			expect(envSnapshot).toEqual(realSnapshot);
+
+			// Nested reserved keys stay as parsed, clean rows keep identity, and source row is not mutated
+			expect(Object.hasOwn(envSnapshot[0].meta, '__proto__')).toBe(true);
+			expect(Object.getPrototypeOf(envSnapshot[0].meta)).toBe(Object.prototype);
+			expect(envSnapshot[1]).toBe(envClean);
+			expect(Object.hasOwn(envDirty, '__proto__')).toBe(true);
+			expect(Object.hasOwn(envDirty, 'constructor')).toBe(true);
+			expect(Object.hasOwn(envDirty, 'prototype')).toBe(true);
+
+			// Live update parity as well
+			realSrv.platform.publish(topic, c.liveEvent, JSON.parse(c.liveJson));
+			envStream.simulatePublish(c.liveEvent, JSON.parse(c.liveJson));
+			await vi.waitFor(() => expect(get(realStore)).toEqual(envStream.value));
+			expect(Object.hasOwn(envStream.value[0], '__proto__')).toBe(false);
+			expect(Object.hasOwn(envStream.value[0], 'constructor')).toBe(false);
+			expect(Object.hasOwn(envStream.value[0], 'prototype')).toBe(false);
+			expect(Object.keys(envStream.value[0])).toEqual(Object.keys(get(realStore)[0]));
+
+			env.cleanup();
+		}
+
+		expect(Object.prototype).not.toHaveProperty('polluted');
+	});
+
+	it('keeps top-level __proto__, constructor and prototype unchanged on non-keyed set and latest snapshots, matching the real client', async () => {
+		await startRealServer();
+
+		const setJson = '{"__proto__":{"kept":1},"constructor":"keep-c","prototype":"keep-p","count":7}';
+		const latestJson = '[{"__proto__":{"kept":2},"constructor":"keep-c2","prototype":"keep-p2","msg":"hi"}]';
+
+		__register('parity/setStream', live.public(live.stream('parity-set', async () => JSON.parse(setJson), { merge: 'set' })));
+		__register('parity/latestStream', live.public(live.stream('parity-latest', async () => JSON.parse(latestJson), { merge: 'latest', max: 10 })));
+
+		const realSet = __stream('parity/setStream', { merge: 'set' });
+		const realLatest = __stream('parity/latestStream', { merge: 'latest', max: 10 });
+		stops.push(realSet.subscribe(() => {}), realLatest.subscribe(() => {}));
+		await vi.waitFor(() => {
+			expect(get(realSet)).toBeDefined();
+			expect(Array.isArray(get(realLatest))).toBe(true);
+		});
+
+		const env = makeEnv();
+		const envSetPayload = JSON.parse(setJson);
+		const envLatestPayload = JSON.parse(latestJson);
+		env.register('parity', {
+			setStream: live.public(live.stream('parity-set', async () => envSetPayload, { merge: 'set' })),
+			latestStream: live.public(live.stream('parity-latest', async () => envLatestPayload, { merge: 'latest', max: 10 }))
+		});
+		const client = env.connect({ id: 'u1' });
+		const setStream = client.subscribe('parity/setStream');
+		const latestStream = client.subscribe('parity/latestStream');
+		const envSetVal = await setStream.waitFor((v) => v !== undefined);
+		const envLatestVal = await latestStream.waitFor((v) => Array.isArray(v));
+
+		expect(envSetVal).toBe(envSetPayload);
+		expect(Object.hasOwn(envSetVal, '__proto__')).toBe(true);
+		expect(Object.hasOwn(envSetVal, 'constructor')).toBe(true);
+		expect(Object.hasOwn(envSetVal, 'prototype')).toBe(true);
+		expect(Object.keys(envSetVal)).toEqual(Object.keys(get(realSet)));
+
+		expect(envLatestVal).toBe(envLatestPayload);
+		expect(Object.hasOwn(envLatestVal[0], '__proto__')).toBe(true);
+		expect(Object.hasOwn(envLatestVal[0], 'constructor')).toBe(true);
+		expect(Object.hasOwn(envLatestVal[0], 'prototype')).toBe(true);
+		expect(Object.keys(envLatestVal[0])).toEqual(Object.keys(get(realLatest)[0]));
 	});
 });

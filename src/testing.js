@@ -1156,13 +1156,16 @@ export function createTestEnv(options) {
 
 				if (data && data.ok) {
 					state.topic = data.topic || null;
-					state.values.push(data.data);
-					if (data.hasMore !== undefined) state.hasMore = data.hasMore;
-					if (data.cursor !== undefined) state.cursor = data.cursor;
-
-					state._merge = data.merge || 'crud';
+					const merge = data.merge || 'crud';
+					state._merge = merge;
 					state._key = data.key || 'id';
 					state._mergeOpts = { prepend: data.prepend, max: data.max, rowVersion: data.rowVersion };
+					const initial = (merge === 'crud' || merge === 'presence' || merge === 'cursor')
+						? sanitizeRowData(data.data)
+						: data.data;
+					state.values.push(initial);
+					if (data.hasMore !== undefined) state.hasMore = data.hasMore;
+					if (data.cursor !== undefined) state.cursor = data.cursor;
 
 					// An attach frame already issued this stream's listener; a
 					// client that did not get one (or a server that sent none)
