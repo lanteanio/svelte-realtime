@@ -302,6 +302,36 @@ describe('live.alarm', () => {
 				}
 			);
 
+			it('keeps its place when the store and leader are configured again unchanged', async () => {
+				const leader = () => true;
+				configureAlarm({ leader });
+				store.seed('tail', 12, meta);
+				await _pollAlarms();
+				configureAlarm({ pollMs: 60000 });
+				configureAlarm({ store, leader });
+				await _pollAlarms();
+				expect(store.due.mock.calls[50]).toEqual([100, { after: { fireAt: 10, topic: 'old:099' } }]);
+				expect(fire).toHaveBeenCalledOnce();
+			});
+
+			it('stops reading pages once an overlapping poll has moved on', async () => {
+				const paused = Promise.withResolvers();
+				const resume = Promise.withResolvers();
+				const due = store.due.getMockImplementation();
+				store.due.mockImplementationOnce(async (...args) => {
+					paused.resolve();
+					await resume.promise;
+					return due(...args);
+				});
+				const first = _pollAlarms();
+				await paused.promise;
+				await _pollAlarms();
+				expect(store.due).toHaveBeenCalledTimes(51);
+				resume.resolve();
+				await first;
+				expect(store.due).toHaveBeenCalledTimes(51);
+			});
+
 			it('returns to the head if the stored cursor fails', async () => {
 				await _pollAlarms();
 				store.seed('head', 1, meta);
