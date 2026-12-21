@@ -108,6 +108,8 @@ it('keeps nested repositories isolated while actual Vite add and unlink reload o
 		await reloads(2);
 		expect(updates).toEqual([]);
 		expect((await server.transformRequest('/src/live/palette.js')).code).toContain('green');
+		// Vite's watcher drops a second change to one file within 50 ms.
+		await new Promise(resolve => setTimeout(resolve, 100));
 		writeFileSync(plainFile, plainSource.replace('red', 'blue'));
 		await expect.poll(() => updatesOf('/src/live/palette.js'), { timeout: 10000 }).toHaveLength(1);
 		expect((await server.transformRequest('/src/live/palette.js')).code).toContain('blue');
