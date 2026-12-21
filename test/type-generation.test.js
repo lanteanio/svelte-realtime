@@ -84,20 +84,88 @@ export const counter = live.stream('counter', async () => 1, { merge: 'set' });
 export const owners = live.public(live.stream('owners', async (): Promise<Owner[]> => []));
 export const mode = live(async (): Promise<'export' | 'import'> => 'export');
 `);
+		source(root, 'defaults.ts', `
+import { live, type LiveContext } from 'svelte-realtime/server';
+const ordinary = async (ctx: LiveContext, a: string, b = 5) => a.length + b;
+export const named = live(ordinary);
+export const inline = live(async (ctx: LiveContext, a: string, b = 5) => a.length + b);
+export const inferred = live((ctx, b = 5) => {
+  // @ts-expect-error ctx is a LiveContext
+  ctx.missing;
+  return b + 1;
+});
+export const annotated = live((ctx, b: 1 | 2 = 1) => b);
+export const mixed = live((ctx, a = 5, extra: string) => extra.trim().length + a);
+export const optional = live((ctx, a?: string, b = 5) => (a?.trim().length ?? 0) + b);
+export const page = live((ctx, { limit } = { limit: 5 }) => limit);
+export const total = live((ctx, ...values: number[]) => values.length);
+export const join = live((ctx, prefix: string, ...words: string[]) => prefix + words.join());
+export const spreadTyped = live((...args: [LiveContext, string, number?]) => args[1].trim());
+export const spreadDestructTyped = live((...[ctx, a]: [LiveContext, string]) => (ctx.user?.id ?? '') + a.trim());
+export const wide = live((ctx, p1: number, p2: number, p3: number, p4: number, p5: number, p6: number, p7: number, p8: number, p9: number, p10: number, p11: number, p12: number, p13: number, p14: number, p15: number, p16: number, p17 = 42) => p1 + p17);
+function overloaded(ctx: LiveContext, a: string): number;
+function overloaded(ctx: LiveContext, a: number): string;
+function overloaded(ctx: LiveContext, a: string | number): number | string { return typeof a === 'string' ? a.length : String(a); }
+export const over = live(overloaded);
+export const generic = live(<T extends string>(ctx: LiveContext, value: T) => value);
+declare const context: LiveContext;
+// @ts-expect-error the server export keeps the default's type
+inline(context, 'a', 'b');
+`);
 		source(root, 'notes.js', `
 import { live } from 'svelte-realtime/server';
 /** @param {import('svelte-realtime/server').LiveContext} ctx
  * @param {string} title */
 function add(ctx, title) { return { title }; }
 export const addNote = live(add);
+export const offset = live((ctx, n = 1) => n + 1);
 export const total = live.stream('total', () => 1);
 `);
 		writeFileSync(join(root, 'consumer.ts'), `
 import { addTodo, whoOwns, countTodos, rename, save, write, feed, groups, paged, rows, byTag, reports, edits, stats, search, tags, derived, alerts } from '$live/nested/todos';
 import { increment, counter, owners, mode } from '$live/counter';
+import { named, inline, inferred, annotated, mixed, optional, page as getPage, total as sum, join, spreadTyped, spreadDestructTyped, wide, over, generic } from '$live/defaults';
 // @ts-expect-error the type alias for the server module is private
 import type { __Live } from '$live/counter';
-import { addNote, total } from '$live/notes';
+import { addNote, offset, total } from '$live/notes';
+const sums: number[] = [await named('a'), await named('a', 3), await inline('a'), await inline('a', 3)];
+const mixedResult: number = await mixed(undefined, 'hi');
+const optResult: number = await optional();
+const spreadStr: string = await spreadTyped('ok');
+const spreadDestructStr: string = await spreadDestructTyped('ok');
+const wideResult: number = await wide(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+const wideExplicit: number = await wide(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 7);
+const overNum: number = await over('a');
+const overStr: string = await over(1);
+const genVal = await generic('x');
+void [sums, mixedResult, optResult, spreadStr, spreadDestructStr, wideResult, wideExplicit, overNum, overStr, genVal];
+inferred(); inferred(3); annotated(); annotated(2); optional('x', 2); spreadTyped('ok', 1);
+getPage(); getPage({ limit: 2 });
+// @ts-expect-error a destructured default keeps its field type
+getPage({ limit: '2' });
+sum(); sum(1, 2); join('prefix'); join('prefix', 'one', 'two');
+// @ts-expect-error the named handler defaults to a number
+named('a', 'b');
+// @ts-expect-error the inline handler defaults to a number
+inline('a', 'b');
+// @ts-expect-error inferring the context preserves the default
+inferred('b');
+// @ts-expect-error the result of the named handler is numeric
+(await named('a')).toUpperCase();
+// @ts-expect-error the inline sum is numeric
+(await inline('a')).toUpperCase();
+// @ts-expect-error the explicit union takes precedence over the initializer
+annotated(3);
+// @ts-expect-error default before required string stays numeric
+mixed('bad', 'hi');
+// @ts-expect-error optional followed by default keeps numeric type
+optional('x', 'bad');
+// @ts-expect-error arity 17 default stays numeric
+wide(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 'bad');
+// @ts-expect-error numeric rest arguments
+sum('a');
+// @ts-expect-error rest arguments after a required string
+join('prefix', 2);
 const todo = await addTodo('One');
 const owner = await whoOwns('id');
 const renamed: string = await rename({ id: '1' });
@@ -125,6 +193,8 @@ todo.titel;
 owner.email;
 // @ts-expect-error context is absent
 addTodo({}, 'One');
+// @ts-expect-error the default after a required argument is numeric
+addTodo('One', 'two');
 // @ts-expect-error no arguments
 countTodos(1);
 // @ts-expect-error inferred synchronous result
@@ -176,6 +246,10 @@ alerts('1');
 // @ts-expect-error channels have no loader arguments
 alerts(1, 'extra');
 ${allowJs ? `
+const next: number = await offset();
+void next;
+// @ts-expect-error JavaScript defaults are inferred with allowJs
+offset('1');
 // @ts-expect-error JSDoc argument
 addNote(123);
 // @ts-expect-error JSDoc result
@@ -190,6 +264,48 @@ total.current?.toUpperCase();
 		// Keep every diagnostic from our declarations, server modules and consumer.
 		expect(errors.filter(d => !(d.file?.endsWith('/@sveltejs/kit/types/index.d.ts')
 			&& d.code === 7016 && d.message.includes("module 'cookie'")))).toEqual([]);
+	}, 60000);
+
+	it('preserves unannotated optional, mixed default, and spread handlers in JS and non-strict TS without narrowing to never', () => {
+		const root = fixture();
+		source(root, 'loose.ts', `
+import { live } from 'svelte-realtime/server';
+export const opt = live((ctx, a?) => a?.trim());
+export const mixed = live((ctx, a = 5, extra) => extra.trim().length + a);
+export const spread = live((...args) => args);
+export const spreadDestruct = live((...[ctx, a]) => a);
+`);
+		source(root, 'loosejs.js', `
+import { live } from 'svelte-realtime/server';
+export const optJs = live((ctx, a) => a?.trim());
+export const mixedJs = live((ctx, a = 5, extra) => extra.trim().length + a);
+export const spreadJs = live((...args) => args);
+export const spreadDestructJs = live((...[ctx, a]) => a);
+export const defaultJs = live((ctx, n = 1) => n + 1);
+`);
+		writeFileSync(join(root, 'consumer.ts'), `
+import { opt, mixed, spread, spreadDestruct } from '$live/loose';
+import { optJs, mixedJs, spreadJs, spreadDestructJs, defaultJs } from '$live/loosejs';
+opt(); opt('ok');
+mixed(undefined, 'ok'); mixed(3, 'ok');
+spread('a', 1, true);
+spreadDestruct('ok');
+optJs(); optJs('ok');
+mixedJs(undefined, 'ok'); mixedJs(3, 'ok');
+spreadJs('a', 1, true);
+spreadDestructJs('ok');
+const n: number = await defaultJs();
+const n2: number = await defaultJs(4);
+void [n, n2];
+// @ts-expect-error mixed default stays numeric in non-strict TS
+mixed('bad', 'ok');
+// @ts-expect-error mixed default stays numeric in JS
+mixedJs('bad', 'ok');
+// @ts-expect-error default stays numeric in JS
+defaultJs('bad');
+`);
+		realtime.generateTypes({ root });
+		expect(diagnostics(root, 'src/live', { strict: false, allowJs: true, checkJs: false })).toEqual([]);
 	}, 60000);
 
 	it('keeps optional topic arguments and separates the store value from the direct load result', () => {

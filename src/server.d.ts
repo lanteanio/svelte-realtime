@@ -1613,6 +1613,22 @@ export interface RpcAdmissionOptions {
  */
 export function configureRpc(options: RpcAdmissionOptions | null): void;
 
+// Fixed-arity contextual signatures give `ctx` the `LiveContext` type while
+// leaving trailing default and optional positions uncontexted (`undefined`), so
+// TypeScript infers defaults from their initializers without narrowing
+// unannotated optional or trailing parameters to `never`. A shorter generic
+// intersection cancels each fixed arity until the handler has that many leading
+// required parameters; the zero-arg gate cancels arity 1 for `(...args)` so
+// untyped spread handlers keep `any[]`. Beyond 16 leading required arguments,
+// the trailing rest branch supplies `LiveContext` while keeping `any` fallback.
+type ShorterRpc<A extends any[]> = <C extends LiveContext>(ctx: C, ...args: A) => any;
+type ZeroArgRpcGate = <C extends LiveContext>() => any;
+type RpcAny16 = [any, any, any, any, any, any, any, any, any, any, any, any, any, any, any, any];
+type FixedRpc<A extends any[]> = A extends [...infer Shorter, any]
+	? (((ctx: LiveContext, ...args: A) => any) & ShorterRpc<Shorter>) | FixedRpc<Shorter>
+	: (((ctx: LiveContext) => any) & ZeroArgRpcGate);
+type RpcHandler = (((ctx: LiveContext, ...args: any[]) => any) & ShorterRpc<RpcAny16>) | FixedRpc<RpcAny16>;
+
 /**
  * Mark a function as RPC-callable over WebSocket.
  *
@@ -1629,6 +1645,7 @@ export function configureRpc(options: RpcAdmissionOptions | null): void;
  * });
  * ```
  */
+export function live<T extends RpcHandler>(fn: T, options?: LiveOptions): T;
 export function live<T extends (ctx: LiveContext, ...args: any[]) => any>(fn: T, options?: LiveOptions): T;
 
 /**

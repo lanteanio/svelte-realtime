@@ -142,6 +142,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Clarified that `ctx.getAlarm()` synchronously returns only this worker's timer deadline or `null`. The [durable alarm guide](docs/durable-alarms.md#ordering-and-recovery) explains how to read the stored schedule for each topic scope.
 
 - Connections that close while an async `access`, `live.gate`, room guard, middleware, or `open` hook is still awaiting now end with `CONNECTION_CLOSED` without running `onSubscribe`, stream loaders, `staleAfterMs`/`invalidateOn` watchers, room presence/owner/enumeration tracking, or push route registration, and without emitting spurious tenant-guard warnings. `createTestEnv()` `reconnect()` now clears closed-socket marks so streams, smooth rooms, documents, and enumerable room lists continue working after `disconnect()` and `reconnect()`.
+- Inline `live()` handlers preserve [inferred default argument types](docs/vite.md#generated-imports) after up to 16 leading required client arguments. For `live(async (ctx, a: string, b = 5) => a.length + b)`, generated clients accept an omitted `b` or a number, reject a string, and keep the numeric return type.
+
 - The first `onConnect` callback waits for a hidden tab to become visible. A later disconnect and reconnect still drains queued calls in the background without repeating the callback on visibility changes.
 
 - Vite keeps the offline queue when a browser alias hides the client import. An explicit `offline: false` still leaves it out.
