@@ -2972,29 +2972,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	/**
-	 * Apply one queue entry's change to a (value, index) working pair.
-	 * Returns the new value reference (may be the same as the input
-	 * when mutated in place). Used by both `_replayQueue` (replay
-	 * onto a copy of `_serverValue`) and the success-graduate path
-	 * (apply directly onto `_serverValue` / `_serverIndex`).
-	 *
-	 * For function-shaped changes, the function receives a draft (a
-	 * shallow copy for arrays / objects) and may either mutate it in
-	 * place (returning undefined) or return a new value. The index is
-	 * rebuilt from the resulting value.
-	 *
-	 * For event-shaped changes, the change is applied via
-	 * `_applyMergeFn` - same merge semantics that server events use.
-	 *
-	 * @param {any} value
-	 * @param {Map<any, number>} index
-	 * @param {any} change
-	 * @param {boolean} [local] - replaying over a copy for display: see
-	 *   `_applyMergeFn`. A graduation writes the server state and keeps the
-	 *   publisher marks in step with it, like a server event.
-	 * @returns {any}
-	 */
-	/**
 	 * For keys in `touched` that are no longer in `pendingKeys` (already
 	 * confirmed by the server), keep their state from `before` instead of
 	 * letting a partial replay of a multi-row function mutator double-apply
@@ -3040,6 +3017,29 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		return _limitRows(merged);
 	}
 
+	/**
+	 * Apply one queue entry's change to a (value, index) working pair.
+	 * Returns the new value reference (may be the same as the input
+	 * when mutated in place). Used by both `_replayQueue` (replay
+	 * onto a copy of `_serverValue`) and the success-graduate path
+	 * (apply directly onto `_serverValue` / `_serverIndex`).
+	 *
+	 * For function-shaped changes, the function receives a draft (a
+	 * shallow copy for arrays / objects) and may either mutate it in
+	 * place (returning undefined) or return a new value. The index is
+	 * rebuilt from the resulting value.
+	 *
+	 * For event-shaped changes, the change is applied via
+	 * `_applyMergeFn` - same merge semantics that server events use.
+	 *
+	 * @param {any} value
+	 * @param {Map<any, number>} index
+	 * @param {any} change
+	 * @param {boolean} [local] - replaying over a copy for display: see
+	 *   `_applyMergeFn`. A graduation writes the server state and keeps the
+	 *   publisher marks in step with it, like a server event.
+	 * @returns {any}
+	 */
 	function _applyChange(value, index, change, local = false) {
 		if (typeof change === 'function') {
 			const draft = Array.isArray(value)

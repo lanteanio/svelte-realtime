@@ -58,7 +58,7 @@ export function isStaleRow(field, incoming, held, isDelete = false) {
 /**
  * Rebuild a key->index lookup Map from the given array. No-op for merge
  * strategies that do not maintain an index (`set`, `latest`).
- * Returns a bitmask: bit 1 = missing/non-object key encountered, bit 2 = duplicate key encountered.
+ * Returns flags: 1 when an entry has no key or is not an object, 2 when a key repeats.
  *
  * @param {any} value - the array to index (or non-array, in which case we just clear)
  * @param {Map<any, number>} index - the Map to rebuild in place
