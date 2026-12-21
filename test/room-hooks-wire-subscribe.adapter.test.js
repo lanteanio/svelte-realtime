@@ -5,10 +5,22 @@
 // denied, so the guard cannot be skipped by naming the topic directly. The
 // same holds for an app that routes RPC frames through `handleRpc` itself.
 
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import semver from 'semver';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { installedCut } from '../scripts/realtime-siblings.js';
 import { mockContractPlatform } from './helpers/mock-platform.js';
 import { _scopedFrameworkPrefixes } from '../src/server/subscribe-gate.js';
+
+// The adapter rechecks early wire subscriptions in releases after
+// 0.6.0-next.99. Its dev head still carries that version, so a local cut
+// counts as newer.
+function adapterRechecksEarlyWireSubscribes() {
+	const { version } = JSON.parse(readFileSync(fileURLToPath(import.meta.resolve('svelte-adapter-uws/package.json')), 'utf8'));
+	return semver.gt(version, '0.6.0-next.99') || installedCut(fileURLToPath(new URL('..', import.meta.url))) !== null;
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(check, what) {
@@ -176,16 +188,36 @@ describe('room .hooks wiring', () => {
 		expect(await leaks(intruder)).toBe(false);
 	});
 
-	it('without init, open, or subscribe, a raw subscribe accepted before the first message on a worker is kept after a later message arms the gate', async () => {
+	it('without init, open, or subscribe, delivers before the first message arms the gate and revokes early subscriptions afterwards on adapters with startup recheck', async () => {
 		const { message, close, unsubscribe } = board.hooks;
 		await start({ message, close, unsubscribe });
 		const intruder = await connect({ id: 'mallory' });
 		// Before any message hook handles a frame on this worker, the gate is not yet armed.
-		expect(await intruder.wire('board:secret')).toMatchObject({ type: 'subscribed', topic: 'board:secret' });
-		// A later message arms the gate for future raw subscribes, while the prior subscription stays active.
+		const early = await intruder.wire('board:secret');
+		expect(early).toMatchObject({ type: 'subscribed', topic: 'board:secret' });
+		const preArmText = 'pre-arm-' + Math.random().toString(36).slice(2);
+		server.platform.publish('board:secret', 'created', { id: 'pre-arm', text: preArmText });
+		await until(() => intruder.frames.some((f) => JSON.stringify(f).includes(preArmText)), 'the pre-arm publish');
+
+		// A later message arms the gate for future raw subscribes.
 		expect(await intruder.call('collab/ping')).toMatchObject({ ok: true, data: 'pong' });
 		expect(await intruder.wire('board:other')).toMatchObject({ type: 'subscribe-denied', topic: 'board:other', reason: 'FORBIDDEN' });
-		expect(await leaks(intruder)).toBe(true);
+
+		if (adapterRechecksEarlyWireSubscribes()) {
+			// Adapters with startup recheck revoke the early wire subscription and notify the client.
+			await until(
+				() => intruder.frames.some((f) => f.type === 'subscribe-denied' && f.topic === 'board:secret' && f.ref === early.ref),
+				'the retroactive subscribe-denied frame'
+			);
+			expect(intruder.frames).toContainEqual(expect.objectContaining({
+				type: 'subscribe-denied', topic: 'board:secret', ref: early.ref, reason: 'FORBIDDEN'
+			}));
+			expect(await leaks(intruder)).toBe(false);
+		} else {
+			// Registry releases through 0.6.0-next.99 leave an already-accepted early raw subscription active.
+			expect(intruder.frames.some((f) => f.type === 'subscribe-denied' && f.topic === 'board:secret')).toBe(false);
+			expect(await leaks(intruder)).toBe(true);
+		}
 	});
 
 	it('still lets a member join through the guarded stream', async () => {

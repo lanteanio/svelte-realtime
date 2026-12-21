@@ -192,7 +192,7 @@ If `init` runs with clients already connected and neither `init`, `open`, nor `s
 | `subscribe`, `subscribeBatch` | On the first attempt. That attempt also needs a grant, even for an app's own `platform.subscribe`. |
 | `message`, `handleRpc` | When invoked. |
 
-Until then a custom resume hook can receive topics without filtering. A previously accepted raw subscription can remain active. If a hook cannot confirm strict mode on an unarmed socket, it closes with `1011` and emits `wire-subscribe.unavailable` once per platform owner or socket.
+Until strict mode starts, a custom resume hook can receive topics without filtering and early raw subscriptions can receive updates. When strict mode turns on, `svelte-adapter-uws` later than 0.6.0-next.99 rechecks earlier wire subscriptions, unsubscribes any without a server grant, and sends `subscribe-denied` for requests that carried a ref; on 0.6.0-next.99 and earlier, a previously accepted raw subscription remains active until disconnect or unsubscribe. If a hook cannot confirm strict mode on an unarmed socket, it closes with `1011` and emits `wire-subscribe.unavailable` once per platform owner or socket.
 
 Only use `realtime({ authorizeWireSubscribe: false })` if your application authorizes every raw adapter subscription initiated by a client.
 
