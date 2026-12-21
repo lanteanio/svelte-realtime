@@ -194,9 +194,9 @@ export class MultiplayerRoom {
 	 * to the room the view is in at that moment, and nothing follows the getter.
 	 */
 	here(): MultiplayerSend;
-	/** Send finite coordinates with optional plain JSON metadata. Invalid samples and samples over 2,048 serialized UTF-8 bytes are dropped. */
+	/** Send a cursor sample: finite `x` and `y`, or any other plain JSON fields. Invalid samples and samples over 2,048 serialized UTF-8 bytes are dropped. */
 	move(...args: any[]): any;
-	/** Report finite coordinates or viewport dimensions under the same 2,048-byte limit as move. */
+	/** Report finite coordinates or viewport dimensions under the same rules as move. */
 	reportViewport(...args: any[]): any;
 	/**
 	 * Emit a reaction with a non-empty token (up to 256 UTF-8 bytes) and optional

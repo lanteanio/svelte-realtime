@@ -142,7 +142,7 @@ The returned `MultiplayerView` shows the same reactive roster without joining th
 
 ## Cursor sample limits
 
-Pass a plain object to `room.move({ x, y })`. Each supplied coordinate must be a finite number. A single axis also works. A `reportViewport` sample can use finite `width` and `height` or `w` and `h` without coordinates.
+Pass an object to `room.move({ x, y })`. `x` and `y` must be finite numbers, or `null` when the pointer has no position. Both are optional, so a text or grid cursor can send `{ line, ch }` or `{ row, col }`. The same rule applies to `width`, `height`, `w` and `h` in `reportViewport`.
 
 The client and server drop the entire sample when it exceeds a limit. The browser warns once, and the server warns once in development. Keep large content in a separate stream and send a short reference with the position.
 
@@ -150,10 +150,10 @@ The client and server drop the entire sample when it exceeds a limit. The browse
 | --- | --- |
 | 2,048 UTF-8 bytes | The serialized JSON sample, including escaping, before the server adds `key`, `viewport`, `_p` or `_n`. The client cannot set these fields. |
 | 32 entries | All coordinates, dimensions, metadata properties and array elements together. |
-| 4 levels | Plain objects and arrays, including the sample itself. |
+| 4 levels | Objects and arrays, including the sample itself. |
 | 64 UTF-8 bytes | Each field name. |
 
-Use JSON values in metadata. Undefined object properties are omitted. Sparse arrays, non-finite numbers and non-plain objects invalidate the sample. Positional calls still accept up to two finite numbers for moves or four for viewport reports and publish them under `value`.
+Use JSON values in the other fields. Undefined object properties are omitted. An empty sample, a sparse array, a non-finite number or a nested object that is not plain invalidates the sample. Positional calls still accept up to two finite numbers for moves or four for viewport reports and publish them under `value`.
 
 ## Ordering cursor and field updates
 

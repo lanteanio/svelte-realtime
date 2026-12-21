@@ -211,20 +211,26 @@ it('drops invalid cursor samples and malformed numeric arity before optimistic c
 	}
 });
 
-it('allows valid numeric coordinates and numeric topic arguments on unheld cursor namespaces', async () => {
+it('allows numeric coordinates, numeric topic arguments and samples without coordinates on unheld cursor namespaces', async () => {
 	const { board, doc, frames } = await setup("{ topic: (_, id) => 'doc:' + id, topicArgs: 1, cursors: true }");
 	board.move('r', 10, 20);
 	doc.move('r', 10, 20);
 	doc.move(42, 10, 20);
 	doc.reportViewport('r', 0, 0, 800, 600);
 	doc.move(42, 10, 20, 30);
+	doc.move('r', { line: 3, ch: 9 });
+	doc.move('r', { x: null, y: null });
+	doc.move('r', new (class Vector { constructor() { this.x = 1; this.y = 2; } length() { return 0; } })());
 	await vi.advanceTimersByTimeAsync(0);
 	const cursorFrames = frames.flatMap(frame => frame.batch || [frame]).filter(frame => frame.rpc?.includes('/__cursor/'));
 	expect(cursorFrames.map(f => [f.rpc, f.args])).toEqual([
 		['collab/board/__cursor/move', ['r', 10, 20]],
 		['collab/doc/__cursor/move', ['r', 10, 20]],
 		['collab/doc/__cursor/move', [42, 10, 20]],
-		['collab/doc/__cursor/reportViewport', ['r', 0, 0, 800, 600]]
+		['collab/doc/__cursor/reportViewport', ['r', 0, 0, 800, 600]],
+		['collab/doc/__cursor/move', ['r', { line: 3, ch: 9 }]],
+		['collab/doc/__cursor/move', ['r', { x: null, y: null }]],
+		['collab/doc/__cursor/move', ['r', { x: 1, y: 2 }]]
 	]);
 });
 
@@ -280,7 +286,7 @@ it('drops cursor samples with throwing getters or proxies without optimistic mut
 		{ get x() { throw new Error('getter-x'); }, y: 2 },
 		{ x: 1, y: 2, get label() { throw new Error('getter-label'); } },
 		{ x: 1, y: 2, nested: { get bad() { throw new Error('getter-nested'); } } },
-		new Proxy({ x: 1, y: 2 }, { getPrototypeOf() { throw new Error('proxy-proto'); } }),
+		{ x: 1, y: 2, nested: new Proxy({}, { getPrototypeOf() { throw new Error('proxy-proto'); } }) },
 		new Proxy({ x: 1, y: 2 }, { ownKeys() { throw new Error('proxy-keys'); } }),
 		new Proxy({ x: 1, y: 2 }, { get() { throw new Error('proxy-get'); } }),
 		revocable.proxy

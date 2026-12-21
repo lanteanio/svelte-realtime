@@ -96,11 +96,14 @@ function _sanitizeValue(value, depth, budget) {
 	return out;
 }
 
-export const CURSOR_WARNING = 'Dropped a cursor sample. Use finite coordinates or viewport dimensions and plain JSON metadata within 2,048 UTF-8 bytes.';
+export const CURSOR_WARNING = 'Dropped a cursor sample. Use finite numbers for coordinates and dimensions and plain JSON for other fields, within 2,048 UTF-8 bytes.';
 
 /**
  * Copy a move or viewport report before queueing or publishing. The first
  * `offset` arguments identify the room and are outside the sample budget.
+ * Coordinates are optional: a text or grid cursor sends its own fields, and
+ * `null` says that the pointer has no position. The sample itself can be a
+ * class instance, such as a vector, whose own fields are sent.
  * @param {any[]} args
  * @param {number} offset
  * @param {boolean} viewport
@@ -118,8 +121,6 @@ export function sanitizeCursor(args, offset, viewport) {
 	if (n !== 1 || !sample || typeof sample !== 'object') return null;
 	try {
 		if (Array.isArray(sample)) return null;
-		const proto = Object.getPrototypeOf(sample);
-		if (proto !== Object.prototype && proto !== null) return null;
 		const keys = Object.keys(sample);
 		// Construct common point samples directly. Two finite numbers always
 		// fit, and the same prefix can carry additional fields.
@@ -130,19 +131,18 @@ export function sanitizeCursor(args, offset, viewport) {
 		if (pair) {
 			const { x, y } = sample;
 			if (x !== undefined) {
-				if (!Number.isFinite(x)) return null;
+				if (x !== null && !Number.isFinite(x)) return null;
 				frame.x = x;
 				used++;
 			}
 			if (y !== undefined) {
-				if (!Number.isFinite(y)) return null;
+				if (y !== null && !Number.isFinite(y)) return null;
 				frame.y = y;
 				used++;
 			}
 			if (keys.length === 2) return used ? frame : null;
 		}
 		// {"x":...,"y":...} costs 11 bytes plus at most 25 per number.
-		let positioned = used > 0;
 		const budget = { remaining: REACTION_MAX_NODES - used, bytes: pair ? 61 : 2 };
 		for (let i = pair ? 2 : 0; i < keys.length; i++) {
 			const k = keys[i];
@@ -152,8 +152,7 @@ export function sanitizeCursor(args, offset, viewport) {
 			if (_tooLong(k, REACTION_KEY_MAX_BYTES) || --budget.remaining < 0) return null;
 			budget.bytes += _quotedBound(k) + 2;
 			if (k === 'x' || k === 'y' || (viewport && (k === 'width' || k === 'height' || k === 'w' || k === 'h'))) {
-				if (!Number.isFinite(raw)) return null;
-				positioned = true;
+				if (raw !== null && !Number.isFinite(raw)) return null;
 				budget.bytes += 25;
 				frame[k] = raw;
 			} else {
@@ -162,7 +161,7 @@ export function sanitizeCursor(args, offset, viewport) {
 				frame[k] = clean;
 			}
 		}
-		if (!positioned) return null;
+		if (budget.remaining === REACTION_MAX_NODES) return null;
 		if (budget.bytes > REACTION_MAX_BYTES && _utf8Bytes(JSON.stringify(frame)) > REACTION_MAX_BYTES) return null;
 		return frame;
 	} catch {

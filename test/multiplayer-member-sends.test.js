@@ -86,8 +86,8 @@ describe('multiplayer sends through the real dispatch path come from members onl
 		await send({ x: 1, y: 2, label: label + 'a' });
 		await send({ x: 1, y: 2, label: 'a'.repeat(300000) });
 		await send({ x: '1', y: 2 });
-		await send({ x: NaN, y: 2 });
-		await send({ label: 'no-coords' });
+		await send({});
+		await send({ x: undefined, y: undefined });
 		await send({ x: 1, points: Array(32).fill(0) });
 		await send({ x: 1, a: { b: { c: { d: {} } } } });
 		await send({ x: 1, ['k'.repeat(65)]: 1 });
@@ -105,6 +105,11 @@ describe('multiplayer sends through the real dispatch path come from members onl
 		await send({ x: 3, y: 4, extra: { tags: ['red'] }, ['k'.repeat(64)]: { b: { c: 1 } } });
 		await vi.waitFor(() => expect(peer.value[0].x).toBe(3));
 		expect(peer.value[0].extra).toEqual({ tags: ['red'] });
+
+		for (const sample of [{ line: 3, ch: 9 }, { x: null, y: null }, { cell: 'B7', x: 1 }]) {
+			await send(sample);
+			await vi.waitFor(() => expect(peer.value[0]).toMatchObject(sample));
+		}
 
 		const positional = method === 'move' ? [10, 20] : [0, 0, 800, 600];
 		await send(...positional);
@@ -133,11 +138,13 @@ describe('multiplayer sends through the real dispatch path come from members onl
 		const revocable = Proxy.revocable({ x: 1, y: 2 }, {});
 		revocable.revoke();
 		const samples = [
+			{ x: NaN, y: 2 },
+			{ x: 1, y: Infinity },
 			{ get x() { throw new Error('getter-x'); }, y: 2 },
 			{ x: 1, y: 2, get label() { throw new Error('getter-label'); } },
 			{ x: 1, y: 2, nested: { get bad() { throw new Error('getter-nested'); } } },
 			{ x: 1, y: 2, list: [revocable.proxy] },
-			new Proxy({ x: 1, y: 2 }, { getPrototypeOf() { throw new Error('proxy-proto'); } }),
+			{ x: 1, y: 2, nested: new Proxy({}, { getPrototypeOf() { throw new Error('proxy-proto'); } }) },
 			new Proxy({ x: 1, y: 2 }, { ownKeys() { throw new Error('proxy-keys'); } }),
 			new Proxy({ x: 1, y: 2 }, { get() { throw new Error('proxy-get'); } }),
 			revocable.proxy
