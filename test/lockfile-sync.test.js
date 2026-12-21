@@ -60,6 +60,14 @@ describe('committed lockfile sync guard', () => {
 		expect(semver.satisfies(vite, '^8.3.7'), vite).toBe(true);
 	});
 
+	it.each(['test/fixture', 'test/fixtures/kit3'])('keeps the direct Vite range above affected releases in %s', dir => {
+		const manifest = JSON.parse(readFileSync(join(import.meta.dirname, '..', dir, 'package.json'), 'utf8'));
+		const range = manifest.devDependencies.vite;
+		expect(semver.subset(range, '>=8.3.7 <9'), range).toBe(true);
+		expect(packages(dir)[''].devDependencies.vite).toBe(range);
+		expect(semver.subset('^8.1.5', '>=8.3.7 <9')).toBe(false);
+	});
+
 	it.each(['test/fixtures/kit2-vite5', 'test/fixtures/svelte4'])('keeps Kit 2 and Vite 5 with updated esbuild in %s', dir => {
 		const lock = packages(dir);
 		expect(semver.major(lock['node_modules/@sveltejs/kit'].version)).toBe(2);
