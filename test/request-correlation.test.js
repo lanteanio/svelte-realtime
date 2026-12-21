@@ -111,7 +111,7 @@ describe('per-operation request correlation', () => {
 		});
 	});
 
-	it('replaces an unbounded envelope id and echoes the same safe id on failure', async () => {
+	it('replaces a malformed envelope id and echoes the same safe id on failure', async () => {
 		const platform = mockPlatform();
 		const ws = mockWs();
 		let handlerRequestId;
@@ -120,13 +120,33 @@ describe('per-operation request correlation', () => {
 			throw new LiveError('EXPECTED', 'Nope');
 		});
 
-		const oversizedId = 'x'.repeat(129);
-		handleRpc(ws, toArrayBuffer({ rpc: 'correlation/bounded', id: oversizedId, args: [] }), platform);
+		const malformedId = 'bad id';
+		handleRpc(ws, toArrayBuffer({ rpc: 'correlation/bounded', id: malformedId, args: [] }), platform);
 		await vi.waitFor(() => expect(platform.sent).toHaveLength(1));
 
 		expect(handlerRequestId).toMatch(/^[!-~]{1,128}$/);
-		expect(handlerRequestId).not.toBe(oversizedId);
+		expect(handlerRequestId).not.toBe(malformedId);
 		expect(platform.sent[0].data.requestId).toBe(handlerRequestId);
+	});
+
+	it('refuses an over-long envelope id with a safe requestId and bounded reply event', async () => {
+		const platform = mockPlatform();
+		const ws = mockWs();
+		let called = false;
+		__register('correlation/overlong', () => {
+			called = true;
+			return 'ok';
+		});
+
+		const oversizedId = 'x'.repeat(129);
+		handleRpc(ws, toArrayBuffer({ rpc: 'correlation/overlong', id: oversizedId, args: [] }), platform);
+		await vi.waitFor(() => expect(platform.sent).toHaveLength(1));
+
+		expect(called).toBe(false);
+		expect(platform.sent[0].event).toBe('');
+		expect(platform.sent[0].data).toMatchObject({ id: '', ok: false, code: 'INVALID_REQUEST' });
+		expect(platform.sent[0].data.requestId).toMatch(/^[!-~]{1,128}$/);
+		expect(platform.sent[0].data.requestId).not.toBe(oversizedId);
 	});
 
 	it('echoes each failed batch operation id independently', async () => {

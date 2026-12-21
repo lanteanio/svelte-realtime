@@ -86,7 +86,7 @@ it('checks primitive direct-call results after asynchronous completion and honor
 
 it.each(['single', 'batch', 'binary'])('keeps the sanitized operation id on a late %s failure', async mode => {
 	const path = 'fenced-correlation-' + ++sequence + '/read', platform = mockPlatform(), ws = mockWs({ id: 'user' });
-	const id = 'correlation-'.repeat(30);
+	const id = 'correlation id';
 	let expected;
 	const handler = ctx => { expected = ctx.requestId; _setResponseFence(ctx, () => false); return 1; };
 	__register(path, mode === 'binary' ? live.binary(handler) : live(handler), path);

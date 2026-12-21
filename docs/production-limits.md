@@ -26,6 +26,10 @@ The adapter's `sendQueued()` drops the oldest item when the queue exceeds 1000 m
 
 A single `batch()` call is limited to 50 RPC calls. The client rejects before sending if the limit is exceeded, and the server enforces the same limit as a safety net. Split into multiple `batch()` calls if you need more.
 
+## RPC ID length (max 128 characters)
+
+An RPC correlation `id` must be a non-empty string of at most 128 UTF-16 code units. Longer IDs are refused with `INVALID_REQUEST` without running the handler and are never echoed as the reply event.
+
 ## Topic length (max 256 characters)
 
 The adapter rejects topic names longer than 256 characters or containing control characters (byte value < 32). This applies to subscribe, unsubscribe, and batch-subscribe messages.

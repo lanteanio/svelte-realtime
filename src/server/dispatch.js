@@ -778,7 +778,7 @@ function _handleRpc(ws, data, platform, options) {
 					return false;
 				}
 				if (typeof header.rpc === 'string' && typeof header.id === 'string') {
-					if (_rejectEmptyRpc(ws, platform, header)) return true;
+					if (_rejectInvalidRpc(ws, platform, header)) return true;
 					// Only the payload outlives the adapter callback.
 					const payload = data.slice(3 + headerLen);
 					_executeBinaryRpc(ws, header, payload, platform, options).catch(_dispatchFailed);
@@ -877,25 +877,31 @@ function _handleRpc(ws, data, platform, options) {
 
 	if (typeof msg.id !== 'string') return false;
 
-	if (_rejectEmptyRpc(ws, platform, msg)) return true;
+	if (_rejectInvalidRpc(ws, platform, msg)) return true;
 
 	// Validated as RPC - handle asynchronously, return true synchronously
 	_executeRpc(ws, msg, platform, options);
 	return true;
 }
 
-function _rejectEmptyRpc(ws, platform, msg) {
-	if (msg.rpc.length && msg.id.length) return false;
+function _rejectInvalidRpc(ws, platform, msg) {
+	const idTooLong = msg.id.length > _MAX_REQUEST_ID_LENGTH;
+	if (msg.rpc.length && msg.id.length && !idTooLong) return false;
+	const replyId = idTooLong ? '' : msg.id;
+	const requestId = _operationRequestId(msg.id);
 	const rejection = _protocolRejection(ws, platform) || (_isShuttingDown(platform)
 		? { ok: false, code: 'UNAVAILABLE', error: 'Server is shutting down' } : null);
 	if (rejection) {
 		_recordRejectedRpc('__invalid__', rejection.code, ws);
-		_respond(ws, platform, msg.id, rejection, _operationRequestId(msg.id), '__invalid__');
+		_respond(ws, platform, replyId, rejection, requestId, '__invalid__');
 		return true;
 	}
 	const start = state.metricsInstruments ? monotonicNow() : 0;
 	_recordRpcMetrics('__invalid__', 'INVALID_REQUEST', start);
-	_respond(ws, platform, msg.id, { id: msg.id, ok: false, code: 'INVALID_REQUEST', error: 'RPC requires a non-empty path and id' }, _operationRequestId(msg.id), '__invalid__');
+	const error = idTooLong
+		? `RPC id exceeds maximum length of ${_MAX_REQUEST_ID_LENGTH}`
+		: 'RPC requires a non-empty path and id';
+	_respond(ws, platform, replyId, { id: replyId, ok: false, code: 'INVALID_REQUEST', error }, requestId, '__invalid__');
 	return true;
 }
 
@@ -1267,6 +1273,25 @@ function _hasVolatileMarker(fn) {
 }
 
 /**
+ * Reject a batch entry whose path or correlation id is missing, empty, or
+ * exceeds the reply-event length bound.
+ * @param {any} call
+ * @param {number} metricsStart
+ */
+function _invalidBatchEntry(call, metricsStart) {
+	const hasRpc = call && typeof call.rpc === 'string' && call.rpc.length > 0;
+	const hasId = call && typeof call.id === 'string' && call.id.length > 0;
+	const idTooLong = hasId && call.id.length > _MAX_REQUEST_ID_LENGTH;
+	if (hasRpc && hasId && !idTooLong) return null;
+	_recordRpcMetrics('__invalid__', 'INVALID_REQUEST', metricsStart);
+	const replyId = hasId && !idTooLong ? call.id : '';
+	const error = idTooLong
+		? `RPC id exceeds maximum length of ${_MAX_REQUEST_ID_LENGTH}`
+		: 'Each batch entry requires rpc and id';
+	return { id: replyId, ok: false, code: 'INVALID_REQUEST', error, requestId: _operationRequestId(call?.id) };
+}
+
+/**
  * Execute a batch of RPC calls. Supports parallel (default) and sequential modes.
  *
  * @param {any} ws
@@ -1294,9 +1319,9 @@ async function _executeBatch(ws, msg, platform, options) {
 		results = new Array(batch.length);
 		for (let i = 0; i < batch.length; i++) {
 			const call = batch[i];
-			if (!call || typeof call.rpc !== 'string' || !call.rpc.length || typeof call.id !== 'string' || !call.id.length) {
-				_recordRpcMetrics('__invalid__', 'INVALID_REQUEST', _batchMetricsStart);
-				results[i] = { id: call?.id || '', ok: false, code: 'INVALID_REQUEST', error: 'Each batch entry requires rpc and id', requestId: _operationRequestId(call?.id) };
+			const invalid = _invalidBatchEntry(call, _batchMetricsStart);
+			if (invalid) {
+				results[i] = invalid;
 				continue;
 			}
 			// An entry a middleware answered early may still be running; the
@@ -1309,10 +1334,8 @@ async function _executeBatch(ws, msg, platform, options) {
 		}
 	} else {
 		results = await Promise.all(batch.map((call, i) => {
-			if (!call || typeof call.rpc !== 'string' || !call.rpc.length || typeof call.id !== 'string' || !call.id.length) {
-				_recordRpcMetrics('__invalid__', 'INVALID_REQUEST', _batchMetricsStart);
-				return { id: call?.id || '', ok: false, code: 'INVALID_REQUEST', error: 'Each batch entry requires rpc and id', requestId: _operationRequestId(call?.id) };
-			}
+			const invalid = _invalidBatchEntry(call, _batchMetricsStart);
+			if (invalid) return invalid;
 			const track = call.stream === true ? {} : undefined;
 			if (track) (streamTracks ||= [])[i] = track;
 			return _executeSingleRpc(ws, call, platform, options, track);
@@ -2626,6 +2649,9 @@ function _migrateItem(item, fromVersion, toVersion, migrateFns) {
 }
 
 function _respond(ws, platform, correlationId, payload, requestId, paths, isBatch = false) {
+	if (typeof correlationId !== 'string' || correlationId.length > _MAX_REQUEST_ID_LENGTH) {
+		correlationId = '';
+	}
 	const source = payload;
 	if (requestId && payload && payload.ok === false && payload.requestId === undefined) {
 		payload = { ...payload, requestId };
