@@ -361,7 +361,9 @@ describe('tenant ownership during socket cleanup', () => {
 	it('keeps a freshly opened connection generation independent while an aborted old handler settles', () => {
 		succeeded(run(`
 			api.configureRpc({ timeout: 0 });
-			const ws = mockWs({ id: 'member' });
+			const shared = { id: 'member' };
+			const ws = mockWs(shared);
+			const ws2 = mockWs(shared);
 			const signals = new Map(), releases = new Map();
 			api.__register('tenant/generation', api.live(async (ctx, label) => {
 				signals.set(label, ctx.abortSignal);
@@ -373,8 +375,8 @@ describe('tenant ownership during socket cleanup', () => {
 			for (let i = 0; i < 5; i++) await flush();
 			api.close(ws, { platform });
 			assert.equal(signals.get('old').aborted, true);
-			api.pushHooks.open(ws, { platform });
-			api.handleRpc(ws, toArrayBuffer({ rpc: 'tenant/generation', id: 'new', args: ['new'] }), platform);
+			api.pushHooks.open(ws2, { platform });
+			api.handleRpc(ws2, toArrayBuffer({ rpc: 'tenant/generation', id: 'new', args: ['new'] }), platform);
 			for (let i = 0; i < 5; i++) await flush();
 			assert.equal(signals.get('new').aborted, false);
 			assert.equal(_rpcAdmissionSnapshot().active, 2);
@@ -382,8 +384,8 @@ describe('tenant ownership during socket cleanup', () => {
 			for (let i = 0; i < 5; i++) await flush();
 			assert.equal(signals.get('new').aborted, false);
 			assert.equal(_rpcAdmissionSnapshot().active, 1);
-			ws.getUserData = () => { throw new Error('Socket closed'); };
-			api.close(ws, { platform });
+			ws2.getUserData = () => { throw new Error('Socket closed'); };
+			api.close(ws2, { platform });
 			assert.equal(signals.get('new').aborted, true);
 			releases.get('new')();
 			for (let i = 0; i < 5; i++) await flush();

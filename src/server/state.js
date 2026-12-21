@@ -28,6 +28,15 @@ export const guards = new Map();
 export const _pendingSubscribeHooks = new WeakMap();
 
 /**
+ * Sockets whose close path has already run (excluding `_cleanupTestConnection`).
+ * Shared across stream subscribe, push open, smooth sync/command, and document
+ * sync so an in-flight handler awoken after close bails out instead of
+ * registering state no future close can ever release.
+ * @type {WeakSet<object>}
+ */
+export const _closedWs = new WeakSet();
+
+/**
  * Per-topic set of WebSockets currently holding at least one realtime
  * stream subscription. Maintained as the source of truth for the
  * `remainingSubscribers` argument the realtime layer passes to

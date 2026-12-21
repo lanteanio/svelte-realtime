@@ -37,6 +37,7 @@ import {
 	guards,
 	_topicWsCounts,
 	_pendingSubscribeHooks,
+	_closedWs,
 	_topicStaleWatch,
 	_silentTopicWatch,
 	_topicCoalesce,
@@ -104,8 +105,8 @@ import { _publishTransformedAndRedacted, _getCtxHelpers, _buildCtx, _rerunCtx, i
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
 import { _pruneWatchedTopic, _stopDerivedEntry, _stopEffectEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
 import { _validateLaneTimeout } from './server/work-lane.js';
-import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtClosedWs, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
-import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothClosedWs, _smoothDropForReload, _smoothRestoreForReload, _smoothLiteralTopics, installSmooth } from './server/smooth.js';
+import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
+import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothDropForReload, _smoothRestoreForReload, _smoothLiteralTopics, installSmooth } from './server/smooth.js';
 import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload as _beginReload, _isHmrReloading, _waitForHmrReload } from './server/lazy.js';
 export { _isHmrReloading };
 export function _beginHmrReload(timeoutMs) {
@@ -6320,6 +6321,11 @@ function _closeConnectionState(ws, ctx, forTest) {
 		}
 	}
 	if (!forTest) {
+		// Mark the socket closed before any drain or abort callback runs: an
+		// in-flight stream subscribe, open hook, smooth sync/command, or doc
+		// sync awoken after this call re-checks the mark and bails instead of
+		// registering state no close can ever release.
+		_closedWs.add(ws);
 		// Refuse the socket's later calls, fire the signals its running calls read
 		// and drop its queued calls; running calls keep their permits until their
 		// handlers settle.
@@ -6328,15 +6334,6 @@ function _closeConnectionState(ws, ctx, forTest) {
 	_closeRateLimitGuest(ws);
 
 	_closeCursorPublishers(ws, platform, ctx);
-	if (!forTest) {
-		// Mark the socket closed before any drain below runs: an in-flight smooth
-		// sync/command handler awoken after this call re-checks the mark and bails
-		// instead of re-creating an entity the drains can never clean up again.
-		_smoothClosedWs.add(ws);
-		// Same ghost guard for documents: an in-flight doc sync awoken after this
-		// call must not acquire a replica reference no close can ever release.
-		_crdtClosedWs.add(ws);
-	}
 
 	const alreadyFired = _firedUnsubscribes.get(ws);
 

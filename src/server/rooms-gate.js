@@ -48,6 +48,10 @@ let _visByWs = new WeakMap();
 let _subscriptions = new WeakMap();
 /** A closed socket can never be re-admitted by a late callback. */
 const _retired = new WeakSet();
+/** Clear the retired mark when `createTestEnv` reconnects a reused socket. */
+export function _unretireEnumSocket(ws) {
+	_retired.delete(ws);
+}
 /** @type {Map<string, any>} */
 const _channels = new Map();
 const _recovering = new Set();

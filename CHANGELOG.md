@@ -135,6 +135,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Durable alarm recovery continues past 50 pages of retained rows across polls and checks the current leader before each page. Paged stores can implement `due(nowMs, { after })`. Redis and PostgreSQL pagination requires the first `svelte-adapter-uws-extensions` release after `0.6.0-next.66` with [cursor support](docs/durable-alarms.md#recovery-pages).
 - Clarified that `ctx.getAlarm()` synchronously returns only this worker's timer deadline or `null`. The [durable alarm guide](docs/durable-alarms.md#ordering-and-recovery) explains how to read the stored schedule for each topic scope.
 
+- Connections that close while an async `access`, `live.gate`, room guard, middleware, or `open` hook is still awaiting now end with `CONNECTION_CLOSED` without running `onSubscribe`, stream loaders, `staleAfterMs`/`invalidateOn` watchers, room presence/owner/enumeration tracking, or push route registration, and without emitting spurious tenant-guard warnings. `createTestEnv()` `reconnect()` now clears closed-socket marks so streams, smooth rooms, documents, and enumerable room lists continue working after `disconnect()` and `reconnect()`.
 - The first `onConnect` callback waits for a hidden tab to become visible. A later disconnect and reconnect still drains queued calls in the background without repeating the callback on visibility changes.
 
 - Vite keeps the offline queue when a browser alias hides the client import. An explicit `offline: false` still leaves it out.

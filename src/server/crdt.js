@@ -2,7 +2,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { live } from '../server.js';
 import { _acceptsIngressRpcBinding, _executeIngressRpc } from './dispatch.js';
-import { registry, state } from './state.js';
+import { registry, state, _closedWs as _crdtClosedWs } from './state.js';
 import { _validPathRe } from './validate.js';
 import { wallEpoch } from '../shared/runtime.js';
 import { closeDocAdmissions, decideDocEdit, queueDocEdit, refreshDoc, renewDocAdmissions, validateLoadedDoc } from './doc-admission.js';
@@ -260,14 +260,6 @@ function _hasCrdtMountRoom(docs, pending, key, mountId) {
 	}
 	return total < MAX_CONNECTION_DOC_MOUNTS;
 }
-
-/**
- * Sockets whose close path has already run - the same ghost guard as smooth:
- * the sync handler awaits (guard, runtime load, replica load, subscribe), so
- * a socket can close mid-handler; re-checking here prevents acquiring a
- * reference no close can ever release.
- */
-export const _crdtClosedWs = new WeakSet();
 
 /** Current declarations by replica key, snapshotted with HMR registration state. */
 export const _crdtCurrentConfigs = new Map();

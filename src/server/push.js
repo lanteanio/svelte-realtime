@@ -6,7 +6,7 @@ import { _openRpcConnection } from './rpc-admission.js';
 import { assert } from '../shared/assert.js';
 import { _validIdReason, _MAX_USER_ID_LENGTH } from './validate.js';
 import { _IS_DEV } from './env.js';
-import { state } from './state.js';
+import { state, _closedWs } from './state.js';
 import { _isTenancyEnabled, _resolveTenant } from './tenant.js';
 import { _armWireSubscribe } from './reactive.js';
 import { hasPlatformCapability } from './platform-contract.js';
@@ -237,6 +237,7 @@ export function _openPushConnection(ws, ctx) {
 	if (!ctx || !ctx.platform) {
 		throw new Error('[svelte-realtime] pushHooks.open: missing platform on hook context');
 	}
+	if (_closedWs.has(ws)) return false;
 	if (!_armWireSubscribe(ctx.platform, ws, true, true)) return false;
 	// Declare the connection's RPC admission slot before any call reads it.
 	// A socket at open is new, so it never inherits a record.

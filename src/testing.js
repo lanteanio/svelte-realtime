@@ -6,7 +6,10 @@ import { _runtimeRandom, _localHlc } from './server/runtime-fallbacks.js';
 import { _compensateUnavailable } from './server/history-compensation.js';
 import { _makeTenantScope } from './server/tenant.js';
 import { __register as registerLive, __registerGuard as registerGuard, __registerCron as registerCron, __registerDerived as registerDerived, __registerEffect as registerEffect, __registerAggregate as registerAggregate, __registerWebhookOut as registerWebhookOut, handleRpc, LiveError, _unregisterForTest, _declaredExport, _activateDerived, close, _cleanupTestConnection, unsubscribe } from './server.js';
-import { registry, guards, derivedRegistry, effectRegistry, webhookOutRegistry, aggregateRegistry, cronRegistry, state as serverState } from './server/state.js';
+import { registry, guards, derivedRegistry, effectRegistry, webhookOutRegistry, aggregateRegistry, cronRegistry, state as serverState, _closedWs } from './server/state.js';
+import { _reopenCursorSocket } from './server/presence.js';
+import { _unretireEnumSocket } from './server/rooms-gate.js';
+import { _rpcClosedSockets } from './server/metrics.js';
 import { _restoreCronEntry, _cronTimerActive, _ensureCronInterval } from './server/cron-engine.js';
 import { isStaleRow } from './shared/merge.js';
 import { sanitizeRowData } from './shared/safe-assign.js';
@@ -1571,7 +1574,12 @@ export function createTestEnv(options) {
 				ws._counted = true;
 				platform.connections++;
 			}
-			// A reconnect is a new socket: fresh admission state.
+			// A reconnect reuses the harness socket object: clear closed-socket
+			// marks and install fresh admission state.
+			_closedWs.delete(ws);
+			_unretireEnumSocket(ws);
+			_reopenCursorSocket(ws);
+			_rpcClosedSockets.delete(ws);
 			_openRpcConnection(userData, ws, true);
 		}
 

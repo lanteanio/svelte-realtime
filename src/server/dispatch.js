@@ -16,7 +16,7 @@ import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, 
 import { copyErrorIssues, copyErrorMetadata } from '../shared/error-metadata.js';
 import { _IS_DEV } from './env.js';
 import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './validate.js';
-import { state, registry, guards, cronRegistry, _pendingSubscribeHooks, _topicWsCounts } from './state.js';
+import { state, registry, guards, cronRegistry, _pendingSubscribeHooks, _closedWs, _topicWsCounts } from './state.js';
 import { _getBus } from './bus.js';
 import { _ensureWrap, _armWireSubscribe, _prepareDynamicDerivedSources } from './reactive.js';
 import { _endStreamAdmissions } from './stream-admission.js';
@@ -1660,7 +1660,9 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	try {
 		if (dynamic) beginTopicAdmission();
 		_admission = beginDeliveryAdmission(ws, topic, msg.rpc, streamArgs);
-		if (hasPlatformCapability(platform, 'subscribe')) {
+		if (_closedWs.has(ws)) {
+			_subscribeDenial = 'CONNECTION_CLOSED';
+		} else if (hasPlatformCapability(platform, 'subscribe')) {
 			// Another stream's failed admission on this socket may release the
 			// shared membership after this admission resolved but before this
 			// continuation runs. Admit again in that case; the adapter judges a
@@ -1669,6 +1671,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 				const releases = _streamReleaseGeneration(ws);
 				if (ctx.tenantId || (_isTenancyEnabled() && isShared)) _guard = _beginGuardedSubscribe(ws, topic);
 				_subscribeDenial = await platform.subscribe(ws, topic);
+				if (!_subscribeDenial && _closedWs.has(ws)) _subscribeDenial = 'CONNECTION_CLOSED';
 				if (_subscribeDenial || _streamReleaseGeneration(ws) === releases || state.registrationRevision !== registrationRevision) break;
 				if (_guard) {
 					const _unguarded = _endGuardedSubscribe(ws, topic, _guard, _subscribeDenial);
@@ -1682,6 +1685,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			}
 		} else {
 			_subscribeDenial = _subscribeTracked(ws, topic);
+			if (!_subscribeDenial && _closedWs.has(ws)) _subscribeDenial = 'CONNECTION_CLOSED';
 		}
 		if (_guard) {
 			const unguarded = _endGuardedSubscribe(ws, topic, _guard, _subscribeDenial);

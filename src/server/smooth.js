@@ -22,7 +22,7 @@ import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { _IS_DEV } from './env.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
-import { state as _serverState } from './state.js';
+import { state as _serverState, _closedWs as _smoothClosedWs } from './state.js';
 
 // Seam: the shared topic-fn resolver (_callTopicFn) stays in server.js (used by
 // several live.* families); smooth registration reaches it through this, set at
@@ -314,17 +314,6 @@ export const _smoothTopics = new Map();
 
 /** Literal logical topics and the declaration configs that reserve them. */
 export const _smoothLiteralTopics = new Map();
-
-/**
- * Sockets whose close path has already run. The sync/command handlers await
- * (guard, runtime load, platform subscribe - the adapter subscribe is a
- * silent no-op success on a freed handle), so a socket can close mid-handler;
- * a resumed handler that ensured an entity for it would create a ghost no
- * future close can ever remove. The handlers re-check membership here after
- * their awaits, and the tick self-heals any entity that slipped through.
- * WeakSet: closed sockets stay collectable.
- */
-export const _smoothClosedWs = new WeakSet();
 
 /** Bound the number of recently departed players retained for reconnects. */
 const _SMOOTH_LC_INACTIVE_CAP = 1024;

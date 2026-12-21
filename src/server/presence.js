@@ -20,6 +20,11 @@ import * as adapterConnection from 'svelte-adapter-uws/connection';
 // their counters separate from data membership while sharing the bounded ref map.
 const _cursorPublishers = new WeakMap();
 const _cursorClosedWs = new WeakSet();
+/** Clear closed-socket presence marks when `createTestEnv` reconnects a reused socket. */
+export function _reopenCursorSocket(ws) {
+	_cursorClosedWs.delete(ws);
+	_immediatePresenceClose.delete(ws);
+}
 const _immediatePresenceClose = new WeakSet();
 const _holdCloseCodes = new Set([1000, 1001, 1005, 1006, 1011, 1012, 1014]);
 const _adapterMayHold = /** @type {{ mayHoldAfterClose?: (ctx: { code?: number, leave?: boolean }) => boolean }} */ (
