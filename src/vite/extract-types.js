@@ -351,6 +351,11 @@ export function _splitParams(str) {
 			continue;
 		}
 		const ch = str[i];
+		if (ch === '=' && str[i + 1] === '>') {
+			current += '=>';
+			i++;
+			continue;
+		}
 		if (ch === '(' || ch === '{' || ch === '[') depth++;
 		else if (ch === ')' || ch === '}' || ch === ']') depth--;
 		// Track <> only inside type annotations (after : before = or ,)

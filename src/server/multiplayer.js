@@ -11,6 +11,8 @@ import { _IS_DEV } from './env.js';
 import { randomU32 } from '../shared/runtime.js';
 import { safeAssign } from '../shared/safe-assign.js';
 import {
+	CURSOR_WARNING,
+	sanitizeCursor,
 	REACTION_TOKEN_MAX_BYTES,
 	REACTION_MAX_BYTES,
 	REACTION_MAX_NODES,
@@ -283,33 +285,6 @@ export const _multiplayerRegister = function multiplayer(config) {
 		return ctx.publish(wireSubtopic, event, frame, UNSEQUENCED);
 	};
 
-	/**
-	 * @param {any} ctx
-	 * @param {string} topic the room's topic
-	 * @param {string} wireTopic the room's wire topic
-	 * @param {string} key the caller's identity key
-	 * @param {any[]} args
-	 * @param {Record<string, any>} extra
-	 */
-	const _publishCursor = (ctx, topic, wireTopic, key, args, extra) => {
-		const payload = args.slice(_cursorArgCount);
-		const frame = { key, ...extra };
-		const cur = payload[0];
-		if (cur && typeof cur === 'object' && !Array.isArray(cur)) {
-			safeAssign(frame, cur);
-		} else if (payload.length > 0) {
-			frame.value = payload.length === 1 ? cur : payload;
-		}
-		// The payload is the caller's own sample, never its identity or framework
-		// flags: a `key` or `viewport` in it must not override server-stamped fields.
-		Object.assign(frame, extra);
-		frame.key = key;
-		// Without the token an out-of-order sample lands as the newest and the
-		// peer's cursor sits on a mid-gesture point until the next move.
-		_stampOrder(frame, ctx);
-		_emitSubtopic(ctx, topic, wireTopic, ':cursors', 'update', frame);
-	};
-
 	// A cursor sample, a field update or a reaction is published under the
 	// caller's roster key, so in a room that tracks membership (a presence
 	// function or an owner) only a member may send one. Anyone else's frame -
@@ -334,7 +309,8 @@ export const _multiplayerRegister = function multiplayer(config) {
 
 	const _cursorGuard = config.guard;
 	if (config.cursors) {
-		/** @type {any} */ (roomExport).__cursorMove = live.volatile(async (ctx, ...args) => {
+		/** @param {boolean} viewport */
+		const cursorHandler = viewport => live.volatile(async (ctx, ...args) => {
 			if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
 			const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
 			const tenantId = ctx.tenantId ?? null;
@@ -342,26 +318,25 @@ export const _multiplayerRegister = function multiplayer(config) {
 			const key = _getSurfaceIdentityKey(ctx, isShared);
 			const ok = _mayPublish(ctx, topic, key);
 			if (ok !== true && !(await ok)) return;
+			const frame = sanitizeCursor(args, _cursorArgCount, viewport);
+			if (!frame) {
+				if (_IS_DEV && !_stickyDropWarned.has('cursor')) {
+					_stickyDropWarned.add('cursor');
+					console.warn('[svelte-realtime] ' + CURSOR_WARNING);
+				}
+				return;
+			}
 			if (_isMember === null) {
 				const tracked = _trackCursorPublisher(ctx, wireTopic, key);
 				if (tracked !== true && !(await tracked)) return;
 			}
-			_publishCursor(ctx, topic, wireTopic, key, args, {});
+			frame.key = key;
+			if (viewport) frame.viewport = true;
+			_stampOrder(frame, ctx);
+			_emitSubtopic(ctx, topic, wireTopic, ':cursors', 'update', frame);
 		});
-		/** @type {any} */ (roomExport).__cursorReportViewport = live.volatile(async (ctx, ...args) => {
-			if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
-			const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
-			const tenantId = ctx.tenantId ?? null;
-			const wireTopic = _resolveSurfaceTopic(scope, tenantId, topic);
-			const key = _getSurfaceIdentityKey(ctx, isShared);
-			const ok = _mayPublish(ctx, topic, key);
-			if (ok !== true && !(await ok)) return;
-			if (_isMember === null) {
-				const tracked = _trackCursorPublisher(ctx, wireTopic, key);
-				if (tracked !== true && !(await tracked)) return;
-			}
-			_publishCursor(ctx, topic, wireTopic, key, args, { viewport: true });
-		});
+		/** @type {any} */ (roomExport).__cursorMove = cursorHandler(false);
+		/** @type {any} */ (roomExport).__cursorReportViewport = cursorHandler(true);
 	}
 
 	// Presence-field send path. The typing / selection / lock surfaces are

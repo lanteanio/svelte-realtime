@@ -7,6 +7,7 @@ export { health, degradation, _resetHealth, _setSmoothDegraded, _setCrdtDegraded
 export { RpcError, empty, MAX_OPTIMISTIC_QUEUE_DEPTH, _setCapsForTest, _resetCapsForTest, _resetDedupCoalesceWarned } from './client/internal-state.js';
 export { __upload, _resetUploadAutoDiscovery } from './client/upload.js';
 export { __rpc, __binaryRpc, __mpFields, batch, _resetClientPublishRateWarning } from './client/rpc.js';
+export { bindMultiplayerRpc as __bindCursorRpc } from './client/multiplayer-rpc.js';
 export { configure, combine, onSignal, onPush, _resetPushHandlers } from './client/misc.js';
 export { pendingMutations, uploading, offlineCheckpoint, offlinePersistence, clearOffline, _resetOffline } from './client/offline.js';
 export { createIndexedDbStore, createMemoryStore } from './client/offline-store.js';

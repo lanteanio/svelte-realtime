@@ -3,7 +3,7 @@ import { _readView } from './client/current.js';
 import { untrack } from 'svelte';
 import { createSubscriber } from 'svelte/reactivity';
 import { colorForKey } from './shared/color.js';
-import { sanitizeReaction } from './shared/reaction.js';
+import { bindMultiplayerRpc, checkCursor, sanitizeReaction } from './client/multiplayer-rpc.js';
 import { RpcError } from './client/rpc-error.js';
 
 // One-shot dev warnings, keyed by message so each DISTINCT diagnostic surfaces
@@ -461,12 +461,10 @@ function _namespaceRoom(factory, args) {
 /**
  * Route a namespace send through the hold of the room view that holds its
  * room, or send it as it is when no view holds that room.
- * @param {Function} factory @param {'move' | 'reportViewport' | 'field' | 'react'} kind
+ * @param {any} entry @param {'move' | 'reportViewport' | 'field' | 'react'} kind
  * @param {Function} send @param {any[]} args @param {boolean} oneWay @param {boolean} [own] see `_out`
  */
-function _namespaceOut(factory, kind, send, args, oneWay, own = false) {
-	const entry = _namespaceRoom(factory, args);
-	if (entry === null) return send(...args);
+function _namespaceOut(entry, kind, send, args, oneWay, own = false) {
 	const n = entry.args.length;
 	const payload = args.slice(n);
 	// A field send whose delta is no object is the server's to refuse.
@@ -477,37 +475,6 @@ function _namespaceOut(factory, kind, send, args, oneWay, own = false) {
 	if (!oneWay) return result;
 	if (result && typeof result.then === 'function') result.then(undefined, () => {});
 	return undefined;
-}
-
-/**
- * Wrap a generated namespace RPC so every call shape waits for the join of a
- * room view holding the same room.
- * @param {any} rpc @param {'move' | 'reportViewport' | 'field' | 'react'} kind @param {Function} factory
- */
-function _namespaceRpc(rpc, kind, factory) {
-	const call = (/** @type {any[]} */ ...args) => _namespaceOut(factory, kind, rpc, args, false);
-	call.fresh = (/** @type {any[]} */ ...args) => _namespaceOut(factory, kind, rpc.fresh, args, false);
-	call.send = (/** @type {any[]} */ ...args) => { _namespaceOut(factory, kind, rpc.send, args, true); };
-	call.fireAndForget = (/** @type {any[]} */ ...args) => { _namespaceOut(factory, kind, rpc.fireAndForget, args, true); };
-	call.with = (/** @type {any} */ opts) => {
-		const bound = rpc.with(opts);
-		// Like the RPC's own, the bound callable is a plain function.
-		return bound === rpc ? call : (/** @type {any[]} */ ...args) => _namespaceOut(factory, kind, bound, args, false, true);
-	};
-	// The RPC's own createOptimistic validates and shapes the change; the store
-	// it mutates runs this call instead of the bare RPC.
-	const via = (/** @type {any} */ store, /** @type {any[]} */ callArgs) => ({
-		mutate: (/** @type {any} */ _op, /** @type {any} */ change) => store.mutate(() => call(...callArgs), change)
-	});
-	call.createOptimistic = function createOptimisticCall(/** @type {any} */ store, /** @type {any} */ callArgsOrChange, /** @type {any} */ optimisticChange) {
-		if (arguments.length === 2) {
-			rpc.createOptimistic(store, callArgsOrChange);
-			return (/** @type {any[]} */ ...callArgs) => rpc.createOptimistic(via(store, callArgs), callArgs, callArgsOrChange);
-		}
-		if (!store || typeof store.mutate !== 'function' || !Array.isArray(callArgsOrChange)) return rpc.createOptimistic(store, callArgsOrChange, optimisticChange);
-		return rpc.createOptimistic(via(store, callArgsOrChange), callArgsOrChange, optimisticChange);
-	};
-	return call;
 }
 
 /**
@@ -579,9 +546,11 @@ export class MultiplayerRoom {
 	/**
 	 * Wrap a generated namespace send so it waits for the join of a room view
 	 * that holds the same room. Called by generated client modules.
-	 * @param {any} rpc @param {'move' | 'reportViewport' | 'field' | 'react'} kind @param {Function} factory
+	 * @param {any} rpc @param {'move' | 'reportViewport' | 'field' | 'react'} kind @param {Function} factory @param {number} [topicArgs]
 	 */
-	static bindRpc(rpc, kind, factory) { return _namespaceRpc(rpc, kind, factory); }
+	static bindRpc(rpc, kind, factory, topicArgs) {
+		return bindMultiplayerRpc(rpc, kind, topicArgs, args => _namespaceRoom(factory, args), _namespaceOut);
+	}
 
 	constructor(deps) {
 		this.#deps = deps;
@@ -961,7 +930,12 @@ export class MultiplayerRoom {
 	/** @param {any} b @param {'move' | 'reportViewport'} name @param {any[]} args */
 	#cursor(b, name, args) {
 		const send = this.#path(b, name);
-		return send ? this.#out(b, name, send, args) : this.#noSend(name);
+		if (!send) return this.#noSend(name);
+		// Directly injected callbacks also accept a leading room id.
+		const prefixed = !this.#deps.bind && args.length > 1 &&
+			(typeof args[0] === 'string' || (Number.isFinite(args[0]) && args[1] !== null && typeof args[1] === 'object'));
+		if (!checkCursor(args, prefixed ? 1 : 0, name)) return undefined;
+		return this.#out(b, name, send, args);
 	}
 
 	/** @param {any} b @param {any} on */

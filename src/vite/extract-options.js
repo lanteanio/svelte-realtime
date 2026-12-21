@@ -2,6 +2,7 @@
 import { parse } from '@babel/parser';
 import { _warnedExports } from './source-cache.js';
 import { _skipNonCode, _readStringLiteral, _hideNonCodeExports, _rememberScan, _locate } from './scanner.js';
+import { _parseCallbackSignature, _splitParams } from './extract-types.js';
 import { _validSegmentReVite } from './patterns.js';
 import { _MULTIPLAYER_NAMESPACE_MEMBERS } from '../shared/multiplayer-members.js';
 import { validateFunctionTimeout } from '../shared/function-timeout.js';
@@ -274,22 +275,26 @@ function _readMember(text) {
 	let key = _readKey(text, i);
 	// `async name()`, `get name()`, `set name(v)` and `async *name()`: the word
 	// is a modifier when another key follows it instead of `:`, `(` or the end.
+	let accessor = false;
 	if (key && key.word && (key.name === 'async' || key.name === 'get' || key.name === 'set')) {
 		let j = _skipBlank(text, key.end);
 		if (text[j] === '*') j = _skipBlank(text, j + 1);
 		const next = _readKey(text, j);
-		if (next) key = next;
-		else if (text[j] === '[') return { kind: 'unknown' };
+		if (next) {
+			if (key.name === 'get' || key.name === 'set') accessor = true;
+			key = next;
+		} else if (text[j] === '[') return { kind: 'unknown' };
 	}
 	if (!key) return { kind: 'unknown' };
 	const j = _skipBlank(text, key.end);
 	if (j >= text.length) return key.word ? { kind: 'prop', name: key.name, value: key.name, method: false, shorthand: true } : { kind: 'unknown' };
 	if (text[j] === ':') return { kind: 'prop', name: key.name, value: text.slice(j + 1), method: false };
-	if (text[j] === '(') return { kind: 'prop', name: key.name, value: null, method: true };
+	if (text[j] === '(') return { kind: 'prop', name: key.name, value: accessor ? null : text.slice(j), method: true };
 	// A generic method `name<T>(...)`; anything else after a `<` is not a member.
 	if (text[j] === '<') {
 		const g = _typeArgsEnd(text, j);
-		if (g > 0 && text[_skipBlank(text, g + 1)] === '(') return { kind: 'prop', name: key.name, value: null, method: true };
+		const paren = g > 0 ? _skipBlank(text, g + 1) : -1;
+		if (paren > 0 && text[paren] === '(') return { kind: 'prop', name: key.name, value: accessor ? null : text.slice(paren), method: true };
 	}
 	return { kind: 'unknown' };
 }
@@ -1150,7 +1155,7 @@ function _namesFunction(source, name) {
 }
 
 /**
- * @typedef {{ values: Map<string, string | null>, raw: Map<string, string | null>, direct: Set<string>, stable: Set<string>, open: boolean, indirect: boolean, options: boolean, lenient: boolean }} ConfigView
+ * @typedef {{ values: Map<string, string | null>, raw: Map<string, string | null>, methods: Map<string, string>, direct: Set<string>, stable: Set<string>, open: boolean, indirect: boolean, options: boolean, lenient: boolean }} ConfigView
  * `values` maps each key the build can see to its value's expression (null when
  * the value is unknown), `raw` to the value as written; `direct` holds the keys
  * written in the object itself rather than spread into it; `stable` the keys no
@@ -1181,7 +1186,7 @@ const _spreadViews = new Map();
 function _readConfig(source, body, depth, opts = {}) {
 	const { withValues = true, guessed = false, functionShorthand = false } = opts;
 	/** @type {ConfigView} */
-	const view = { values: new Map(), raw: new Map(), direct: new Set(), stable: new Set(), open: false, indirect: false, options: false, lenient: false };
+	const view = { values: new Map(), raw: new Map(), methods: new Map(), direct: new Set(), stable: new Set(), open: false, indirect: false, options: false, lenient: false };
 	const opaque = () => { view.open = true; view.stable.clear(); };
 	if (depth > _MAX_RESOLVE_DEPTH) { opaque(); return view; }
 	for (const m of _readMembers(body)) {
@@ -1209,6 +1214,8 @@ function _readConfig(source, body, depth, opts = {}) {
 			for (const [k, v] of spread.values) {
 				view.values.set(k, v);
 				view.raw.set(k, spread.raw.get(k) ?? null);
+				if (spread.methods.has(k)) view.methods.set(k, /** @type {string} */ (spread.methods.get(k)));
+				else view.methods.delete(k);
 				view.direct.delete(k);
 			}
 			for (const k of spread.stable) view.stable.add(k);
@@ -1217,6 +1224,8 @@ function _readConfig(source, body, depth, opts = {}) {
 		// A method is a function, which no flag treats as off.
 		const text = /** @type {string} */ (m.value);
 		view.raw.set(m.name, m.method ? null : text);
+		if (m.method && m.value) view.methods.set(m.name, m.value);
+		else view.methods.delete(m.name);
 		view.direct.add(m.name);
 		view.stable.add(m.name);
 		if (!withValues || m.method) view.values.set(m.name, null);
@@ -1241,7 +1250,7 @@ function _readConfig(source, body, depth, opts = {}) {
 function _configArgument(source, afterOpen) {
 	const i = _skipBlank(afterOpen, 0);
 	const config = _objectOf(source, afterOpen.slice(i, _expressionEnd(afterOpen, i)));
-	if (config === null) return { values: new Map(), raw: new Map(), direct: new Set(), stable: new Set(), open: true, indirect: false, options: false, lenient: false };
+	if (config === null) return { values: new Map(), raw: new Map(), methods: new Map(), direct: new Set(), stable: new Set(), open: true, indirect: false, options: false, lenient: false };
 	const view = _readConfig(source, config.body, 0, { guessed: config.guessed });
 	view.options = !!config.options && !view.values.has('topic');
 	view.lenient = view.options && !view.open && !!config.bound;
@@ -1423,6 +1432,103 @@ export function _extractRoomInfo(source, name) {
 }
 
 /**
+ * Whether a parsed parameter has a top-level default initializer (`=`).
+ * Skips `=>` inside TypeScript function types and defaults nested inside
+ * destructuring or generic syntax.
+ * @param {string} param
+ * @returns {boolean}
+ */
+function _hasDefaultParam(param) {
+	let depth = 0;
+	for (let i = 0; i < param.length; i++) {
+		const skip = _skipNonCode(param, i);
+		if (skip >= 0) { i = skip; continue; }
+		const ch = param[i];
+		if (ch === '=' && param[i + 1] === '>') { i++; continue; }
+		if (ch === '(' || ch === '{' || ch === '[' || ch === '<') depth++;
+		else if (ch === ')' || ch === '}' || ch === ']' || ch === '>') { if (depth > 0) depth--; }
+		else if (depth === 0 && ch === '=') return true;
+	}
+	return false;
+}
+
+/**
+ * Unwrap parenthesized expressions and follow module-level consts up to
+ * `_MAX_RESOLVE_DEPTH`.
+ * @param {string} source
+ * @param {string | null | undefined} value
+ * @returns {string | null}
+ */
+function _resolveWrapped(source, value) {
+	let current = value ?? null;
+	for (let depth = 0; current && depth < _MAX_RESOLVE_DEPTH; depth++) {
+		const inner = _unwrap(current);
+		if (inner === current) break;
+		current = _resolveValue(source, inner, depth);
+	}
+	return current;
+}
+
+/**
+ * Strip line and block comments from a parameter snippet while preserving strings.
+ * @param {string} str
+ * @returns {string}
+ */
+function _stripComments(str) {
+	let out = '';
+	for (let i = 0; i < str.length; i++) {
+		const skip = _skipNonCode(str, i);
+		if (skip >= 0) {
+			const comment = str[i] === '/' && (str[i + 1] === '/' || str[i + 1] === '*');
+			out += comment ? ' ' : str.slice(i, skip + 1);
+			i = skip;
+			continue;
+		}
+		out += str[i];
+	}
+	return out.trim();
+}
+
+/**
+ * Extract the server's `_cursorArgCount` (`topicArgs` if set, otherwise
+ * `Math.max(0, topic.length - 1)`) when statically known.
+ * @param {string} source
+ * @param {ConfigView} view
+ * @returns {number | undefined}
+ */
+function _extractTopicArgs(source, view) {
+	if (view.options || view.open) return undefined;
+	if (view.values.has('topicArgs')) {
+		if (!view.stable.has('topicArgs')) return undefined;
+		const resolved = _resolveWrapped(source, view.values.get('topicArgs'));
+		if (resolved === 'undefined' || resolved === 'void 0') {
+			// Explicit undefined falls back to topic.length on the server.
+		} else if (resolved && /^\d+$/.test(resolved)) {
+			return Number(resolved);
+		} else {
+			return undefined;
+		}
+	}
+	if (!view.stable.has('topic')) return undefined;
+	const method = view.methods.get('topic');
+	const fnText = method
+		? 'function' + method
+		: _resolveWrapped(source, view.values.get('topic'));
+	if (!fnText) return undefined;
+	const sig = _parseCallbackSignature(fnText, 0);
+	if (!sig) return undefined;
+	const params = _splitParams(sig.paramsStr).map(_stripComments).filter(Boolean);
+	const start = params.length > 0 && /^this\s*:/.test(params[0]) ? 1 : 0;
+	let count = 0;
+	for (let i = start; i < params.length; i++) {
+		const p = params[i];
+		if (p.startsWith('...') || _hasDefaultParam(p)) break;
+		count++;
+	}
+	return Math.max(0, count - 1);
+}
+
+/**
  * Extract multiplayer config for client-stub generation. The config is
  * room-shaped (topic / init / presence / cursors / actions / merge / key), so
  * the room extractor supplies the data options and the presence / cursor /
@@ -1434,7 +1540,7 @@ export function _extractRoomInfo(source, name) {
  * a config the build cannot fully see may declare either.
  * @param {string} source
  * @param {string} name
- * @returns {{ dataOpts: any, hasPresence: boolean, hasCursors: boolean, canSendCursors: boolean, actions: string[], typing: boolean, hasLocks: boolean, reactions: boolean, selections: string | null, hasOwner: boolean, joins: boolean, hasGuard: boolean, isEnumerable: boolean }}
+ * @returns {{ dataOpts: any, hasPresence: boolean, hasCursors: boolean, canSendCursors: boolean, topicArgs: number | undefined, actions: string[], typing: boolean, hasLocks: boolean, reactions: boolean, selections: string | null, hasOwner: boolean, joins: boolean, hasGuard: boolean, isEnumerable: boolean }}
  */
 export function _extractMultiplayerInfo(source, name) {
 	const startPattern = new RegExp(
@@ -1447,6 +1553,7 @@ export function _extractMultiplayerInfo(source, name) {
 		hasPresence: false,
 		hasCursors: false,
 		canSendCursors: true,
+		topicArgs: /** @type {number | undefined} */ (undefined),
 		actions: /** @type {string[]} */ ([]),
 		typing: false,
 		hasLocks: false,
@@ -1473,6 +1580,7 @@ export function _extractMultiplayerInfo(source, name) {
 	// An opaque spread can supply cursor handlers even when the build sees
 	// no stream. Keep sends unless a later explicit flag rules them out.
 	info.canSendCursors = info.hasCursors || (view.open && !view.stable.has('cursors'));
+	info.topicArgs = _extractTopicArgs(source, view);
 	info.typing = _flagOn(view, 'typing');
 	info.hasLocks = _flagOn(view, 'locks');
 	info.reactions = _flagOn(view, 'reactions');

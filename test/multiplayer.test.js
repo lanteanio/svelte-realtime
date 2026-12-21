@@ -2469,7 +2469,7 @@ async function loadShippedRuneModule() {
 
 	const runeSource = readFileSync(SHIPPED_RUNE_PATH, 'utf8')
 		.replace(/(['"])\.\/shared\/color\.js\1/g, "'./color.js'")
-		.replace(/(['"])\.\/shared\/reaction\.js\1/g, JSON.stringify(pathToFileURL(resolve(SHIPPED_RUNE_PATH, '..', 'shared/reaction.js')).href))
+		.replace(/(['"])\.\/client\/multiplayer-rpc\.js\1/g, JSON.stringify(pathToFileURL(resolve(SHIPPED_RUNE_PATH, '..', 'client/multiplayer-rpc.js')).href))
 		.replace(/(['"])\.\/client\/current\.js\1/g, JSON.stringify(pathToFileURL(resolve(SHIPPED_RUNE_PATH, '..', 'client/current.js')).href))
 		.replace(/(['"])\.\/client\/rpc-error\.js\1/g, JSON.stringify(pathToFileURL(resolve(SHIPPED_RUNE_PATH, '..', 'client/rpc-error.js')).href));
 
@@ -3150,8 +3150,17 @@ describe('MultiplayerRoom roster aggregation', () => {
 
 		expect(r.move('b', 1, 2)).toBe('moved');
 		expect(r.reportViewport('b', 0, 0, 9, 9)).toBe('viewport');
-		expect(moveCalls).toEqual([['b', 1, 2]]);
-		expect(viewportCalls).toEqual([['b', 0, 0, 9, 9]]);
+		let reads = 0;
+		r.move(7, { x: 1, y: 2 });
+		r.move('b', { x: 1, y: undefined });
+		r.move({ get x() { return ++reads; }, y: 3 });
+		r.reportViewport(7, { w: 1, h: 2 });
+		r.move(NaN, 1, 2);
+		r.move('b', 1, 2, 3);
+		r.move(1, 2, 3);
+		expect(moveCalls).toEqual([['b', 1, 2], [7, { x: 1, y: 2 }], ['b', { x: 1 }], [{ x: 1, y: 3 }]]);
+		expect(reads).toBe(1);
+		expect(viewportCalls).toEqual([['b', 0, 0, 9, 9], [7, { w: 1, h: 2 }]]);
 		r.destroy();
 	});
 
@@ -4647,6 +4656,29 @@ describe('MultiplayerRoom roster aggregation', () => {
 		r.destroy();
 	});
 
+	it('checks cursor and viewport samples before dispatch and snapshots queued metadata', async () => {
+		await loadShippedRuneModule();
+		const { room, sent, answer } = joiningRooms();
+		const r = new MultiplayerRoom(room('a'));
+		try {
+			const used = Buffer.byteLength(JSON.stringify({ x: 1, y: 2, extra: { label: '' } }));
+			const sample = { x: 1, y: 2, extra: { label: 'a'.repeat(2048 - used) } };
+			const moved = r.move(sample);
+			sample.extra.label += 'a';
+			r.here().move(sample);
+			r.reportViewport(sample);
+			r.move({ x: NaN, y: 4 });
+			r.move({ x: 1, meta: new Date() });
+			r.move(1, 2, 3);
+			r.reportViewport(0, 0, 1, 2, 3);
+			answer('a');
+			await moved;
+			expect(sent).toEqual([['a', 'move', { x: 1, y: 2, extra: { label: sample.extra.label.slice(0, -1) } }]]);
+		} finally {
+			r.destroy();
+		}
+	});
+
 	it('checks reactions before sending and delivers the full byte allowance regardless of identity', async () => {
 		await loadShippedRuneModule();
 		const env = createTestEnv();
@@ -4833,7 +4865,38 @@ describe('live.multiplayer() field codegen', () => {
 		// The namespace's own send members wait for a view's join of the same room.
 		expect(code).toContain('const _room_sends = { move: room.move, reportViewport: room.reportViewport, _setField: room._setField, _emitReaction: room._emitReaction };');
 		expect(code).toContain('room._setField = MultiplayerRoom.bindRpc(_room_sends._setField, "field", room.data);');
-		expect(code).toContain('room.move = MultiplayerRoom.bindRpc(_room_sends.move, "move", room.data);');
+		expect(code).toContain('room.move = MultiplayerRoom.bindRpc(_room_sends.move, "move", room.data, 1);');
+	});
+
+	it('emits static topic arity for cursor validation across declaration shapes', () => {
+		const src = `
+import { live } from 'svelte-realtime/server';
+const make = () => ({ cursors: true });
+const wrap = (cfg: any) => cfg;
+declare const flag: boolean;
+export const cursorOnly = live.multiplayer({ topic: (ctx, org, id) => org + ':' + id, cursors: true });
+export const methodTopic = live.multiplayer({ topic(ctx, id) { return 'm:' + id; }, cursors: true });
+export const commented = live.multiplayer({ topic: (/* self */ this: any, ctx: Record<(x: number) => void, string>, id: string, /* trailing */) => 'c:' + id, cursors: true });
+export const commentedRest = live.multiplayer({ topic: (ctx, /* rest */ ...ids) => ids.join(':'), cursors: true });
+export const spreadBefore = live.multiplayer({ ...make(), topic: (_, id) => 's:' + id });
+export const spreadAfter = live.multiplayer({ topic: (_, id) => 's:' + id, ...make() });
+export const conditional = live.multiplayer(flag ? { topic: (ctx, id) => 'a:' + id, cursors: true } : { topic: (ctx, org, id) => org + ':' + id, cursors: true });
+export const wrapped = live.multiplayer(wrap({ topic: (ctx, id) => 'w:' + id, cursors: true }));
+export const getterTopic = live.multiplayer({ get topic() { return (_, id) => 'g:' + id; }, cursors: true });
+`;
+		setup({ 'shapes.ts': src });
+		const plugin = createPlugin();
+		const code = plugin.load('\0live:shapes', {});
+
+		expect(code).toContain('cursorOnly.move = MultiplayerRoom.bindRpc(_cursorOnly_sends.move, "move", cursorOnly.data, 2);');
+		expect(code).toContain('methodTopic.move = MultiplayerRoom.bindRpc(_methodTopic_sends.move, "move", methodTopic.data, 1);');
+		expect(code).toContain('commented.move = MultiplayerRoom.bindRpc(_commented_sends.move, "move", commented.data, 1);');
+		expect(code).toContain('commentedRest.move = MultiplayerRoom.bindRpc(_commentedRest_sends.move, "move", commentedRest.data, 0);');
+		expect(code).toContain('spreadBefore.move = __bindCursorRpc(spreadBefore.move, "move");');
+		expect(code).toContain('spreadAfter.move = __bindCursorRpc(spreadAfter.move, "move");');
+		expect(code).toContain('conditional.move = MultiplayerRoom.bindRpc(_conditional_sends.move, "move", conditional.data);');
+		expect(code).toContain('wrapped.move = MultiplayerRoom.bindRpc(_wrapped_sends.move, "move", wrapped.data);');
+		expect(code).toContain('getterTopic.move = MultiplayerRoom.bindRpc(_getterTopic_sends.move, "move", getterTopic.data);');
 	});
 
 	it('registers the presence-field, reactions stream, and reaction handlers in the registry', () => {

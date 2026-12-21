@@ -370,7 +370,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 				// A joined room sends through the bare RPCs: the room holds its own
 				// sends for the join, and the namespace members below are wrapped to
 				// wait for the same join.
-				const sends = mpInfo.joins ? `_${name}_sends` : name;
+				const sends = mpInfo.joins || mpInfo.canSendCursors ? `_${name}_sends` : name;
 				const sendDeps = mpInfo.canSendCursors ? [
 					`move: (...a) => ${sends}.move(...args, ...a)`,
 					`reportViewport: (...a) => ${sends}.reportViewport(...args, ...a)`
@@ -416,7 +416,13 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 				mpLines.push(`  watch(...args) { return ${build(viewDeps)}; },`);
 			}
 			mpLines.push(`};`);
-			if (hasRoster && mpInfo.joins) {
+			const cursorArity = mpInfo.topicArgs === undefined ? '' : `, ${mpInfo.topicArgs}`;
+			if (mpInfo.canSendCursors && !hasRoster) {
+				imports.add('__bindCursorRpc');
+				for (const method of ['move', 'reportViewport']) {
+					mpLines.push(`${name}.${method} = __bindCursorRpc(${name}.${method}, ${JSON.stringify(method)}${cursorArity});`);
+				}
+			} else if (hasRoster && (mpInfo.joins || mpInfo.canSendCursors)) {
 				// board.move(id, ...) and the other namespace sends, called directly
 				// while a view holds the same room (a mount effect beside
 				// board.room(() => id)), wait for that view's join like its own
@@ -426,7 +432,8 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 				if (mpInfo.reactions) held.push(['_emitReaction', 'react']);
 				if (held.length) mpLines.push(`const _${name}_sends = { ${held.map(([member]) => `${member}: ${name}.${member}`).join(', ')} };`);
 				for (const [member, kind] of held) {
-					mpLines.push(`${name}.${member} = MultiplayerRoom.bindRpc(_${name}_sends.${member}, ${JSON.stringify(kind)}, ${name}.data);`);
+					const arity = (kind === 'move' || kind === 'reportViewport') ? cursorArity : '';
+					mpLines.push(`${name}.${member} = MultiplayerRoom.bindRpc(_${name}_sends.${member}, ${JSON.stringify(kind)}, ${name}.data${arity});`);
 				}
 			}
 			lines.push(mpLines.join('\n'));

@@ -695,4 +695,41 @@ describe('arming before first message and fail-closed frame path', () => {
 		expect(api.handleRpc(ws, rpcFrame('collab/ping'), bare)).toBe(true);
 		expect(ws.end).not.toHaveBeenCalled();
 	});
+
+	it('drops oversized and malformed cursor samples over a real WebSocket without claiming a cursor publisher slot', async () => {
+		const hooks = api.realtime();
+		const pointers = api.live.multiplayer({ topic: () => 'cursor-bound', cursors: true });
+		api.__register('bound/pointer/__cursors', pointers.__cursorStream);
+		api.__register('bound/pointer/__cursor/move', pointers.__cursorMove);
+		api.__register('bound/pointer/__cursor/reportViewport', pointers.__cursorReportViewport);
+		await start(hooks);
+
+		const bob = await connect({ id: 'bob' });
+		expect(await bob.call('bound/pointer/__cursors', [], { stream: true })).toMatchObject({ ok: true });
+
+		// Send only invalid samples from a cursor-only socket, then close it:
+		// peers see neither an update nor a spurious remove frame.
+		const bad = await connect({ id: 'bad' });
+		const prefix = '\u20ac\u0000"';
+		const used = Buffer.byteLength(JSON.stringify({ x: 1, y: 2, label: prefix }));
+		const exactLabel = prefix + 'a'.repeat(2048 - used);
+		expect(await bad.call('bound/pointer/__cursor/move', [{ x: 1, y: 2, label: exactLabel + 'a' }])).toMatchObject({ ok: true });
+		expect(await bad.call('bound/pointer/__cursor/move', [1, 2, 3])).toMatchObject({ ok: true });
+		expect(await bad.call('bound/pointer/__cursor/reportViewport', [0, 0, 100, 200, 300])).toMatchObject({ ok: true });
+		expect(await bob.call('collab/ping')).toMatchObject({ ok: true });
+		bad.socket.close(4410);
+		await bad.closed;
+		expect(await bob.call('collab/ping')).toMatchObject({ ok: true });
+		expect(bob.frames.filter(f => f.topic === 'cursor-bound:cursors')).toEqual([]);
+
+		// An exact 2,048-byte sample reaches the peer and releases cleanly on close.
+		const alice = await connect({ id: 'alice' });
+		expect(await alice.call('bound/pointer/__cursor/move', [{ x: 1, y: 2, label: exactLabel, key: 'forged' }])).toMatchObject({ ok: true });
+		await until(() => bob.frames.some(f => f.topic === 'cursor-bound:cursors' && f.event === 'update'), 'exact boundary cursor sample');
+		const delivered = bob.frames.find(f => f.topic === 'cursor-bound:cursors' && f.event === 'update');
+		expect(delivered.data).toMatchObject({ key: 'alice', x: 1, y: 2, label: exactLabel });
+		alice.socket.close(4410);
+		await alice.closed;
+		await until(() => bob.frames.some(f => f.topic === 'cursor-bound:cursors' && f.event === 'remove' && f.data?.key === 'alice'), 'cursor remove on close');
+	});
 });

@@ -140,6 +140,21 @@ Use `board.watch(...)` for a lobby preview or moderator view. Pass plain argumen
 
 The returned `MultiplayerView` shows the same reactive roster without joining the data stream. A viewer has no send methods in the type, appears on nobody's roster and cannot become the owner.
 
+## Cursor sample limits
+
+Pass a plain object to `room.move({ x, y })`. Each supplied coordinate must be a finite number. A single axis also works. A `reportViewport` sample can use finite `width` and `height` or `w` and `h` without coordinates.
+
+The client and server drop the entire sample when it exceeds a limit. The browser warns once, and the server warns once in development. Keep large content in a separate stream and send a short reference with the position.
+
+| Limit | What counts |
+| --- | --- |
+| 2,048 UTF-8 bytes | The serialized JSON sample, including escaping, before the server adds `key`, `viewport`, `_p` or `_n`. The client cannot set these fields. |
+| 32 entries | All coordinates, dimensions, metadata properties and array elements together. |
+| 4 levels | Plain objects and arrays, including the sample itself. |
+| 64 UTF-8 bytes | Each field name. |
+
+Use JSON values in metadata. Undefined object properties are omitted. Sparse arrays, non-finite numbers and non-plain objects invalidate the sample. Positional calls still accept up to two finite numbers for moves or four for viewport reports and publish them under `value`.
+
 ## Ordering cursor and field updates
 
 The server stamps cursor frames and presence-field updates with `_p` for the connection and `_n` for its publication count. These names are reserved and overwrite payload fields. This order matches sticky writes to the roster, so subscribers and late joiners agree on accepted fields.
@@ -260,7 +275,7 @@ The Vite plugin and `live.multiplayer()` require a `presence` function for typin
 | Input | Rule |
 | --- | --- |
 | Field delta | Only enabled typing, selection and lock fields update the caller's entry. The server ignores `key` and `data`. The presence function supplies `data`. |
-| Cursor or reaction | Ignores `key`. Reaction metadata also ignores `token`, `_p` and `_n`. |
+| Cursor or reaction | Ignores `key`, `_p` and `_n`. Cursors also ignore `viewport`, and reaction metadata also ignores `token`. |
 | Reaction metadata | At most 32 entries or elements in total, depth 4 and 64 UTF-8 bytes per key. Invalid or oversized reactions are dropped in full. The browser warns once per reason, including in production. The server warns in development. |
 | New sticky values | Up to 64 per delta. Declare the feature and respect the locks allowlist, value size bound and serialized roster entry limit of 16 KB. |
 | Releases (`null`) | Up to 2,048 releases per delta for enabled features. Send any remainder separately. |

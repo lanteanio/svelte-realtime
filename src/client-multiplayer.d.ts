@@ -183,7 +183,7 @@ export class MultiplayerRoom {
 	 * `_emitReaction`) so a direct call made while a view holds the same room
 	 * waits for that view's join. Generated client modules call it; apps do not.
 	 */
-	static bindRpc<T extends (...args: any[]) => any>(rpc: T, kind: 'move' | 'reportViewport' | 'field' | 'react', factory: (...args: any[]) => Readable<any>): T;
+	static bindRpc<T extends (...args: any[]) => any>(rpc: T, kind: 'move' | 'reportViewport' | 'field' | 'react', factory: (...args: any[]) => Readable<any>, topicArgs?: number): T;
 	constructor(deps: MultiplayerRoomDeps);
 	/**
 	 * The send methods bound to the room the view names now. Take them in an
@@ -194,9 +194,9 @@ export class MultiplayerRoom {
 	 * to the room the view is in at that moment, and nothing follows the getter.
 	 */
 	here(): MultiplayerSend;
-	/** Forward a cursor move to the injected send callback. */
+	/** Send finite coordinates with optional plain JSON metadata. Invalid samples and samples over 2,048 serialized UTF-8 bytes are dropped. */
 	move(...args: any[]): any;
-	/** Forward a viewport report to the injected send callback. */
+	/** Report finite coordinates or viewport dimensions under the same 2,048-byte limit as move. */
 	reportViewport(...args: any[]): any;
 	/**
 	 * Emit a reaction with a non-empty token (up to 256 UTF-8 bytes) and optional

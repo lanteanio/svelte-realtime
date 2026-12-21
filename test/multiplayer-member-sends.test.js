@@ -68,6 +68,50 @@ describe('multiplayer sends through the real dispatch path come from members onl
 		expect(cursors.value.map((c) => [c.key, c.x])).toEqual([['alice', 3]]);
 	});
 
+	it.each(['move', 'reportViewport'])('bounds each %s update before publishing it to peers', async (method) => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		boardEnv();
+		const sender = env.connect({ id: 'alice', name: 'Alice' });
+		const roster = sender.subscribe('collab/board/__presence', 'c1');
+		sender.subscribe('collab/board/__data', 'c1');
+		const peer = env.connect({ id: 'bob' }).subscribe('collab/board/__cursors', 'c1');
+		await vi.waitFor(() => {
+			expect(roster.value).toHaveLength(1);
+			expect(peer.value).toEqual([]);
+		});
+		const send = (...args) => sender.call('collab/board/__cursor/' + method, 'c1', ...args);
+		const prefix = '\u20ac\u0000"';
+		const used = Buffer.byteLength(JSON.stringify({ x: 1, y: 2, label: prefix }));
+		const label = prefix + 'a'.repeat(2048 - used);
+		await send({ x: 1, y: 2, label: label + 'a' });
+		await send({ x: 1, y: 2, label: 'a'.repeat(300000) });
+		await send({ x: '1', y: 2 });
+		await send({ x: NaN, y: 2 });
+		await send({ label: 'no-coords' });
+		await send({ x: 1, points: Array(32).fill(0) });
+		await send({ x: 1, a: { b: { c: { d: {} } } } });
+		await send({ x: 1, ['k'.repeat(65)]: 1 });
+		await send(...(method === 'move' ? [1, 2, 3] : [0, 0, 800, 600, 1]));
+		await settle();
+		expect(peer.value).toEqual([]);
+		expect(warn).toHaveBeenCalledTimes(1);
+
+		await send({ x: 1, y: 2, label, key: 'other', viewport: false, _p: 'forged', _n: 999 });
+		await vi.waitFor(() => expect(peer.value).toHaveLength(1));
+		expect(peer.value[0]).toMatchObject({ key: 'alice', x: 1, y: 2, label });
+		expect(peer.value[0].viewport).toBe(method === 'reportViewport' ? true : undefined);
+		expect(peer.value[0]._p).not.toBe('forged');
+
+		await send({ x: 3, y: 4, extra: { tags: ['red'] }, ['k'.repeat(64)]: { b: { c: 1 } } });
+		await vi.waitFor(() => expect(peer.value[0].x).toBe(3));
+		expect(peer.value[0].extra).toEqual({ tags: ['red'] });
+
+		const positional = method === 'move' ? [10, 20] : [0, 0, 800, 600];
+		await send(...positional);
+		await vi.waitFor(() => expect(peer.value[0].value).toEqual(positional));
+		expect(warn).toHaveBeenCalledTimes(1);
+	});
+
 	it('a late joiner loads the lock a member took, and the member\'s later release reaches it', async () => {
 		boardEnv();
 		const alice = env.connect({ id: 'alice', name: 'Alice' });

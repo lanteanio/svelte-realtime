@@ -140,7 +140,7 @@ async function setup(docConfig = CONFIG) {
 		.replace(/from (['"])svelte\1/g, 'from ' + svelteUrl);
 	const runeSource = readFileSync(resolve(root, 'src/client-multiplayer.svelte.js'), 'utf8')
 		.replace("'./shared/color.js'", JSON.stringify(pathToFileURL(resolve(root, 'src/shared/color.js')).href))
-		.replace("'./shared/reaction.js'", JSON.stringify(pathToFileURL(resolve(root, 'src/shared/reaction.js')).href))
+		.replace("'./client/multiplayer-rpc.js'", JSON.stringify(pathToFileURL(resolve(root, 'src/client/multiplayer-rpc.js')).href))
 		.replace("'./client/current.js'", JSON.stringify(pathToFileURL(resolve(root, 'src/client/current.js')).href))
 		.replace("'./client/rpc-error.js'", JSON.stringify(pathToFileURL(resolve(root, 'src/client/rpc-error.js')).href));
 	writeFileSync(resolve(dir, 'room.js'), compile(runeSource, 'client-multiplayer.svelte.js'));
@@ -173,6 +173,59 @@ async function setup(docConfig = CONFIG) {
 	const sent = path => frames.flatMap(frame => frame.batch || [frame]).filter(frame => frame.rpc === 'collab/board/' + path);
 	return { board, doc, probe, frames, sent, watch, reload };
 }
+
+it('drops invalid cursor samples and malformed numeric arity before optimistic changes or a namespace send', async () => {
+	const configs = [
+		"{ ...(() => ({ cursors: true }))(), topic: (_, id) => 'doc:' + id }",
+		"{ topic: (_, id) => 'doc:' + id, topicArgs: 1, cursors: true }",
+		"{ topic: (_, id) => 'doc:' + id, ...(() => ({ cursors: true }))() }"
+	];
+	for (const docConfig of configs) {
+		const { board, doc, frames } = await setup(docConfig);
+		for (const target of [board, doc]) {
+			const store = target.data('r');
+			const change = () => [{ id: 'preview' }];
+			const payload = ['r', { x: 1, y: 2, label: 'a'.repeat(2048) }];
+			const numericPayload = ['r', 1, 2, 3];
+			const viewportPayload = ['r', 0, 0, 800, 600, 1];
+			const before = store.current;
+			await target.move.createOptimistic(store, payload, change);
+			await target.reportViewport.createOptimistic(store, change)(...payload);
+			await target.move.createOptimistic(store, numericPayload, change);
+			await target.move.createOptimistic(store, change)(...numericPayload);
+			await target.reportViewport.createOptimistic(store, viewportPayload, change);
+			await target.reportViewport.createOptimistic(store, change)(...viewportPayload);
+			expect(store.current).toBe(before);
+			target.move.fireAndForget(...payload);
+			target.move.fireAndForget(...numericPayload);
+			target.reportViewport.fireAndForget(...viewportPayload);
+			target.move.send('r', NaN, 2);
+			await target.move.fresh(...numericPayload);
+			await target.move.with({ timeout: 100 })(...numericPayload);
+		}
+		await vi.advanceTimersByTimeAsync(0);
+		expect(frames.flatMap(frame => frame.batch || [frame]).some(frame => frame.rpc?.includes('/__cursor/'))).toBe(false);
+		env?.cleanup();
+		env = null;
+	}
+});
+
+it('allows valid numeric coordinates and numeric topic arguments on unheld cursor namespaces', async () => {
+	const { board, doc, frames } = await setup("{ topic: (_, id) => 'doc:' + id, topicArgs: 1, cursors: true }");
+	board.move('r', 10, 20);
+	doc.move('r', 10, 20);
+	doc.move(42, 10, 20);
+	doc.reportViewport('r', 0, 0, 800, 600);
+	doc.move(42, 10, 20, 30);
+	await vi.advanceTimersByTimeAsync(0);
+	const cursorFrames = frames.flatMap(frame => frame.batch || [frame]).filter(frame => frame.rpc?.includes('/__cursor/'));
+	expect(cursorFrames.map(f => [f.rpc, f.args])).toEqual([
+		['collab/board/__cursor/move', ['r', 10, 20]],
+		['collab/doc/__cursor/move', ['r', 10, 20]],
+		['collab/doc/__cursor/move', [42, 10, 20]],
+		['collab/doc/__cursor/reportViewport', ['r', 0, 0, 800, 600]]
+	]);
+});
 
 it('keeps disabled cursor RPC helpers inert even while the room is joining', async () => {
 	const { doc, frames } = await setup(CONFIG.replace('cursors: true', '...(() => ({ cursors: true }))(), cursors: (false)'));

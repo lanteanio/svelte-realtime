@@ -551,6 +551,9 @@ export function __stream(
  */
 export function __mpFields(): Record<string, any>;
 
+/** @internal Validate a generated cursor RPC on a namespace without a room view. */
+export function __bindCursorRpc<T extends (...args: any[]) => any>(rpc: T, kind: 'move' | 'reportViewport', topicArgs?: number): T;
+
 /**
  * Group multiple RPC calls into a single WebSocket frame.
  * All calls are sent together and responses come back in one frame.
