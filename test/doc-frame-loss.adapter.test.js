@@ -515,7 +515,8 @@ describe('document frames lost, repeated or reordered on the way to a reader', (
 	});
 
 	it('a repeated update applies once', async () => {
-		const { view, w } = await agreed(0);
+		const { view, w, synced } = await agreed(0);
+		const syncsBefore = synced();
 		let repeated = 0;
 		lossy.link.inbound = (event, deliver) => {
 			deliver();
@@ -526,6 +527,7 @@ describe('document frames lost, repeated or reordered on the way to a reader', (
 		await until(() => view.get('b') === 1, 'both edits');
 		await sleep(30);
 		expect(repeated).toBe(2);
+		expect(synced()).toBe(syncsBefore);
 		expect(view.toJSON()).toEqual({ a: 2, b: 1 });
 	});
 
