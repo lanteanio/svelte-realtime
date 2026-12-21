@@ -23,7 +23,8 @@ import {
 	_topicWsCounts,
 	_topicStaleWatch,
 	_topicInvalidationWatch,
-	_topicRedact
+	_topicRedact,
+	state
 } from '../src/server/state.js';
 import { _pushRegistry } from '../src/server/push.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
@@ -108,7 +109,7 @@ afterEach(async () => {
 });
 
 describe('closed socket during async subscribe/access/open checks (real adapter)', () => {
-	it.each(['access', 'gate'])('runs no onSubscribe or loader when socket closes while %s awaits, and reports remainingSubscribers 0 on next real leave', async (mode) => {
+	it.each(['access', 'gate', 'subscribe hook'])('runs no onSubscribe or loader when socket closes while %s awaits, and reports remainingSubscribers 0 on next real leave', async (mode) => {
 		const entered = deferred();
 		const release = deferred();
 		const closeRan = deferred();
@@ -127,6 +128,7 @@ describe('closed socket during async subscribe/access/open checks (real adapter)
 		};
 
 		const topic = 'ghost-stream:' + mode;
+		const path = mode === 'subscribe hook' ? 'ghost/hook' : 'ghost/' + mode;
 		const baseOpts = {
 			merge: 'crud',
 			onSubscribe: (_ctx, t) => { onSubscribeCalls.push(t); },
@@ -136,9 +138,9 @@ describe('closed socket during async subscribe/access/open checks (real adapter)
 		const streamFn = mode === 'gate'
 			? live.gate(check, live.stream(topic, () => { loaderCalls++; return []; }, baseOpts))
 			: live.stream(topic, () => { loaderCalls++; return []; }, baseOpts);
-		__register('ghost/' + mode, streamFn);
+		__register(path, streamFn);
 
-		const hooks = realtime();
+		const hooks = realtime(mode === 'subscribe hook' ? { subscribe: check } : {});
 		let closeCount = 0;
 		const server = await createTestServer({
 			handler: {
@@ -153,7 +155,7 @@ describe('closed socket during async subscribe/access/open checks (real adapter)
 		servers.push(server);
 
 		const c1 = await openClient(server.wsUrl);
-		c1.sendRpc('ghost/' + mode, [], true);
+		c1.sendRpc(path, [], true);
 		await entered.promise;
 
 		// Close c1 BEFORE releasing the async access/gate check.
@@ -168,7 +170,7 @@ describe('closed socket during async subscribe/access/open checks (real adapter)
 
 		// A second real connection subscribes and leaves: remainingSubscribers must be 0.
 		const c2 = await openClient(server.wsUrl);
-		const sub2 = await c2.rpc('ghost/' + mode, [], true);
+		const sub2 = await c2.rpc(path, [], true);
 		expect(sub2.ok).toBe(true);
 		expect(onSubscribeCalls).toEqual([topic]);
 		expect(loaderCalls).toBe(1);
@@ -473,6 +475,37 @@ describe('closed socket during async subscribe/access/open checks (real adapter)
 			expect(enumPredicateCalls).toBeGreaterThan(enumBefore);
 		} finally {
 			env.cleanup();
+		}
+	});
+
+	it('publishes cursor samples and counts replies as delivered after createTestEnv reconnect', async () => {
+		const outcomes = [];
+		live.metrics({
+			counter: ({ name }) => ({ inc(labels) { if (name === 'svelte_realtime_rpc_delivery_total') outcomes.push(labels.outcome); } }),
+			gauge: () => ({ inc() {}, dec() {}, set() {} }),
+			histogram: () => ({ observe() {} })
+		});
+		const env = createTestEnv();
+		try {
+			// No presence: the board tracks this connection as a cursor-only publisher.
+			const board = live.multiplayer({ topic: (_ctx, id) => `reconn-board:${id}`, topicArgs: 1, init: () => [], cursors: true });
+			env.register('reconn', { board, ping: live(() => 'pong') });
+			const viewer = env.connect({ id: 'viewer' });
+			const cursors = viewer.subscribe('reconn/board/__cursors', 'a');
+			await waitFor(() => Array.isArray(cursors.value), 'cursor stream');
+
+			const client = env.connect({ id: 'mover' });
+			client.disconnect();
+			client.reconnect();
+			await client.call('reconn/board/__cursor/move', 'a', { x: 3, y: 4 });
+			await waitFor(() => cursors.value.some((c) => c.key === 'mover' && c.x === 3), 'cursor sample after reconnect');
+
+			outcomes.length = 0;
+			expect(await client.call('reconn/ping')).toBe('pong');
+			expect(outcomes).toEqual(['delivered']);
+		} finally {
+			env.cleanup();
+			state.metricsInstruments = null;
 		}
 	});
 });
