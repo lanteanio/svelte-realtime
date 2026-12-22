@@ -62,10 +62,12 @@ const tick = async id => { const before = packed; command(ws, id); await until((
 
 it('lets a young collection free the states of paced acknowledgements', () => {
 	expect(play(32, 1024, `
+let applied = 0;
 const players = Array.from({ length: 32 }, (_, i) => player('p' + i));
-await open({ ackHz: 250, apply: state => stateOf(state.x + 1) }, players);
-const tick = async id => { const before = sent.ack; for (const ws of players) command(ws, id); await until(() => sent.ack >= before + players.length); };
-`)).toBeLessThan(0.1);
+await open({ ackHz: 50, apply: state => { applied++; return stateOf(state.x + 1); } }, players);
+// Not waiting for the acknowledgements lets them wait through several collections.
+const tick = async id => { const before = applied; for (const ws of players) command(ws, id); await until(() => applied >= before + players.length); };
+`)).toBeLessThan(0.05);
 }, 40000);
 
 it('lets a young collection free the states another server relayed', () => {

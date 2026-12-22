@@ -1417,7 +1417,8 @@ const _SMOOTH_EVENT_ENTITY = Symbol('smooth.eventEntity');
  * table a clear() drops, still filled, to the next one, and does the same when
  * deletes shrink a table. Once a dropped table is in the old generation, the
  * states of every later tick follow it there and wait for a major collection.
- * The other maps that hold the states of a tick are replaced for that reason.
+ * The relayed states also get a new Map for that reason, and an acknowledgement
+ * drops its state once it is sent.
  */
 function _createPackCache(rec) {
 	return rec.cfg.wire === undefined || rec.cfg.wire.state === undefined ? null : new Map();
@@ -4424,6 +4425,13 @@ function _flushSmoothAck(rec, key, packCache, t) {
 	const a = rec.pendingAcks.get(key);
 	if (!a) return;
 	rec.pendingAcks.delete(key);
+	_sendPendingAck(rec, key, a, packCache, t);
+	// A record that waited through a few collections is old and would keep its
+	// last state until a major one.
+	a.state = a.packed = undefined;
+}
+
+function _sendPendingAck(rec, key, a, packCache, t) {
 	if (a.ws && _smoothClosedWs.has(a.ws)) { _smoothDropAckGhost(rec, a); return; }
 	if (rec.authority.get(key)?.ws !== a.ws) return;
 	const cluster = rec.platform.smooth;
@@ -4438,7 +4446,6 @@ function _flushSmoothAck(rec, key, packCache, t) {
 function _flushSmoothAcks(rec, packCache = null, t = wallEpoch()) {
 	rec.ackDue = false;
 	for (const key of rec.pendingAcks.keys()) _flushSmoothAck(rec, key, packCache, t);
-	if (rec.pendingAcks.size === 0) rec.pendingAcks = new Map(); // see _createPackCache
 }
 
 // Retain only the successful wire value for this commit. A newer commit
