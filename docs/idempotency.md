@@ -59,7 +59,20 @@ When a store reports a pending slot, Realtime polls with backoff for up
 to five seconds, including follow-up reads. The original handler keeps
 running. Retry `IDEMPOTENCY_IN_PROGRESS` with the same key and payload.
 
-Each RPC path and tenant gets separate slots.
+Each RPC path and tenant gets separate slots, and so does each cron job, alarm and unsubscribe hook. This also holds when the wrapper sits behind a function of your own, such as `live(audited(live.idempotent(...)))`.
+
+A wrapper that several routes call from their handlers keeps separate results for each of them. Give it a `name` when they should share, also when the wrapper is an RPC of its own:
+
+<!-- doc-code: ambient names="live, charge" -->
+```js
+// Both routes charge an order once.
+const chargeOnce = live.idempotent({ name: 'charge', keyFrom: (ctx, orderId) => orderId }, charge);
+
+export const checkout = live(async (ctx, orderId) => chargeOnce(ctx, orderId));
+export const retryPayment = live(async (ctx, orderId) => chargeOnce(ctx, orderId));
+```
+
+Use a `name` as well when one route calls two different wrappers with equal keys, or when your code builds its own context object instead of passing `ctx` on. Realtime reports a wrapper that needs one as [`idempotency.name.missing`](errors.md#diagnostic-idempotency.name.missing). It cannot tell when a function creates the wrapper anew for each call, so create the wrapper once or name it.
 
 - Authenticated envelope keys also include caller identity. An envelope key containing ASCII control characters fails with `INVALID_REQUEST`.
 - Anonymous envelope keys share a segment separate from authenticated callers. Generate a random UUID per intent.
@@ -68,13 +81,14 @@ Each RPC path and tenant gets separate slots.
 > **Choosing a key.** Use `keyFrom` for `live.idempotent` and `key` for `live.lock` (a string or a function). If you mix up the options, registration throws an error naming the right helper.
 >
 > ```
-> [svelte-realtime] live.idempotent: unknown config field 'key'. Allowed: keyFrom, store, ttlSeconds, ttl. Hint: live.lock uses 'key' but live.idempotent uses 'keyFrom' (the names diverged historically).
+> [svelte-realtime] live.idempotent: unknown config field 'key'. Allowed: keyFrom, name, store, ttlSeconds, ttl. Hint: live.lock uses 'key' but live.idempotent uses 'keyFrom' (the names diverged historically).
 > ```
 
 | Option | Default | Description |
 |---|---|---|
 | `keyFrom` | - | `(ctx, ...args) => string \| null \| undefined`. A `null`/`undefined` result runs the handler without the cache; the envelope key is used only when `keyFrom` is not set |
 | `store` | in-process | Any object exposing `acquire(key, ttlSec)` matching the extensions store contract |
+| `name` | the RPC path | Name to keep results under. Wrappers with the same name share them. 1 to 128 printable ASCII characters without spaces |
 | `ttlSeconds` | `172800` (48h) | Non-negative integer TTL in seconds. `0` skips the cache write. With the in-process store, duplicates that arrive while the first call runs share its result; later calls run the handler again |
 | `ttl` | - | Alias for `ttlSeconds` (in seconds). Setting both to different values throws at registration |
 

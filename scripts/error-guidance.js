@@ -517,6 +517,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None for the failed tick, which is not retried. The job runs again at its next matching slot, and other jobs are not affected.',
 		nextAction: 'Fix the handler error recorded under `path` and `error`. If a missed run matters, make the job catch up on its next run or trigger the work manually.'
 	}),
+	'idempotency.name.missing': Object.freeze({
+		cause: 'A `live.idempotent()` wrapper runs behind an application function, so registration could not give it a route of its own, and its results may not be kept where the application expects them. `reason` is `several-routes` when more than one route runs the same wrapper, `several-wrappers` when two different ones used the same key in one route (reported in development only), and `no-route` when the wrapper got a context without a route, for example one the application built itself. Emitted once per wrapper. A wrapper that is created anew for each call and serves several routes is not reported. An exported wrapper counts as one of these until its own route is first called.',
+		consequence: 'With `several-routes` each route keeps its own results, so equal keys run the handler once per route. With `several-wrappers` and `no-route` the wrappers share their results: an equal key in the same store returns the result of the other one.',
+		automaticRecovery: 'None. Calls go on with the behavior described here.',
+		nextAction: 'Set `name` in the options of `live.idempotent()`. Wrappers with the same name share their results, wherever they run.'
+	}),
 	'delivery-authorization.replaced': Object.freeze({
 		cause: 'The hooks of a second `realtime()` call, with a different `authorizeDelivery` function or options, run on a worker that already has an active delivery policy.',
 		consequence: 'The newer policy decides every frame from then on. The replaced policy is retired for good, and its hooks are refused from then on.',

@@ -4,13 +4,25 @@
 
 `live.rateLimit()` counts calls in a sliding window on each worker. For a shared limit across replicas, use `svelte-adapter-uws-extensions/redis/ratelimit`.
 
-Set `points` and `window` to positive finite numbers. The window is in milliseconds. You can also supply a `key(ctx)` function. Any other option, including `interval` or `store`, throws at declaration.
+Set `points` and `window` to positive finite numbers. The window is in milliseconds. You can also supply a `key(ctx)` function and a `name`. Any other option, including `interval` or `store`, throws at declaration.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const sendMessage = live.rateLimit({ points: 5, window: 10000 }, async (ctx, text) => {
   const msg = await db.messages.insert({ userId: ctx.user.id, text });
   ctx.publish('messages', 'created', msg);
   return msg;
+});
+```
+
+Each route has its own budget, also when the limiter sits behind a function of your own, such as `live(audited(live.rateLimit(...)))`. One limiter that a guard, a middleware or several handlers call keeps a single budget for all of them.
+
+Create a limiter once, next to your handlers. One that you create inside a call, for example with other `points` for each plan, counts together with all others created around the same handler code with the same `window`. One that you create earlier and keep, for example for each connection, counts by itself, so a user who connects again starts afresh. Set a `name` (1 to 128 printable ASCII characters without spaces) to avoid both. Limiters with the same `name` share a budget wherever they are created. Give them the same `window`, or compute it so that they mean the same period. Without a `name`, a `window` that is computed for each call, such as the time until midnight, lets through a few budgets before it counts as one:
+
+<!-- doc-code: ambient names="live, guard" -->
+```js
+export const _guard = guard(async (ctx) => {
+  const points = ctx.user.pro ? 100 : 10;
+  await live.rateLimit({ name: 'plan', points, window: 60_000 }, () => {})(ctx);
 });
 ```
 

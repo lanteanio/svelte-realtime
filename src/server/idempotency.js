@@ -3,7 +3,7 @@ import { now as runtimeNow, monotonicNow, setTimer, clearTimer } from '../shared
 import { assert } from '../shared/assert.js';
 import { state as serverState } from './state.js';
 import { LiveError } from './live-error.js';
-import { _wrapperPath } from './registration.js';
+import { _assertWrapperName, _checkResultOwner, _resultPath, _wrapperState } from './registration.js';
 import { _RPC_DISCONNECTED, _RPC_DEADLINE } from './rpc-admission.js';
 import { _assertRpcWrapperTarget, _copyUploadMeta, _setRouteWrapper } from './stream-declaration.js';
 import { _tenantKey, _isTenancyEnabled } from './tenant.js';
@@ -857,7 +857,7 @@ export function _resetLock() {
  * Either way the caller's intended one-per-key guarantee silently breaks.
  * The hint table converts a 20-min debug into a 2-second eye-scan.
  */
-const _IDEMPOTENT_CONFIG_FIELDS = ['keyFrom', 'store', 'ttlSeconds', 'ttl'];
+const _IDEMPOTENT_CONFIG_FIELDS = ['keyFrom', 'name', 'store', 'ttlSeconds', 'ttl'];
 const _IDEMPOTENT_CONFIG_HINTS = {
 	key: "live.lock uses 'key' but live.idempotent uses 'keyFrom' (the names diverged historically)"
 };
@@ -931,7 +931,7 @@ function _assertConfigShape(helperName, cfg, allowed, hints) {
  * For multi-instance deployments,
  * pass `store: createIdempotencyStore(redis)` from svelte-adapter-uws-extensions.
  *
- * @param {{ keyFrom?: (ctx: any, ...args: any[]) => string | null | undefined, store?: { acquire: (key: string, ttlSec: number) => Promise<any> }, ttlSeconds?: number, ttl?: number }} config
+ * @param {{ keyFrom?: (ctx: any, ...args: any[]) => string | null | undefined, store?: { acquire: (key: string, ttlSec: number) => Promise<any> }, ttlSeconds?: number, ttl?: number, name?: string }} config
  * @param {Function} fn Handler function (ctx, ...args)
  * @returns {Function}
  */
@@ -948,7 +948,8 @@ const _liveIdempotent = function idempotent(config, fn) {
 	if (cfg.store !== undefined && (cfg.store === null || typeof cfg.store.acquire !== 'function')) {
 		throw new Error('[svelte-realtime] live.idempotent: store must implement acquire(key, ttlSec)');
 	}
-	const { ttlSeconds, ttl } = cfg;
+	const { ttlSeconds, ttl, name } = cfg;
+	_assertWrapperName('live.idempotent', name);
 	if (ttlSeconds !== undefined && (!Number.isInteger(ttlSeconds) || ttlSeconds < 0)) {
 		throw new Error('[svelte-realtime] live.idempotent: ttlSeconds must be a non-negative integer number of seconds');
 	}
@@ -962,7 +963,7 @@ const _liveIdempotent = function idempotent(config, fn) {
 	const keyFrom = cfg.keyFrom || null;
 	const customStore = cfg.store || null;
 
-	const bind = (/** @type {Function} */ target) => async function idempotentWrapper(ctx, ...args) {
+	const bind = (/** @type {Function} */ target, own = _wrapperState()) => async function idempotentWrapper(ctx, ...args) {
 		const userKey = keyFrom ? keyFrom(ctx, ...args) : ctx._idempotencyKey;
 		if (!userKey) return target(ctx, ...args);
 		// Cap key length at 256 UTF-16 code units. This
@@ -986,12 +987,13 @@ const _liveIdempotent = function idempotent(config, fn) {
 			}
 		}
 		const uid = _getAuthenticatedId(ctx);
-		const path = _wrapperPath(ctx, idempotentWrapper, /** @type {any} */ (idempotentWrapper).__idempotencyPath);
+		const path = name !== undefined ? name + '//' : _resultPath(ctx, idempotentWrapper, /** @type {any} */ (idempotentWrapper).__idempotencyPath, own);
 		const key = _rpcIdempotencyKey(ctx.tenantId, path, uid, !!keyFrom, userKey);
 		// Fingerprint the request payload so a replayed key carrying a DIFFERENT
 		// body is rejected, not silently answered with the first call's result.
 		const fp = _fingerprintArgs(args);
 		const store = customStore || _getDefaultIdempotencyStore();
+		_checkResultOwner(ctx, key, own, store);
 		// Pass the raw (user, tenant) so the store can record this entry under the
 		// user for live.forget right-to-erasure - the in-memory store folds them
 		// into a key matching `_tenantKey(tenantId, userId)`, a durable backend

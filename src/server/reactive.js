@@ -9,6 +9,7 @@ import { _getBus, _registerBusRelaySync, COALESCED_RELAY_AVAILABLE } from './bus
 import { releaseWatcherSource, refreshWatcherSources } from './watcher-sources.js';
 import { _getCtxHelpers, _buildCtx } from './ctx.js';
 import { _carriesLock, _outsideLocks } from './lock-signal.js';
+import { CALL_PATH } from './registration.js';
 import { _submitWebhookOut } from './webhook-out.js';
 import { _createLane, _laneSubmit, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
 import { _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
@@ -1547,7 +1548,9 @@ function _currentDerivedContext(entry, platform, select = true, cursor = null) {
 			if (select) {
 				// A derived output can serve several sockets. Preserve the historic
 				// detached compute context while selecting current user data.
-				return _buildCtx(user || null, null, platform, _getCtxHelpers(platform), null);
+				const selected = _buildCtx(user || null, null, platform, _getCtxHelpers(platform), null);
+				selected[CALL_PATH] = entry.fn.__routePath;
+				return selected;
 			}
 			continue;
 		}

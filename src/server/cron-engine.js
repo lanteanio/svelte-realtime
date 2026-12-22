@@ -10,6 +10,7 @@ import { _ensureWrap } from './reactive.js';
 import { _startTopicBroadcast } from './topic-broadcast.js';
 import { _projectAndRedactOrDrop, REDACT_DROP, UNSEQUENCED } from './publish-helpers.js';
 import { _setBus } from './bus.js';
+import { CALL_PATH } from './registration.js';
 import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
 import { _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
@@ -667,6 +668,7 @@ export async function _tickCron(_at, epoch) {
 				startedAt = _bgClock();
 				const _h = _getCtxHelpers(cronPub);
 				const ctx = _markWorkOrigin(_buildCtx(null, null, cronPub, _h, null), 'cron');
+				ctx[CALL_PATH] = path;
 				const result = await entry.fn(ctx);
 				if (result !== undefined) {
 					// Project and redact before replay and broadcast.

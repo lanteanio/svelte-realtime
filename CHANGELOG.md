@@ -125,6 +125,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Security
 
+- `live.idempotent()` and `live.rateLimit()` keep each route apart when an application function sits between them and the declaration, for example `live(audited(live.idempotent(...)))`. In `0.6.0-next.93` and earlier, 0.5 included, all such routes shared their stored results and one rate budget: a retry key could return the result of another route, also of a guarded one, and a limit could be passed. Durable keys of these routes, of cron jobs and of alarms miss once after the upgrade.
+- **An idempotent wrapper that several routes call from their handlers now keeps separate results for each route.** Set the new `name` option to share them, for example for a payment that two routes can start. Realtime reports such a wrapper as `idempotency.name.missing`, unless it is created anew for each call. See [idempotency](docs/idempotency.md#concurrent-requests-and-isolation). A `live.rateLimit()` that a guard or several handlers share keeps one budget, also when it is created anew for each call. One that is created earlier and kept for each connection now needs the new `name` option to share its budget.
 - Live publish paths (`ctx.publish`, `publish()`, `ctx.batch`, `ctx.publishBatched`, `ctx.publishThrottled`, `ctx.publishDebounced`, `live.cron` and inbound `live.webhook`) now apply stream `transform` item by item to array payloads instead of passing the whole array as a single value, preventing stripped fields from leaking in object-rest transforms or collapsing projected arrays to `{}`. `null` and `undefined` payloads now pass through `transform` and `piiRedact` unchanged on live publishes, matching initial loads, while `piiRedact` continues to run after `transform` on the projected list.
 - Multiplayer cursor and viewport reports now accept at most 2,048 serialized UTF-8 bytes per sample. Both the client and server drop oversized samples and coordinates that are not numbers. Keep larger data in a separate stream. See [cursor sample limits](docs/multiplayer.md#cursor-sample-limits).
 - Multiplayer presence updates carry only enabled fields. Lock names cannot shadow object methods, and selections and locks use dictionaries without inherited keys. Cursor methods on rooms without cursors send nothing.
@@ -153,6 +155,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Cron jobs, alarms and unsubscribe hooks wrapped in `live.idempotent()` no longer share their stored results. Two jobs with the same `keyFrom` value, such as the date, both run.
 - The [error reference](docs/errors.md) lists the deployment fault reason `shared-platform`, reported when `live.shared.publish` runs before the server is wired, and drops `smooth-server-entities`, which is no longer reported.
 - In devtools payload capture, a payload with an own `__proto__` key no longer changes the prototype of the captured copy, and a `redactKeys` entry for that key applies.
 - RPC correlation IDs longer than 128 UTF-16 code units are refused with `INVALID_REQUEST` for JSON, binary and batched calls without running the handler, and are never echoed as the reply event.

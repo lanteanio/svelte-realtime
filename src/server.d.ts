@@ -2708,6 +2708,11 @@ export namespace live {
 			window: number;
 			/** Custom key function. Defaults to `ctx.user.id`. */
 			key?(ctx: LiveContext): string;
+			/**
+			 * Share one budget with all limiters of this name (1 to 128 printable ASCII
+			 * characters without spaces), wherever they are created.
+			 */
+			name?: string;
 		},
 		fn: T
 	): T;
@@ -2719,6 +2724,11 @@ export namespace live {
 			window: number;
 			/** Custom key function. Defaults to `ctx.user.id`. */
 			key?(ctx: UploadContext): string;
+			/**
+			 * Share one budget with all limiters of this name (1 to 128 printable ASCII
+			 * characters without spaces), wherever they are created.
+			 */
+			name?: string;
 		},
 		fn: T
 	): T;
@@ -2962,6 +2972,12 @@ export namespace live {
 		config: {
 			/** Derive the idempotency key from the call. Returning a falsy value disables idempotency for that call. */
 			keyFrom?(ctx: LiveContext, ...args: any[]): string | null | undefined;
+			/**
+			 * Keep the results under this name instead of the RPC path (1 to 128 printable
+			 * ASCII characters without spaces). Wrappers with the same name share their
+			 * results. Set it on a wrapper that several of your own functions call.
+			 */
+			name?: string;
 			/** Idempotency store. Defaults to a bounded in-process map. */
 			store?: IdempotencyStore;
 			/** Cache TTL in non-negative integer seconds. Defaults to 172800 (48 hours). Use 0 to skip cache writes. */
@@ -2975,6 +2991,12 @@ export namespace live {
 		config: {
 			/** Derive the idempotency key from the call. Returning a falsy value disables idempotency for that call. */
 			keyFrom?(ctx: UploadContext, ...args: any[]): string | null | undefined;
+			/**
+			 * Keep the results under this name instead of the RPC path (1 to 128 printable
+			 * ASCII characters without spaces). Wrappers with the same name share their
+			 * results. Set it on a wrapper that several of your own functions call.
+			 */
+			name?: string;
 			/** Idempotency store. Defaults to a bounded in-process map. */
 			store?: IdempotencyStore;
 			/** Cache TTL in non-negative integer seconds. Defaults to 172800 (48 hours). Use 0 to skip cache writes. */

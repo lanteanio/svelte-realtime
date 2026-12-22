@@ -225,7 +225,7 @@ describe('envelope idempotencyKey isolation and control-character rejection', ()
 		expect(roomRes).toMatchObject({ ok: true, data: [{ id: 'room-row' }] });
 
 		expect(seenKeys[0]).toBe('rpc2:a:orders/tenant-a:k:order-1001');
-		expect(seenKeys[1]).toMatch(/^rpc2:::a:~/);
+		expect(seenKeys[1]).toMatch(/^rpc2::orders\/unstamped\/:a:~/);
 		expect(seenKeys[2]).toMatch(/^rpc2::rooms\/idem\/__data:a:~/);
 	});
 

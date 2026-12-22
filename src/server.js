@@ -100,7 +100,7 @@ import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server
 import { installPush, pushHooks, _openPushConnection, _resetPushRegistry } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig, _closeRateLimitGuest } from './server/rate-limit.js';
 import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _exportOf, _handlerOf, _hasNestedStream, _routeWrapperOf, _setExport, _setRouteWrapper, _shownRouteWrapper, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
-import { ON_CALL_REFUSED } from './server/registration.js';
+import { CALL_PATH, ON_CALL_REFUSED } from './server/registration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
 import { startWatcherSources, stopWatcherSources, refreshWatcherSources } from './server/watcher-sources.js';
@@ -1024,9 +1024,11 @@ async function _rerunStreamLoader(topic, bindings, kind) {
 			}
 			// A shared refresh is broadcast to every tenant. Never select one
 			// subscriber's identity or scoped publisher to compute that snapshot.
-			const ctx = _isSharedTopic(topic)
+			const shared = _isSharedTopic(topic);
+			const ctx = shared
 				? _rerunCtx(_buildCtx(null, null, binding.platform, _getCtxHelpers(binding.platform), null, undefined, undefined, null), kind)
 				: _rerunCtx(binding.ctx, kind);
+			if (shared) ctx[CALL_PATH] = binding.ctx[CALL_PATH];
 			let entered = false;
 			const tracked = _trackFallback(binding.fn);
 			try {
@@ -1613,6 +1615,7 @@ function _rollbackStreamSubscribe(ws, topic, fn, ctx, isActive) {
  * @param {string} path
  */
 function _propagateWrapperPath(fn, path) {
+	fn.__routePath = path;
 	let limited = false;
 	let cur = fn;
 	for (let depth = 0; cur && depth < 10; depth++) {
@@ -1625,6 +1628,9 @@ function _propagateWrapperPath(fn, path) {
 	}
 	fn.__rateLimitedChain = limited;
 }
+
+/** The route name for what runs when a subscriber leaves. @param {any} fn */
+const _leavePath = (fn) => (fn.__routePath === undefined ? undefined : fn.__routePath + '//unsubscribe');
 
 /**
  * Register a live function in the registry.
@@ -6323,7 +6329,7 @@ function _unsubscribeStream(ws, topic, platform, releasedDerived, releasedTenant
 
 	// Drain every logical subscriber for this topic
 	for (const entry of owners) {
-		const unsubCtx = Object.assign(_buildCtx(entry.user, ws, platform, _helpers, null, undefined, undefined, entry.tenantId), { _releasedDerived: releasedDerived });
+		const unsubCtx = Object.assign(_buildCtx(entry.user, ws, platform, _helpers, null, undefined, undefined, entry.tenantId), { _releasedDerived: releasedDerived, [CALL_PATH]: _leavePath(entry.fn) });
 		for (let i = 0; i < entry.count; i++) {
 			if (state.metricsInstruments) state.metricsInstruments.streamGauge.dec();
 			if (/** @type {any} */ (entry.fn).__onUnsubscribe) {
@@ -6458,6 +6464,7 @@ function _drainConnectionState(ws, ctx, forTest) {
 				// A drain releases admitted ownership. Re-running the resolver here
 				// can fail or select another tenant after the subscription was made.
 				const closeCtx = _buildCtx(entry.user, ws, platform, _getCloseHelpers(), null, undefined, undefined, entry.tenantId);
+				closeCtx[CALL_PATH] = _leavePath(entry.fn);
 				for (let i = 0; i < entry.count; i++) {
 					if (state.metricsInstruments) state.metricsInstruments.streamGauge.dec();
 					if (/** @type {any} */ (entry.fn).__onUnsubscribe) {
@@ -6477,7 +6484,6 @@ function _drainConnectionState(ws, ctx, forTest) {
 	}
 	if (subscribedTopics && _streamsWithUnsubscribe.size > 0) {
 		const subSet = subscribedTopics instanceof Set ? subscribedTopics : new Set(subscribedTopics);
-		let closeCtx;
 		for (const fn of [..._streamsWithUnsubscribe]) {
 			const rawTopic = /** @type {any} */ (fn).__streamTopic;
 			if (typeof rawTopic !== 'string') continue;
@@ -6485,23 +6491,23 @@ function _drainConnectionState(ws, ctx, forTest) {
 			if (!subSet.has(wireTopic)) continue;
 			if (alreadyFired && alreadyFired.has(wireTopic)) continue;
 			if (topicMap && topicMap.has(wireTopic)) continue; // already handled above
-			if (!closeCtx) {
+			let closeCtx;
+			try {
+				if (!userAvailable) throw new Error('Closed socket user data is unavailable');
+				closeCtx = _buildCtx(user, ws, platform, _getCloseHelpers(), null, undefined, undefined, _resolveTenant(user));
+				closeCtx[CALL_PATH] = _leavePath(fn);
+			} catch {
+				// There is no admitted tenant to reuse for manual subscriptions.
+				// Skip their hooks without interrupting the essential drains below.
 				try {
-					if (!userAvailable) throw new Error('Closed socket user data is unavailable');
-					closeCtx = _buildCtx(user, ws, platform, _getCloseHelpers(), null, undefined, undefined, _resolveTenant(user));
-				} catch {
-					// There is no admitted tenant to reuse for manual subscriptions.
-					// Skip their hooks without interrupting the essential drains below.
-					try {
-						emitOperationalEvent({
-							source: 'svelte-realtime', component: 'server.close',
-							event: 'close.tenant.failed', severity: 'error',
-							message: 'A close hook was skipped because its tenant could not be resolved.',
-							attributes: { help: 'https://svti.me/tenant' }
-						});
-					} catch {}
-					break;
-				}
+					emitOperationalEvent({
+						source: 'svelte-realtime', component: 'server.close',
+						event: 'close.tenant.failed', severity: 'error',
+						message: 'A close hook was skipped because its tenant could not be resolved.',
+						attributes: { help: 'https://svti.me/tenant' }
+					});
+				} catch {}
+				break;
 			}
 			// Static-topic streams that fell outside the tracked-RPC path:
 			// the ws-set may not include them, so remaining defaults to 0.

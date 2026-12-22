@@ -11917,7 +11917,7 @@ describe('live.idempotent()', () => {
 		expect(() => live.idempotent({ key: () => 'k' }, async () => 'ok'))
 			.toThrow(/unknown config field 'key'/);
 		expect(() => live.idempotent({ key: () => 'k' }, async () => 'ok'))
-			.toThrow(/Allowed: keyFrom, store, ttl/);
+			.toThrow(/Allowed: keyFrom, name, store, ttl/);
 		expect(() => live.idempotent({ key: () => 'k' }, async () => 'ok'))
 			.toThrow(/live\.lock uses 'key' but live\.idempotent uses 'keyFrom'/);
 	});
@@ -11926,7 +11926,7 @@ describe('live.idempotent()', () => {
 		expect(() => live.idempotent({ keyFrom: () => 'k', wrongField: 1 }, async () => 'ok'))
 			.toThrow(/unknown config field 'wrongField'/);
 		expect(() => live.idempotent({ keyFrom: () => 'k', wrongField: 1 }, async () => 'ok'))
-			.toThrow(/Allowed: keyFrom, store, ttl/);
+			.toThrow(/Allowed: keyFrom, name, store, ttl/);
 		// No "Hint:" line for fields that don't match a known cross-helper typo.
 		try {
 			live.idempotent({ keyFrom: () => 'k', wrongField: 1 }, async () => 'ok');

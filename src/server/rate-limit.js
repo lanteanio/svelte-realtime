@@ -1,7 +1,7 @@
 // @ts-check
 import { now as runtimeNow } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
-import { _wrapperPath } from './registration.js';
+import { _assertWrapperName, _budgetPath, _wrapperState } from './registration.js';
 import { _assertRpcWrapperTarget, _copyUploadMeta, _setRouteWrapper } from './stream-declaration.js';
 import { _getIdentityKey, _getAuthenticatedId, _SHARED_ANONYMOUS_KEY } from './identity.js';
 import { _tenantKey } from './tenant.js';
@@ -304,7 +304,7 @@ function readRule(rule, label) {
 /**
  * Wraps a live() function with a sliding window rate limiter.
  *
- * @param {{ points: number, window: number, key?: (ctx: any) => string }} config
+ * @param {{ points: number, window: number, key?: (ctx: any) => string, name?: string }} config
  * @param {Function} fn - Handler function (ctx, ...args)
  * @returns {Function}
  */
@@ -315,22 +315,23 @@ const _liveRateLimit = function rateLimit(config, fn) {
 		// Also catch inherited settings copied from adapter and extension limiters.
 		for (const name of ['interval', 'store']) if (name in config) names.add(name);
 		for (const name of names) {
-			if (name !== 'points' && name !== 'window' && name !== 'key') {
-				throw new TypeError('[svelte-realtime] live.rateLimit: unknown option ' + JSON.stringify(name) + '. Use points, window (milliseconds) and optional key.');
+			if (name !== 'points' && name !== 'window' && name !== 'key' && name !== 'name') {
+				throw new TypeError('[svelte-realtime] live.rateLimit: unknown option ' + JSON.stringify(name) + '. Use points, window (milliseconds) and optional key and name.');
 			}
 		}
 	}
 	const { points, window: windowMs } = readRule(config, '[svelte-realtime] live.rateLimit: config');
-	const { key: keyFn = _getIdentityKey } = config;
+	const { key: keyFn = _getIdentityKey, name } = config;
+	_assertWrapperName('live.rateLimit', name);
 	if (typeof keyFn !== 'function') throw new TypeError('[svelte-realtime] live.rateLimit: key must be a function');
 
-	const bind = (/** @type {Function} */ target) => async function rateLimitedWrapper(ctx, ...args) {
+	const bind = (/** @type {Function} */ target, own = _wrapperState()) => async function rateLimitedWrapper(ctx, ...args) {
 		const userKey = keyFn(ctx);
 		// Tenant-scope the bucket so a custom `key` resolver that returns a
 		// tenant-ambiguous value cannot let one tenant spend (or evade) another's
 		// limit. Null tenant -> unchanged. The default identity key is already
 		// per-user, so this is a fairness/consistency guard more than a leak fix.
-		const path = _wrapperPath(ctx, rateLimitedWrapper, /** @type {any} */ (rateLimitedWrapper).__rateLimitPath);
+		const path = name !== undefined ? name + '//' : _budgetPath(ctx, rateLimitedWrapper, /** @type {any} */ (rateLimitedWrapper).__rateLimitPath, own, windowMs);
 		const bucketKey = _tenantKey(ctx.tenantId, path + '\0' + userKey);
 		// Refund any registry pre-charge only after keyFn(ctx) succeeds (so a
 		// throwing custom key resolver keeps the pre-charge and stays bounded),

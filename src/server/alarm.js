@@ -20,6 +20,7 @@ import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
 import { _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
 import { _getCtxHelpers, _buildPersistedCtx } from './ctx.js';
 import { _outsideLocks } from './lock-signal.js';
+import { CALL_PATH } from './registration.js';
 import { LiveError } from './live-error.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
@@ -631,6 +632,7 @@ async function _invokeAlarm(wireTopic, onAlarm, meta, fire = null) {
 		const _h = _getCtxHelpers(platform);
 		// Fresh ws-less server ctx (the room may be empty), exactly like a cron tick.
 		const ctx = _buildPersistedCtx(platform, _h, _alarmTenant(wireTopic, meta));
+		if (meta?.path) ctx[CALL_PATH] = meta.path + '//alarm';
 		// Room-scope ctx.publish to the firing room's WIRE topic (already
 		// tenant-scoped), so onAlarm publishes to its own room with `ctx.publish(event,
 		// data)` - the same room-action ergonomic. Route through `_publishWire` (the
