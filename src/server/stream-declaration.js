@@ -8,9 +8,11 @@ export const ROUTE_WRAPPER = Symbol.for('svelte-realtime.route-wrapper');
 
 export const HANDLER = Symbol('svelte-realtime.handler');
 
+// Both entries are configurable: a read-only one would make reading it throw
+// on an application's proxy that answers something else for unknown symbols.
 /** @param {any} wrapper @param {(fn: any) => any} bind */
 export function _setRouteWrapper(wrapper, bind) {
-	Object.defineProperty(wrapper, ROUTE_WRAPPER, { value: { owner: wrapper, bind } });
+	Object.defineProperty(wrapper, ROUTE_WRAPPER, { value: { owner: wrapper, bind }, configurable: true });
 }
 
 /**
@@ -34,7 +36,7 @@ export function _routeWrapperOf(fn) {
  */
 export function _handlerOf(fn) {
 	const entry = fn[HANDLER];
-	return entry !== undefined && entry.owner === fn ? entry.handler : fn;
+	return entry?.owner === fn ? entry.handler : fn;
 }
 
 /** @param {unknown} merge @param {string} declaration */

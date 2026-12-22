@@ -1816,8 +1816,8 @@ function _exportPrototype(parent) {
 		},
 		set(_, key, value, receiver) {
 			// A function that inherits from an export or copies it keeps its own properties.
-			const entry = receiver[HANDLER];
-			const fn = !_isHandlerMark(key) && entry?.owner === receiver && Object.isExtensible(receiver) ? entry.source : null;
+			const entry = _isHandlerMark(key) ? undefined : receiver[HANDLER];
+			const fn = entry?.owner === receiver && Object.isExtensible(receiver) ? entry.source : null;
 			if (!fn || (!Object.isExtensible(fn) && !Object.hasOwn(fn, key))) return Reflect.defineProperty(receiver, key, { value, writable: true, enumerable: true, configurable: true });
 			if (!Reflect.set(fn, key, value)) return false;
 			// Own from now on, so `in`, Object.keys() and a spread of the export show it.
@@ -1883,10 +1883,11 @@ function _handlerExport(fn, recordLatest = true) {
 	if (handler.__isScoped) _scopedExportOwners.set(handler, _scopedExportOwners.get(fn) || fn);
 	// The route is stamped along this chain. It has to reach the wrapper behind
 	// an application's own function, or its routes would share budgets and keys.
-	if (shown && !bind) handler.__wrappedFn = shown.owner;
-	else if (bind || !handler.__wrappedFn) handler.__wrappedFn = inner;
+	// A proxy that hides the wrapper's entry still passes the stamp on.
+	if (shown?.owner && !bind) handler.__wrappedFn = shown.owner;
+	else if (bind || !handler.__wrappedFn || handler.__isRateLimited || handler.__isIdempotent) handler.__wrappedFn = inner;
 	if (bind) _setRouteWrapper(handler, bind);
-	Object.defineProperty(handler, HANDLER, { value: { owner: handler, handler: bind ? handler : _handlerOf(fn), source: fn } });
+	Object.defineProperty(handler, HANDLER, { value: { owner: handler, handler: bind ? handler : _handlerOf(fn), source: fn }, configurable: true });
 	Object.setPrototypeOf(handler, _exportPrototype(Object.getPrototypeOf(fn)));
 	if (recordLatest) _latestExport.set(fn, handler);
 	return handler;

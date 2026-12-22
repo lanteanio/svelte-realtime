@@ -482,6 +482,34 @@ it.each(passing.flatMap(([a, wrap]) => again.map(([b, declare]) => [a, b, wrap, 
 	} finally { env.cleanup(); }
 });
 
+const guarded = [
+	['hides symbols', fn => new Proxy(fn, { get: (target, key, receiver) => typeof key === 'symbol' ? undefined : Reflect.get(target, key, receiver) })],
+	['answers a stub for symbols', fn => new Proxy(fn, { get: (target, key, receiver) => typeof key === 'symbol' ? () => {} : Reflect.get(target, key, receiver) })],
+	['wraps what it returns', function wrap(value) {
+		return typeof value !== 'function' && (typeof value !== 'object' || value === null) ? value : new Proxy(value, { get: (target, key) => wrap(Reflect.get(target, key)) });
+	}]
+];
+
+it.each(guarded.flatMap(([a, wrap]) => [['nothing', fn => fn], ...again].map(([b, declare]) => [a, b, wrap, declare])))('accepts a proxy that %s and is declared with %s', async (around, again, wrap, declare) => {
+	const env = createTestEnv();
+	try {
+		const once = { points: 1, window: 60000 };
+		const keyed = value => live.idempotent({ keyFrom: () => 'same' }, async () => value);
+		env.register('odd', {
+			plain: declare(wrap(live(async () => 'plain'))),
+			bare: declare(wrap(keyed('bare'))),
+			exported: declare(wrap(live(keyed('exported')))),
+			left: declare(wrap(live.rateLimit(once, async () => 'left'))),
+			right: declare(wrap(live(live.rateLimit(once, async () => 'right'))))
+		});
+		const client = env.connect({ id: around + again });
+		const results = [];
+		for (const name of ['plain', 'bare', 'exported', 'left', 'right']) results.push(await client.call('odd/' + name));
+		expect(results).toEqual(['plain', 'bare', 'exported', 'left', 'right']);
+		await expect(client.call('odd/left')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+	} finally { env.cleanup(); }
+});
+
 it('gives an exported rate limit a budget for each route that declares it again', async () => {
 	const env = createTestEnv();
 	try {
