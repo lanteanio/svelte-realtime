@@ -309,7 +309,7 @@ export const CODE_GUIDANCE = Object.freeze({
 		cause: 'A CRDT update exceeds the adapter authority\'s structural complexity limits (such as 4,096 structs in one client transaction or 256 concurrent inserts targeting the same position on adapter builds that enforce those caps).',
 		consequence: 'The authority refuses the update and leaves accepted state intact. RPC callers receive UPDATE_TOO_COMPLEX with `limit` and `actual` in `params`. A mounted writer receives the refusal in `lastRefusal`.',
 		automaticRecovery: 'The mounted writer discards the refused local replica and reloads accepted state so subsequent edits build on accepted clocks.',
-		nextAction: 'Split large imports, bulk mutations, or offline catch-up writes into smaller transactions.'
+		nextAction: 'Split large imports and bulk mutations into smaller transactions. Edits made while disconnected or before the first sync upload as one update, whatever their transactions.'
 	}),
 	UPDATE_TOO_LARGE: Object.freeze({
 		cause: 'An update exceeds the document update budget or its encoded RPC exceeds the adapter WebSocket payload limit.',
