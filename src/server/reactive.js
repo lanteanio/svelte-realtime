@@ -16,7 +16,7 @@ import { _carriesLock, _outsideLocks } from './lock-signal.js';
 import { CALL_PATH } from './registration.js';
 import { _submitWebhookOut } from './webhook-out.js';
 import { _currentHops, _reactiveDepth, _stack, mayBeWatched } from './reactive-hops.js';
-import { _createLane, _laneSubmit, _workRound, _isAwaited, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
+import { _createLane, _laneSubmit, _workRound, _isAwaited, _needsFrame, _unframed, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
 import { _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
 import { LiveError } from './live-error.js';
 import { _resolveTenant, _resolveSurfaceTopic, _isTenancyEnabled } from './tenant.js';
@@ -1931,6 +1931,7 @@ function _derivedTimedOut(entry, run, platform) {
 	// The default is a stall detector. Existing slow queries can still supply
 	// their value if it remains current. Explicit deadlines discard it.
 	run.allowLate = entry.timeoutMs === undefined;
+	_unframed.delete(run);
 	entry.abandoned++;
 	_releaseDerivedRun(entry, run, 'timeout');
 	const timeoutMs = entry.timeoutMs ?? EFFECT_TIMEOUT_MS;
@@ -1968,23 +1969,53 @@ function _recomputeDerived(entry, platform) {
 	const round = entry._pendingDepth === undefined ? _workRound() : entry._pendingRound;
 	const frame = { depth: entry._pendingDepth ?? 1, active: true, round };
 	entry._pendingDepth = undefined;
-	const run = entry.running = { startedAt: _bgClock(), deadline: null, allowLate: false, round };
+	const run = entry.running = { startedAt: _bgClock(), deadline: null, allowLate: false, round, isSettled: false };
 	entry.pending = false;
 	_bgInflight('derived', 1);
-	_reactiveDepth.run(frame, _runDerived, entry, platform, run, frame);
-	// The first await resumes before this microtask for synchronous and
-	// already-fulfilled values. Only genuinely pending calls need a timer.
-	if (entry.timeoutMs !== Infinity && entry.running === run) Promise.resolve().then(() => {
+	// A compute that answers at once is over before anything can await, so the
+	// hop count on the stack is enough for it.
+	if (_needsFrame(entry.answersLater)) _reactiveDepth.run(frame, _runDerived, entry, platform, run, frame);
+	else {
+		const previous = _stack.depth;
+		_stack.depth = frame.depth;
+		try {
+			const done = _runDerived(entry, platform, run, frame);
+			if (!run.isSettled) {
+				_unframed.add(run);
+				done.finally(() => _unframed.delete(run));
+			}
+		} finally { _stack.depth = previous; }
+	}
+	// The first await resumes before this microtask for already-fulfilled
+	// values. Only genuinely pending calls need a timer.
+	if (!run.isSettled && entry.timeoutMs !== Infinity && entry.running === run) Promise.resolve().then(() => {
 		if (entry.running !== run) return;
 		run.deadline = setTimer(_derivedTimedOut, entry.timeoutMs ?? EFFECT_TIMEOUT_MS, entry, run, platform);
 		run.deadline?.unref?.();
 	});
 }
 
+/**
+ * Learn from the answer of a compute whether its later runs need an async frame,
+ * and whether this one can still hang.
+ * @template T
+ * @param {any} entry @param {{ isSettled: boolean }} run @param {T} answer
+ * @returns {T}
+ */
+function _noteAnswer(entry, run, answer) {
+	if (answer && typeof /** @type {any} */ (answer).then === 'function') entry.answersLater = true;
+	else {
+		run.isSettled = true;
+		entry.answersLater ??= false;
+	}
+	return answer;
+}
+
 async function _runDerived(entry, platform, run, frame) {
 	/** @type {'ok' | 'error'} */
 	let outcome = 'ok';
 	let generation = entry.generation;
+	let previous = -1;
 	try {
 		let result;
 		const tracked = _trackFallback(entry.fn);
@@ -2008,11 +2039,11 @@ async function _runDerived(entry, platform, run, frame) {
 				entry.pending = false;
 				let entered = false;
 				try {
-					result = await _runTracked(tracked, _runWithMiddleware, ctx, () => {
+					result = await _noteAnswer(entry, run, _runTracked(tracked, _runWithMiddleware, ctx, () => {
 						if (!_mayFinishDerived(entry, run, generation)) return;
 						entered = true;
 						return entry.fn(ctx, ...entry.args);
-					});
+					}));
 					if (!_mayFinishDerived(entry, run, generation) || !entered) return;
 					break;
 				} catch (err) {
@@ -2023,8 +2054,12 @@ async function _runDerived(entry, platform, run, frame) {
 			}
 			_currentDerivedContext(entry, platform, false);
 		} else {
-			result = await _runTracked(tracked, entry.fn);
+			result = await _noteAnswer(entry, run, _runTracked(tracked, entry.fn));
 		}
+		// Nothing awaits from here on, so the hop count on the stack covers what
+		// can publish the source again: a redactor, the publish and `onError`.
+		previous = _stack.depth;
+		_stack.depth = frame.depth;
 		if (tracked?.failure) throw tracked.failure.err;
 		// A source change invalidates the result immediately, including while
 		// the next debounce timer is waiting. Only the current lifetime can emit.
@@ -2062,6 +2097,7 @@ async function _runDerived(entry, platform, run, frame) {
 		printDevStack(err);
 	} finally {
 		frame.active = false;
+		if (previous !== -1) _stack.depth = previous;
 		if (entry.running === run) {
 			_releaseDerivedRun(entry, run, outcome);
 			if (entry.active && entry.pending && !entry.timer) _recomputeDerived(entry, platform);

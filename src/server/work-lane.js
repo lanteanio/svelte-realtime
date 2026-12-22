@@ -1,7 +1,7 @@
 // @ts-check
 import { setIntervalTimer, clearIntervalTimer, monotonicNow } from '../shared/runtime.js';
 import { state } from './state.js';
-import { _reactiveDepth } from './reactive-hops.js';
+import { _reactiveDepth, _stack } from './reactive-hops.js';
 import { _leaveLocks, _mayHoldLock } from './lock-signal.js';
 import { _bgDone, _bgCount, _bgTotals, _bgChanged, _bgQueuedAt, _bgQueueWaiting, _bgQueueIdle } from './background-metrics.js';
 import { _report } from './reporter.js';
@@ -41,6 +41,9 @@ import { _report } from './reporter.js';
 
 let _round = 0;
 let _stopping = false;
+/** Calls that wait for the first time and so have no async frame to carry their round: the lane or the run of each. */
+export const _unframed = new Set();
+
 /** Lanes that take part in the wait of the current stop. @type {Set<WorkLane>} */
 const _awaitedLanes = new Set();
 
@@ -75,7 +78,19 @@ export function _awaitedWrites() {
 export function _workRound() {
 	if (!_stopping) return _round;
 	const frame = _reactiveDepth.getStore();
-	return frame !== undefined && frame.active && frame.round < _round ? _round - 1 : _round;
+	if (frame !== undefined && frame.active) return frame.round < _round ? _round - 1 : _round;
+	// It may come from a call without a frame, and that one ran before the stop.
+	return _unframed.size > 0 ? _round - 1 : _round;
+}
+
+/**
+ * Whether a call needs an async frame of its own: when it may still run after an
+ * `await`, when a stop has to know what it causes, and when the frame around it
+ * would otherwise count for the timers that it leaves behind.
+ * @param {boolean | undefined} answersLater
+ */
+export function _needsFrame(answersLater) {
+	return answersLater !== false || _stopping || _reactiveDepth.getStore()?.active === true;
 }
 
 /** Whether a running stop waits for work of `round`. @param {number} round */
@@ -183,6 +198,7 @@ const _MIN_TIMEOUT_MS = 100;
  * @property {{ inflight: number, queued: number }} totals - the counts the lane adds to: its kind's, or its own when not metered
  * @property {(a: any, b: any, c: any, d: any) => any} run - returns `LANE_FAILED` (or a promise of it) when the job failed
  * @property {import('node:async_hooks').AsyncLocalStorage<{ depth: number, active: boolean, round: number }>} [effectScope]
+ * @property {boolean | undefined} answersLater - whether a job has ever returned a promise; undefined before the first answer
  * @property {((err: unknown) => void) | undefined} onError - hears a throw from `run` or the rejection of a promise it returned
  * @property {(lane: WorkLane, a: any, b: any, c: any, d: any) => void} [onReject]
  * @property {(lane: WorkLane, rejected: number) => void} [onOverflowEnded]
@@ -228,6 +244,7 @@ export function _createLane(kind, limits, run, hooks = {}) {
 		metered: limits.metered !== false,
 		totals: limits.metered !== false ? _bgTotals(kind) : { inflight: 0, queued: 0 },
 		run,
+		answersLater: undefined,
 		onError: hooks.onError,
 		onReject: hooks.onReject,
 		onOverflowEnded: hooks.onOverflowEnded,
@@ -383,11 +400,17 @@ function _wait(lane, a, b, c, d, round) {
  * @param {number} round
  */
 function _start(lane, a, b, c, d, round) {
+	if (!lane.effectScope) return _runJob(lane, a, b, c, d, round, false);
 	// Enter only for admitted effects. Attach the normal settlement handlers
 	// inside the same scope so each can retire its own chain without another
 	// promise or a per-job closure.
-	if (lane.effectScope) return lane.effectScope.run({ depth: d, active: true, round }, _runJob, lane, a, b, c, d, round);
-	_runJob(lane, a, b, c, d, round);
+	if (_needsFrame(lane.answersLater)) return lane.effectScope.run({ depth: d, active: true, round }, _runJob, lane, a, b, c, d, round, true);
+	// An effect that has only ever answered at once is over before anything can
+	// await, so the hop count on the stack is enough for it.
+	const previous = _stack.depth;
+	_stack.depth = d;
+	try { _runJob(lane, a, b, c, d, round, false); }
+	finally { _stack.depth = previous; }
 }
 
 /** @param {WorkLane} lane */
@@ -396,8 +419,14 @@ function _endEffect(lane) {
 	if (frame) frame.active = false;
 }
 
-/** @param {WorkLane} lane @param {any} a @param {any} b @param {any} c @param {any} d @param {number} round */
-function _runJob(lane, a, b, c, d, round) {
+/** A call that waited has settled. @param {WorkLane} lane @param {boolean} framed */
+function _endFrame(lane, framed) {
+	if (framed) _endEffect(lane);
+	else _unframed.delete(lane);
+}
+
+/** @param {WorkLane} lane @param {any} a @param {any} b @param {any} c @param {any} d @param {number} round @param {boolean} framed whether the job has an async frame of its own */
+function _runJob(lane, a, b, c, d, round, framed) {
 	const startedAt = lane.metered && state.metricsInstruments ? monotonicNow() : 0;
 	let result;
 	/** @type {Promise<unknown> | null} */
@@ -411,24 +440,28 @@ function _runJob(lane, a, b, c, d, round) {
 			promise = then === Promise.prototype.then ? Promise.resolve(result) : _adoptJob(result, then);
 		}
 	} catch (err) {
-		_endEffect(lane);
+		if (framed) _endEffect(lane);
 		_reportRejection(lane, err);
 		if (_stopping) _awaitedDone(lane, round, -1);
 		_settle(lane, startedAt, 'error');
 		return;
 	}
 	if (promise) {
+		const isFirst = lane.answersLater === false;
+		if (!framed && lane.effectScope) _unframed.add(lane);
+		lane.answersLater = true;
 		const tick = lane.timeoutMs === Infinity ? -1 : _holdPending(lane, round);
 		// An untimed job needs nothing of its own to settle, so jobs that start
 		// in the same deadline tick share one pair of handlers and a pending job
 		// allocates no closures.
-		const h = startedAt ? _handlers(lane, tick, startedAt, round)
+		const h = startedAt || isFirst ? _handlers(lane, tick, startedAt, round, framed)
 			: lane.shared && lane.shared.tick === tick && lane.shared.round === round ? lane.shared
-			: (lane.shared = _handlers(lane, tick, 0, round));
+			: (lane.shared = _handlers(lane, tick, 0, round, framed));
 		try { Promise.prototype.then.call(promise, h.ok, h.err); }
 		catch (error) { h.err(error); }
 	} else {
-		_endEffect(lane);
+		if (framed) _endEffect(lane);
+		lane.answersLater ??= false;
 		if (_stopping) _awaitedDone(lane, round, -1);
 		_settle(lane, startedAt, _jobResult(result));
 	}
@@ -446,21 +479,22 @@ function _adoptJob(result, then) {
  * @param {number} tick
  * @param {number} startedAt
  * @param {number} round
+ * @param {boolean} framed
  * @returns {{ tick: number, round: number, ok: (v: unknown) => void, err: (e: unknown) => void }}
  */
-function _handlers(lane, tick, startedAt, round) {
+function _handlers(lane, tick, startedAt, round, framed) {
 	return {
 		tick,
 		round,
 		ok: (v) => {
-			_endEffect(lane);
+			_endFrame(lane, framed);
 			if (tick < 0 || _releasePending(lane, tick)) {
 				if (_stopping) _awaitedDone(lane, round, tick);
 				_settle(lane, startedAt, _jobResult(v));
 			} else _abandonedSettled(lane);
 		},
 		err: (e) => {
-			_endEffect(lane);
+			_endFrame(lane, framed);
 			_reportRejection(lane, e);
 			if (tick < 0 || _releasePending(lane, tick)) {
 				if (_stopping) _awaitedDone(lane, round, tick);
@@ -531,6 +565,8 @@ function _deadlineTick(lane) {
 			lane.awaited -= lane.awaitedByTick[at];
 			lane.awaitedByTick[at] = 0;
 		}
+		// The first call that ever waited in a lane started in its first tick.
+		if (t === 0) _unframed.delete(lane);
 		lane.releasedThrough = t;
 	}
 	if (released) {

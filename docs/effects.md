@@ -47,6 +47,10 @@ returning its promise. Each process counts separately. Avoid cycles that cross
 workers or start fresh timers. For a long queue, use a worker that drains the
 queue directly.
 
+Carrying the count across an `await` takes about 150 ns per call on Node 24. A
+function that returns no promise, such as one that only counts in memory, does
+not pay it, unless it returned one before.
+
 ## Multi-node deployments
 
 By default, every worker on the cluster bus runs the effect once per

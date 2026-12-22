@@ -14,7 +14,9 @@ export const _reactiveDepth = new AsyncLocalStorage();
 
 /**
  * The hop count of the code on the stack. One for the whole process, because a
- * reducer can publish through another server in it.
+ * reducer can publish through another server in it. A run of an
+ * AsyncLocalStorage copies the async context, so work that is over before
+ * anything can await counts here only.
  */
 export const _stack = { depth: 0 };
 

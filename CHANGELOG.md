@@ -197,6 +197,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `loadMore()` on `crud` streams with `prepend: true` appends older pages at the tail (on `latest` with `prepend: true`, at the front) and grows the active `max` window to retain fetched pages until the next full snapshot, `refreshed` event or session reset.
 - `undo()` and `redo()` do nothing while a `mutate()` is pending, and `canUndo` and `canRedo` read `false` until pending mutations settle.
 - Keyed snapshots with repeated keys collapse to one row at the first position with the last value, respecting `rowVersion` on `crud` streams.
+- A `live.effect` call takes about 60 ns longer than in 0.6.0-next.93, and about 230 ns longer when it returns a promise. A recomputation of a `live.derived` with fixed sources takes 200 to 400 ns longer, or about 550 ns with a promise, and one with dynamic sources about 640 ns (one watcher, Node 24). The time goes into the limit on [chained publishes](docs/effects.md#chained-publishes), deadlines and a stop that waits for this work.
 
 ### Security
 
