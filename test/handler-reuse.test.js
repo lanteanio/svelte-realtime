@@ -353,6 +353,9 @@ it.each(wrappers)('shares properties added after %s in both directions', (_name,
 	out[mark] = 'set';
 	expect(handler.ttl).toBe(30);
 	expect(handler[mark]).toBe('set');
+	expect('ttl' in out).toBe(true);
+	expect(Object.keys(out)).toContain('ttl');
+	expect({ ...out }).toMatchObject({ ttl: 30, [mark]: 'set' });
 	expect(out()).toBe(30);
 	handler[mark] = 'changed';
 	expect(out[mark]).toBe('changed');
@@ -362,6 +365,18 @@ it.each(wrappers)('keeps the handler tag through %s', (_name, wrap) => {
 	expect(Object.prototype.toString.call(wrap(async () => 1))).toBe('[object AsyncFunction]');
 	expect(Object.prototype.toString.call(wrap(() => 1))).toBe('[object Function]');
 	expect(wrap(() => 1)).toBeInstanceOf(Function);
+	expect(Object.getPrototypeOf(wrap(async () => 1)).constructor.name).toBe('AsyncFunction');
+	expect(wrap(() => 1).__proto__).toBe(Function.prototype);
+});
+
+it.each(wrappers)('runs the accessors of a handler on the handler through %s', (_name, wrap) => {
+	const handler = () => 1;
+	const self = { get() { return this; }, configurable: true };
+	Object.defineProperty(handler, 'before', self);
+	const out = wrap(handler);
+	Object.defineProperty(handler, 'after', self);
+	expect(out.before).toBe(handler);
+	expect(out.after).toBe(handler);
 });
 
 it('keeps a declaration unchanged when its handler is declared again', async () => {
@@ -445,6 +460,7 @@ it.each(passing.flatMap(([a, wrap]) => again.map(([b, declare]) => [a, b, wrap, 
 		const once = { points: 1, window: 60000 };
 		const keyed = value => live.idempotent({ keyFrom: () => 'same' }, async () => value);
 		const shared = wrap(live.rateLimit(once, async () => 'shared'));
+		const sharedExport = wrap(live(live.rateLimit(once, async () => 'shared export')));
 		env.register('shop', {
 			balance: declare(wrap(keyed('balance'))),
 			rename: declare(wrap(keyed('renamed'))),
@@ -453,13 +469,15 @@ it.each(passing.flatMap(([a, wrap]) => again.map(([b, declare]) => [a, b, wrap, 
 			left: declare(wrap(live.rateLimit(once, async () => 'left'))),
 			right: declare(wrap(live.rateLimit(once, async () => 'right'))),
 			one: declare(shared),
-			two: declare(shared)
+			two: declare(shared),
+			three: declare(sharedExport),
+			four: declare(sharedExport)
 		});
 		const client = env.connect({ id: around + again });
-		const names = ['balance', 'rename', 'exported', 'nested', 'left', 'right', 'one', 'two'];
+		const names = ['balance', 'rename', 'exported', 'nested', 'left', 'right', 'one', 'two', 'three', 'four'];
 		const results = [];
 		for (const name of names) results.push(await client.call('shop/' + name));
-		expect(results).toEqual(['balance', 'renamed', 'exported', 'nested', 'left', 'right', 'shared', 'shared']);
+		expect(results).toEqual(['balance', 'renamed', 'exported', 'nested', 'left', 'right', 'shared', 'shared', 'shared export', 'shared export']);
 		await expect(client.call('shop/left')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
 	} finally { env.cleanup(); }
 });
@@ -507,9 +525,11 @@ it('keeps properties of functions that inherit from an export apart', () => {
 		const wrapper = Object.setPrototypeOf(() => 1, out);
 		expect(wrapper.role).toBe('none');
 		wrapper.role = role;
+		wrapper.added = role;
 		return wrapper;
 	});
 	expect([admin.role, guest.role, out.role, handler.role]).toEqual(['admin', 'guest', 'none', 'none']);
+	expect([admin.added, guest.added, out.added, handler.added]).toEqual(['admin', 'guest', undefined, undefined]);
 	const [first, second] = ['first', 'second'].map(role => {
 		const copy = Object.setPrototypeOf(Object.defineProperties(() => 1, Object.getOwnPropertyDescriptors(live(() => 1))), live(() => 1));
 		copy.team = role;

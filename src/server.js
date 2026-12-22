@@ -1774,7 +1774,27 @@ const _UNSHARED_HANDLER_KEYS = new Set([
 const _INTERNAL_HANDLER_SYMBOLS = new Set([ROUTE_WRAPPER, ON_CALL_REFUSED, RPC_ROUTE, HANDLER]);
 
 /** @param {string | symbol} key */
-const _isHandlerMark = key => typeof key === 'string' ? key.startsWith('__') : _INTERNAL_HANDLER_SYMBOLS.has(key);
+const _isHandlerMark = key => typeof key === 'string' ? key.startsWith('__') && !(key in Object.prototype) : _INTERNAL_HANDLER_SYMBOLS.has(key);
+
+/**
+ * Show a property of the handler as an own property of its export.
+ * @param {any} handler
+ * @param {any} fn
+ * @param {string | symbol} key
+ * @param {boolean | undefined} enumerable
+ */
+function _shareProperty(handler, fn, key, enumerable) {
+	Object.defineProperty(handler, key, {
+		get: () => fn[key],
+		set(value) {
+			// A function that inherits from the export keeps its own properties.
+			if (Object.hasOwn(this, HANDLER)) fn[key] = value;
+			else Object.defineProperty(this, key, { value, writable: true, enumerable: true, configurable: true });
+		},
+		enumerable,
+		configurable: true
+	});
+}
 
 /**
  * The prototype of every export whose handler has the prototype `parent`.
@@ -1789,13 +1809,20 @@ function _exportPrototype(parent) {
 	let view = parent === null ? undefined : _exportPrototypes.get(parent);
 	if (view) return view;
 	view = Object.create(new Proxy(Object.create(parent), {
-		get: (_, key, receiver) => _isHandlerMark(key) ? undefined : receiver[HANDLER]?.source[key],
+		get(target, key, receiver) {
+			if (_isHandlerMark(key)) return undefined;
+			const entry = receiver[HANDLER];
+			return entry ? entry.source[key] : Reflect.get(target, key, receiver);
+		},
 		set(_, key, value, receiver) {
 			// A function that inherits from an export or copies it keeps its own properties.
 			const entry = receiver[HANDLER];
 			const fn = !_isHandlerMark(key) && entry?.owner === receiver && Object.isExtensible(receiver) ? entry.source : null;
-			if (fn && (Object.isExtensible(fn) || Object.hasOwn(fn, key))) return Reflect.set(fn, key, value);
-			return Reflect.defineProperty(receiver, key, { value, writable: true, enumerable: true, configurable: true });
+			if (!fn || (!Object.isExtensible(fn) && !Object.hasOwn(fn, key))) return Reflect.defineProperty(receiver, key, { value, writable: true, enumerable: true, configurable: true });
+			if (!Reflect.set(fn, key, value)) return false;
+			// Own from now on, so `in`, Object.keys() and a spread of the export show it.
+			_shareProperty(receiver, fn, key, Object.getOwnPropertyDescriptor(fn, key)?.enumerable);
+			return true;
 		}
 	}));
 	// Dispatch reads these on every call. Answer them before the proxy.
@@ -1850,15 +1877,8 @@ function _handlerExport(fn, recordLatest = true) {
 		if (_UNSHARED_HANDLER_KEYS.has(key)) continue;
 		const property = /** @type {PropertyDescriptor} */ (Object.getOwnPropertyDescriptor(fn, key));
 		if ((key === 'name' || key === 'length') && property.configurable && !property.writable && property.value === handler[key]) continue;
-		const forwardWritable = property.writable && !_isHandlerMark(key);
-		Object.defineProperty(handler, key, forwardWritable
-			? {
-				get: () => /** @type {any} */ (fn)[key],
-				set: value => { /** @type {any} */ (fn)[key] = value; },
-				enumerable: property.enumerable,
-				configurable: true
-			}
-			: property);
+		if ((property.writable || property.get || property.set) && !_isHandlerMark(key)) _shareProperty(handler, fn, key, property.enumerable);
+		else Object.defineProperty(handler, key, property);
 	}
 	if (handler.__isScoped) _scopedExportOwners.set(handler, _scopedExportOwners.get(fn) || fn);
 	// The route is stamped along this chain. It has to reach the wrapper behind
