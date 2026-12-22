@@ -2,7 +2,7 @@
 
 Add Realtime to an existing SvelteKit app. These steps cover SvelteKit 2 and 3. If you're starting from scratch, try the [quick start](../README.md#quick-start).
 
-Plain WebSockets need only the adapter. Follow [its quick start](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/README.md#quick-start) and come back here for typed calls and live stores.
+Plain WebSockets need only the adapter. Follow [its WebSocket guide](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/websocket.md#quick-start-websocket) and come back here for typed calls and live stores.
 
 ## Step 1: Install everything
 
