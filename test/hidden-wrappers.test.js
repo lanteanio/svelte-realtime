@@ -104,9 +104,12 @@ it('keeps routes apart when their wrappers come from another copy of the library
 	vi.resetModules();
 	const { live } = await import('../src/server.js');
 	const save = name => live(audited(live.idempotent({ keyFrom: () => 'same' }, () => name)));
-	env.register('shop', { order: save('order'), cancel: save('cancel'), direct: live.idempotent({ keyFrom: () => 'same' }, () => 'direct') });
+	let runs = 0;
+	const twice = live.idempotent({ keyFrom: () => 'same' }, () => ++runs);
+	env.register('shop', { order: save('order'), cancel: save('cancel'), one: twice, two: twice });
 	const client = env.connect({ id: 'alice' });
-	for (let i = 0; i < 2; i++) for (const name of ['order', 'cancel', 'direct']) expect(await client.call('shop/' + name)).toBe(name);
+	for (let i = 0; i < 2; i++) for (const name of ['order', 'cancel']) expect(await client.call('shop/' + name)).toBe(name);
+	expect([await client.call('shop/one'), await client.call('shop/two'), await client.call('shop/one')]).toEqual([1, 2, 1]);
 });
 
 it('covers binary calls, uploads and batches', async () => {
@@ -189,6 +192,9 @@ it('counts limiters that calls create together', async () => {
 	expect(await accepted('kept')).toBe(2);
 	env.register('named', { a: live(ctx => limit(2, () => 'x', 60000, 'n')(ctx)), b: live(ctx => limit(2, () => 'y', 60000, 'n')(ctx)), c: live(limit(2, () => 'z', 60000, 'n')) });
 	expect([await client.call('named/a'), await client.call('named/b'), await answer(client.call('named/c'))]).toEqual(['x', 'y', 'RATE_LIMITED']);
+	// A name that reads like a route does not take that route's budget.
+	env.register('path', { own: limit(1, () => 'own'), other: live(audited(limit(1, () => 'other', 60000, 'path/own'))) });
+	expect([await client.call('path/own'), await client.call('path/other')]).toEqual(['own', 'other']);
 	for (const name of ['', 'a b', 7]) expect(() => limit(1, () => 1, 1000, name)).toThrow(/name must be/);
 });
 
@@ -319,6 +325,22 @@ it.each(Object.keys(seconds).flatMap(place => [[place, 'the built-in store'], [p
 	const text = warn.mock.calls.map(call => String(call[0])).join('\n');
 	expect(text.match(/"reason":"several-routes"/g)).toHaveLength(1);
 	if (place === 'as a helper of another handler') expect(text).toContain("'mundefined/a' and 'mundefined/b' run the same wrapper. Set its name option");
+});
+
+it('refuses a route that runs the wrapper of a cron job or an unsubscribe hook', async () => {
+	vi.spyOn(console, 'warn').mockImplementation(() => {});
+	setCronPlatform({ publish: () => true, connections: 1, subscribers: () => 1 });
+	const ran = [];
+	const nightly = once(() => { ran.push('nightly'); }), leave = once(() => { ran.push('left'); });
+	__registerCron('jobs/nightly', live.cron('* * * * *', 'jobs', audited(nightly)));
+	env.register('feed', { rows: live.stream('rows', () => [], { onUnsubscribe: leave }), again: live(ctx => nightly(ctx)), close: live(ctx => leave(ctx)) });
+	await _tickCron();
+	const alice = env.connect({ id: 'alice' }), bob = env.connect({ id: 'bob' });
+	await alice.subscribe('feed/rows').waitFor(Array.isArray);
+	alice.disconnect();
+	await vi.waitFor(() => expect(ran).toEqual(['nightly', 'left']));
+	for (const name of ['again', 'close']) expect(await answer(bob.call('feed/' + name))).toBe('INTERNAL_ERROR');
+	expect(ran).toHaveLength(2);
 });
 
 it('lets another route take over a wrapper whose first route is gone', async () => {
