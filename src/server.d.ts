@@ -333,10 +333,15 @@ export type RegisteredUser = Register extends { user: infer User } ? User : any;
  * The context of one operation. At runtime it is an instance of the internal
  * `LiveCallContext` class, not a plain object: pass `ctx` itself to
  * helpers. Spreading it (`{ ...ctx }`) copies only its own data fields, not
- * `abortSignal` or any accessor added later.
+ * `abortSignal`, `lockSignal` or any accessor added later.
  */
 export interface LiveContext<UserData = RegisteredUser> {
-	/** Present while holding a live.lock. Aborts on reported lease loss or an execution deadline, including an enclosing lock's. */
+	/**
+	 * Present in a `live.lock` handler. Aborts on reported lease loss or an
+	 * execution deadline, including an enclosing lock's. Read it once at the
+	 * start and pass it on: in a callback that starts outside the handler it
+	 * is undefined or belongs to a different lock.
+	 */
 	lockSignal?: AbortSignal;
 	/**
 	 * This call's own signal. It fires within one 250 ms tick after the call's
@@ -3017,10 +3022,11 @@ export namespace live {
 	 * `withLock(key, fn)` matching the contract).
 	 *
 	 * Every acquisition provides `ctx.lockSignal`. It aborts if the lock
-	 * reports lease loss or its execution deadline expires. Pass it to
-	 * cancellable work and check it before committing a write. A distributed
-	 * lease is advisory. Where stale writes must be impossible, use a fenced
-	 * operation whose destination rejects older tokens atomically.
+	 * reports lease loss or its execution deadline expires. Read it once at
+	 * the start of the handler, pass it to cancellable work and check it
+	 * before committing a write. A distributed lease is advisory. Where stale
+	 * writes must be impossible, use a fenced operation whose destination
+	 * rejects older tokens atomically.
 	 *
 	 * Use for cron-ish triggers, expensive recompute, single-flight cache
 	 * fills, and atomic read-modify-write on shared records.

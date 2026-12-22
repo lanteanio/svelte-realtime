@@ -73,16 +73,21 @@ A distributed lock is a Redis lease. During a long pause or failover, the holder
 export const settleInvoice = live.lock(
   { key: (ctx, id) => `invoice:${id}`, lock: distributedLock },
   async (ctx, id) => {
-    const rate = await fetch(ratesUrl, { signal: ctx.lockSignal }).then(r => r.json());
-    ctx.lockSignal.throwIfAborted();   // check again before the write
+    const { lockSignal } = ctx;   // read it once, at the start
+    const rate = await fetch(ratesUrl, { signal: lockSignal }).then(r => r.json());
+    lockSignal.throwIfAborted();   // check again before the write
     return settle(id, rate);
   }
 );
 ```
 
-`ctx.lockSignal` aborts when the lock reports a loss or `maxExecutionMs` expires. On loss, the lock's error becomes the signal's `reason`. A nested lock's signal also covers its outer locks.
+The signal aborts when the lock reports a loss or `maxExecutionMs` expires. On loss, the lock's error becomes the signal's `reason`. A nested lock's signal also covers its outer locks.
 
 Every held lock provides this signal, even the in-process lock, which cannot lose its key. If a call bypasses the lock, `ctx.lockSignal` is undefined unless the caller holds an outer lock.
+
+Read `ctx.lockSignal` once at the start of the handler and pass that signal on. An event listener or another callback that starts outside the handler reads undefined, or the signal of a different lock. Work that continues after the handler has finished no longer sees the lock either. The signal you read at the start keeps working in all of these places. A copy such as `{ ...ctx }` does not carry `lockSignal`.
+
+If you call the locked function yourself with your own context object, the handler receives that same object. If the object is frozen or sealed, or already has a `lockSignal`, it stays unchanged and does not show the signal of the lock.
 
 Use `ctx.abortSignal` separately to detect a call timeout or closed connection.
 
@@ -107,7 +112,7 @@ export const settleInvoice = live((ctx, id) =>
 
 ## Limit the running time with `maxExecutionMs`
 
-`maxExecutionMs` starts when the handler acquires the lock. It works with custom locks too. Pass `ctx.lockSignal` to operations that support cancellation, such as `fetch`.
+`maxExecutionMs` starts when the handler acquires the lock. It works with custom locks too. Read `ctx.lockSignal` at the start and pass it to operations that support cancellation, such as `fetch`.
 
 When the deadline expires, the signal aborts and the caller receives `LOCK_EXECUTION_TIMEOUT`. The wrapper holds the key until the handler settles, even if the handler ignores cancellation.
 

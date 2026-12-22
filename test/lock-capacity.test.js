@@ -112,6 +112,31 @@ describe('bounded lock queues', () => {
     expect(() => execFileSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', script], { encoding:'utf8', timeout:20000, windowsHide:true })).not.toThrow();
   }, 25000);
 
+  it('forgets the locks of finished calls while each call starts the next one', () => {
+    const module = new URL('../src/server.js', import.meta.url).href;
+    const script = `import { live } from ${JSON.stringify(module)};
+      import assert from 'node:assert/strict';
+      let release, started, first;
+      const gate = new Promise(resolve => { release = resolve; });
+      const last = new Promise(resolve => { started = resolve; });
+      const lock = { withLock: async (_key, fn) => {
+        const { signal } = new AbortController();
+        first ??= new WeakRef(signal);
+        return fn(signal);
+      } };
+      const next = live.lock({ key:'next', lock }, async (_ctx, left) => {
+        await null;
+        if (left > 0) void next({}, left - 1);
+        else { started(); await gate; }
+      });
+      void next({}, 20);
+      await last;
+      for (let i=0;i<8;i++) { await new Promise(setImmediate); global.gc(); }
+      assert.equal(first.deref(), undefined, 'the running call still keeps the first lease');
+      release();`;
+    expect(() => execFileSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', script], { encoding:'utf8', timeout:20000, windowsHide:true })).not.toThrow();
+  }, 25000);
+
   it('exports queue counts and bounded status labels without lock keys', async () => {
     fakeTime();
     const events = [], gauges = [];

@@ -14,7 +14,8 @@ import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate,
 import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendRemaining } from './publish-guard.js';
 import { _validUserIdReason } from './validate.js';
 import { _shouldShed } from './admission.js';
-import { NEVER_ABORTED, _RPC_DISCONNECTED, _RPC_DEADLINE, _LOCKED_CTX, _openCallSignal } from './rpc-admission.js';
+import { NEVER_ABORTED, _RPC_DISCONNECTED, _RPC_DEADLINE, _openCallSignal } from './rpc-admission.js';
+import { _lockSignalAccessor } from './lock-signal.js';
 import { _REG_PRECHARGED } from './rate-limit.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { _compensateUnavailable } from './history-compensation.js';
@@ -1469,10 +1470,8 @@ export class LiveCallContext {
 	#callSignal = null;
 
 	static {
-		_platformSource = ctx => {
-			const own = ctx[_LOCKED_CTX] ?? ctx;
-			return #platformSource in own ? own.#platformSource : own.platform;
-		};
+		Object.defineProperty(this.prototype, 'lockSignal', _lockSignalAccessor);
+		_platformSource = ctx => #platformSource in ctx ? ctx.#platformSource : ctx.platform;
 		_startCall = (ctx, conn, deadline) => {
 			ctx.#conn = conn;
 			ctx.#deadline = deadline;
