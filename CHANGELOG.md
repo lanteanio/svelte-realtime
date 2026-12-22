@@ -173,6 +173,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- The [cluster push](docs/push.md#cluster-routing) and `enableSignals` examples in the docs and types keep the `open` and `close` of `realtime()`. The old ones replaced them, 0.5 included: rooms kept closed tabs, and pushes to other servers or to users with signals failed. Compare your `hooks.ws.js`.
 - Cron jobs, alarms and unsubscribe hooks wrapped in `live.idempotent()` no longer share their stored results. Two jobs with the same `keyFrom` value, such as the date, both run.
 - The [error reference](docs/errors.md) lists the deployment fault reason `shared-platform`, reported when `live.shared.publish` runs before the server is wired, and drops `smooth-server-entities`, which is no longer reported.
 - In devtools payload capture, a payload with an own `__proto__` key no longer changes the prototype of the captured copy, and a `redactKeys` entry for that key applies.

@@ -226,30 +226,34 @@ import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createConnectionRegistry } from 'svelte-adapter-uws-extensions/redis/registry';
 
 const redis = createRedisClient({ url: process.env.REDIS_URL });
-const registry = createConnectionRegistry(redis, {
-  identify: (ws) => ws.getUserData()?.userId
-});
+const registry = createConnectionRegistry(redis, { identify: (ws) => ws.getUserData()?.userId });
 
 const hooks = realtime();
 export const { message, unsubscribe, shutdown } = hooks;
-export function init(ctx) { live.configurePush({ remoteRegistry: registry }); return hooks.init(ctx); }
-
-// Wire the registry's own connection hooks (NOT pushHooks.* in this mode --
-// the registry tracks ownership in Redis and short-circuits same-instance
-// requests internally).
-export const open = registry.hooks.open;
-export const close = registry.hooks.close;
+export function init(ctx) {
+  live.configurePush({ remoteRegistry: registry });
+  return hooks.init(ctx);
+}
+export async function open(ws, ctx) {
+  hooks.open(ws, ctx);
+  await registry.hooks.open(ws, ctx);
+}
+export async function close(ws, ctx) {
+  try { hooks.close(ws, ctx); } finally { await registry.hooks.close(ws, ctx); }
+}
 ```
+
+Other instances reach only connections passed to `registry.hooks.open`. Keep Realtime's own `open` and `close` as well: without them, `live.revoke` closes nothing, and closed tabs stay in rooms.
 
 `live.push` looks up user and session targets in this order.
 
 1. With `live.configurePush({ remoteRegistry })`, the extensions registry finds the owner in Redis. It calls `platform.request` locally or forwards the request on the owning instance's push channel.
-2. If the registry reports the connection offline or has no routing for that target, Realtime checks the local map maintained by `pushHooks.open` and `pushHooks.close`.
+2. If the registry reports the connection offline or has no routing for that target, Realtime checks the local map that its own `open` and `close` hooks maintain.
 
 Errors with a remote registry come from the registry layer: typically an offline rejection when the user has no active connection cluster-wide, a timeout when routing succeeded but the client did not reply within `timeoutMs`, or a propagated handler error from the receiving instance.
 
 The realtime layer translates "timed out" rejections from either path into `LiveError('TIMEOUT')` so callers see the same code regardless of whether the timeout originated in the local adapter primitive or the remote registry; offline / handler-error shapes pass through unchanged so the caller can distinguish them.
 
-The registry-only setup already handles same-instance requests. If you also wire `pushHooks.*`, configure both registries with the same keys so local fallback can cover a brief registration propagation delay.
+The registry already handles same-instance requests. Realtime's `open` and `close` keep the local map too. Configure both with the same keys, so the local map can cover a brief registration propagation delay.
 
 Without a registry, an unknown user ID throws `LiveError('NOT_FOUND')`.

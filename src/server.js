@@ -6228,7 +6228,8 @@ function _runWithMiddleware(ctx, handler, late) {
 
 /**
  * Subscribe a WebSocket to its user's signal topic.
- * Call this in your `open` hook to enable `ctx.signal()` delivery.
+ * Call this in your `open` hook, after the one of `realtime()`, to enable
+ * `ctx.signal()` delivery.
  *
  * @param {any} ws - The WebSocket connection
  * @param {{ idField?: string }} [options] - Options (defaults to `ws.getUserData().id`)

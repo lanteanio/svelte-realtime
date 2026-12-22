@@ -1965,16 +1965,16 @@ export type DefinedTopics<M extends TopicMap<string | ResolvedTopicName>> = M & 
 export function defineTopics<M extends TopicMap<string | ResolvedTopicName>>(map: M): DefinedTopics<M>;
 
 /**
- * Hook functions to wire from `hooks.ws.js` so `live.push({ userId })` can
- * route to the right WebSocket. `open` registers the connection; `close`
- * deregisters it.
+ * Hook functions for apps that do not use `realtime()`, whose `open` and
+ * `close` already do the same. They let `live.push({ userId })` route to the
+ * right WebSocket: `open` registers the connection, `close` deregisters it.
  *
  * Compose with other hooks by calling `pushHooks.open(ws, ctx)` /
  * `pushHooks.close(ws)` from within your own handlers.
  *
  * @example
  * ```js
- * // hooks.ws.js
+ * // hooks.ws.js without realtime()
  * import { pushHooks } from 'svelte-realtime/server';
  *
  * export const open = pushHooks.open;
@@ -3268,11 +3268,32 @@ export namespace live {
 	 *
 	 * // Route by session for resume-aware push:
 	 * live.configurePush({ sessionIdentify: (ws) => ws.getUserData()?.sid });
+	 * ```
 	 *
-	 * // Wire cluster routing:
+	 * @example Cluster routing. Other instances reach only connections passed to
+	 * `registry.hooks.open`, and Realtime's own `open` and `close` must stay.
+	 * ```js
+	 * // hooks.ws.js
+	 * import { live, realtime } from 'svelte-realtime/server';
+	 * import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 	 * import { createConnectionRegistry } from 'svelte-adapter-uws-extensions/redis/registry';
+	 *
+	 * const redis = createRedisClient({ url: process.env.REDIS_URL });
 	 * const registry = createConnectionRegistry(redis, { identify: (ws) => ws.getUserData()?.userId });
-	 * live.configurePush({ remoteRegistry: registry });
+	 *
+	 * const hooks = realtime();
+	 * export const { message, unsubscribe, shutdown } = hooks;
+	 * export function init(ctx) {
+	 *   live.configurePush({ remoteRegistry: registry });
+	 *   return hooks.init(ctx);
+	 * }
+	 * export async function open(ws, ctx) {
+	 *   hooks.open(ws, ctx);
+	 *   await registry.hooks.open(ws, ctx);
+	 * }
+	 * export async function close(ws, ctx) {
+	 *   try { hooks.close(ws, ctx); } finally { await registry.hooks.close(ws, ctx); }
+	 * }
 	 * ```
 	 */
 	function configurePush(
@@ -3449,9 +3470,12 @@ export namespace live {
 	 * if (reply.confirmed) await actuallyDelete(42);
 	 * ```
 	 *
+	 * The hooks of `realtime()` register every connection for push. Only an app
+	 * without `realtime()` wires `pushHooks`:
+	 *
 	 * @example
 	 * ```js
-	 * // hooks.ws.js - wire the registry once:
+	 * // hooks.ws.js without realtime()
 	 * import { pushHooks } from 'svelte-realtime/server';
 	 * export const open = pushHooks.open;
 	 * export const close = pushHooks.close;
@@ -7058,12 +7082,19 @@ export function onCronError(handler: ServerErrorHandler): void;
 
 /**
  * Subscribe a WebSocket to its user's signal topic.
- * Call in your `open` hook to enable signal delivery.
+ * Call it in your `open` hook, after the one of `realtime()`, to enable signal
+ * delivery.
  *
  * @example
  * ```js
- * import { enableSignals } from 'svelte-realtime/server';
- * export function open(ws) { enableSignals(ws); }
+ * import { enableSignals, realtime } from 'svelte-realtime/server';
+ *
+ * const hooks = realtime();
+ * export const { close, message, unsubscribe, init, shutdown } = hooks;
+ * export function open(ws, ctx) {
+ *   hooks.open(ws, ctx);
+ *   enableSignals(ws);
+ * }
  * ```
  */
 export function enableSignals(ws: WebSocket<RegisteredUser>, options?: { idField?: string }): void;
