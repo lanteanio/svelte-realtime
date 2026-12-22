@@ -15,6 +15,9 @@ import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.j
 const GLOBAL = 10000;
 const TENANT = 1000;
 const capacityError = { code: 'IDEMPOTENCY_CAPACITY' };
+
+// Filling the store takes ten thousand sequential calls.
+vi.setConfig({ testTimeout: 30000 });
 function deferred() {
 	let resolve;
 	const promise = new Promise(done => { resolve = done; });

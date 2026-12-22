@@ -15348,25 +15348,18 @@ describe('live.lock()', () => {
 
 	it('null/undefined/empty key bypasses the lock entirely', async () => {
 		let runs = 0;
+		const allStarted = Promise.withResolvers();
 		const wrapped = live.lock(
 			(ctx, key) => key,
-			async (ctx, key, ms) => {
-				runs++;
-				await new Promise((r) => setTimeout(r, ms));
+			async (ctx, key) => {
+				// Each call waits for the other two, so a serialized run never settles.
+				if (++runs === 3) allStarted.resolve();
+				await allStarted.promise;
 				return key;
 			}
 		);
 		const ctx = { user: { user_id: 'u1' } };
-		// All three calls return null/empty key -> bypass -> run in parallel
-		const t0 = Date.now();
-		await Promise.all([
-			wrapped(ctx, null, 20),
-			wrapped(ctx, undefined, 20),
-			wrapped(ctx, '', 20)
-		]);
-		const elapsed = Date.now() - t0;
-		expect(runs).toBe(3);
-		expect(elapsed).toBeLessThan(50); // serialized would be ~60ms
+		expect(await Promise.all([wrapped(ctx, null), wrapped(ctx, undefined), wrapped(ctx, '')])).toEqual([null, undefined, '']);
 	});
 
 	it('accepts a static string key', async () => {
@@ -15474,32 +15467,37 @@ describe('live.lock()', () => {
 	});
 
 	it('rejects waiting caller with LiveError(LOCK_TIMEOUT) when wait exceeds maxWaitMs', async () => {
+		const started = Promise.withResolvers();
+		const finish = Promise.withResolvers();
 		const wrapped = live.lock(
 			{ key: 'busy', maxWaitMs: 20 },
-			async (ctx, ms) => {
-				await new Promise((r) => setTimeout(r, ms));
+			async () => {
+				started.resolve();
+				await finish.promise;
 				return 'done';
 			}
 		);
 		const ctx = { user: { user_id: 'u1' } };
-		const holder = wrapped(ctx, 80); // holds for ~80ms
-		// Give the holder a tick to acquire.
-		await new Promise((r) => setTimeout(r, 5));
-		const waiter = wrapped(ctx, 0);
-		const err = await waiter.catch((e) => e);
+		const holder = wrapped(ctx);
+		await started.promise;
+		const err = await wrapped(ctx).catch((e) => e);
 		expect(err).toBeInstanceOf(LiveError);
 		expect(err.code).toBe('LOCK_TIMEOUT');
 		expect(err.key).toBe('busy');
 		expect(err.maxWaitMs).toBe(20);
 		// Holder still completes normally.
+		finish.resolve();
 		expect(await holder).toBe('done');
 	});
 
 	it('timed-out waiter does not block subsequent waiters in the FIFO queue', async () => {
 		const events = [];
-		const handler = async (ctx, label, ms) => {
+		const started = Promise.withResolvers();
+		const finish = Promise.withResolvers();
+		const handler = async (ctx, label) => {
 			events.push(`${label}-start`);
-			await new Promise((r) => setTimeout(r, ms));
+			started.resolve();
+			await finish.promise;
 			events.push(`${label}-end`);
 			return label;
 		};
@@ -15512,15 +15510,16 @@ describe('live.lock()', () => {
 		const cWrap = live.lock({ key: 'queue' }, handler);
 		const ctx = { user: { user_id: 'u1' } };
 
-		const a = aWrap(ctx, 'a', 80); // holds the lock for ~80ms
-		await new Promise((r) => setTimeout(r, 5));
-		const b = bWrap(ctx, 'b', 5); // enqueues, times out at +30ms
-		const c = cWrap(ctx, 'c', 5); // enqueues right after; unbounded
+		const a = aWrap(ctx, 'a'); // holds the lock until 'finish'
+		await started.promise;
+		const b = bWrap(ctx, 'b'); // enqueues and times out
+		const c = cWrap(ctx, 'c'); // enqueues right after; unbounded
 
 		const bResult = await b.catch((e) => e);
 		expect(bResult).toBeInstanceOf(LiveError);
 		expect(bResult.code).toBe('LOCK_TIMEOUT');
 
+		finish.resolve();
 		await Promise.all([a, c]);
 		// 'b' never ran; queue advanced past the cancelled waiter to 'c'.
 		expect(events).toEqual(['a-start', 'a-end', 'c-start', 'c-end']);
