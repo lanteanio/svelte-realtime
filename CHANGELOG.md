@@ -58,6 +58,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- The README marks `svelte-adapter-ws` and `svelte-adapter-bunserve` as early versions that are not recommended before their 0.6.0.
 - Durable browser queues now use `q:<persistKey>:<12 digits>:t<12 hex>` keys and coordinate replay across tabs. A peer can return the real result or refusal. Missing rows with no reply reject with `OFFLINE_OUTCOME_UNKNOWN`. After a failed restore the browser retries on `pageshow` or a later write. **Before downgrading**, [drain or clear the queue](docs/offline-queue.md#sharing-a-queue-across-tabs). Version 0.6.0-next.93 and earlier cannot replay or clear suffixed rows.
 - The feature guides now group defaults in tables and explain room reconnects, document refusals and spatial interest limits in shorter sections.
 - `live.idempotent` uses NUL-free `rpc2:` keys so signed-in and tenant-scoped calls work with PostgreSQL. All durable stores see a one-time cold miss per key. A retry reaching a different version during a rolling deploy can run again. See [idempotency](docs/idempotency.md).
