@@ -1,7 +1,7 @@
 // @ts-check
 import { isDeepStrictEqual } from 'node:util';
 import { live } from '../server.js';
-import { _acceptsIngressRpcBinding, _executeIngressRpc } from './dispatch.js';
+import { _acceptsIngressRpcBinding, _executeIngressRpc, _runGuard } from './dispatch.js';
 import { registry, state, _closedWs as _crdtClosedWs } from './state.js';
 import { _validPathRe } from './validate.js';
 import { wallEpoch } from '../shared/runtime.js';
@@ -1020,7 +1020,7 @@ export function _crdtRegister(kind, config) {
 		try {
 			rt = await _loadCrdtRuntime();
 			if (guard) {
-				access = rt.normalizeCrdtAccess(await guard(ctx, ...roomArgs));
+				access = rt.normalizeCrdtAccess(await _runGuard(guard, ctx, roomArgs));
 			} else {
 				if (!warnedNoGuard && process.env.NODE_ENV === 'production') {
 					warnedNoGuard = true;
@@ -1164,7 +1164,7 @@ export function _crdtRegister(kind, config) {
 			// Resolve current read access at the final document admission boundary.
 			if (guard) {
 				try {
-					access = rt.normalizeCrdtAccess(await guard(ctx, ...roomArgs));
+					access = rt.normalizeCrdtAccess(await _runGuard(guard, ctx, roomArgs));
 					if (!access.read) {
 						const authed = _getAuthenticatedId(ctx) !== null;
 						throw new LiveError(authed ? 'FORBIDDEN' : 'UNAUTHENTICATED', authed ? 'document read denied' : 'Authentication required');
@@ -1330,7 +1330,8 @@ export function _crdtRegister(kind, config) {
 				// A newer refusal invalidates older permission checks still waiting.
 				access.permissionVersion++;
 				if (!edit) return;
-				const denied = new LiveError('FORBIDDEN', 'Document write denied');
+				const authed = _getAuthenticatedId(ctx) !== null;
+				const denied = new LiveError(authed ? 'FORBIDDEN' : 'UNAUTHENTICATED', authed ? 'Document write denied' : 'Authentication required');
 				_dropDocEdit(ctx, rec, name, edit, denied, false);
 				throw denied;
 			}

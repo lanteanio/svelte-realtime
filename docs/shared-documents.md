@@ -88,6 +88,8 @@ Components that mount the same document share a cached replica. The cache counts
 
 Return `{ read, write, comment }` from `guard` for each connection and document. A boolean sets all three rights. Missing rights default to false, so `{ read: true }` creates a viewer. The `comment` flag is carried separately and grants no editing capability. Without a guard anyone connected can read and write. Production warns once.
 
+A refused page gets `UNAUTHENTICATED` without a signed-in user and `FORBIDDEN` with one. This also applies when the guard throws a plain `Error`; throw a `LiveError` to choose code and message. If the check of a write throws a plain `Error`, for example because a database is down, the edit stays on the page and is sent again.
+
 The server checks current permissions at sync and before every inbound write. Keep guards cheap, side-effect free and up to date. A pending write repeats its check after a sync refusal. A superseded mount, declaration or permission invalidates pending checks.
 
 The client refreshes displayed access on sync. Disable inputs when `readOnly` is set. Mutators on a read-only mount throw.

@@ -679,7 +679,9 @@ describe('live.doc mount counting (several stores, one connection, one document)
 			await expect(board.__docSync(ctx, 'one', [], 1024)).rejects.toMatchObject({ code: 'RATE_LIMITED' });
 		} finally { reject(new Error('guard failed')); }
 		const failures = await requests;
-		expect(failures.every(result => result.status === 'rejected' && result.reason.message === 'guard failed')).toBe(true);
+		expect(failures.every(result => result.status === 'rejected'
+			&& result.reason?.code === 'UNAUTHENTICATED'
+			&& result.reason?.cause?.message === 'guard failed')).toBe(true);
 		// A new request context on the same socket can reuse the released slot.
 		await expect(board.__docSync({ ...ctx }, 'one', [], 3)).resolves.toMatchObject({ access: { read: true } });
 		await board.__docClose(ctx, 'one', 3);

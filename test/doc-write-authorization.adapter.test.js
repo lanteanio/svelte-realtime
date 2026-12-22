@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import { createTestServer } from 'svelte-adapter-uws/testing';
-import { live, realtime, __register, _prepareHmr, _restoreHmr, _resetCrdt, _resetLifecycle } from '../src/server.js';
+import { live, LiveError, realtime, __register, _prepareHmr, _restoreHmr, _resetCrdt, _resetLifecycle } from '../src/server.js';
 import { _crdtDecls } from '../src/server/crdt.js';
 
 let server;
@@ -30,7 +30,7 @@ async function connect() {
 	socket.addEventListener('message', event => {
 		const frame = JSON.parse(String(event.data));
 		if (frame.topic === '__rpc') replies.set(frame.event, frame.data);
-		else if (frame.topic?.startsWith('__crdt:')) frames.push(frame);
+		else if (frame.topic?.startsWith('__crdt:') || frame.topic === '__realtime') frames.push(frame);
 	});
 	sockets.push(socket);
 	await until(() => socket.readyState === WebSocket.OPEN);
@@ -597,4 +597,144 @@ it('a rejected guard invalidates older pending permission checks', async () => {
 	mode = 'allow';
 	expect(await read(observer)).toEqual({});
 	expect(observer.frames).toEqual([]);
+});
+
+it.each([
+	['anonymous', null, 'UNAUTHENTICATED', 'Authentication required'],
+	['authenticated', { id: 'user-42' }, 'FORBIDDEN', 'Access denied']
+])('classifies plain throws, false returns, and LiveErrors from document guards for %s callers across sync and update', async (_label, user, expectedCode, expectedMessage) => {
+	let stage = 'initial-throw';
+	let syncCalls = 0;
+	_resetLifecycle();
+	register({
+		guard: async () => {
+			if (stage === 'initial-throw') throw new Error('secret database error');
+			if (stage === 'initial-false') return false;
+			if (stage === 'initial-object-false') return { read: false, write: false };
+			if (stage === 'initial-live-error') throw new LiveError('RATE_LIMITED', 'custom rate limit');
+			if (stage === 'final-throw') {
+				if (++syncCalls === 1) return true;
+				throw new Error('secret final error');
+			}
+			if (stage === 'final-false') {
+				if (++syncCalls === 1) return true;
+				return false;
+			}
+			if (stage === 'final-live-error') {
+				if (++syncCalls === 1) return true;
+				throw new LiveError('FORBIDDEN', 'account suspended');
+			}
+			if (stage === 'update-live-error') throw new LiveError('RATE_LIMITED', 'write throttled');
+			return true;
+		}
+	});
+	server = await createTestServer({
+		handler: {
+			...realtime(),
+			upgrade: () => (user ? user : {})
+		}
+	});
+	const peer = await connect();
+
+	// 1) Initial __docSync guard outcomes
+	const initThrow = await call(peer, 'sync', [[], 1]);
+	expect(initThrow).toMatchObject({ ok: false, code: expectedCode, error: expectedMessage });
+	expect(JSON.stringify(initThrow)).not.toContain('secret');
+
+	stage = 'initial-false';
+	expect(await call(peer, 'sync', [[], 1])).toMatchObject({ ok: false, code: expectedCode });
+
+	stage = 'initial-object-false';
+	expect(await call(peer, 'sync', [[], 1])).toMatchObject({ ok: false, code: expectedCode });
+
+	stage = 'initial-live-error';
+	expect(await call(peer, 'sync', [[], 1])).toMatchObject({ ok: false, code: 'RATE_LIMITED', error: 'custom rate limit' });
+
+	// 2) Final post-subscribe __docSync re-check guard outcomes
+	stage = 'final-throw';
+	syncCalls = 0;
+	const finalThrow = await call(peer, 'sync', [[], 1]);
+	expect(finalThrow).toMatchObject({ ok: false, code: expectedCode, error: expectedMessage });
+	expect(JSON.stringify(finalThrow)).not.toContain('secret');
+	expect(server.platform.subscribers('__crdt:authorization-board')).toBe(0);
+
+	stage = 'final-false';
+	syncCalls = 0;
+	expect(await call(peer, 'sync', [[], 1])).toMatchObject({ ok: false, code: expectedCode });
+	expect(server.platform.subscribers('__crdt:authorization-board')).toBe(0);
+
+	stage = 'final-live-error';
+	syncCalls = 0;
+	expect(await call(peer, 'sync', [[], 1])).toMatchObject({ ok: false, code: 'FORBIDDEN', error: 'account suspended' });
+	expect(server.platform.subscribers('__crdt:authorization-board')).toBe(0);
+
+	// 3) __docUpdate write guard outcomes (after successful sync)
+	stage = 'allow';
+	expect((await call(peer, 'sync', [[], 1])).ok).toBe(true);
+	const draft = new Y.Doc();
+	documents.push(draft);
+
+	stage = 'update-live-error';
+	expect(await call(peer, 'update', [edit(draft, 'throttled', 2), 1])).toMatchObject({
+		ok: false,
+		code: 'RATE_LIMITED',
+		error: 'write throttled'
+	});
+
+	stage = 'allow';
+	expect(await read(peer)).toEqual({});
+});
+
+it.each([
+	['anonymous', null, 'UNAUTHENTICATED', 'Authentication required'],
+	['authenticated', { id: 'writer-7' }, 'FORBIDDEN', 'Document write denied']
+])('refuses the edit of %s callers for good only when the guard says no, not when its check breaks', async (_label, user, expectedCode, expectedDenyMsg) => {
+	let mode = 'allow';
+	_resetLifecycle();
+	register({
+		guard: () => {
+			if (mode === 'throw') throw new Error('secret validate guard error');
+			if (mode === 'false') return false;
+			if (mode === 'readonly') return { read: true, write: false };
+			return true;
+		},
+		validate: () => true
+	});
+	server = await createTestServer({
+		handler: {
+			...realtime(),
+			upgrade: () => (user ? user : {})
+		}
+	});
+	const writer = await connect();
+	expect((await call(writer, 'sync', [[], 1])).ok).toBe(true);
+	const draft = new Y.Doc();
+	documents.push(draft);
+
+	mode = 'throw';
+	const resThrow = await call(writer, 'update', [edit(draft, 'secret-edit', 1), 1]);
+	expect(resThrow.ok).toBe(false);
+	expect(JSON.stringify(resThrow)).not.toContain('secret validate guard error');
+	await until(() => writer.frames.some(frame => frame.event === 'document-resync'));
+	expect(writer.frames.some(frame => frame.event === 'document-refusal')).toBe(false);
+
+	mode = 'readonly';
+	const resReadonly = await call(writer, 'update', [edit(draft, 'readonly-edit', 2), 1]);
+	expect(resReadonly).toMatchObject({ ok: false, code: expectedCode, error: expectedDenyMsg });
+	await until(() => writer.frames.filter(frame => frame.event === 'document-refusal').length >= 1);
+	expect(writer.frames.filter(frame => frame.event === 'document-refusal').at(-1)?.data).toMatchObject({
+		code: expectedCode,
+		message: expectedDenyMsg
+	});
+
+	mode = 'false';
+	const resFalse = await call(writer, 'update', [edit(draft, 'false-edit', 3), 1]);
+	expect(resFalse).toMatchObject({ ok: false, code: expectedCode, error: expectedDenyMsg });
+	await until(() => writer.frames.filter(frame => frame.event === 'document-refusal').length >= 2);
+	expect(writer.frames.filter(frame => frame.event === 'document-refusal').at(-1)?.data).toMatchObject({
+		code: expectedCode,
+		message: expectedDenyMsg
+	});
+
+	expect(writer.frames.filter(frame => frame.event === 'document-resync')).toHaveLength(1);
 });
