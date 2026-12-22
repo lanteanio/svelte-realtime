@@ -69,12 +69,17 @@ function deferred() {
 	return { promise, resolve, reject };
 }
 
+/** The last frame sent for a stream. Streams that reconnect together share a batch. */
+function lastFrame(path) {
+	return sendQueuedFn.mock.calls.flatMap(([frame]) => frame.batch ?? [frame]).findLast((frame) => frame.rpc === path);
+}
+
 async function openStream(path, topic, initial, options = {}, responseExtra = {}) {
 	const store = __stream(path, options);
 	const values = [];
 	const unsub = store.subscribe((v) => values.push(v));
 	await flush();
-	const sent = sendQueuedFn.mock.calls.at(-1)[0];
+	const sent = lastFrame(path);
 	answerRpc(sent.id, {
 		ok: true,
 		data: initial,
@@ -469,9 +474,8 @@ describe('loadMore() ordering and max window for prepend and merge: latest', () 
 		// Simulate reconnect resuming with incremental replay carrying server max: 3.
 		for (const cb of statusCallbacks) cb('disconnected');
 		for (const cb of statusCallbacks) cb('open');
-		await new Promise((r) => setTimeout(r, 250));
-		const resub = sendQueuedFn.mock.calls.map((c) => c[0]).findLast((f) => f && f.rpc === 'pag/latest-reconn');
-		answerRpc(resub.id, {
+		await vi.waitFor(() => expect(lastFrame('pag/latest-reconn').seq).toBe(10));
+		answerRpc(lastFrame('pag/latest-reconn').id, {
 			ok: true,
 			topic: 't-latest-reconn',
 			merge: 'latest',
