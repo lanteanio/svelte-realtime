@@ -283,11 +283,12 @@ class SharedDoc {
 				return reply;
 			} catch (error) {
 				if (stale()) return claimed ? {} : null;
-				if (error && typeof error === 'object' && /** @type {any} */ (error).code === 'DOCUMENT_TOO_LARGE') {
+				const code = /** @type {any} */ (error)?.code;
+				if (code === 'DOCUMENT_TOO_LARGE' || code === 'ROOT_TYPES_LIMIT_EXCEEDED') {
 					this.#releaseRetiring();
 					this.lastRefusal = {
-						code: /** @type {any} */ (error).code,
-						message: typeof /** @type {any} */ (error).message === 'string' ? /** @type {any} */ (error).message : 'Document exceeds its byte limit',
+						code,
+						message: typeof /** @type {any} */ (error).message === 'string' ? /** @type {any} */ (error).message : 'Document exceeds its limit',
 						params: /** @type {any} */ (error).params
 					};
 					this.#syncBlocked = true;

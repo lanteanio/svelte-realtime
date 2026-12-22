@@ -217,14 +217,14 @@ function declare(options = {}) {
 	return name + '/doc';
 }
 
-async function mountDoc(base, kind = 'doc') {
+async function mountDoc(base, kind = 'doc', opens = true) {
 	const call = __rpc(base + '/__doc/sync');
 	let answered = 0;
-	const sync = (sv, mountId) => call(sv, mountId).finally(() => { answered++; });
+	const sync = (...args) => call(...args).finally(() => { answered++; });
 	const updatePath = base + '/__doc/update';
 	const update = __rpc(updatePath);
 	const close = __rpc(base + '/__doc/close');
-	const view = runes._acquireDoc(base, kind, (bindMount, sendUpdate) => {
+	const view = runes._acquireDoc(base, kind, (bindMount, sendUpdate, _canSendBinaryUpdate, syncDoc) => {
 		let mountId;
 		return createCrdtChannel({
 			reconcileIntervalMs: 0,
@@ -234,7 +234,7 @@ async function mountDoc(base, kind = 'doc') {
 				}),
 				sync: async (sv, id) => {
 					mountId = id;
-					const reply = await sync(sv, id);
+					const reply = await syncDoc(sv, id, sync);
 					bindMount(reply?.topic, id, reply);
 					return reply;
 				},
@@ -243,7 +243,7 @@ async function mountDoc(base, kind = 'doc') {
 		});
 	}, status);
 	views.push(view);
-	await until(() => view.synced, 'view to sync');
+	if (opens) await until(() => view.synced, 'view to sync');
 	return { view, synced: () => answered };
 }
 
@@ -276,7 +276,7 @@ async function connectPeer(base) {
 	await until(() => replies.has(syncId), 'peer sync reply');
 	const reply = replies.get(syncId);
 	if (reply?.ok && reply.data?.diff?.length > 0) {
-		Y.applyUpdate(doc, Uint8Array.from(reply.data.diff));
+		Y.applyUpdate(doc, Buffer.from(reply.data.diff, 'base64'));
 	}
 	return {
 		doc,
@@ -476,6 +476,14 @@ describe('live.doc structural refusals on real server and client', () => {
 			code: 'ROOT_TYPES_LIMIT_EXCEEDED',
 			params: { limit: 1024, actual: 1025 }
 		});
+
+		// The view says why it stays empty and does not ask every second.
+		const { view, synced } = await mountDoc(base, 'doc', false);
+		await until(() => view.lastRefusal !== null, 'the view to learn why');
+		expect(view.lastRefusal).toMatchObject({ code: 'ROOT_TYPES_LIMIT_EXCEEDED', params: { limit: 1024, actual: 1025 } });
+		expect(view.degraded).toBe(true);
+		await sleep(1300);
+		expect(synced()).toBe(1);
 	});
 
 	it('reports real UPDATE_TOO_COMPLEX and ROOT_TYPES_LIMIT_EXCEEDED codes through admissionStore live edits', async () => {
@@ -827,7 +835,7 @@ describe('live.doc authority answer classification', () => {
 		// Local replica kept its own 600 root maps and did not absorb the peer's maps
 		const afterSync = await doc.__docSync(ctx, [0], 1);
 		const checkDoc = new Y.Doc();
-		Y.applyUpdate(checkDoc, Uint8Array.from(afterSync.diff));
+		Y.applyUpdate(checkDoc, Buffer.from(afterSync.diff, 'base64'));
 		expect(checkDoc.getMap('l0').get('v')).toBe(0);
 		expect(checkDoc.getMap('l599').get('v')).toBe(599);
 		expect(checkDoc.getMap('p0').get('v')).toBeUndefined();
