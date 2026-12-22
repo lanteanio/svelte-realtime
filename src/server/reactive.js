@@ -15,8 +15,8 @@ import { _getCtxHelpers, _buildCtx } from './ctx.js';
 import { _carriesLock, _outsideLocks } from './lock-signal.js';
 import { CALL_PATH } from './registration.js';
 import { _submitWebhookOut } from './webhook-out.js';
-import { _currentHops, _reactiveDepth, _stack } from './reactive-hops.js';
-import { _createLane, _laneSubmit, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
+import { _currentHops, _reactiveDepth, _stack, mayBeWatched } from './reactive-hops.js';
+import { _createLane, _laneSubmit, _workRound, _isAwaited, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
 import { _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
 import { LiveError } from './live-error.js';
 import { _resolveTenant, _resolveSurfaceTopic, _isTenancyEnabled } from './tenant.js';
@@ -231,20 +231,64 @@ export function _gateRestoredAggregate(entry, holder) {
  */
 export function _publishRestoredAggregate(entry, holder, platform) {
 	// A pending publish carries the value from before the load.
-	if (holder.timer) clearTimer(holder.timer);
-	holder.timer = null;
-	holder._pendingDepth = undefined;
+	_dropHeld(holder);
 	const generation = entry._generation;
 	const wire = _gateRestoredAggregate(entry, holder);
 	if (wire === REDACT_DROP) return;
-	const publish = () => {
-		holder.timer = null;
-		if (generation !== entry._generation) return;
-		try { _publishAggregateOutput(platform, entry, holder.outputTopic ?? entry.topic, 'set', wire); }
-		catch (error) { _reportAggregateFailure(entry, error); }
-	};
-	if (holder.debounce > 0) holder.timer = setTimer(publish, holder.debounce);
-	else publish();
+	_holdAggregateOutput(entry, holder, platform, wire, _currentHops(), generation);
+	if (!(holder.debounce > 0)) _sendHeld(holder);
+}
+
+/**
+ * Publish an aggregate value once its source has been quiet for the debounce.
+ * @param {any} entry @param {any} holder @param {any} platform @param {any} wire
+ * @param {number} depth @param {number} generation
+ */
+function _holdAggregateOutput(entry, holder, platform, wire, depth, generation) {
+	_hold(holder, depth, (hops, round) => {
+		if (generation !== entry._generation || entry._aggregateBlocked) return;
+		const frame = { depth: hops, active: true, round };
+		_reactiveDepth.run(frame, () => {
+			try { _publishAggregateOutput(platform, entry, holder.outputTopic ?? entry.topic, 'set', wire); }
+			catch (error) { _reportAggregateFailure(entry, error); }
+			finally { frame.active = false; }
+		});
+	});
+}
+
+/**
+ * Keep work of a debounced watcher until its source has been quiet. The work
+ * runs at the lowest hop count of the events it stands for, and in the stop
+ * round of the oldest. Later work replaces earlier work.
+ * @param {any} holder an effect, derived or aggregate entry, or a window
+ * @param {number} depth @param {(depth: number, round: number) => void} run
+ */
+function _hold(holder, depth, run) {
+	const round = _workRound();
+	const held = holder._held;
+	if (held) {
+		clearTimer(holder.timer);
+		if (depth < held.depth) held.depth = depth;
+		if (round < held.round) held.round = round;
+		held.run = run;
+	} else {
+		holder._held = { depth, round, run };
+	}
+	holder.timer = setTimer(_sendHeld, holder.debounce, holder);
+}
+
+/** Drop what a debounced watcher holds. @param {any} holder */
+export function _dropHeld(holder) {
+	if (holder.timer) clearTimer(holder.timer);
+	holder.timer = null;
+	holder._held = null;
+}
+
+/** Run what a debounced watcher holds. @param {any} holder */
+function _sendHeld(holder) {
+	const held = holder._held;
+	_dropHeld(holder);
+	if (held) held.run(held.depth, held.round);
 }
 
 /**
@@ -413,11 +457,7 @@ export function _rollTumblingWindow(entry, win, wall, platform) {
 	if (generation !== entry._generation) return;
 	// A pending debounced publish carries the closing window's state; the final
 	// publish below supersedes it rather than letting it land in the new window.
-	if (win.timer) {
-		clearTimer(win.timer);
-		win.timer = null;
-		win._pendingDepth = undefined;
-	}
+	_dropHeld(win);
 	// A publish that throws (the privacy gate refusing to emit without an
 	// operator secret, a redactor blowing up) must not take the window with it.
 	// The closing state belongs to the period ending at `closing`; a downstream
@@ -956,11 +996,6 @@ function captureGap(topic, data, opts) {
 	return { ...opts, [GAP_INPUT]: { data, notice: opts?.seq === false && isValidSourceGapPayload(topic, data) } };
 }
 
-/** Whether an event on this topic has a watcher, or may get one from a module that is still to load. @param {string} topic */
-function mayBeWatched(topic) {
-	return _lazyWatchers.size !== 0 || _watchedTopics.has(topic);
-}
-
 /**
  * Hand a watcher that a lazy module has just registered the events that were
  * published before, each in the async context of its publish. A derived stream
@@ -1352,20 +1387,7 @@ function _wrapPlatformPublish(platform) {
 						const computed = _projectAndRedactOrDrop(winRef.outputTopic, _gw.value);
 						if (computed === REDACT_DROP || generation !== entry._generation) continue;
 						if (winRef.debounce > 0) {
-							winRef._pendingDepth = winRef._pendingDepth === undefined ? depth : Math.min(winRef._pendingDepth, depth);
-							if (winRef.timer) clearTimer(winRef.timer);
-							winRef.timer = setTimer(() => {
-								winRef.timer = null;
-								const runDepth = winRef._pendingDepth ?? 1;
-								winRef._pendingDepth = undefined;
-								if (generation !== entry._generation) return;
-								const frame = { depth: runDepth, active: true };
-								_reactiveDepth.run(frame, () => {
-									try { _publishAggregateOutput(platform, entry, winRef.outputTopic, 'set', computed); }
-									catch (err) { _reportAggregateFailure(entry, err); }
-									finally { frame.active = false; }
-								});
-							}, winRef.debounce);
+							_holdAggregateOutput(entry, winRef, platform, computed, depth, generation);
 						} else if (_closingBoundary !== Infinity) {
 							_publishAggregateOutput(platform, entry, winRef.outputTopic, 'set', computed);
 						} else {
@@ -1390,20 +1412,7 @@ function _wrapPlatformPublish(platform) {
 				if (computed === REDACT_DROP || generation !== entry._generation) continue;
 
 				if (entry.debounce > 0) {
-					entry._pendingDepth = entry._pendingDepth === undefined ? depth : Math.min(entry._pendingDepth, depth);
-					if (entry.timer) clearTimer(entry.timer);
-					entry.timer = setTimer(() => {
-						entry.timer = null;
-						const runDepth = entry._pendingDepth ?? 1;
-						entry._pendingDepth = undefined;
-						if (generation !== entry._generation) return;
-						const frame = { depth: runDepth, active: true };
-						_reactiveDepth.run(frame, () => {
-							try { _publishAggregateOutput(platform, entry, entry.topic, 'set', computed); }
-							catch (err) { _reportAggregateFailure(entry, err); }
-							finally { frame.active = false; }
-						});
-					}, entry.debounce);
+					_holdAggregateOutput(entry, entry, platform, computed, depth, generation);
 				} else if (_closingBoundary !== Infinity) {
 					_publishAggregateOutput(platform, entry, entry.topic, 'set', computed);
 				} else {
@@ -1776,8 +1785,16 @@ function _triggerDerived(entry, platform, depth) {
 	_cancelRetry(entry);
 	entry.generation++;
 	entry.pending = true;
-	entry._pendingDepth = entry._pendingDepth === undefined ? depth : Math.min(entry._pendingDepth, depth);
+	const round = _workRound();
+	if (entry._pendingDepth === undefined) {
+		entry._pendingDepth = depth;
+		entry._pendingRound = round;
+	} else {
+		if (depth < entry._pendingDepth) entry._pendingDepth = depth;
+		if (round < entry._pendingRound) entry._pendingRound = round;
+	}
 	if (entry.debounce > 0) {
+		entry._heldFor = platform;
 		if (entry.timer) clearTimer(entry.timer);
 		entry.timer = setTimer(() => {
 			entry.timer = null;
@@ -1791,24 +1808,68 @@ function _triggerDerived(entry, platform, depth) {
 /** @param {any} entry @param {string} event @param {any} data @param {any} platform @param {number} depth */
 function _fireEffect(entry, event, data, platform, depth) {
 	if (!(entry.debounce > 0)) return _submitEffect(entry, event, data, platform, depth);
-	entry._pendingDepth = entry._pendingDepth === undefined ? depth : Math.min(entry._pendingDepth, depth);
-	if (entry.timer) clearTimer(entry.timer);
-	entry.timer = setTimer(() => {
+	_hold(entry, depth, (hops, round) => _submitEffect(entry, event, data, platform, hops, round));
+}
+
+/** Whether anybody misses the result of a watcher that never finishes. @param {any} entry @param {string} topic */
+function _isMissed(entry, topic) {
+	return entry.leaderOnly || _watchedTopics.has(topic);
+}
+
+/**
+ * Start what debounced watchers hold when a stop waits for it. A derived
+ * stream or aggregate only counts when no other server publishes its result, or
+ * when something here watches it: every server with viewers computes its own.
+ * @returns {boolean} whether anything was started
+ */
+export function _startHeldWork() {
+	let started = false;
+	const send = (/** @type {any} */ holder) => {
+		if (!holder._held || !_isAwaited(holder._held.round)) return;
+		started = true;
+		_sendHeld(holder);
+	};
+	for (const entry of effectRegistry.values()) send(entry);
+	for (const entry of aggregateRegistry.values()) {
+		if (!entry.windowStates) { if (_isMissed(entry, entry.topic)) send(entry); }
+		else for (const win of entry.windowStates.values()) if (_isMissed(entry, win.outputTopic)) send(win);
+	}
+	for (const entry of _derivedEntries()) {
+		if (!entry.timer || !_isAwaited(entry._pendingRound) || !_isMissed(entry, entry.topic)) continue;
+		started = true;
+		clearTimer(entry.timer);
 		entry.timer = null;
-		const runDepth = entry._pendingDepth ?? 1;
-		entry._pendingDepth = undefined;
-		if (entry.leaderOnly && !_isReactiveLeader()) return;
-		_submitEffect(entry, event, data, platform, runDepth);
-	}, entry.debounce);
+		_recomputeDerived(entry, entry._heldFor);
+	}
+	return started;
+}
+
+/** How many debounced effects a stop has not started. */
+export function _countHeldEffects() {
+	let held = 0;
+	for (const entry of effectRegistry.values()) if (entry._held && _isAwaited(entry._held.round)) held++;
+	return held;
+}
+
+/** The recomputes that a stop waits for. @returns {Array<{ kind: string, path: string, calls: number }>} */
+export function _awaitedDerived() {
+	const left = [];
+	for (const entry of _derivedEntries()) {
+		if (entry.running && _isAwaited(entry.running.round) && _isMissed(entry, entry.topic)) left.push({ kind: 'derived', path: entry.id, calls: 1 });
+	}
+	return left;
+}
+
+function* _derivedEntries() {
+	for (const entry of derivedRegistry.values()) {
+		if (entry.instances) yield* entry.instances.values();
+		else yield entry;
+	}
 }
 
 /** @param {any} entry */
 export function _stopEffectEntry(entry) {
-	entry._pendingDepth = undefined;
-	if (entry.timer) {
-		clearTimer(entry.timer);
-		entry.timer = null;
-	}
+	_dropHeld(entry);
 }
 
 // HMR can restore the same entry. Invalidate the run itself, including delayed
@@ -1881,9 +1942,10 @@ function _recomputeDerived(entry, platform) {
 		entry.blockedPlatform = platform;
 		return;
 	}
-	const frame = { depth: entry._pendingDepth ?? 1, active: true };
+	const round = entry._pendingDepth === undefined ? _workRound() : entry._pendingRound;
+	const frame = { depth: entry._pendingDepth ?? 1, active: true, round };
 	entry._pendingDepth = undefined;
-	const run = entry.running = { startedAt: _bgClock(), deadline: null, allowLate: false };
+	const run = entry.running = { startedAt: _bgClock(), deadline: null, allowLate: false, round };
 	entry.pending = false;
 	_bgInflight('derived', 1);
 	_reactiveDepth.run(frame, _runDerived, entry, platform, run, frame);
@@ -1943,7 +2005,8 @@ async function _runDerived(entry, platform, run, frame) {
 		if (tracked?.failure) throw tracked.failure.err;
 		// A source change invalidates the result immediately, including while
 		// the next debounce timer is waiting. Only the current lifetime can emit.
-		if (entry.generation !== generation || !_mayFinishDerived(entry, run, generation)) return;
+		// A stop does not wait for the next run, so the result it did wait for counts.
+		if ((entry.generation !== generation && !_isAwaited(run.round)) || !_mayFinishDerived(entry, run, generation)) return;
 		if (tracked?.fallback) {
 			_retryDerived(entry, platform);
 			return;
@@ -2075,7 +2138,7 @@ function _purgeAggregateEntries(contributorId, platform, holders, selected) {
 					holders?.never.add(keyOf(entry, holder));
 					continue;
 				}
-				if (holder.timer) { clearTimer(holder.timer); holder.timer = null; holder._pendingDepth = undefined; }
+				_dropHeld(holder);
 				holder._snapshotLoader = null;
 				// Drop all old references first, including when init/compute/clone
 				// fails. A subsequent live.forget retries the incomplete reset.
@@ -2148,7 +2211,7 @@ export function _purgeAggregateCohorts(contributorId, platform = state.cronPlatf
 		try {
 			return _advanceAggregateGeneration(entry, erasure, () => {
 				for (const holder of entry.windowStates ? entry.windowStates.values() : [entry]) {
-					if (holder.timer) { clearTimer(holder.timer); holder.timer = null; holder._pendingDepth = undefined; }
+					_dropHeld(holder);
 					if (holder.buckets) holder.buckets = Array.from({ length: holder.bucketCount }, () => ({}));
 					else holder.state = {};
 					holder._lastWire = undefined;
@@ -2412,10 +2475,11 @@ function _effectLane(entry) {
  * @param {any} data
  * @param {any} platform
  * @param {number} [depth]
+ * @param {number} [round]
  */
-function _submitEffect(entry, event, data, platform, depth = 1) {
+function _submitEffect(entry, event, data, platform, depth = 1, round = _workRound()) {
 	if (entry.leaderOnly && !_isReactiveLeader()) return;
-	_laneSubmit(entry.lane || _effectLane(entry), event, data, platform, depth);
+	_laneSubmit(entry.lane || _effectLane(entry), event, data, platform, depth, round);
 }
 
 /**

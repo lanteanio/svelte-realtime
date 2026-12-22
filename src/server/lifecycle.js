@@ -75,6 +75,10 @@ let _shutdownRooms = null;
 let _saveDocuments = null;
 /** @type {(() => void) | null} report events whose watchers never loaded, once the drain is over. */
 let _reportEarlyEvents = null;
+/** @type {((budgetMs: number) => Promise<number>) | null} send held values and wait for effects and webhooks; resolves with the number left. */
+let _finishWork = null;
+/** @type {(() => unknown) | null} */
+let _sendHeldPublishes = null;
 /** @type {Promise<ShutdownDrainResult> | null} latched so concurrent shutdown calls share one run. */
 let _shutdownPromise = null;
 /** @type {Promise<{ ctx: { platform?: any }, drain: ShutdownDrainResult, claimedHandlers: any } > | null} latched drain promise. */
@@ -341,13 +345,15 @@ function _activateDevPlatform(platform) {
  * @param {() => void} stopScheduler
  * @param {(platform: any) => void} resumeScheduler
  */
-export function _installLifecycle(stopScheduler, resumeScheduler, onPlatformReplaced = null, shutdownRooms = null, reportEarlyEvents = null, saveDocuments = null) {
+export function _installLifecycle(stopScheduler, resumeScheduler, onPlatformReplaced = null, shutdownRooms = null, reportEarlyEvents = null, saveDocuments = null, finishWork = null, sendHeldPublishes = null) {
 	_stopScheduler = stopScheduler;
 	_resumeScheduler = resumeScheduler;
 	_onPlatformReplaced = onPlatformReplaced;
 	_shutdownRooms = shutdownRooms;
 	_reportEarlyEvents = reportEarlyEvents;
 	_saveDocuments = saveDocuments;
+	_finishWork = finishWork;
+	_sendHeldPublishes = sendHeldPublishes;
 }
 
 /**
@@ -746,11 +752,21 @@ async function _doDrain(ctx, generation = 0) {
 			}, { error: err });
 		}
 	}
-	const budgetSource = claimedHandlers ?? _handlers;
-	const specified = /** @type {number[]} */ (budgetSource.map((h) => h.drainMs).filter((ms) => ms !== undefined));
-	const budget = specified.length ? Math.max(...specified) : _DEFAULT_DRAIN_MS;
-	const drain = await _drainInFlight(budget);
+	const budget = _drainBudget(claimedHandlers ?? _handlers);
+	let drain = await _drainInFlight(budget);
 	_reportEarlyEvents?.();
+	// Effects publish and use the database, so they end before the room leases
+	// shrink, the bus stops and any teardown handler runs. A development reload
+	// keeps the process with its timers and lanes, and must not wait for them.
+	if (_finishWork && !_isDevServer()) {
+		const startedAt = monotonicNow();
+		const left = await _finishWork(Math.max(0, budget - drain.elapsedMs));
+		const remaining = drain.remaining + left;
+		drain = Object.freeze({
+			drained: remaining === 0, timedOut: remaining !== 0, remaining,
+			elapsedMs: drain.elapsedMs + Math.max(0, monotonicNow() - startedAt)
+		});
+	}
 	try {
 		emitOperationalEvent({
 			source: 'svelte-realtime', component: 'server.lifecycle',
@@ -774,7 +790,15 @@ async function _doDrain(ctx, generation = 0) {
 	return { ctx, drain, claimedHandlers };
 }
 
+/** The largest `drainMs` of the handlers. @param {any[]} handlers @returns {number} */
+function _drainBudget(handlers) {
+	const specified = handlers.map((h) => h.drainMs).filter((ms) => ms !== undefined);
+	return specified.length ? Math.max(...specified) : _DEFAULT_DRAIN_MS;
+}
+
 async function _runTeardown(ctx, drain, claimedHandlers) {
+	// A close hook may have published since the drain of a stop in two steps.
+	if (!_isDevServer()) _sendHeldPublishes?.();
 	const teardown = _platformTeardowns.get(ctx.platform);
 	if (teardown) await teardown().catch(reportTeardownFailure);
 	return _runHandlers(ctx, drain, claimedHandlers);
@@ -782,6 +806,7 @@ async function _runTeardown(ctx, drain, claimedHandlers) {
 
 async function _runHandlers(ctx, drain, claimedHandlers) {
 	const toRun = claimedHandlers ?? _handlers;
+	const leftMs = _drainBudget(toRun) - drain.elapsedMs;
 	for (const entry of [...toRun.filter(({ first }) => first), ...toRun.filter(({ first }) => !first)]) {
 		if (entry.cancelled) continue;
 		if (!claimedHandlers && !_handlers.includes(entry)) continue;
@@ -792,7 +817,18 @@ async function _runHandlers(ctx, drain, claimedHandlers) {
 			reportTeardownFailure(err);
 		}
 	}
+	// An event that one of them published may wait for live modules. A module
+	// that is slower than the rest of the budget must not lose it in silence.
+	if (!_isDevServer()) {
+		await _drainInFlight(leftMs);
+		_reportEarlyEvents?.();
+	}
 	return drain;
+}
+
+/** Whether Vite owns this process. */
+function _isDevServer() {
+	return _IS_DEV && !!(globalThis[_devLifecycleContext] || globalThis.__uws_dev_platform);
 }
 
 /**

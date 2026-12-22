@@ -76,6 +76,10 @@ and keeps a restarted follower from overwriting cluster counts with its
 initial values. Followers still process aggregate events locally so they
 can take over.
 
+## When the server stops
+
+A [graceful stop](graceful-shutdown.md#work-that-handlers-leave-behind) waits up to `drainMs` for calls that are running or waiting, and for calls that they cause. A crash loses them. For work that must not be lost, such as a payment, write a durable task in the handler that saves the order.
+
 ## Queue limits
 
 Each effect has `maxConcurrent` running slots (default 32). When they're

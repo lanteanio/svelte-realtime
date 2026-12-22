@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { live, setOperationalEventSink, _prepareHmr } from '../src/server.js';
+import { live, realtime, setOperationalEventSink, __registerEffect, _prepareHmr } from '../src/server.js';
 import { _buildCtx, _getCtxHelpers } from '../src/server/ctx.js';
 import { _throttles } from '../src/server/publish-helpers.js';
 import { mockPlatform } from './helpers/mock-platform.js';
@@ -136,6 +136,26 @@ describe('a delay that no timer can hold', () => {
 	it('accepts the limits of an outbound webhook', () => {
 		outbound({ timeoutMs: 1, callbackTimeoutMs: 2147483647, retry: { initialDelayMs: 0, maxDelayMs: 2147483647 } });
 	});
+});
+
+it('starts a chain of its own with each held value', async () => {
+	const server = await createTestServer({ handler: realtime() });
+	const ctx = context(server.platform);
+	let runs = 0;
+	try {
+		__registerEffect('m/again', live.effect(['again'], async () => {
+			if (++runs === 15) return;
+			ctx.publishThrottled('again', 'set', runs, 2);
+			ctx.publishThrottled('again', 'set', runs, 2);
+			// The timer fires while this call still runs.
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}, { maxConcurrent: 100 }));
+		server.platform.publish('again', 'set', 0);
+		await expect.poll(() => runs, { timeout: 10_000 }).toBe(15);
+	} finally {
+		_prepareHmr();
+		await server.close();
+	}
 });
 
 it('gives a second client at most one value per interval on a real server', async () => {

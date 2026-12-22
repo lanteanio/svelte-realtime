@@ -16,7 +16,7 @@ import {
 } from '../src/server.js';
 import { _resolveAllLazy } from '../src/server/lazy.js';
 import { _carriesLock } from '../src/server/lock-signal.js';
-import { inFlightCount } from '../src/server/lifecycle.js';
+import { _enterInFlight, _exitInFlight, inFlightCount } from '../src/server/lifecycle.js';
 import { _getCtxHelpers } from '../src/server/ctx.js';
 import { _lazyWatchers, aggregateRegistry } from '../src/server/state.js';
 
@@ -420,6 +420,40 @@ it.each([true, false])('waits at a stop for modules that load (%s) and reports t
 	expect(drain).toMatchObject({ drained: loads, remaining: loads ? 0 : 1 });
 	expect(seen).toEqual(loads ? [1, 2] : []);
 	expect(reports.filter(r => r.event === 'reactive.early-events.dropped').map(r => r.attributes.dropped)).toEqual(loads ? [] : [2]);
+});
+
+it.each([true, false])('does the same for an event of a teardown handler (%s)', async loads => {
+	const hooks = realtime();
+	server = await createTestServer({ handler: hooks });
+	const source = `orders_teardown_${++serial}`;
+	const lost = countLost(), seen = [];
+	const off = onShutdown(() => { publish(source, 'created', { id: 1 }); }, { drainMs: 200 });
+	__registerEffect(`teardown/eff_${serial}`, lazy(async () => {
+		await new Promise(r => loads && setTimeout(r, 50));
+		return live.effect([source], (_e, d) => { seen.push(d.id); });
+	}));
+	const drain = await hooks.shutdown({ platform: server.platform });
+	off();
+	expect(drain).toMatchObject({ drained: true, remaining: 0 });
+	expect(seen).toEqual(loads ? [1] : []);
+	expect(lost).toEqual(loads ? [] : [1]);
+	expect(inFlightCount()).toBe(0);
+});
+
+it('waits for the event of a teardown handler only as long as the drain has left', async () => {
+	const hooks = realtime();
+	server = await createTestServer({ handler: hooks });
+	const source = `orders_rest_${++serial}`;
+	const lost = countLost();
+	const off = onShutdown(() => { publish(source, 'created', {}); }, { drainMs: 800 });
+	__registerEffect(`rest/eff_${serial}`, lazy(() => new Promise(() => {})));
+	_enterInFlight();
+	setTimeout(_exitInFlight, 600);
+	const start = performance.now();
+	await hooks.shutdown({ platform: server.platform });
+	off();
+	expect(lost).toEqual([1]);
+	expect(performance.now() - start).toBeLessThan(1300);
 });
 
 it('hands watchers the published objects, so a hidden field stays hidden and a decimal keeps its value', async () => {

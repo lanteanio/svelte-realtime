@@ -859,6 +859,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'The next event runs the watchers again.',
 		nextAction: 'Let reducers accept any data a handler can publish, and check that an aggregate privacy strategy has its `privacySecret`.'
 	}),
+	'shutdown.work.unfinished': Object.freeze({
+		cause: 'The server stopped, and `drainMs` ended before an effect, an outbound webhook, a derived stream or the replay buffer had finished the calls that its handlers had started. The attributes give the `kind`, the export path and the number of `calls`; `replay` stands for writes that the buffer has not answered and has no path. One event is sent for each.',
+		consequence: 'These calls are cut off or never start when the process exits. The published events themselves were delivered, except those in unanswered replay writes, which may be missing for clients.',
+		automaticRecovery: 'None. The work is not kept anywhere.',
+		nextAction: 'Raise `drainMs` if the calls need more time, and keep it below the `SHUTDOWN_TIMEOUT` of the adapter. Give slow requests a timeout. Move work that must not be lost to a durable task.'
+	}),
 	'stream.observer.failed': Object.freeze({
 		cause: 'An onSubscribe or onUnsubscribe observer threw or rejected.',
 		consequence: 'Subscription handling continues. Application observer state may be out of date.',

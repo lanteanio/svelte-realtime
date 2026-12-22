@@ -11,6 +11,8 @@ import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
 import { _ownerReplays, _takeUnknownOwners } from './topic-owners.js';
 import { createTopicReservations, hasReplayFamilies, topicFamily } from './topic-reservations.js';
+import { _reactiveDepth, _replayFrame } from './reactive-hops.js';
+import { _beginWrite, _endWrite } from './work-lane.js';
 
 /**
  * Topics declared with `live.stream(..., { replay: true })`. Populated at
@@ -627,10 +629,27 @@ function _writeReplay(platform, replay, topic, event, data, options) {
 }
 
 function _dispatchReplay(platform, replay, topic, event, data, options) {
-	const result = _writeReplay(platform, replay, topic, event, data, options);
+	const frame = _replayFrame(topic);
+	let result;
+	try {
+		result = frame === null
+			? _writeReplay(platform, replay, topic, event, data, options)
+			: _reactiveDepth.run(frame, _writeReplay, platform, replay, topic, event, data, options);
+	} catch (error) {
+		if (frame !== null) frame.end();
+		throw error;
+	}
 	// The ordinary API acknowledges synchronous routing. Async failures have
 	// already been reported to the operational sink by the replay observer.
-	if (result instanceof Promise) result.catch(() => {});
+	if (result instanceof Promise) {
+		if (frame !== null) frame.detach();
+		const write = _beginWrite();
+		const settled = () => {
+			_endWrite(write);
+			if (frame !== null) frame.end();
+		};
+		result.then(settled, settled);
+	} else if (frame !== null) frame.end();
 	return true;
 }
 

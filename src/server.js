@@ -82,7 +82,7 @@ import { _installTenantSubscribeGate, _createSubscribeHooks, _forgetGuardedTopic
 import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers, _releaseCursorPublisherTopic } from './server/presence.js';
 import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConfig, _tenantConfigRegistry, _makeTenantScope, _tenantTopic, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _isTenancyEnabled, _validateScope, _isSharedTopic, _sharedTopic, _assertLogicalSharedTopic, _assertPublishSharedTopic, _assertNotSharedPrefix, _publishShared } from './server/tenant.js';
 import { _parseCron, _cronDateParts, _cronFieldMatch } from './server/cron.js';
-import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _applyTransform, _redactOrDrop, REDACT_DROP, _resolveTransform, _holdTransforms, _resetExpected, _refreshProjectionCache, _resolveRedactor, _installRedactFamilies, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
+import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _applyTransform, _redactOrDrop, REDACT_DROP, _resolveTransform, _holdTransforms, _resetExpected, _refreshProjectionCache, _resolveRedactor, _installRedactFamilies, _resetRedactReservations, _platformPublish, UNSEQUENCED, _flushDeferredPublishes } from './server/publish-helpers.js';
 import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore, _dropGenerationWait, _dropGenerationWaits } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
@@ -110,7 +110,7 @@ import { _setBus, _getBus } from './server/bus.js';
 import { startWatcherSources, stopWatcherSources, refreshWatcherSources } from './server/watcher-sources.js';
 import { _publishTransformedAndRedacted, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
-import { _pruneWatchedTopic, _unwatchDerived, _reopenDerived, _stopDerivedEntry, _stopEffectEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, _deliverEarly, _deliverRestored, installReactive } from './server/reactive.js';
+import { _pruneWatchedTopic, _unwatchDerived, _reopenDerived, _stopDerivedEntry, _stopEffectEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, _deliverEarly, _deliverRestored, installReactive, _dropHeld } from './server/reactive.js';
 import { _validateLaneTimeout } from './server/work-lane.js';
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtCurrentConfigs, _saveDocsOnShutdown, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothDropForReload, _smoothRestoreForReload, _smoothLiteralTopics, installSmooth } from './server/smooth.js';
@@ -149,6 +149,7 @@ import { configureRpc, _validateRouteConcurrent, _openRpcConnection, _closeRpcCo
 export { configureRpc };
 import { onShutdown, _onPlatformShutdown, _runShutdown, _runDispose, _installLifecycle, _resetLifecycle, _isShuttingDown, _activateLifecyclePlatform, _isRetiredLifecycleInit, _beginLifecycleGeneration } from './server/lifecycle.js';
 import { _shutdownRoomInstances } from './server/room-instances.js';
+import { _finishWork } from './server/stop-work.js';
 export { onShutdown, _resetLifecycle };
 import { introspect } from './server/introspect.js';
 export { introspect };
@@ -161,7 +162,7 @@ _installLifecycle(_stopBackgroundWork, platform => {
 	_restartForgetTimers();
 	_resumeAlarms();
 	for (const entry of aggregateRegistry.values()) restartSnapshots(entry);
-}, _invalidateRpcLanes, _shutdownRoomInstances, () => { _reportEarlyLost(); _dropGenerationWaits(); }, _saveDocsOnShutdown);
+}, _invalidateRpcLanes, _shutdownRoomInstances, () => { _reportEarlyLost(); _dropGenerationWaits(); }, _saveDocsOnShutdown, _finishWork, _flushDeferredPublishes);
 export { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest };
 import { _armSilentTopicWatch, _disarmSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning, installDevWarnings } from './server/dev-warnings.js';
 import { _drainUploadsOnClose, _drainUploadsForTest, _resetUploadAutoDiscovery, installUpload } from './server/upload.js';
@@ -4277,9 +4278,7 @@ function _removeAggregateRegistration(path) {
 	if (!prev) return;
 	_invalidateAggregateGeneration(prev);
 	prev._aggregateBlocked = true;
-	if (prev.timer) clearTimer(prev.timer);
-	prev.timer = null;
-	prev._pendingDepth = undefined;
+	_dropHeld(prev);
 	_clearAggregateTimers(prev);
 	const prevTopic = prev.windowed ? prev.baseTopic : prev.topic;
 	if (prevTopic && _aggregateByTopic.get(prevTopic) === prev) _aggregateByTopic.delete(prevTopic);
@@ -4634,11 +4633,7 @@ function _scheduleNextSlide(entry, win) {
 			// Publish the post-slide combined state so a subscriber sees
 			// values dropping out of the window even when no fresh events
 			// are arriving.
-			if (win.timer) {
-				clearTimer(win.timer);
-				win.timer = null;
-				win._pendingDepth = undefined;
-			}
+			_dropHeld(win);
 			try {
 				_publishWindow(entry, win, state.cronPlatform, afterState);
 			} catch (err) {
@@ -4661,7 +4656,7 @@ function _scheduleNextSlide(entry, win) {
 function _clearAggregateTimers(entry) {
 	if (!entry || !entry.windowStates) return;
 	for (const win of entry.windowStates.values()) {
-		if (win.timer) { clearTimer(win.timer); win.timer = null; win._pendingDepth = undefined; }
+		_dropHeld(win);
 		if (win.boundaryTimer) { clearTimer(win.boundaryTimer); win.boundaryTimer = null; }
 		if (win.slideTimer) { clearTimer(win.slideTimer); win.slideTimer = null; }
 	}
@@ -4678,7 +4673,7 @@ export function _resetAggregates() {
 		_dropGenerationWait(e);
 		_invalidateAggregateGeneration(e);
 		e._aggregateBlocked = true;
-		if (e.timer) { clearTimer(e.timer); e.timer = null; e._pendingDepth = undefined; }
+		_dropHeld(e);
 		_clearAggregateTimers(e);
 	}
 	aggregateRegistry.clear();
@@ -6129,7 +6124,7 @@ export function _prepareHmr() {
 		_dropGenerationWait(e);
 		_invalidateAggregateGeneration(e);
 		e._aggregateBlocked = true;
-		if (e.timer) { clearTimer(e.timer); e.timer = null; e._pendingDepth = undefined; }
+		_dropHeld(e);
 		_clearAggregateTimers(e);
 	}
 

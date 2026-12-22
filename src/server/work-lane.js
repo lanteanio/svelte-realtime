@@ -1,6 +1,7 @@
 // @ts-check
 import { setIntervalTimer, clearIntervalTimer, monotonicNow } from '../shared/runtime.js';
 import { state } from './state.js';
+import { _reactiveDepth } from './reactive-hops.js';
 import { _leaveLocks, _mayHoldLock } from './lock-signal.js';
 import { _bgDone, _bgCount, _bgTotals, _bgChanged, _bgQueuedAt, _bgQueueWaiting, _bgQueueIdle } from './background-metrics.js';
 import { _report } from './reporter.js';
@@ -30,6 +31,105 @@ import { _report } from './reporter.js';
 // jobs never settle stops starting jobs until one settles; its queue and then
 // its overflow report that. An abandoned job that settles frees its place and
 // changes nothing else.
+//
+// A graceful stop waits for the jobs that are there when it begins and for
+// those they cause, but not for jobs that other servers' events start
+// meanwhile. Every job therefore carries the number of the stop round it was
+// submitted in. A stop opens a new round: jobs of an older round are awaited,
+// and a job submitted from the async frame of an awaited job joins that older
+// round.
+
+let _round = 0;
+let _stopping = false;
+/** Lanes that take part in the wait of the current stop. @type {Set<WorkLane>} */
+const _awaitedLanes = new Set();
+
+/**
+ * Replay writes that have no answer yet.
+ * @type {Set<{ round: number, at: number }>}
+ */
+const _writes = new Set();
+
+/** @returns {{ round: number, at: number }} the write, for `_endWrite` */
+export function _beginWrite() {
+	const write = { round: _workRound(), at: monotonicNow() };
+	_writes.add(write);
+	return write;
+}
+
+/** @param {{ round: number, at: number }} write */
+export function _endWrite(write) {
+	_writes.delete(write);
+}
+
+/** Replay writes the current stop still waits for. One that is as old as an effect may get is given up. */
+export function _awaitedWrites() {
+	if (_writes.size === 0) return 0;
+	const oldest = monotonicNow() - EFFECT_TIMEOUT_MS;
+	let writes = 0;
+	for (const write of _writes) if (write.round < _round && write.at > oldest) writes++;
+	return writes;
+}
+
+/** The round of work submitted now. */
+export function _workRound() {
+	if (!_stopping) return _round;
+	const frame = _reactiveDepth.getStore();
+	return frame !== undefined && frame.active && frame.round < _round ? _round - 1 : _round;
+}
+
+/** Whether a running stop waits for work of `round`. @param {number} round */
+export function _isAwaited(round) {
+	return _stopping && round < _round;
+}
+
+/** The round of work that a stop waits for, or that of any new work. @param {boolean} awaited */
+export function _roundFor(awaited) {
+	return awaited && _stopping ? _round - 1 : _round;
+}
+
+/**
+ * Open a stop round. The jobs in `lanes` that run or wait now are awaited;
+ * jobs past their deadline have given their slot back and are not.
+ * @param {Iterable<WorkLane>} lanes
+ */
+export function _beginStopRound(lanes) {
+	_round++;
+	_stopping = true;
+	for (const lane of lanes) {
+		lane.awaited = lane.active + lane.queue.length - lane.head;
+		lane.awaitedByTick = lane.pendingByTick && lane.pendingByTick.slice();
+		_awaitedLanes.add(lane);
+	}
+}
+
+/** Jobs the current stop still waits for. */
+export function _awaitedJobs() {
+	let jobs = 0;
+	for (const lane of _awaitedLanes) jobs += lane.awaited;
+	return jobs;
+}
+
+/** Close the stop round. Returns the lanes with awaited jobs left. */
+export function _endStopRound() {
+	const left = [];
+	for (const lane of _awaitedLanes) if (lane.awaited > 0) left.push({ kind: lane.kind, path: lane.id, calls: lane.awaited });
+	_awaitedLanes.clear();
+	_stopping = false;
+	return left;
+}
+
+/** @param {WorkLane} lane @param {number} round */
+function _countAwaited(lane, round) {
+	if (round < _round && _awaitedLanes.has(lane)) lane.awaited++;
+}
+
+/** @param {WorkLane} lane @param {number} round @param {number} tick */
+function _awaitedDone(lane, round, tick) {
+	if (round >= _round || !_awaitedLanes.has(lane)) return;
+	lane.awaited--;
+	if (tick >= 0) /** @type {Int32Array} */ (lane.awaitedByTick)[tick & (_TICK_RING - 1)]--;
+}
 
 /** Default limits for `live.effect`: high enough that a small app never meets them. */
 export const EFFECT_MAX_CONCURRENT = 32;
@@ -82,7 +182,7 @@ const _MIN_TIMEOUT_MS = 100;
  * @property {boolean} metered - false for framework-internal watchers kept out of the app's series
  * @property {{ inflight: number, queued: number }} totals - the counts the lane adds to: its kind's, or its own when not metered
  * @property {(a: any, b: any, c: any, d: any) => any} run - returns `LANE_FAILED` (or a promise of it) when the job failed
- * @property {import('node:async_hooks').AsyncLocalStorage<{ depth: number, active: boolean }>} [effectScope]
+ * @property {import('node:async_hooks').AsyncLocalStorage<{ depth: number, active: boolean, round: number }>} [effectScope]
  * @property {((err: unknown) => void) | undefined} onError - hears a throw from `run` or the rejection of a promise it returned
  * @property {(lane: WorkLane, a: any, b: any, c: any, d: any) => void} [onReject]
  * @property {(lane: WorkLane, rejected: number) => void} [onOverflowEnded]
@@ -101,7 +201,9 @@ const _MIN_TIMEOUT_MS = 100;
  * @property {number} tick
  * @property {number} releasedThrough - the newest start tick whose jobs were released
  * @property {any} ticker
- * @property {{ tick: number, ok: (v: unknown) => void, err: (e: unknown) => void } | null} shared - settlement handlers shared by untimed jobs of one tick
+ * @property {{ tick: number, round: number, ok: (v: unknown) => void, err: (e: unknown) => void } | null} shared - settlement handlers shared by untimed jobs of one tick and round
+ * @property {number} awaited - jobs that the current stop waits for
+ * @property {Int32Array | null} awaitedByTick - the pending ones among them by start tick, like `pendingByTick`
  */
 
 /**
@@ -117,7 +219,8 @@ const _MIN_TIMEOUT_MS = 100;
  * @returns {WorkLane}
  */
 export function _createLane(kind, limits, run, hooks = {}) {
-	return {
+	/** @type {WorkLane} */
+	const lane = {
 		kind,
 		maxConcurrent: limits.maxConcurrent,
 		maxQueued: limits.maxQueued,
@@ -143,8 +246,12 @@ export function _createLane(kind, limits, run, hooks = {}) {
 		tick: 0,
 		releasedThrough: -1,
 		ticker: null,
-		shared: null
+		shared: null,
+		awaited: 0,
+		awaitedByTick: null
 	};
+	if (_stopping && lane.metered) _awaitedLanes.add(lane);
+	return lane;
 }
 
 /**
@@ -183,10 +290,11 @@ export function _validateLaneTimeout(where, value) {
  * @param {any} b
  * @param {any} c
  * @param {any} [d]
+ * @param {number} [round]
  */
-export function _laneSubmit(lane, a, b, c, d) {
-	if (_mayHoldLock()) _resolved.then(() => { _leaveLocks(); _admit(lane, a, b, c, d); });
-	else _resolved.then(() => _admit(lane, a, b, c, d));
+export function _laneSubmit(lane, a, b, c, d, round = _workRound()) {
+	if (_mayHoldLock()) _resolved.then(() => { _leaveLocks(); _admit(lane, a, b, c, d, round); });
+	else _resolved.then(() => _admit(lane, a, b, c, d, round));
 }
 
 /** One settled promise to schedule admissions on, instead of a new one per job. */
@@ -200,18 +308,20 @@ const _resolved = Promise.resolve();
  * @param {any} b
  * @param {any} c
  * @param {any} d
+ * @param {number} round
  */
-function _admit(lane, a, b, c, d) {
+function _admit(lane, a, b, c, d, round) {
 	const depth = lane.queue.length - lane.head;
 	if (depth === 0 && lane.active < lane.limit) {
 		lane.active++;
 		lane.totals.inflight++;
 		if (lane.metered) _bgChanged();
-		_start(lane, a, b, c, d);
+		if (_stopping) _countAwaited(lane, round);
+		_start(lane, a, b, c, d, round);
 		return;
 	}
 	if (depth < lane.maxQueued) {
-		_wait(lane, a, b, c, d);
+		_wait(lane, a, b, c, d, round);
 		lane.totals.queued++;
 		if (lane.metered) _bgChanged();
 		if (depth === 0 && lane.metered) _bgQueueWaiting(lane);
@@ -220,7 +330,7 @@ function _admit(lane, a, b, c, d) {
 	if (lane.overflow === 'coalesce' && depth > 0) {
 		/** @type {(go: boolean) => void} */ (lane.queue.pop())(false);
 		lane.since.pop();
-		_wait(lane, a, b, c, d);
+		_wait(lane, a, b, c, d, round);
 		_countOverflow(lane, 'coalesced');
 		return;
 	}
@@ -251,12 +361,17 @@ function _countOverflow(lane, result) {
  * @param {any} b
  * @param {any} c
  * @param {any} d
+ * @param {number} round
  */
-function _wait(lane, a, b, c, d) {
+function _wait(lane, a, b, c, d, round) {
+	if (_stopping) _countAwaited(lane, round);
 	new Promise((resolve) => {
 		lane.queue.push(resolve);
 		lane.since.push(_bgQueuedAt());
-	}).then((go) => { if (go) _start(lane, a, b, c, d); });
+	}).then((go) => {
+		if (go) _start(lane, a, b, c, d, round);
+		else if (_stopping) _awaitedDone(lane, round, -1);
+	});
 }
 
 /**
@@ -265,13 +380,14 @@ function _wait(lane, a, b, c, d) {
  * @param {any} b
  * @param {any} c
  * @param {any} d
+ * @param {number} round
  */
-function _start(lane, a, b, c, d) {
+function _start(lane, a, b, c, d, round) {
 	// Enter only for admitted effects. Attach the normal settlement handlers
 	// inside the same scope so each can retire its own chain without another
 	// promise or a per-job closure.
-	if (lane.effectScope) return lane.effectScope.run({ depth: d, active: true }, _runJob, lane, a, b, c, d);
-	_runJob(lane, a, b, c, d);
+	if (lane.effectScope) return lane.effectScope.run({ depth: d, active: true, round }, _runJob, lane, a, b, c, d, round);
+	_runJob(lane, a, b, c, d, round);
 }
 
 /** @param {WorkLane} lane */
@@ -280,8 +396,8 @@ function _endEffect(lane) {
 	if (frame) frame.active = false;
 }
 
-/** @param {WorkLane} lane @param {any} a @param {any} b @param {any} c @param {any} d */
-function _runJob(lane, a, b, c, d) {
+/** @param {WorkLane} lane @param {any} a @param {any} b @param {any} c @param {any} d @param {number} round */
+function _runJob(lane, a, b, c, d, round) {
 	const startedAt = lane.metered && state.metricsInstruments ? monotonicNow() : 0;
 	let result;
 	/** @type {Promise<unknown> | null} */
@@ -297,19 +413,23 @@ function _runJob(lane, a, b, c, d) {
 	} catch (err) {
 		_endEffect(lane);
 		_reportRejection(lane, err);
+		if (_stopping) _awaitedDone(lane, round, -1);
 		_settle(lane, startedAt, 'error');
 		return;
 	}
 	if (promise) {
-		const tick = lane.timeoutMs === Infinity ? -1 : _holdPending(lane);
+		const tick = lane.timeoutMs === Infinity ? -1 : _holdPending(lane, round);
 		// An untimed job needs nothing of its own to settle, so jobs that start
 		// in the same deadline tick share one pair of handlers and a pending job
 		// allocates no closures.
-		const h = startedAt ? _handlers(lane, tick, startedAt) : lane.shared && lane.shared.tick === tick ? lane.shared : (lane.shared = _handlers(lane, tick, 0));
+		const h = startedAt ? _handlers(lane, tick, startedAt, round)
+			: lane.shared && lane.shared.tick === tick && lane.shared.round === round ? lane.shared
+			: (lane.shared = _handlers(lane, tick, 0, round));
 		try { Promise.prototype.then.call(promise, h.ok, h.err); }
 		catch (error) { h.err(error); }
 	} else {
 		_endEffect(lane);
+		if (_stopping) _awaitedDone(lane, round, -1);
 		_settle(lane, startedAt, _jobResult(result));
 	}
 }
@@ -325,21 +445,27 @@ function _adoptJob(result, then) {
  * @param {WorkLane} lane
  * @param {number} tick
  * @param {number} startedAt
- * @returns {{ tick: number, ok: (v: unknown) => void, err: (e: unknown) => void }}
+ * @param {number} round
+ * @returns {{ tick: number, round: number, ok: (v: unknown) => void, err: (e: unknown) => void }}
  */
-function _handlers(lane, tick, startedAt) {
+function _handlers(lane, tick, startedAt, round) {
 	return {
 		tick,
+		round,
 		ok: (v) => {
 			_endEffect(lane);
-			if (tick < 0 || _releasePending(lane, tick)) _settle(lane, startedAt, _jobResult(v));
-			else _abandonedSettled(lane);
+			if (tick < 0 || _releasePending(lane, tick)) {
+				if (_stopping) _awaitedDone(lane, round, tick);
+				_settle(lane, startedAt, _jobResult(v));
+			} else _abandonedSettled(lane);
 		},
 		err: (e) => {
 			_endEffect(lane);
 			_reportRejection(lane, e);
-			if (tick < 0 || _releasePending(lane, tick)) _settle(lane, startedAt, 'error');
-			else _abandonedSettled(lane);
+			if (tick < 0 || _releasePending(lane, tick)) {
+				if (_stopping) _awaitedDone(lane, round, tick);
+				_settle(lane, startedAt, 'error');
+			} else _abandonedSettled(lane);
 		}
 	};
 }
@@ -358,12 +484,16 @@ function _reportRejection(lane, err) {
  * Count a pending job against the current deadline tick, starting the ticker
  * when the lane has none.
  * @param {WorkLane} lane
+ * @param {number} round
  * @returns {number} the job's start tick
  */
-function _holdPending(lane) {
+function _holdPending(lane, round) {
 	const ring = lane.pendingByTick || (lane.pendingByTick = new Int32Array(_TICK_RING));
 	ring[lane.tick & (_TICK_RING - 1)]++;
 	lane.pending++;
+	if (_stopping && round < _round && _awaitedLanes.has(lane)) {
+		(lane.awaitedByTick ??= new Int32Array(_TICK_RING))[lane.tick & (_TICK_RING - 1)]++;
+	}
 	if (!lane.ticker) {
 		lane.ticker = setIntervalTimer(() => _deadlineTick(lane), lane.timeoutMs / _TICKS_PER_TIMEOUT);
 		if (lane.ticker && lane.ticker.unref) lane.ticker.unref();
@@ -394,8 +524,13 @@ function _deadlineTick(lane) {
 	const ring = /** @type {Int32Array} */ (lane.pendingByTick);
 	let released = 0;
 	for (let t = lane.releasedThrough + 1; t <= tick - _EXPIRE_AFTER_TICKS; t++) {
-		released += ring[t & (_TICK_RING - 1)];
-		ring[t & (_TICK_RING - 1)] = 0;
+		const at = t & (_TICK_RING - 1);
+		released += ring[at];
+		ring[at] = 0;
+		if (lane.awaitedByTick) {
+			lane.awaited -= lane.awaitedByTick[at];
+			lane.awaitedByTick[at] = 0;
+		}
 		lane.releasedThrough = t;
 	}
 	if (released) {

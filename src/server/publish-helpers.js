@@ -7,7 +7,8 @@ import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { isPage } from '../shared/merge.js';
 import { LiveError } from './live-error.js';
 import { _assertPublishNames, _publishRefusal, _reportDeferredPublish } from './publish-guard.js';
-import { _reactiveHops, _runAtHop } from './reactive-hops.js';
+import { _reactiveHops, _runAtHop, _runAwaited } from './reactive-hops.js';
+import { _isAwaited, _workRound } from './work-lane.js';
 import { _IS_DEV } from './env.js';
 import { state, registry, _topicRedact, _declaredRedact, _declaredStreamTopic, _silentTopicWatch, _declaredCoalesce, _declaredCoalescePattern, _topicTransform, _declaredTransform, _declaredTransformPatterns, _otherTransformOwners, _transformMatches } from './state.js';
 import { _stripAnyTenantTopic, _isSharedTopic, _SHARED_TOPIC_NS, _TENANT_TOPIC_NS } from './tenant.js';
@@ -1002,7 +1003,8 @@ const _THROTTLE_DEBOUNCE_MAX = 5000;
  * A value that waits for its timer. A throttle entry also stays, with nothing
  * held, for the interval after each send. `runInCaller` runs a function in the
  * async context of the first call of the interval, for a trace that is active there.
- * @typedef {{ key: string, timer: any, ms: number, held: boolean, runInCaller?: any, platform: any, topic: string, event: string, data: any }} Deferred
+ * `round` is the oldest stop round of the calls that the held value stands for.
+ * @typedef {{ key: string, timer: any, ms: number, held: boolean, round: number, runInCaller?: any, platform: any, topic: string, event: string, data: any }} Deferred
  */
 /** @type {Map<string, Deferred>} */
 export const _throttles = new Map();
@@ -1027,19 +1029,47 @@ function _assertDelay(helper, ms) {
 
 /**
  * Send a held value outside the call that published it. It starts a reactive
- * chain of its own, whoever set the timer.
+ * chain of its own, whoever set the timer. A stop waits for what it causes when
+ * it waits for the call that published it.
  * @param {'throttle' | 'debounce'} lane @param {Deferred} entry
  */
 function _sendDeferred(lane, entry) {
-	const { platform, topic, event, data } = entry;
+	const { platform, topic, event, data, round } = entry;
 	entry.held = false;
+	entry.round = Infinity;
 	entry.data = undefined;
 	const send = () => {
 		try { _platformPublish(platform, topic, event, data, UNSEQUENCED); }
 		catch (err) { _reportDeferredPublish(lane, topic, err); }
 	};
-	if (_reactiveHops() === 0) send();
+	if (_isAwaited(round)) _runAwaited(send, undefined);
+	else if (_reactiveHops() === 0) send();
 	else _runAtHop(0, send, undefined);
+}
+
+/**
+ * Send every held value now and forget all timers, for a process that stops.
+ * @returns {boolean} whether the stop waits for what one of them causes
+ */
+export function _flushDeferredPublishes() {
+	/** @type {Array<['throttle' | 'debounce', Deferred]>} */
+	const held = [];
+	let awaited = false;
+	for (const entry of _throttles.values()) {
+		clearTimer(entry.timer);
+		if (entry.held) held.push(['throttle', entry]);
+	}
+	for (const entry of _debounces.values()) {
+		clearTimer(entry.timer);
+		held.push(['debounce', entry]);
+	}
+	_throttles.clear();
+	_debounces.clear();
+	for (const [lane, entry] of held) {
+		if (_isAwaited(entry.round)) awaited = true;
+		_sendDeferred(lane, entry);
+	}
+	return awaited;
 }
 
 /**
@@ -1079,7 +1109,7 @@ export function _throttlePublish(platform, topic, event, data, ms) {
 		}
 		_platformPublish(platform, topic, event, data, UNSEQUENCED);
 		/** @type {Deferred} */
-		const entry = { key, timer: null, ms, held: false, platform, topic, event, data: undefined };
+		const entry = { key, timer: null, ms, held: false, round: Infinity, platform, topic, event, data: undefined };
 		entry.timer = setTimer(_endThrottleInterval, ms, entry);
 		_throttles.set(key, entry);
 		return;
@@ -1088,6 +1118,7 @@ export function _throttlePublish(platform, topic, event, data, ms) {
 	// Subsequent calls within the interval - hold for its end
 	if (!existing.held) existing.runInCaller = AsyncLocalStorage.snapshot();
 	existing.held = true;
+	existing.round = Math.min(existing.round, _workRound());
 	existing.data = data;
 	existing.platform = platform;
 	existing.ms = ms;
@@ -1134,6 +1165,7 @@ export function _debouncePublish(platform, topic, event, data, ms) {
 	const existing = _debounces.get(key);
 	if (existing) {
 		clearTimer(existing.timer);
+		existing.round = Math.min(existing.round, _workRound());
 		existing.platform = platform;
 		existing.data = data;
 		existing.timer = setTimer(_endDebounce, ms, existing);
@@ -1147,7 +1179,7 @@ export function _debouncePublish(platform, topic, event, data, ms) {
 	}
 
 	/** @type {Deferred} */
-	const entry = { key, timer: null, ms, held: true, platform, topic, event, data };
+	const entry = { key, timer: null, ms, held: true, round: _workRound(), platform, topic, event, data };
 	entry.timer = setTimer(_endDebounce, ms, entry);
 	_debounces.set(key, entry);
 }

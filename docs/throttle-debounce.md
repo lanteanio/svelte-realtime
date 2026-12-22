@@ -15,3 +15,5 @@ export const saveSearch = live(async (ctx, query) => {
 ```
 
 Each timer groups calls by topic, event and optional `data.key`. `ctx.publishThrottled` sends at most one value per interval and key. The first goes out immediately. Values that follow wait for the end of the interval, which sends the latest one and starts the next interval. `ctx.publishDebounced` restarts the timer on each call and sends the latest value after silence. The delay is a number of milliseconds from 0 to 2147483647; anything else throws `INVALID_ARG`. Topic and event names are validated inside the call (`INVALID_TOPIC` / `INVALID_EVENT`), and any trailing-edge or debounced delivery failure is reported through operational event `publish.deferred.failed` without leaving the timer stuck.
+
+A [graceful stop](graceful-shutdown.md) sends values that are still waiting. A crash loses them.

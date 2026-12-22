@@ -7899,6 +7899,7 @@ export function replayDeadLetter(opts?: {
 export interface ShutdownDrainResult {
 	readonly drained: boolean;
 	readonly timedOut: boolean;
+	/** Handlers, effect calls, webhook deliveries and recomputes that had not finished. */
 	readonly remaining: number;
 	/** Time spent waiting for tracked work, excluding teardown handlers. */
 	readonly elapsedMs: number;
@@ -8012,8 +8013,9 @@ export function realtime(config?: RealtimeConfig): RealtimeHooks;
  * onShutdown(() => leader.stop(), { drainMs: 3000 });
  * ```
  *
- * `drainMs` is the in-flight drain budget before handlers run (the largest
- * across all registrations wins; default 5000ms). Keep it well under the
+ * `drainMs` is the budget for in-flight work before handlers run, including the
+ * effect calls and webhook deliveries that it has started (the largest across
+ * all registrations wins; default 5000ms). Keep it well under the
  * adapter's `SHUTDOWN_TIMEOUT` (default 30s), which is the hard cap.
  *
  * @returns an unregister function.
