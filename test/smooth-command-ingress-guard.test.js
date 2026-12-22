@@ -181,6 +181,8 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		expect(applied).toHaveLength(2);
 		expect(contexts).toHaveLength(3);
 		expect(new Set(contexts.map(ctx => ctx.requestId)).size).toBe(3);
+		// Calls without an id of their own differ only in the counter.
+		expect(contexts[2].requestId.slice(0, 37)).toBe(contexts[1].requestId.slice(0, 37));
 		for (const ctx of contexts) {
 			expect(ctx.platform.requestId).toBe(ctx.requestId);
 			expect(ctx.requestId).toBeTypeOf('string');
