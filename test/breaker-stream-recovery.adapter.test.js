@@ -676,6 +676,42 @@ describe('stream circuit breaker fallback preserves screen state and recovers', 
 		}
 	}, 15000);
 
+	it('keeps rows that hydrate() puts on the page while the breaker is open, then loads the page and its cursor', async () => {
+		const { vi } = await import('vitest');
+		vi.resetModules();
+		const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 300 });
+		let rows = [{ id: '1' }];
+		__register('brk/hydrated', live.stream('hydrated-items', live.breaker({ breaker, name: 'database', fallback: [] }, async (ctx) => (
+			ctx.cursor === 'next' ? { data: [{ id: '9' }], hasMore: false, cursor: null } : { data: rows, hasMore: true, cursor: 'next' }
+		)), { merge: 'crud' }), 'brk');
+		const server = await createTestServer({ handler: realtime() });
+		let client;
+		let unsub;
+		try {
+			client = await createClient(server.wsUrl, { accelerate: true });
+			const store = client.rtClient.__stream('brk/hydrated', {});
+			const shown = [];
+			unsub = store.subscribe((v) => { if (Array.isArray(v)) shown.push(v.map((r) => r.id).join()); });
+			await until(() => shown.at(-1) === '1', 'first load');
+
+			tripOpen(breaker);
+			store.hydrate([{ id: '1' }, { id: '2' }]);
+			await until(() => client.clientDelays.length >= 2, 'retries while open');
+			expect(shown).not.toContain('');
+			expect(shown.at(-1)).toBe('1,2');
+
+			rows = [{ id: '1' }, { id: '2' }, { id: '3' }];
+			await until(() => shown.at(-1) === '1,2,3', 'load after recovery');
+			expect(store.hasMore).toBe(true);
+			await store.loadMore();
+			expect(shown.at(-1)).toBe('1,2,3,9');
+		} finally {
+			unsub?.();
+			client?.close();
+			await server.close();
+		}
+	});
+
 	it('isolates inner body breakers, room degraded snapshots, room init breakers, no-fallback breakers, and plain RPCs', async () => {
 		const { vi } = await import('vitest');
 		vi.resetModules();
