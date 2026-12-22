@@ -5928,11 +5928,13 @@ type PipeJoinStep<As, V> = PipeTransform & { readonly __streamStep?: { as: As; v
 export namespace pipe {
 	/**
 	 * Filter items from initial data. Does NOT apply to live events.
+	 * An async predicate runs for all items at once and the load waits for it.
+	 * If it throws or rejects, the load fails.
 	 * Cannot be combined with `staleAfterMs` or `invalidateOn` (refused with
 	 * `VALIDATION` at declaration), because background reloads broadcast one
 	 * `refreshed` event to every subscriber of the topic.
 	 */
-	function filter(predicate: (ctx: LiveContext, item: any) => boolean): PipeRowStep;
+	function filter(predicate: (ctx: LiveContext, item: any) => boolean | Promise<boolean>): PipeRowStep;
 	/** Sort initial data by a field. */
 	function sort(field: string, direction?: 'asc' | 'desc'): PipeRowStep;
 	/** Cap initial data to N items. */

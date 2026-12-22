@@ -24,6 +24,8 @@ export const myNotifications = pipe(
 );
 ```
 
+The `pipe.filter` predicate may be async. It then runs for all rows at once, and the rows keep their order. If it throws or rejects, the load fails and the subscriber gets the error.
+
 A loader that filters by user does not filter live events. The topic does.
 
 Piped streams skip [`delta.diff`](delta-sync.md#delta-sync). Sorting and limiting only the changed rows could leave the wrong items in view. If the client's version is stale or the server cannot verify it, the loader rebuilds the full list, even when the client also sends a sequence number.

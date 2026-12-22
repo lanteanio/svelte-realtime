@@ -5549,12 +5549,37 @@ export function pipe(stream, ...transforms) {
 }
 
 /**
+ * Finish a `pipe.filter` from the first row whose answer is a promise. The
+ * predicate runs for the other rows at once, and the rows keep their order.
+ * @param {(ctx: any, item: any) => any} predicate
+ * @param {any} ctx
+ * @param {any[]} data
+ * @param {number} from
+ * @param {any} first The answer for that row.
+ * @param {any[]} kept The rows kept before it.
+ */
+async function _filterAsync(predicate, ctx, data, from, first, kept) {
+	const answers = [first];
+	const { length } = data;
+	try {
+		for (let i = from + 1; i < length; i++) answers.push(predicate(ctx, data[i]));
+	} catch (error) {
+		// The load fails with this error. An answer that rejects later must not end the process.
+		Promise.allSettled(answers);
+		throw error;
+	}
+	const settled = await Promise.all(answers);
+	for (let i = 0; i < settled.length; i++) if (settled[i]) kept.push(data[from + i]);
+	return kept;
+}
+
+/**
  * Filter transform: removes items that don't match the predicate from
  * the INITIAL data only. For per-event projection on a live stream,
  * use the `transform` option on `live.stream({ transform })` - it
  * fires for both the initial load and every live publish.
  *
- * @param {(ctx: any, item: any) => boolean} predicate
+ * @param {(ctx: any, item: any) => boolean | Promise<boolean>} predicate
  * @returns {{ transformInit: Function }}
  */
 pipe.filter = function pipeFilter(predicate) {
@@ -5562,7 +5587,19 @@ pipe.filter = function pipeFilter(predicate) {
 		__usesCtx: true,
 		transformInit(data, ctx) {
 			if (!Array.isArray(data)) return data;
-			return data.filter(item => predicate(ctx, item));
+			/** @type {any[]} */
+			const kept = [];
+			const { length } = data;
+			for (let i = 0; i < length; i++) {
+				const item = data[i];
+				const keep = predicate(ctx, item);
+				if (keep === true) kept.push(item);
+				else if (keep) {
+					if (typeof keep.then === 'function') return _filterAsync(predicate, ctx, data, i, keep, kept);
+					kept.push(item);
+				}
+			}
+			return kept;
 		}
 	};
 };

@@ -69,6 +69,8 @@ live.rateLimit({ points: 2, window: 1000, key: ctx => check(ctx) }, ctx => check
 live.lock(ctx => check(ctx), ctx => check(ctx));
 live.idempotent({ keyFrom: ctx => check(ctx) }, ctx => check(ctx));
 pipe.filter((ctx, item) => { check(ctx); return true; });
+pipe.filter(async (ctx, item) => { check(ctx); return true; });
+pipe.filter(live.access.any(live.access.role({ admin: true })));
 const socketCheck = <T extends User>(user: T & (0 extends (1 & T) ? never : unknown)) => user.id;
 const hooks: CreateMessageOptions = {
   beforeExecute: ws => { socketCheck(ws.getUserData()); },
