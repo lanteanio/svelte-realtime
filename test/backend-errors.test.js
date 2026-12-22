@@ -197,6 +197,20 @@ it('reports live.tenant().publish without an active server platform once', async
 	assertExactDeploymentFault(faults[0], 'tenant-platform', message);
 });
 
+it('reports live.shared.publish without an active server platform once', async () => {
+	const observation = await setup();
+	const message = 'live.shared.publish requires an active server platform; call it after the realtime server is wired (inside a handler use ctx.shared.publish instead).';
+	const handler = server.live(() => server.live.shared.publish('feed-' + marker, 'created', { secret: marker }));
+	for (let i = 0; i < 2; i++) {
+		expect(await reply(handler, observation, mockPlatform(), [])).toMatchObject({
+			ok: false, code: 'INTERNAL', error: message
+		});
+	}
+	const faults = observation.records.filter(record => record.event === 'deployment.capability.missing');
+	expect(faults).toHaveLength(1);
+	assertExactDeploymentFault(faults[0], 'shared-platform', message);
+});
+
 it('reports smooth-command-drain once when the smooth authority lacks command drain limits', async () => {
 	const observation = await setup();
 	server._setSmoothRuntime({
