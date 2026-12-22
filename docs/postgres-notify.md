@@ -40,7 +40,7 @@ Upgrade both packages before relying on stream policies. With `svelte-realtime` 
 
 With both updates, the bridge applies the stream's `transform` and then [redaction](redaction.md) to the data returned by `parse`. In `all` mode each listener does this before local delivery. In `advisory` mode the leader does it before Redis relay. The receiving worker uses that same value. A failing policy drops the row and increments `notify_projection_dropped_total` when metrics are enabled.
 
-To send a [page](pagination.md) as `refreshed`, notify only `data` with an array of rows, `hasMore` and `cursor`. The policy then runs on each row. The bridge does not tell Realtime the event, so an object with any other member counts as one row, and the policy receives it whole.
+To send a [page](pagination.md) as `refreshed`, notify only `data` with an array of rows, `hasMore` and `cursor`. The policy then runs on each row. The bridge does not tell Realtime the event, so an object with any other member counts as one row. The policy then receives it whole, and private fields of the rows in `data` can reach clients.
 
 Load the stream declaration on every potential listener, even workers without local subscribers. A Vite build can hold back a live module until its first call, so add `import './live/orders.js'` to `src/hooks.ws.js`. Use synchronous policies. Give the stream the original fields it needs. Remove duplicate renames and hashes from the trigger or `parse` when you switch.
 
