@@ -728,12 +728,24 @@ const DEFAULT_MAX_DOCUMENT_BYTES = 1048576;
 // may never have seen the last edit, even if the relay accepted it.
 const LEASE_BUSY = new Error('Document persist lease unavailable');
 
+// A renewed lease does not run out while storage is silent. Give it back after
+// this long, so that one stuck call cannot keep every other worker from saving.
+const LEASED_IO_LIMIT_MS = 60_000;
+
 async function _storeClusterSnapshot(rec, crdt, topic, p, attemptSignal) {
 	// Use the same signal for both calls so storage can associate a revision
 	// read by load with this write, even if another attempt starts meanwhile.
 	let signal = attemptSignal;
+	let timer;
+	const limit = new AbortController();
+	const timeUp = new Promise((_, reject) => limit.signal.addEventListener('abort', () => reject(limit.signal.reason)));
+	timeUp.catch(() => {});
 	function bindLease(lease) {
-		if (signal === attemptSignal) signal = AbortSignal.any([attemptSignal, lease.signal]);
+		if (signal === attemptSignal) {
+			signal = AbortSignal.any([attemptSignal, lease.signal, limit.signal]);
+			timer = setTimer(() => limit.abort(new Error('Storage did not answer within ' + LEASED_IO_LIMIT_MS / 1000 + ' seconds')), LEASED_IO_LIMIT_MS);
+			timer?.unref?.();
+		}
 		signal.throwIfAborted();
 	}
 
@@ -764,14 +776,14 @@ async function _storeClusterSnapshot(rec, crdt, topic, p, attemptSignal) {
 		const outcome = await crdt.persistWithLease(topic, {
 			load: typeof p.load === 'function' ? (_, lease) => {
 				bindLease(lease);
-				return load();
+				return Promise.race([timeUp, load()]);
 			} : undefined,
 			async store(_, current, lease) {
 				bindLease(lease);
 				// The coordinator only reports whether the callback completed.
-				result = await p.store(topic, current, { fence: lease.fence, signal });
+				result = await Promise.race([timeUp, p.store(topic, current, { fence: lease.fence, signal })]);
 			}
-		}, { merge, getState, alwaysLoad: true });
+		}, { merge, getState, alwaysLoad: true }).finally(() => clearTimer(timer));
 		if (!outcome.acquired) throw LEASE_BUSY;
 		signal.throwIfAborted();
 		if (outcome.aborted || !outcome.stored) throw new Error('Document persist lease ended without a confirmed write');

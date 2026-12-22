@@ -1568,6 +1568,39 @@ describe('live.doc cluster persistence and sync replies (real replica)', () => {
 		}
 	});
 
+	it.each(['load', 'store'])('gives the lease back and tries again when %s never answers', async (phase) => {
+		const crdt = fakeCrdtCluster();
+		crdt.persistWithLease = renewedLease();
+		const silent = new Promise(() => {});
+		const load = vi.fn().mockResolvedValue(null).mockResolvedValueOnce(null);
+		const store = vi.fn();
+		(phase === 'load' ? load : store).mockReturnValueOnce(silent);
+		const onError = vi.fn();
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			const { declKey, topic } = await saveOnClose(crdt, { load, store }, onError);
+			const { signal } = load.mock.calls[1][1];
+			await vi.advanceTimersByTimeAsync(59_000);
+			expect(signal.aborted).toBe(false);
+			expect(crdt.persistWithLease).toHaveBeenCalledOnce();
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(signal.aborted).toBe(true);
+			expect(onError).toHaveBeenCalledOnce();
+			expect(onError.mock.calls[0][0].message).toContain('within 60 seconds');
+			await expect(crdt.persistWithLease.mock.results[0].value).rejects.toThrow();
+			expect(crdt.hasTopic(declKey, topic)).toBe(true);
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(store).toHaveBeenCalledTimes(phase === 'load' ? 1 : 2);
+			expect(decode(store.mock.calls.at(-1)[1])).toEqual({ local: 1 });
+			expect(crdt.hasTopic(declKey, topic)).toBe(false);
+			const timers = vi.getTimerCount();
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(vi.getTimerCount()).toBe(timers);
+		} finally {
+			log.mockRestore();
+		}
+	});
+
 	it.each(['load', 'store'])('erasure aborts a pending fenced %s and prevents a late merge or write', async (phase) => {
 		const crdt = fakeCrdtCluster();
 		crdt.persistWithLease = renewedLease();

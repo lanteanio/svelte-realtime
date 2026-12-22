@@ -5326,7 +5326,7 @@ type CrdtLoadResult = CrdtClusterBytes | null | undefined;
 interface CrdtPersistInfo {
 	/** Compare strictly against the stored fence and check the revision read under this lease. */
 	readonly fence: number;
-	/** Shared with the merge load. Aborted on lease loss, erasure or teardown. */
+	/** Shared with the merge load. Aborted on lease loss, erasure, teardown or after 60 seconds. */
 	readonly signal: AbortSignal;
 }
 

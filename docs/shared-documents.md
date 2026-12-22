@@ -199,11 +199,13 @@ and how to opt into typed state vectors and replies with `binaryBytes: true`.
 
 Each worker serves its own replica and relays edits to peers. With `persist` and a coordinator that offers `persistWithLease`, the worker takes a lease for each write. It syncs with peers, merges the stored snapshot into its replica and sends recovered edits to local subscribers and peers. It then writes the current full state. The Redis coordinator renews the lease during storage and releases it when the write settles. Budget for a snapshot read and a sync round per write. Redis Cluster waits the full sync window, 2 seconds by default.
 
+`load` and `store` have 60 seconds together. After that their signal aborts, another worker can take the lease, and the failure is reported and retried like any other.
+
 If another worker holds the lease, the replica stays in memory even after the last subscriber leaves. It can still answer sync requests and retries quietly after `max(1000, debounceMaxWait)` ms. A lost lease or failed storage call also keeps the replica for retry and reports the failure through `onError`. Unsaved edits in memory can still be lost if the process exits.
 
 ### Protecting a snapshot from late writes
 
-`persist.store(topic, bytes, { fence, signal })` receives the same `AbortSignal` as the merge `load(topic, { signal })`. It aborts on detected lease loss, erasure or teardown. Cancel pending I/O when possible. A write already sent to storage can still complete after a new worker takes over.
+`persist.store(topic, bytes, { fence, signal })` receives the same `AbortSignal` as the merge `load(topic, { signal })`. It aborts on detected lease loss, erasure, teardown or after the 60 seconds. Cancel pending I/O when possible. A write already sent to storage can still complete after a new worker takes over.
 
 To prevent that overwrite, merge updates atomically in storage or enforce both checks below in the same transaction that writes the snapshot.
 

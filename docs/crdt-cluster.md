@@ -100,7 +100,9 @@ renewed through the following calls and release it when they settle.
    integer fence and the same signal as for the load.
 3. Abort the signal if ownership is lost and skip any remaining calls.
    Return `{ acquired, fresh, fence, stored, aborted }`. Set `aborted` even
-   if the store completed after lease loss. Let hook failures reject.
+   if the store completed after lease loss. Let hook failures reject and
+   release the lease then too. Realtime rejects after 60 seconds if storage
+   never answers.
 
 Older coordinators can return `{ acquired, fresh }` from
 `acquirePersistDetailed(topic)` to trigger the merge on a new lease.
