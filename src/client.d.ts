@@ -153,9 +153,10 @@ export interface RpcClientHelpers<
 	 *
 	 * @example
 	 * ```js
-	 * // Idempotent retry
-	 * const key = crypto.randomUUID();
-	 * await createOrder.with({ idempotencyKey: key })(payload);
+	 * // Idempotent retry: make the key once per order, outside the click handler.
+	 * // A second click or a retry has to send the same key.
+	 * const draft = { key: crypto.randomUUID(), order: { sku: 'A-1', quantity: 1 } };
+	 * const submit = () => createOrder.with({ idempotencyKey: draft.key })(draft.order);
 	 *
 	 * // Long-running query: wait up to 2 minutes
 	 * const report = await generateReport.with({ timeout: 120_000 })(params);

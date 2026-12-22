@@ -114,10 +114,38 @@ it('creates one order per client order id and one charge per payment', async () 
 	const firstClick = pay();
 	await expect.poll(() => charges.length).toBe(1);
 	expect(await Promise.all([firstClick, pay()])).toEqual([{ id: 'ch_1' }, { id: 'ch_1' }]);
-	const { submit } = await runExample(findExample('docs/idempotency.md', 'draft.key'),
-		{ '$live/orders': { createOrder: tab.__rpc('payments/charge') } });
-	expect([await submit(), await submit()]).toEqual([{ id: 'ch_2' }, { id: 'ch_2' }]);
-	expect(charges).toEqual([{ amount: 4200 }, { sku: 'A-1', quantity: 1 }]);
+	expect(charges).toEqual([{ amount: 4200 }]);
+});
+
+it('runs each new order and payment of the idempotency guide once', async () => {
+	const guide = (text) => findExample('docs/idempotency.md', text);
+	const orders = [];
+	const charges = [];
+	const { createOrder } = await runExample(guide('keyFrom: (ctx, input)'), modules, {
+		OrderSchema: schema((value) => value),
+		db: { orders: { insert: async (row) => { orders.push(row); return { id: orders.length, ...row }; } } }
+	});
+	const { charge } = await runExample(guide('stripe.charge(input)'), modules, {
+		PaymentSchema: schema((value) => value),
+		stripe: { charge: async (input) => { charges.push(input); return { id: 'ch_' + charges.length }; } }
+	});
+	__register('orders/createOrder', createOrder);
+	__register('payments/charge', charge);
+	const tab = await openTab(await start(), 'u1');
+	const { newDraft, submit } = await runExample(guide('newDraft'), { '$live/orders': { createOrder: tab.__rpc('orders/createOrder') } });
+	const { newPayment, pay } = await runExample(guide('newPayment'), { '$live/payments': { charge: tab.__rpc('payments/charge') } });
+
+	const drafts = [newDraft('A-1'), newDraft('B-2'), newDraft('A-1')];
+	const answers = [];
+	for (const draft of [...drafts, drafts[0]]) answers.push((await submit(draft)).id);
+	expect(answers).toEqual([1, 2, 3, 1]);
+	expect(orders.map(({ sku }) => sku)).toEqual(['A-1', 'B-2', 'A-1']);
+
+	const payments = [newPayment(10), newPayment(20), newPayment(10)];
+	const receipts = [];
+	for (const payment of [...payments, payments[0]]) receipts.push((await pay(payment)).id);
+	expect(receipts).toEqual(['ch_1', 'ch_2', 'ch_3', 'ch_1']);
+	expect(charges).toEqual([{ amount: 10 }, { amount: 20 }, { amount: 10 }]);
 });
 
 it('charges once when the reply is lost and the user pays again', async () => {

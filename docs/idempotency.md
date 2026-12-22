@@ -18,14 +18,37 @@ export const createOrder = live.idempotent(
 ```
 
 ```js
-// Client: envelope-supplied key. Make it once per order and keep it with the
-// draft, outside the click handler. A second click or a retry has to send the
-// same key, otherwise the order is created again.
+// Client: make the ID once per order and keep it with the draft, outside the
+// click handler. A second click or a retry has to send the same ID, otherwise
+// the order is created again.
 import { createOrder } from '$live/orders';
 
-const draft = { key: crypto.randomUUID(), order: { sku: 'A-1', quantity: 1 } };
+export const newDraft = (sku) => ({ clientOrderId: crypto.randomUUID(), sku, quantity: 1 });
 
-export const submit = () => createOrder.with({ idempotencyKey: draft.key })(draft.order);
+export const submit = (draft) => createOrder(draft);
+```
+
+Make `clientOrderId` a required field of `OrderSchema`. Without it, all orders of a user would share one key.
+
+If the arguments carry no ID of their own, leave out `keyFrom` and send the key next to them:
+
+```js
+// Server: the client supplies the key
+import { live } from 'svelte-realtime/server';
+
+export const charge = live.idempotent(
+  { ttlSeconds: 48 * 3600 },
+  live.validated(PaymentSchema, async (ctx, input) => stripe.charge(input))
+);
+```
+
+```js
+// Client: again one key per payment, made outside the click handler
+import { charge } from '$live/payments';
+
+export const newPayment = (amount) => ({ key: crypto.randomUUID(), input: { amount } });
+
+export const pay = (payment) => charge.with({ idempotencyKey: payment.key })(payment.input);
 ```
 
 ## Choose and reuse a key
