@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { __register, handleRpc, LiveError } from '../src/server.js';
+import { __register, handleRpc, live, LiveError } from '../src/server.js';
+import { resetRuntimeEnv, setRuntimeEnv } from '../src/shared/runtime.js';
 import { createTestContext } from '../src/testing.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
@@ -183,5 +184,36 @@ describe('per-operation request correlation', () => {
 		await vi.waitFor(() => expect(platform.sent).toHaveLength(1));
 
 		expect(platform.sent[0].data.batch.map((item) => item.requestId)).toEqual(['batch-a', 'batch-b']);
+	});
+
+	it('gives every call without an id its own one from a single UUID', async () => {
+		const platform = mockPlatform();
+		const ws = mockWs();
+		const seen = [];
+		__register('correlation/volatile', live.volatile((ctx) => { seen.push([ctx.requestId, ctx.platform.requestId]); }));
+		const uuid = vi.fn(() => 'aaaaaaaa-0000-4000-8000-00000000000' + uuid.mock.calls.length);
+		const run = async () => {
+			seen.length = 0;
+			setRuntimeEnv({ rng: { uuid } });
+			for (let i = 0; i < 3; i++) handleRpc(ws, toArrayBuffer({ rpc: 'correlation/volatile', args: [] }), platform);
+			await vi.waitFor(() => expect(seen).toHaveLength(3));
+			return seen.map(([requestId]) => requestId);
+		};
+		try {
+			const first = await run();
+			expect(uuid).toHaveBeenCalledTimes(1);
+			expect(first).toEqual([1, 2, 3].map(n => 'aaaaaaaa-0000-4000-8000-000000000001-' + n));
+			for (const [requestId, platformRequestId] of seen) expect(platformRequestId).toBe(requestId);
+
+			// Another environment is another run, for example of a simulation.
+			expect(await run()).toEqual([1, 2, 3].map(n => 'aaaaaaaa-0000-4000-8000-000000000002-' + n));
+
+			// The id alone does not make a call one-way.
+			handleRpc(ws, toArrayBuffer({ rpc: 'correlation/volatile', id: first[0], args: [] }), platform);
+			await vi.waitFor(() => expect(platform.sent).toHaveLength(1));
+			expect(platform.sent[0]).toMatchObject({ event: first[0], data: { ok: true } });
+		} finally {
+			resetRuntimeEnv();
+		}
 	});
 });

@@ -700,6 +700,42 @@ describe('other call shapes', () => {
 		await settle();
 	});
 
+	it.each([false, true])('tells a handler that a one-way call was refused, and none that expects a reply (tracing %s)', async (enabled) => {
+		const { CALL_ONE_WAY, ON_CALL_REFUSED } = await import('../src/server/registration.js');
+		const { _bindIngressRpcPolicy, _executeIngressRpc } = await import('../src/server/dispatch.js');
+		api.configureRpc({ maxQueue: 0 });
+		let finish;
+		const oneWay = [];
+		const move = api.live((ctx) => { oneWay.push(ctx[CALL_ONE_WAY]); return new Promise(resolve => { finish = resolve; }); }, { perRouteConcurrent: 1 });
+		const refused = vi.fn();
+		const trace = { enabled, run: vi.fn((_name, _options, call) => call()) };
+		move[ON_CALL_REFUSED] = refused;
+		api.__register('shape/told', move);
+		const ws = mockWs({ id: 'u' }), platform = Object.assign(mockPlatform(), { trace });
+		_bindIngressRpcPolicy(ws, platform, api.message);
+		const json = value => api.handleRpc(ws, toArrayBuffer({ rpc: 'shape/told', args: [value] }), platform);
+		const binary = value => expect(_executeIngressRpc(ws, platform, 'shape/told', [value], () => true)).toBeNull();
+		for (const [send, name] of [[json, 'json'], [binary, 'binary']]) {
+			send(name + ' runs');
+			await settle();
+			send(name + ' refused');
+			await settle();
+			expect(refused).toHaveBeenLastCalledWith(ws, platform, [name + ' refused']);
+			finish();
+			await settle();
+		}
+		api.handleRpc(ws, text('shape/told', 'asks', ['runs']), platform);
+		await settle();
+		api.handleRpc(ws, text('shape/told', 'asks-too', ['refused']), platform);
+		await settle();
+		finish();
+		await settle();
+		expect(trace.run.mock.calls.length > 0).toBe(enabled);
+		expect(refused).toHaveBeenCalledTimes(2);
+		expect(oneWay).toEqual([true, true, false]);
+		expect(replies(platform).get('asks-too')).toMatchObject({ ok: false, code: 'OVERLOADED' });
+	});
+
 	it('admits binary calls and answers a refused one OVERLOADED', async () => {
 		api.configureRpc({ perConnectionConcurrent: 1, maxQueue: 0 });
 		let finish;

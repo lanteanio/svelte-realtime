@@ -6,7 +6,7 @@ Use these labels for logs and joins. They cannot establish identity or permissio
 
 **Incoming requests**
 
-The WebSocket client generates an ID for each RPC envelope. Realtime refuses an empty ID or one [longer than 128 characters](production-limits.md#rpc-id-length-max-128-characters) with `INVALID_REQUEST`. An accepted ID with characters outside printable ASCII still names the reply, but handlers see a fresh one. Both `ctx.requestId` and the operation's `ctx.platform.requestId` expose the result.
+The WebSocket client generates an ID for each RPC envelope. Realtime refuses an empty ID or one [longer than 128 characters](production-limits.md#rpc-id-length-max-128-characters) with `INVALID_REQUEST`. An accepted ID with characters outside printable ASCII still names the reply, but handlers see a fresh one. A fire-and-forget call arrives without an ID, so the server gives it one: a UUID that stays the same for the process or worker thread, followed by a hyphen and a counter. Both `ctx.requestId` and the operation's `ctx.platform.requestId` expose the result.
 
 HTTP handlers use the `X-Request-ID` header or generate an ID if the header is absent.
 

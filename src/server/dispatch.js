@@ -7,7 +7,7 @@
 import { MAX_RPC_BATCH_CALLS } from '../shared/rpc-limits.js';
 import { isPage } from '../shared/merge.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
-import { monotonicNow, randomUuid } from '../shared/runtime.js';
+import { getRuntimeEnv, monotonicNow, randomUuid } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { _handlerOf } from './stream-declaration.js';
 import { CALL_HANDLER, CALL_ONE_WAY, CALL_PATH, ON_CALL_REFUSED, _assertRegistrationRevision } from './registration.js';
@@ -1107,8 +1107,26 @@ function _reportDispatchFailure() {
 	_settled.then(_dispatchFailed);
 }
 
-/** Internal marker for fire-and-forget volatile RPC envelopes (unforgeable from client JSON). */
-const _volatileMsgs = new WeakSet();
+/** @type {object | null} */
+let _callIdEnv = null;
+let _callIdPrefix = '';
+let _callIdCount = 0;
+
+/**
+ * An id for a call that arrived without one. Games send such calls 60 times a
+ * second per player, so one UUID per server thread and a counter replace a
+ * UUID per call. A swapped runtime environment starts a new series.
+ */
+function _nextCallId() {
+	const env = getRuntimeEnv();
+	if (env !== _callIdEnv) {
+		_callIdPrefix = randomUuid() + '-';
+		_callIdCount = 0;
+		_callIdEnv = env;
+	}
+	// V8 keeps decimal strings of numbers in a cache, which outlive the call there.
+	return _callIdPrefix + (++_callIdCount).toString(36);
+}
 
 /**
  * Execute a fire-and-forget RPC. Runs the full handler chain (middleware,
@@ -1129,20 +1147,25 @@ const _volatileMsgs = new WeakSet();
  * @param {(fn: any, args: any[]) => boolean} [accepts] - decides on the resolved handler
  *   and args before anything else runs; a refused call runs nothing
  */
-async function _executeVolatileRpc(ws, msg, platform, options, accepts) {
+function _executeVolatileRpc(ws, msg, platform, options, accepts) {
+	/** @type {any} */ (msg).id = _nextCallId();
+	// No _respond - fire-and-forget contract.
+	return _IS_DEV && accepts === undefined
+		? _executeCheckedVolatileRpc(ws, msg, platform, options)
+		: _executeSingleRpc(ws, /** @type {any} */ (msg), platform, options, undefined, accepts, true);
+}
+
+/** Development only: also warn about a handler that is not marked volatile. */
+async function _executeCheckedVolatileRpc(ws, msg, platform, options) {
 	const path = msg.rpc;
 	// A lazy entry is checked after the call has loaded it, so a module that
 	// fails to load is imported once per call, not twice.
 	// An ingress call names only handlers its kind declares, and a refused one
 	// is reported by that kind: neither is a misused fire-and-forget call.
-	const warn = _IS_DEV && accepts === undefined;
-	const entry = warn ? registry.get(path) : null;
-	const checkAfter = warn && (!entry || !!(/** @type {any} */ (entry).__lazy));
+	const entry = registry.get(path);
+	const checkAfter = !entry || !!(/** @type {any} */ (entry).__lazy);
 	if (entry && !checkAfter) _warnUnmarkedVolatile(path, entry);
-	/** @type {any} */ (msg).id = randomUuid();
-	_volatileMsgs.add(msg);
-	await _executeSingleRpc(ws, /** @type {any} */ (msg), platform, options, undefined, accepts);
-	// No _respond - fire-and-forget contract.
+	await _executeSingleRpc(ws, msg, platform, options, undefined, undefined, true);
 	if (checkAfter) {
 		const fn = registry.get(path);
 		if (fn && !/** @type {any} */ (fn).__lazy) _warnUnmarkedVolatile(path, fn);
@@ -1250,13 +1273,13 @@ function _trySmoothCommand(binding, platform, path, args, options, accepts, data
 	let ctx;
 	try {
 		if (handler.contextual) {
-			ctx = _buildCtx(user, ws, platform, _getCtxHelpers(platform), null, undefined, _operationRequestId(randomUuid()));
+			ctx = _buildCtx(user, ws, platform, _getCtxHelpers(platform), null, undefined, _nextCallId());
 			_startCall(ctx, permit, route.ticks === 0 ? -1 : rpcTick + route.ticks);
 		}
 		_assertRegistrationRevision(revision);
 		run(ctx || binding, args, data);
 	} catch (error) {
-		if (!(error instanceof LiveError)) _reportRpcError(path, ctx?.requestId ?? _operationRequestId(randomUuid()), error);
+		if (!(error instanceof LiveError)) _reportRpcError(path, ctx?.requestId ?? _nextCallId(), error);
 	} finally {
 		_releaseRpc(route, permit, ctx ? _endCall(ctx) : null);
 		_exitInFlight();
@@ -2174,8 +2197,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
  * waits for it to settle. Counting happens before the first `await` so there is
  * no gap between the gate check and the in-flight increment.
  */
-async function _executeSingleRpc(ws, msg, platform, options, track, accepts) {
-	const requestId = _operationRequestId(msg.id);
+async function _executeSingleRpc(ws, msg, platform, options, track, accepts, isVolatile = false) {
+	const requestId = isVolatile ? msg.id : _operationRequestId(msg.id);
 	const protocolRejection = _protocolRejection(ws, platform);
 	if (protocolRejection) {
 		_recordRejectedRpc(msg.rpc, protocolRejection.code, ws);
@@ -2193,15 +2216,15 @@ async function _executeSingleRpc(ws, msg, platform, options, track, accepts) {
 				kind: 'server',
 				parent: platform.traceContext,
 				attributes: { 'rpc.system': 'svelte-realtime' }
-			}, () => _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts))
-			: await _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts);
+			}, () => _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts, isVolatile))
+			: await _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts, isVolatile);
 		return _withFailureRequestId(result, requestId);
 	} finally {
 		_exitInFlight();
 	}
 }
 
-async function _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts) {
+async function _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts, isVolatile) {
 	const { rpc: path, id, args: rawArgs, stream: isStream, cursor: clientCursor } = msg;
 	const _metricsStart = state.metricsInstruments ? monotonicNow() : 0;
 
@@ -2271,7 +2294,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 	if (/** @type {any} */ (permit).active === undefined) {
 		if (/** @type {any} */ (permit).reason === undefined) permit = await permit;
 		if (/** @type {any} */ (permit).active === undefined) {
-			if (_volatileMsgs.has(msg)) /** @type {any} */ (fn)[ON_CALL_REFUSED]?.(ws, platform, args);
+			if (isVolatile) /** @type {any} */ (fn)[ON_CALL_REFUSED]?.(ws, platform, args);
 			return { id, ..._overloaded(path, /** @type {any} */ (permit), _metricsStart, ws) };
 		}
 	}
@@ -2302,7 +2325,6 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 	const _subscribedRef = { topic: null };
 	// Only a middleware can answer while the chain still runs; the chain's
 	// subscribe bookkeeping is then released when it ends, not here.
-	const isVolatile = _volatileMsgs.has(msg);
 	if (isVolatile) ctx[CALL_ONE_WAY] = true;
 	const isStreamSubscribe = isStream === true && !isVolatile;
 	const _hooks = _hasMiddleware() ? {
