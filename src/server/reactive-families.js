@@ -15,6 +15,7 @@ import { _validateLaneLimit, _validateLaneTimeout, EFFECT_MAX_CONCURRENT, EFFECT
 import { _validateScope, _sharedTopic, _assertLogicalSharedTopic, _SHARED_TOPIC_NS } from './tenant.js';
 import { LiveError } from './live-error.js';
 import { _assertPlainOption } from './plain-value.js';
+import { _checkOptionNames } from './option-names.js';
 
 // Seam: the flag cell/watcher, window-spec validator, and scoped-loader
 // helpers stay in server.js (shared with live.stream and live.room); the
@@ -104,6 +105,7 @@ let _derivedIdCounter = 0;
  * ```
  */
 export const _flagRegister = function flag(topic, initialValue, options) {
+	_checkOptionNames('live.flag', options);
 	const scope = _validateScope(options?.scope);
 	const isShared = scope === 'shared';
 	if (typeof topic !== 'string' || topic.length === 0) {
@@ -233,6 +235,7 @@ function _validateDebounce(label, debounce) {
  * @returns {Function}
  */
 export const _derivedRegister = function derived(sources, fn, options) {
+	_checkOptionNames('live.derived', options);
 	const scope = _validateScope(options?.scope);
 	const isShared = scope === 'shared';
 	if (_hasNestedStream(fn)) throw _nestedStreamError('live.derived()');
@@ -348,6 +351,7 @@ export function _configureDynamicDerived(fn, baseTopic) {
  * @returns {Function}
  */
 export const _effectRegister = function effect(sources, fn, options) {
+	_checkOptionNames('live.effect', options);
 	const scope = _validateScope(options?.scope);
 	const debounce = _validateDebounce('live.effect()', options?.debounce);
 	_validateLaneLimit('live.effect()', 'maxConcurrent', options?.maxConcurrent, 1);
@@ -432,6 +436,7 @@ export const _effectRegister = function effect(sources, fn, options) {
  * @returns {Function}
  */
 export const _aggregateRegister = function aggregate(source, reducers, options) {
+	_checkOptionNames('live.aggregate', options);
 	const scope = _validateScope(options?.scope);
 	const isShared = scope === 'shared';
 	const topic = options.topic;

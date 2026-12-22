@@ -22,6 +22,7 @@ import {
 import { _MULTIPLAYER_NAMESPACE_MEMBERS as _NAMESPACE_MEMBERS } from '../shared/multiplayer-members.js';
 
 import { topicSuffix } from './topic-input.js';
+import { _checkOptionNames } from './option-names.js';
 
 // Seam: the shared topic-fn resolver (_callTopicFn) stays in server.js (used by
 // several live.* families); multiplayer registration reaches it through this,
@@ -181,6 +182,7 @@ function _stampOrder(frame, ctx) {
 }
 
 export const _multiplayerRegister = function multiplayer(config) {
+	_checkOptionNames('live.multiplayer', config);
 	const topicFn = config && config.topic;
 	if (typeof topicFn !== 'function') {
 		throw new Error(

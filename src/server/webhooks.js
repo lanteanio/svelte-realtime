@@ -12,6 +12,7 @@ import { _isSharedTopic, _validateScope, _sharedTopic, _assertLogicalSharedTopic
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _validateLaneLimit } from './work-lane.js';
 import { _bgClock, _bgCount, _bgDone, _bgInflight, _bgDeadLetterChanged } from './background-metrics.js';
+import { _checkOptionNames } from './option-names.js';
 
 /** Webhook configs whose `verify` was reported for returning nothing. @type {WeakSet<object>} */
 const _reportedSilentVerify = new WeakSet();
@@ -59,6 +60,7 @@ async function _handleInboundWebhook(req, config, topic) {
  * @returns {any}
  */
 export const _webhookRegister = function webhook(topic, config) {
+	_checkOptionNames('live.webhook', config);
 	const scope = _validateScope(config?.scope);
 	let wireTopic = topic;
 	if (scope === 'shared') {
@@ -108,6 +110,7 @@ export const _webhookRegister = function webhook(topic, config) {
  * back-compat alias.
  */
 export const _webhooksOutboundRegister = function outbound(sources, config) {
+	_checkOptionNames('live.webhooks.outbound', config);
 	if (!Array.isArray(sources) || sources.length === 0) {
 		throw new Error('[svelte-realtime] live.webhooks.outbound: sources must be a non-empty array of topic names');
 	}

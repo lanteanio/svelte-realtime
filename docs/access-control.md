@@ -140,6 +140,14 @@ In development, one log line per guard says when its return value refused a call
 
 `live.room({ guard })` works the same way. A room guard runs **before** the subscription, so a refused visitor never appears in the room list or the presence roster.
 
+## A protective option under the wrong name
+
+Streams are protected by `access` or `filter`. Rooms, multiplayer rooms, smooth rooms and documents are protected by `guard`. Around `live()`, `live.binary()`, `live.upload()` and `live.derived()` put `live.scoped(predicate, fn)`, or export a [module guard](module-auth.md).
+
+A declaration throws when it gets a protective option it does not have, such as `guard` on a stream, or a misspelled one, such as `acces`. The message names the right form. These are `access`, `filter`, `guard`, `auth`, `authorize`, `validate`, `rateLimit`, `maxSize`, `piiRedact`, `transform` and `authorizeDelivery` on every declaration, and misspellings of whatever else checks, hides or limits something where it exists, such as `ownerOnly` or `privacy`. `vite build` stops with the same message when the option is written directly into the call.
+
+Any other unknown option is ignored and named once in the development log. An option set to `undefined` counts as absent.
+
 ## Masking path existence (`maskNotFound`)
 
 By default, unknown text, batch, binary and upload paths return the same denial as a guard. Anonymous callers get `UNAUTHENTICATED` and signed-in callers get `FORBIDDEN`. Binary and upload type and limit checks run after authorization.

@@ -5,6 +5,7 @@ import { parse } from '@babel/parser';
 import { _readCached } from './source-cache.js';
 import { _canonicalLiveFile, _respellUnder } from './paths.js';
 import { _runtimeExports } from './hooks-exports.js';
+import { _checkDeclarationOptions } from './check-options.js';
 import { _readStringLiteral, _skipStringContent, _findMatchingBrace, _extractTemplatePattern, _parseArrowReturnTemplate, _warnUnsafeExports, _locate, _findInCode } from './scanner.js';
 import { _extractAggregateWindows, _extractFlagDecl, _extractStreamScope, _liveSource } from './extract-options.js';
 import { RPC_EXPORT_PATTERNS, SETUP_CALL_RE, LIVE_EXPORT_RE, STREAM_EXPORT_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, SCOPED_EXPORT_RE, DEPRECATE_EXPORT_RE } from './patterns.js';
@@ -379,6 +380,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 	const modules = files.map(filePath => {
 		const rel = relative(liveDir, filePath).replace(/\\/g, '/').replace(/\.[jt]s$/, '');
 		const raw = _readCached(filePath);
+		if (!development) _checkDeclarationOptions(raw, filePath, `${dir}/${relative(liveDir, filePath).replace(/\\/g, '/')}`);
 		const { scan, text: source } = _liveSource(raw, `${dir}/${rel}`);
 		let known = _plans.get(filePath);
 		if (known?.raw !== raw || known.development !== development) {

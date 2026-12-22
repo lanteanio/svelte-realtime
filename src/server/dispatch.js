@@ -46,6 +46,7 @@ import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authori
 import { RPC_ROUTE, _RPC_DISCONNECTED, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc, _QUEUE_FULL, _CONNECTION_QUEUE_FULL, _CLOSED_WAITING } from './rpc-admission.js';
 import { _roughSize } from './early-events.js';
 import { _lazyGeneration } from './lazy.js';
+import { _checkOptionNames } from './option-names.js';
 
 const textDecoder = new TextDecoder();
 
@@ -813,6 +814,10 @@ export function guard(...parts) {
 			continue;
 		}
 		if (part && typeof part === 'object') {
+			_checkOptionNames('guard', part);
+			if (part.authenticated !== undefined && typeof part.authenticated !== 'boolean') {
+				throw new TypeError('[svelte-realtime] guard(): authenticated must be a boolean');
+			}
 			if (part.authenticated === true) {
 				fns.push(_guardAuthenticated);
 			}

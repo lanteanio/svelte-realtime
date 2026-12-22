@@ -24,6 +24,7 @@ import { _IS_DEV } from './env.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import { _dropResult } from './plain-value.js';
 import { state as _serverState, _closedWs as _smoothClosedWs } from './state.js';
+import { _checkOptionNames } from './option-names.js';
 
 // Seam: the shared topic-fn resolver (_callTopicFn) stays in server.js (used by
 // several live.* families); smooth registration reaches it through this, set at
@@ -6937,6 +6938,7 @@ export async function _smoothResolveShot(rec, name, shooterKey, shooterEntity, c
  * @param {{ topic: string | Function, apply: Function, initial: any, guard?: Function, onAction?: Function, onMissing?: Function, tickMs?: number, broadcastHz?: number, stagger?: boolean, ackHz?: number, noEcho?: boolean, queueCap?: number, maxCommandsPerTick?: number, snapshot?: boolean, snapshotDebounceMs?: number, topicArgs?: number, encodeBinary?: (state: any) => Uint8Array | null, interest?: { radius: number, position: (state: any) => ({ x: number, y: number } | null), lod?: Array<{ within: number, rate: number }>, cell?: number, budget?: number }, wire?: { state?: { pack: (state: any) => any, unpack: (packed: any) => any }, command?: { pack: (cmd: any) => any, unpack: (packed: any) => any } } }} config
  */
 export const _smoothRegister = function smooth(config) {
+	_checkOptionNames('live.smooth', config);
 	if (!config || typeof config !== 'object') {
 		throw new Error('[svelte-realtime] live.smooth() requires a config object\n  See: https://svti.me/smooth');
 	}

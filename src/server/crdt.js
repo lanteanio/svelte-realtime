@@ -22,6 +22,7 @@ import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import { _platformSource } from './ctx.js';
 import { adapterPackage, getPlatformCapabilities, hasPlatformCapability } from './platform-contract.js';
 import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, DOC_RESYNC_EVENT, isDocRefusal } from '../shared/doc-refusal.js';
+import { _checkOptionNames } from './option-names.js';
 
 // Seam: the shared topic-fn resolver (_callTopicFn) stays in server.js (used by
 // several live.* families); crdt registration reaches it through this, set at init.
@@ -1108,6 +1109,7 @@ function _adoptConfig(rec, cfg) {
 
 export function _crdtRegister(kind, config) {
 	const label = 'live.' + kind + '()';
+	_checkOptionNames('live.' + kind, config);
 	if (!config || typeof config !== 'object') {
 		throw new Error('[svelte-realtime] ' + label + ' requires a config object\n  See: https://svti.me/doc');
 	}

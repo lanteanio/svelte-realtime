@@ -38,6 +38,7 @@ function _publishOwnerChange(ctx, topic, change, publishWire = ctx._publishWire)
 }
 
 import { topicSuffix } from './topic-input.js';
+import { _checkOptionNames } from './option-names.js';
 
 // A room publishes its own streams on its topic plus one of these endings. A
 // room whose topic ends in one would share that topic with a stream of another
@@ -87,6 +88,7 @@ export function installRoom(seams) {
 let _roomsEnumSeq = 0;
 
 export const _roomRegister = function room(config) {
+	_checkOptionNames('live.room', config);
 	const {
 		topic: topicFn,
 		init: initFn,

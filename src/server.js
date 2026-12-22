@@ -76,6 +76,7 @@ import {
 	_openDerived
 } from './server/state.js';
 import { _IS_DEV } from './server/env.js';
+import { _checkOptionNames } from './server/option-names.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from './error-registry.js';
 import { _installTenantSubscribeGate, _createSubscribeHooks, _forgetGuardedTopic } from './server/subscribe-gate.js';
 import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers, _releaseCursorPublisherTopic } from './server/presence.js';
@@ -2030,6 +2031,7 @@ export function _declaredExport(fn) {
  * @returns {T}
  */
 export function live(fn, options) {
+	_checkOptionNames('live', options);
 	// Streams, rooms and documents hold their state under their own identity.
 	const primitive = _hasNestedStream(fn);
 	if (typeof fn !== 'function' && !primitive) throw new TypeError('[svelte-realtime] live(fn) expects a handler function');
@@ -2660,6 +2662,7 @@ function _installProjection(fn, projection, pattern, coalescing, replayRegistrat
  * @returns {Function}
  */
 live.stream = function stream(topic, initFn, options) {
+	_checkOptionNames('live.stream', options);
 	if (topicFamily(topic)) throw new TypeError('A static stream overlaps a topicMetadata family');
 	if (typeof topic !== 'string' && typeof topic !== 'function') {
 		throw new TypeError('[svelte-realtime] live.stream(topic, initFn) expects a string or a synchronous function as the topic');
@@ -3010,6 +3013,7 @@ live.stream = function stream(topic, initFn, options) {
  * @returns {Function}
  */
 live.channel = function channel(topic, options) {
+	_checkOptionNames('live.channel', options);
 	if (topicFamily(topic)) throw new TypeError('A static channel overlaps a topicMetadata family');
 	if (typeof topic === 'string' && topic.startsWith('__')) {
 		throw new Error(`[svelte-realtime] live.channel topic '${topic}' uses reserved prefix '__'\n  See: https://svti.me/streams`);
@@ -3063,6 +3067,7 @@ live.channel = function channel(topic, options) {
  * @returns {Function}
  */
 live.binary = function binary(fn, options) {
+	_checkOptionNames('live.binary', options);
 	_assertRpcWrapperTarget('live.binary()', fn);
 	if (/** @type {any} */ (fn)?.__isUpload === true) throw new LiveError('VALIDATION', '[svelte-realtime] live.binary() cannot wrap live.upload(); export the upload itself\n  See: https://svti.me/uploads');
 	validateFunctionTimeout(options?.timeout);
@@ -3094,6 +3099,7 @@ live.binary = function binary(fn, options) {
  * @returns {Function}
  */
 live.upload = function upload(fn, options) {
+	_checkOptionNames('live.upload', options);
 	_assertRpcWrapperTarget('live.upload()', fn);
 	validateFunctionTimeout(options?.timeout);
 	fn = _handlerExport(fn);
@@ -3715,6 +3721,7 @@ export function onError(handler) {
  * @returns {Function}
  */
 live.cron = function cron(schedule, topic, fn, options) {
+	_checkOptionNames('live.cron', options);
 	const scope = _validateScope(options?.scope);
 	let wireTopic = topic;
 	if (scope === 'shared') {
@@ -6836,6 +6843,7 @@ const subscriberOwners = new WeakMap();
  */
 export function realtime(config) {
 	const cfg = config || {};
+	_checkOptionNames('realtime', cfg);
 	const messageHook = cfg.message === undefined ? message : cfg.message;
 	if (typeof messageHook !== 'function') throw new TypeError('[svelte-realtime] realtime({ message }) requires a message hook function');
 	const { bus, leader, upgrade: upgradeFn, onError, tenant, admin, webhooks, protocolVersion, maskNotFound, authorizeWireSubscribe, allowUnscopedTopics, privacySecret, aggregateGenerationStore, authorizeDelivery, deliveryAuthorizationOptions, rpc, subscribe: appSubscribe, subscribeBatch: appSubscribeBatch, platformContract } = cfg;
