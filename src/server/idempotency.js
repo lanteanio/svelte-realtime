@@ -5,10 +5,11 @@ import { state as serverState } from './state.js';
 import { LiveError } from './live-error.js';
 import { _assertWrapperName, _checkResultOwner, _resultPath, _wrapperState } from './registration.js';
 import { _RPC_DISCONNECTED, _RPC_DEADLINE } from './rpc-admission.js';
-import { _assertRpcWrapperTarget, _copyUploadMeta, _setRouteWrapper } from './stream-declaration.js';
+import { _assertRpcWrapperTarget, _copyUploadMeta, _markLayer, _setRouteWrapper } from './stream-declaration.js';
 import { _tenantKey, _isTenancyEnabled } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _workOrigin } from './ctx.js';
+import { _callTracked, _canFallBack, _onlyFallback, _passOn, _passOnShared } from './breaker.js';
 import { _currentLock, _runLocked } from './lock-signal.js';
 import { _assertPlainOption, _plainValue } from './plain-value.js';
 import { createHash } from 'node:crypto';
@@ -522,7 +523,12 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 		};
 		return {
 			acquired: true,
-			async commit(value) {
+			/**
+			 * Keep `value` and give it to the callers that wait for it, or
+			 * only give it to them when it is a fallback.
+			 * @param {any} value @param {boolean} [fallback]
+			 */
+			async commit(value, fallback = false) {
 				if (settled) return;
 				settled = true;
 				stopRunning();
@@ -535,7 +541,7 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 				// purge, matching the old cached-wall over-drop.
 				const tomb = activeUser?.purgedAt;
 				const forgotten = tomb !== undefined && tomb + _IDEMPOTENCY_FORGET_GRACE_MS >= acquiredAt;
-				if (ttlMs > 0 && !forgotten) {
+				if (ttlMs > 0 && !forgotten && !fallback) {
 					const expiresAt = runtimeNow() + ttlMs;
 					results.set(key, { value, expiresAt });
 					if (expiresAt < nextExpiry) nextExpiry = expiresAt;
@@ -552,7 +558,7 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 				inflight.delete(key);
 				if (!results.has(key)) _releaseCapacity(key);
 				_releaseUser(idemUser, activeUser);
-				if (resolveInflight) resolveInflight({ value });
+				if (resolveInflight) resolveInflight({ value, fallback });
 			},
 			async abort() {
 				if (settled) return;
@@ -613,7 +619,7 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 				try { settled = await inflight.get(key); } catch { settled = undefined; }
 				if (settled !== undefined) {
 					_releaseUser(idemUser, activeUser);
-					return { result: settled.value };
+					return { result: settled.value, fallback: settled.fallback };
 				}
 				const re = results.get(key);
 				if (re && re.expiresAt > runtimeNow()) {
@@ -1009,7 +1015,7 @@ const _liveIdempotent = function idempotent(config, fn) {
 	const keyFrom = cfg.keyFrom || null;
 	const customStore = cfg.store || null;
 
-	const bind = (/** @type {Function} */ target, own = _wrapperState()) => async function idempotentWrapper(ctx, ...args) {
+	const bind = (/** @type {Function} */ target, own = _wrapperState(), falls = _canFallBack(target, true), breaker = _onlyFallback(target)) => async function idempotentWrapper(ctx, ...args) {
 		const userKey = keyFrom ? _plainValue(keyFrom(ctx, ...args), 'live.idempotent: keyFrom') : ctx._idempotencyKey;
 		if (!userKey) return target(ctx, ...args);
 		// Cap key length at 256 UTF-16 code units. This
@@ -1053,14 +1059,21 @@ const _liveIdempotent = function idempotent(config, fn) {
 		let slot = await store.acquire(key, ttlSec, acquireMeta);
 		for (;;) {
 			if (slot && slot.acquired) {
-				let data;
+				let data, run;
 				try {
-					data = await target(ctx, ...args);
+					if (falls) run = _callTracked(target, ctx, args, breaker);
+					data = await (run ? run.answer : target(ctx, ...args));
 				} catch (err) {
 					// PRE-COMMIT handler failure: nothing was recorded, so release the
 					// slot and let a legitimate retry run the handler again.
 					try { await slot.abort(); } catch {}
 					throw err;
+				}
+				// A breaker answered and the handler did not run, so a retry has to.
+				if (run?.fallback) {
+					_passOn(run);
+					try { await (store === _defaultIdempotencyStore ? slot.commit({ [_ENV]: 1, [_FP]: fp, [_VAL]: data }, true) : slot.abort()); } catch {}
+					return data;
 				}
 				// Handler succeeded; its effect has run. A commit failure now is
 				// AMBIGUOUS - the store may have durably applied the record and only
@@ -1114,6 +1127,7 @@ const _liveIdempotent = function idempotent(config, fn) {
 						'the work for this idempotency key is done, but its answer could not be stored; the handler was not run again'
 					);
 				}
+				if (slot.fallback && falls) _passOnShared(target);
 				return Object.hasOwn(cached, _VAL) ? (/** @type {any} */ (cached))[_VAL] : undefined;
 			}
 			// Legacy/raw cached value (a pre-upgrade entry or a store that does not
@@ -1126,6 +1140,7 @@ const _liveIdempotent = function idempotent(config, fn) {
 	_setRouteWrapper(wrapper, bind, fn);
 	/** @type {any} */ (wrapper).__isLive = true;
 	/** @type {any} */ (wrapper).__isIdempotent = true;
+	_markLayer(wrapper);
 	/** @type {any} */ (wrapper).__idempotency = { keyFrom, store: customStore, ttl: ttlSec };
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
 	_copyUploadMeta(wrapper, fn);
@@ -1311,6 +1326,7 @@ const _liveLock = function lock(keyOrConfig, fn) {
 
 	/** @type {any} */ (wrapper).__isLive = true;
 	/** @type {any} */ (wrapper).__isLocked = true;
+	_markLayer(wrapper);
 	/** @type {any} */ (wrapper).__lockConfig = { keyFrom, lock: customLock, maxWaitMs, maxWaitersPerKey, maxExecutionMs };
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
 	_copyUploadMeta(wrapper, fn);

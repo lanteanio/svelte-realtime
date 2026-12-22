@@ -53,6 +53,10 @@ This applies to a breaker around the loader, also through `pipe()`, `live.valida
 
 A fallback meant as a notice, such as `{ available: false }`, is therefore seen only by pages that had no value. To tell open pages about an outage, use [`health` and `degradation`](connection-state.md).
 
+## Combine with idempotency
+
+`live.idempotent(config, live.breaker(options, fn))` never stores a fallback. The caller gets it, and a retry with the same key runs `fn` once the breaker lets it through. This needs the breaker directly inside, also through other `live` wrappers. With a function, a proxy or a copy of your own in between, the answer is a result like any other and is stored, because your code has already run.
+
 ## Combine with an access check
 
 Put the authorization predicate outside the breaker. A refused caller then never reaches it and never gets the fallback.

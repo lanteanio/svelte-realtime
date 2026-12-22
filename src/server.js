@@ -5813,6 +5813,7 @@ live.breaker = function breaker(options, fn) {
 	if (input.__rpcTimeout !== undefined) /** @type {any} */ (wrapper).__rpcTimeout = input.__rpcTimeout;
 	if (input.__volatileRpc) /** @type {any} */ (wrapper).__volatileRpc = true;
 	/** @type {any} */ (wrapper).__isLive = true;
+	_markLayer(wrapper);
 	/** @type {any} */ (wrapper).__wrappedFn = guarded;
 	return wrapper;
 };

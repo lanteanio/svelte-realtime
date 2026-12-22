@@ -59,6 +59,7 @@ Realtime uses `keyFrom(ctx, ...args)` when defined, then the client envelope's `
 | --- | --- |
 | Successful handler and commit | Reuse the key with the same arguments to get the cached result. |
 | Handler throws before commit | The slot is released. The next caller runs the handler again. |
+| A `live.breaker` around the handler answers with its `fallback` | The caller gets the fallback and the slot is released. See [circuit breaker](circuit-breaker.md#combine-with-idempotency). |
 | `IDEMPOTENCY_COMMIT_UNKNOWN` | The handler already ran. A lost acknowledgement can hide a durable commit. The claim is not released. With a durable store it runs out after `acquireTtl` (60 seconds by default), and a retry after that runs the handler again unless the commit landed. Reconcile the effect before retrying. |
 | `IDEMPOTENCY_RESULT_NOT_KEPT` | The handler ran once, but the store could not keep its answer: it was larger than the store's `maxResultBytes` or has no JSON form. Only the first call was given it. The handler is not run again. Read the result from your own data. |
 | `IDEMPOTENCY_KEY_REUSED` | The request payload changed. Send the original arguments or start a new operation with a fresh key. Fingerprints ignore object key order. |
@@ -84,8 +85,9 @@ Store keys now start with `rpc2:`. They separate the tenant, RPC path, caller an
 
 With the in-process store, a duplicate waits for the active handler and
 shares its result. This works even if `ttlSeconds: 0` or a concurrent
-`live.forget` prevents caching. If the handler throws, one waiting duplicate
-runs it again.
+`live.forget` prevents caching. If a breaker answers with its fallback, the
+waiting duplicates get that fallback too and nothing is cached. If the handler
+throws, one waiting duplicate runs it again.
 
 When a store reports a pending slot, Realtime polls with backoff for up
 to five seconds, including follow-up reads. The original handler keeps
