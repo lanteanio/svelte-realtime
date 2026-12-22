@@ -38,6 +38,8 @@ export const feed = live.stream('feed', loadFeed, { piiRedact: (data) => project
 
 A `piiRedact` function gets each payload as a whole. For a list stream that is the whole list on the first load, on a reload and for each further page, and usually a single row in a live event. The function has to handle both.
 
+Name every field under `fields`. A list such as `['email']`, or a rule beside `fields` such as `{ email: 'mask' }`, throws at declaration.
+
 Declare `fields` as a plain object or one with a null prototype. Realtime rejects inherited policies at declaration and uses only the object's own rules.
 
 You can edit that object after declaring the stream. If you might add a hash rule, supply `hashSalt` at declaration. An invalid rule fails closed when the projection runs.

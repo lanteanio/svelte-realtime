@@ -19,6 +19,20 @@ const MASK_TOKEN = '***';
 // publisher policy resolve to the same callback. No payloads are retained.
 const checkedRedactors = new WeakMap();
 
+const SHAPE = "{ fields: { email: 'mask' }, defaults, hashSalt }";
+
+// A rule outside `fields` would protect nothing.
+function _checkRules(config) {
+	const proto = Object.getPrototypeOf(config);
+	if (proto !== Object.prototype && proto !== null) {
+		throw new Error('[svelte-realtime] piiRedact must be true, a function (data) => projection, or a plain object ' + SHAPE);
+	}
+	for (const key of Object.getOwnPropertyNames(config)) {
+		if (key === 'fields' || key === 'defaults' || key === 'hashSalt') continue;
+		throw new Error("[svelte-realtime] piiRedact does not know '" + key + "'. Name each field under `fields`: " + SHAPE);
+	}
+}
+
 // Never silently ignore a rule inherited from another policy. The same
 // map stays live for applications that load their rules after declaration.
 function _checkFieldMap(fields) {
@@ -97,6 +111,7 @@ export function createPiiRedactor(config) {
 	if (!config || typeof config !== 'object') {
 		throw new Error("[svelte-realtime] piiRedact must be true, a function (data) => projection, or { fields, defaults, hashSalt }");
 	}
+	_checkRules(config);
 	const fields = config.fields || null;
 	const defaults = config.defaults !== false;
 	const hashSalt = config.hashSalt;

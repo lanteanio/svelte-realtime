@@ -939,7 +939,8 @@ export type PiiRedactMode = 'omit' | 'mask' | 'hash';
  * (token/secret/password/auth/session/cookie/jwt/credential) via omit;
  * explicit `fields` entries always win over the default strip. `hashSalt` is
  * required when any field uses `'hash'` - it keys the pseudonym so it is
- * stable across restarts and cluster instances yet not reversible.
+ * stable across restarts and cluster instances yet not reversible. Any other
+ * key throws at declaration.
  */
 export interface PiiRedactRules {
 	fields?: Record<string, PiiRedactMode>;

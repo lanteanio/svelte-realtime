@@ -122,6 +122,36 @@ describe('createPiiRedactor', () => {
 		expect(() => createPiiRedactor({ defaults: false })).toThrow(/no effect/);
 		expect(() => createPiiRedactor(123)).toThrow(/piiRedact must be/);
 	});
+
+	it.each([
+		['a list', ['email']],
+		['an empty list', []],
+		['a Map', new Map([['email', 'mask']])],
+		['a class instance', new (class Rules { fields = { email: 'mask' }; })()],
+		['inherited rules', Object.create({ fields: { email: 'mask' } })]
+	])('refuses %s at declaration', (_name, piiRedact) => {
+		expect(() => live.stream('shape', async () => [], { piiRedact })).toThrow("a plain object { fields: { email: 'mask' }");
+	});
+
+	it.each([
+		['a rule without fields', { email: 'mask' }, 'email'],
+		['a misspelled fields', { field: { email: 'mask' } }, 'field'],
+		['a rule beside fields', { fields: { ssn: 'omit' }, email: 'mask' }, 'email'],
+		['a rule on a null prototype', Object.assign(Object.create(null), { email: 'mask' }), 'email']
+	])('refuses %s at declaration', (_name, piiRedact, key) => {
+		expect(() => live.stream('shape', async () => [], { piiRedact })).toThrow("does not know '" + key + "'. Name each field under `fields`: { fields: { email: 'mask' }");
+	});
+
+	it('takes every documented form', () => {
+		const row = { email: 'a@b.c', ssn: '1', token: 't' };
+		const bare = Object.assign(Object.create(null), { fields: Object.assign(Object.create(null), { email: 'mask' }) });
+		expect(createPiiRedactor({})(row)).toEqual({ email: 'a@b.c', ssn: '1' });
+		expect(createPiiRedactor({ defaults: true })(row)).toEqual({ email: 'a@b.c', ssn: '1' });
+		expect(createPiiRedactor({ fields: undefined, hashSalt: undefined })(row)).toEqual({ email: 'a@b.c', ssn: '1' });
+		expect(createPiiRedactor(bare)(row)).toEqual({ email: '***', ssn: '1' });
+		expect(createPiiRedactor({ fields: { ssn: 'omit' }, defaults: false })(row)).toEqual({ email: 'a@b.c', token: 't' });
+		expect(createPiiRedactor({ fields: { ssn: 'hash' }, defaults: true, hashSalt: 'salt' })(row)).toEqual({ email: 'a@b.c', ssn: expect.stringMatching(/^[0-9a-f]{16}$/) });
+	});
 });
 
 describe('piiRedact - live publish egress', () => {
