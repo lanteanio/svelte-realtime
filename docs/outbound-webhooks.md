@@ -101,7 +101,18 @@ A receiver in another language has to check all of this:
 
 Never accept a signature over the body alone. Someone who has seen one delivery could move its timestamp from the header into the body and send it again at any later time.
 
-Within the 300 seconds a captured delivery still verifies. To handle each event once, remember an event ID from inside the signed body, or the verified signature. The signature stays the same across retries but differs when another replica sends the event again after a leadership change. Do not rely on the unsigned `idempotency-key` against replays. Prefer `https` webhook URLs to protect signed data in transit.
+Within the 300 seconds a captured delivery still verifies. To handle each event once, remember an event ID from inside the signed body. If there is none, remember a hash of what was signed:
+
+```js
+import { createHash } from 'node:crypto';
+
+/** The same for every copy of a delivery. Call it after the signature was verified. */
+export function deliveryId(headers, rawBody) {
+  return createHash('sha256').update(headers['x-webhook-timestamp'] + '.').update(Buffer.from(rawBody)).digest('hex');
+}
+```
+
+This hash stays the same across retries but differs when another replica sends the event again after a leadership change. Do not remember the `x-webhook-signature` header: it still verifies with another entry added to it, so a copy would pass as new. The `idempotency-key` header is not signed and does not stop replays either. Prefer `https` webhook URLs to protect signed data in transit.
 
 A redirect to another origin forwards only the body and `content-type`. The sender strips the signature, timestamp and `idempotency-key` headers so the next host cannot reuse a signed request. Set `maxRedirects: 0` to refuse all redirects.
 

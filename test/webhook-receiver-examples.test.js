@@ -60,19 +60,39 @@ it('accepts a delivery once signed and fresh in the receiver of the guide', asyn
 	expect(events).toHaveLength(2);
 });
 
+it('gives every copy of a delivery the same ID', async () => {
+	const { deliveryId } = await runExample(findExample('docs/outbound-webhooks.md', 'export function deliveryId'),
+		{ 'node:crypto': await import('node:crypto') });
+	const first = await deliver();
+	const signature = first.headers['x-webhook-signature'];
+	for (const changed of [signature, signature + ',x', 'x,' + signature]) {
+		const headers = { ...first.headers, 'x-webhook-signature': changed };
+		expect(webhooks.verifyWebhookSignature(headers, first.body, { secret })).toBe(true);
+		expect(deliveryId(headers, new Uint8Array(first.body).buffer)).toBe(deliveryId(first.headers, first.body));
+	}
+	expect(deliveryId(first.headers, Buffer.concat([first.body, Buffer.from(' ')]))).not.toBe(deliveryId(first.headers, first.body));
+	expect(deliveryId({ ...first.headers, 'x-webhook-timestamp': '1' }, first.body)).not.toBe(deliveryId(first.headers, first.body));
+});
+
 it('accepts old and new senders in the receiver of the upgrade guide', async () => {
 	const { verifyDuringUpgrade } = await runExample(findExample('docs/0.6-upgrade.md', 'verifyDuringUpgrade'), {
 		...modules, 'node:crypto': await import('node:crypto')
 	});
 	const delivery = await deliver();
 	const verify = ({ headers, body }) => verifyDuringUpgrade(headers, body, secret);
-	const old = (body, key) => ({ headers: { 'x-webhook-signature': sign(body, key) }, body: Buffer.from(body) });
+	const old = (body, ...keys) => ({ headers: { 'x-webhook-signature': keys.map((key) => sign(body, key)).join(',') }, body: Buffer.from(body) });
+	const body = '{"event":"created"}';
 
 	expect(verify(delivery)).toBe(true);
-	expect(verify(old('{"event":"created"}'))).toBe(true);
+	expect(verify(old(body, secret))).toBe(true);
+	expect(verify(old(body, secret, 'previous-secret'))).toBe(true);
+	expect(verify(old(body, 'next-secret', secret))).toBe(true);
 
 	expect(verify(moved(delivery))).toBe(false);
-	expect(verify(old('{"event":"created"}', 'other-secret'))).toBe(false);
+	expect(verify(old(body, 'other-secret'))).toBe(false);
+	expect(verify(old(body, 'other-secret', 'third-secret'))).toBe(false);
+	expect(verifyDuringUpgrade(old(body, '').headers, Buffer.from(body), '')).toBe(false);
+	expect(verifyDuringUpgrade(old(body, '').headers, Buffer.from(body), undefined)).toBe(false);
 	expect(verify({ headers: {}, body: delivery.body })).toBe(false);
 	expect(verify({ headers: { ...delivery.headers, 'x-webhook-signature': sign(delivery.body) }, body: delivery.body })).toBe(false);
 	vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 301_000 });
