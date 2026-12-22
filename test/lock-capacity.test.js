@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { live, _resetLock } from '../src/server.js';
 import { state } from '../src/server/state.js';
@@ -182,5 +183,58 @@ describe('bounded lock queues', () => {
     const holder = run({});
     await expect(run({})).rejects.toMatchObject({code:'LOCK_QUEUE_FULL'});
     gate.resolve(); await holder;
+  });
+
+  it('runs each queued in-process lock waiter in its own caller AsyncLocalStorage context', async () => {
+    const als = new AsyncLocalStorage();
+    const gate = deferred();
+    const observed = [];
+    const run = live.lock('als-key', async (_ctx, label, shouldThrow = false) => {
+      const before = als.getStore();
+      if (label === 'first') await gate.promise;
+      else await Promise.resolve();
+      const after = als.getStore();
+      observed.push({ label, before, after });
+      if (shouldThrow) throw new Error('boom-' + label);
+      return after;
+    });
+
+    const p1 = als.run('req-1', () => run({}, 'first'));
+    const p2 = als.run('req-2', () => run({}, 'second', true));
+    const p3 = als.run('req-3', () => run({}, 'third'));
+    const pNone = run({}, 'none');
+    const p4 = als.run('req-4', () => run({}, 'fourth'));
+
+    gate.resolve();
+    expect(await p1).toBe('req-1');
+    await expect(p2).rejects.toThrow('boom-second');
+    expect(await p3).toBe('req-3');
+    expect(await pNone).toBeUndefined();
+    expect(await p4).toBe('req-4');
+
+    expect(observed).toEqual([
+      { label: 'first', before: 'req-1', after: 'req-1' },
+      { label: 'second', before: 'req-2', after: 'req-2' },
+      { label: 'third', before: 'req-3', after: 'req-3' },
+      { label: 'none', before: undefined, after: undefined },
+      { label: 'fourth', before: 'req-4', after: 'req-4' }
+    ]);
+  });
+
+  it('preserves caller AsyncLocalStorage context for queued waiters with maxExecutionMs', async () => {
+    const als = new AsyncLocalStorage();
+    const gate = deferred();
+    const run = live.lock({ key: 'als-deadline', maxExecutionMs: 5000 }, async (_ctx, hold) => {
+      const before = als.getStore();
+      if (hold) await gate.promise;
+      else await Promise.resolve();
+      return [before, als.getStore()];
+    });
+
+    const p1 = als.run('req-a', () => run({}, true));
+    const p2 = als.run('req-b', () => run({}, false));
+    gate.resolve();
+    expect(await p1).toEqual(['req-a', 'req-a']);
+    expect(await p2).toEqual(['req-b', 'req-b']);
   });
 });

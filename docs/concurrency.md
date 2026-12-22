@@ -30,7 +30,7 @@ export const settleInvoice = live.lock(
 
 A resolved key of `null`, `undefined` or `''` lets the handler run without acquiring a lock. A key containing a NUL character fails with `VALIDATION` before acquisition, with or without tenant scoping.
 
-The default in-process lock queues up to 1,000 callers per key in FIFO order. When the queue is full, the next caller gets `LOCK_QUEUE_FULL` without running the handler.
+The default in-process lock queues up to 1,000 callers per key in FIFO order. A queued call runs in its own `AsyncLocalStorage` context. When the queue is full, the next caller gets `LOCK_QUEUE_FULL` without running the handler.
 
 Set `maxWaitersPerKey` to a non-negative safe integer to change the limit. Set it to `0` to reject any contention.
 

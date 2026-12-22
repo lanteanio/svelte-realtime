@@ -740,7 +740,7 @@ function _createInMemoryLock() {
 			assert(typeof waiter.resolve === 'function' && typeof waiter.reject === 'function', 'realtime/lock.waiter.shape', { hasResolve: typeof waiter.resolve === 'function', hasReject: typeof waiter.reject === 'function' });
 			unlink(state, waiter);
 			_recordLockEvent('acquired');
-			runHead(key, state, waiter.fn).then(waiter.resolve, waiter.reject);
+			waiter.runInContext(() => runHead(key, state, waiter.fn).then(waiter.resolve, waiter.reject));
 			return;
 		}
 		state.running = false;
@@ -769,7 +769,8 @@ function _createInMemoryLock() {
 				return Promise.reject(new LiveError('LOCK_QUEUE_FULL', 'The lock waiter queue is full; the handler has not run. Retry after capacity becomes available.'));
 			}
 			return new Promise((resolve, reject) => {
-				const waiter = { fn, resolve, reject, timer: null, queued: true, previous: state.tail, next: null };
+				const runInContext = AsyncLocalStorage.snapshot();
+				const waiter = { fn, runInContext, resolve, reject, timer: null, queued: true, previous: state.tail, next: null };
 				if (state.tail) state.tail.next = waiter;
 				else state.head = waiter;
 				state.tail = waiter;
