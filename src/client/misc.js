@@ -136,7 +136,9 @@ let _replayingScope = null;
  * longer than this - a backgrounded tab, a device sleep, a tunnel drop - the
  * stream drops the cursor and takes a full rehydrate, since the server may
  * have pruned data by time in a way the seq alone does not reveal. Set to 0 to
- * always rehydrate on reconnect. Independent of `resumeGraceMs`.
+ * always rehydrate on reconnect. A subscribe within `resumeGraceMs` is bound by
+ * it too: once the cursor is older than this, the retained rows stay visible
+ * while a full snapshot loads. Raise both to gap-fill after a longer pause.
  *
  * `volatileBackpressureBytes` (default 4 MB) is the `WS.bufferedAmount`
  * threshold at which `.fireAndForget()` sends are dropped silently and

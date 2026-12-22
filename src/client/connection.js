@@ -239,8 +239,8 @@ const _DEFAULT_RESUME_MAX_CURSOR_AGE_MS = 60000;
  * ring - so a gap-fill would silently miss it. Beyond this bound the stream
  * drops its cursor and takes a full rehydrate instead. Set to 0 to always
  * rehydrate on reconnect; a very large value restores the old trust-the-seq
- * behavior. Independent of `resumeGraceMs` (which bounds the unsubscribe
- * retention window, a different axis).
+ * behavior. A subscribe within `resumeGraceMs` drops an older cursor the same
+ * way; that option only bounds how long the data model is retained.
  *
  * @returns {number}
  */

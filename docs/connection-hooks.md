@@ -97,7 +97,7 @@ A background tab, sleeping device or dropped tunnel can mean a longer outage. Th
 
 To avoid a silent gap, the client drops the stale cursor and requests a full snapshot. The previous value stays visible while the snapshot loads.
 
-The cursor age limit also applies to a subscription resumed within `resumeGraceMs`. The two limits are independent. Set `resumeMaxCursorAgeMs: 0` to request a full snapshot on every reconnect.
+The cursor age limit also applies to a subscription resumed within `resumeGraceMs`. A longer grace window keeps the rows on screen, but it fills gaps only while the cursor is younger than `resumeMaxCursorAgeMs`. Raise both to fill gaps after a longer pause. Set `resumeMaxCursorAgeMs: 0` to request a full snapshot on every reconnect.
 
 The grace window is useful in two common cases.
 

@@ -803,8 +803,9 @@ export function configure(config: {
 	 * sleep, a tunnel drop - the stream drops the cursor and takes a full
 	 * rehydrate, since the server may have pruned data by time in a way the seq
 	 * alone does not reveal. Set to 0 to always rehydrate on reconnect.
-	 * Independent of `resumeGraceMs`, which bounds the unsubscribe-retention
-	 * window (a different axis).
+	 * A new subscribe within `resumeGraceMs` is bound by it too: once the cursor
+	 * is older than this, the retained rows stay visible while a full snapshot
+	 * loads. Raise both options to gap-fill after a longer pause.
 	 * @default 60000
 	 */
 	resumeMaxCursorAgeMs?: number;
