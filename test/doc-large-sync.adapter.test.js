@@ -118,7 +118,7 @@ function declare(options = {}) {
 	return name + '/board';
 }
 
-function mountView(base, { reconcileIntervalMs = 0, negotiatedUpdates = true } = {}) {
+function mountView(base, { reconcileIntervalMs = 0, negotiatedUpdates = true, beforePart } = {}) {
 	const sync = __rpc(base + '/__doc/sync');
 	const updatePath = base + '/__doc/update';
 	const update = __rpc(updatePath);
@@ -133,8 +133,9 @@ function mountView(base, { reconcileIntervalMs = 0, negotiatedUpdates = true } =
 				sendUpdate: (bytes) => sendUpdate(updatePath, [], bytes, mountId, (...args) => update.send(...args)),
 				sync: async (sv, id) => {
 					mountId = id;
-					const reply = await syncDoc(sv, id, (...args) => {
+					const reply = await syncDoc(sv, id, async (...args) => {
 						syncCalls.push(args);
+						if (args[2]) await beforePart?.();
 						return sync(...args);
 					});
 					bindMount(reply?.topic, id, reply);
@@ -198,8 +199,9 @@ describe('large shared document sync', () => {
 		expect(view.get(built.firstKey)).toBe(built.firstVal);
 		expect(view.get(built.lastKey)).toBe(built.lastVal);
 
-		// Part 0 + part 1 = 2 sync RPC calls, each well under 1 MiB.
-		expect(syncCalls).toHaveLength(2);
+		// Part 0, part 1 and the sync for later changes, each well under 1 MiB.
+		await until(() => syncCalls.length === 3, 'the sync after the last part');
+		expect(syncCalls[2][2]).toBeUndefined();
 		expect(syncCalls[1][2]).toMatchObject({ token: expect.any(String), part: 1 });
 		expect(receivedFrameBytes.length).toBeGreaterThanOrEqual(2);
 		for (const bytes of receivedFrameBytes) {
@@ -231,7 +233,7 @@ describe('large shared document sync', () => {
 		expect(view.size).toBe(built.expectedSize);
 		expect(view.get(built.firstKey)).toBe(built.firstVal);
 		expect(view.get(built.lastKey)).toBe(built.lastVal);
-		expect(syncCalls).toHaveLength(2);
+		await until(() => syncCalls.length === 3, 'the sync after the last part');
 
 		// Reconnect: go offline, make a small edit, resume online, verify convergence.
 		conn.simulateOffline();
@@ -255,11 +257,35 @@ describe('large shared document sync', () => {
 		expect(view.get(built.lastKey)).toBe(built.lastVal);
 		expect(view.size).toBe(built.expectedSize + 1);
 		// Replacement channel started empty and fetched both parts of the ~1 MiB snapshot.
-		expect(syncCalls.length - callsBeforeRefusal).toBe(2);
+		await until(() => syncCalls.length - callsBeforeRefusal === 3, 'the sync after the last part');
+		expect(syncCalls.slice(callsBeforeRefusal).map(args => args[2]?.part)).toEqual([undefined, 1, undefined]);
 
 		// Subsequent valid edit still commits cleanly.
 		view.set('small', 'v2');
 		expect(view.get('small')).toBe('v2');
+	});
+
+	it('shows an edit that others made between two parts when its frame does not reach the view', async () => {
+		const built = buildMapSnapshot(900 * 1024);
+		const base = declare({ persist: { load: () => built.snapshot } });
+		const writer = await openRawSocket();
+		expect((await writer.rpc(base + '/__doc/sync', [[], 21])).ok).toBe(true);
+		const doc = new Y.Doc();
+		doc.getMap('root').set('meanwhile', 'seen');
+		const update = Array.from(Y.encodeStateAsUpdate(doc));
+		doc.destroy();
+		// The channel has no listener for JSON envelopes before its first sync is
+		// complete, and drops the oldest of more than 256 binary frames.
+		let lost = 0;
+		lossy.link.inbound = (event, deliver) => {
+			if (typeof event.data === 'string') deliver();
+			else lost++;
+		};
+		const { view } = mountView(base, { beforePart: () => writer.rpc(base + '/__doc/update', [update, 21]) });
+		await until(() => view.synced, 'document to open');
+		await until(() => view.get('meanwhile') === 'seen', 'the edit made between two parts', 2000);
+		expect(lost).toBe(1);
+		expect(view.size).toBe(built.expectedSize + 1);
 	});
 
 	it('preserves a non-persistent 900 KiB document across replica replacement after a refused edit', async () => {
@@ -328,7 +354,8 @@ describe('large shared document sync', () => {
 
 		await until(() => view.synced, 'recovery after transient part 1 failure');
 		expect(failedPartOnce).toBe(true);
-		expect(attempts).toBe(4); // attempt 1: part 0 + failed part 1; attempt 2: part 0 + part 1
+		// Part 0 and the failed part 1, then part 0, part 1 and the sync after the last part.
+		await until(() => attempts === 5, 'the sync after the last part');
 		expect(view.degraded).toBe(false);
 		expect(view.lastRefusal).toBeNull();
 		expect(view.size).toBe(built.expectedSize);

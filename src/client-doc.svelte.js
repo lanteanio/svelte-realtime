@@ -265,6 +265,10 @@ class SharedDoc {
 					if (offset !== bytes) throw new Error('Incomplete document sync snapshot');
 					const { sync: _meta, ...rest } = first;
 					reply = { ...rest, access, diff: full, ...(decodedSv !== undefined ? { sv: decodedSv } : {}) };
+					// A new channel listens for JSON envelopes only from this reply on, and
+					// keeps a limited number of binary frames until then. Sync once more
+					// for what others changed while the parts were fetched.
+					if (this.#mount === null) setTimer(() => { if (!stale()) this.channel.resync(); }, 0);
 				} else {
 					reply = {
 						...first,

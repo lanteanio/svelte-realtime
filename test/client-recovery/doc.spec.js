@@ -72,12 +72,12 @@ test('built large document opens at 1 MiB default limit, reconnects, recovers af
 		const initial = await client.page.evaluate((lastKey) => ({
 			state: window.__gapTest.read(),
 			last: window.__gapTest.get(lastKey),
-			syncSent: window.__gapWire.sent().filter(frame => frame.rpc === 'gaps/largeDoc/__doc/sync').length
+			parts: window.__gapWire.sent().filter(frame => frame.rpc === 'gaps/largeDoc/__doc/sync' && frame.args.at(-1)?.token).length
 		}), seeded.lastKey);
 		expect(initial.state).toMatchObject({ synced: true, degraded: false, size: seeded.size, lastRefusal: null });
 		expect(initial.state.first).toBe(seeded.first);
 		expect(initial.last).toBe(seeded.last);
-		expect(initial.syncSent).toBe(2);
+		expect(initial.parts).toBe(1);
 
 		// Reconnect with an offline edit.
 		await client.page.evaluate(() => { window.__gapTest.pause(); window.__gapTest.set('small', 'ok'); window.__gapTest.resume(); });
@@ -86,7 +86,6 @@ test('built large document opens at 1 MiB default limit, reconnects, recovers af
 		expect(await client.page.evaluate(() => window.__gapTest.get('small'))).toBe('ok');
 
 		// Refused edit exceeding the 1 MiB default limit replaces the replica and reloads all parts.
-		const beforeRefusal = await client.page.evaluate(() => window.__gapWire.sent().filter(frame => frame.rpc === 'gaps/largeDoc/__doc/sync').length);
 		await client.page.evaluate(() => window.__gapTest.set('tooBig', 'z'.repeat(8000)));
 		await expect(client.page.getByTestId('refusal')).toHaveText('DOCUMENT_TOO_LARGE', { timeout: 10000 });
 		await expect(client.page.getByTestId('synced')).toHaveText('true', { timeout: 10000 });
@@ -95,11 +94,11 @@ test('built large document opens at 1 MiB default limit, reconnects, recovers af
 		const afterRefusal = await client.page.evaluate((lastKey) => ({
 			state: window.__gapTest.read(),
 			last: window.__gapTest.get(lastKey),
-			syncSent: window.__gapWire.sent().filter(frame => frame.rpc === 'gaps/largeDoc/__doc/sync').length
+			parts: window.__gapWire.sent().filter(frame => frame.rpc === 'gaps/largeDoc/__doc/sync' && frame.args.at(-1)?.token).length
 		}), seeded.lastKey);
 		expect(afterRefusal.state).toMatchObject({ synced: true, degraded: false, small: 'ok', tooBig: false });
 		expect(afterRefusal.last).toBe(seeded.last);
-		expect(afterRefusal.syncSent - beforeRefusal).toBe(2);
+		expect(afterRefusal.parts).toBe(2);
 
 		// A persisted snapshot exceeding 1 MiB returns DOCUMENT_TOO_LARGE immediately without 1s retries.
 		const blocked = await openActor(browser, 'huge-reader', hugeRoom, 'large-doc'); actors.push(blocked);

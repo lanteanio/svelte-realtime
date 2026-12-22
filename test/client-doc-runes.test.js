@@ -460,6 +460,29 @@ describe('document runes: reactions that build what they read', () => {
 		} finally { handle.destroy(); }
 	});
 
+	it('syncs once more after the first multi-part sync only', async () => {
+		const { doc } = await loadRunes();
+		let bindMount, syncDoc, resyncs = 0;
+		const handle = doc._acquireDoc('test-sync-once-more', 'doc', (bind, _send, _canBin, sync) => {
+			[bindMount, syncDoc] = [bind, sync];
+			return { ...fakeChannel(), resync: () => { resyncs++; } };
+		});
+		const answer = (_sv, _id, part) => Promise.resolve(part
+			? { part: 1, parts: 2, diff: 'AQID' }
+			: { topic: 'doc:big', diff: 'AQID', sv: '', sync: { token: 'tok', parts: 2, bytes: 6 } });
+		try {
+			bindMount('doc:big', 7, await syncDoc([0], 7, answer));
+			await flush();
+			await flush();
+			expect(resyncs).toBe(1);
+			// A long delete set alone can fill several parts, in every later answer too.
+			await syncDoc([1, 5, 9], 7, answer);
+			await flush();
+			await flush();
+			expect(resyncs).toBe(1);
+		} finally { handle.destroy(); }
+	});
+
 	it('returns an empty object when destroyed after part 0 claimed a server mount so the channel sends close', async () => {
 		const { doc } = await loadRunes();
 		let syncFn;
