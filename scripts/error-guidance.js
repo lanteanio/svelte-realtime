@@ -626,7 +626,7 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'Configure `realtime({ aggregateGenerationStore: store })` with the same namespace and backing store on every worker before aggregate use, as described in `docs/aggregate-generations.md`.'
 	}),
 	'deployment.capability.missing': Object.freeze({
-		cause: 'The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, shared-platform, push-topic-platform, crdt-plugin, crdt-document-budget, crdt-admission-store, smooth-plugin, smooth-command-drain, smooth-server-entities or smooth-cluster-ownership.',
+		cause: 'The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, shared-platform, push-topic-platform, crdt-plugin, crdt-document-budget, crdt-admission-store, smooth-plugin, smooth-command-drain or smooth-cluster-ownership.',
 		consequence: 'The operation returns its typed error (INTERNAL, UNAVAILABLE for clustered document validation without admissionStore, or VALIDATION for live.push({ topic }) without requestTopic; fire-and-forget live.notify({ topic }) resolves without delivering). Requests with the same configuration fault share one operator report in this runtime.',
 		automaticRecovery: 'After fixing the configuration, retry the operation. Restart the server when changing an installed dependency or a cached authority factory.',
 		nextAction: 'Read the capability and version requirement in the message and update the named component, or initialize the server platform before publishing or pushing.'

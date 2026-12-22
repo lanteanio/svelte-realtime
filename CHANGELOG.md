@@ -149,7 +149,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
-- The [error reference](docs/errors.md) and the `DeploymentFault` list name `shared-platform`, the reason reported when `live.shared.publish` runs before the server is wired.
+- The [error reference](docs/errors.md) lists the deployment fault reason `shared-platform`, reported when `live.shared.publish` runs before the server is wired, and drops `smooth-server-entities`, which is no longer reported.
 - In devtools payload capture, a payload with an own `__proto__` key no longer changes the prototype of the captured copy, and a `redactKeys` entry for that key applies.
 - RPC correlation IDs longer than 128 UTF-16 code units are refused with `INVALID_REQUEST` for JSON, binary and batched calls without running the handler, and are never echoed as the reply event.
 - Vite's offline-queue source scan now covers extra Svelte component extensions configured in `svelte.config.js` or `@sveltejs/vite-plugin-svelte` (such as `.md` or `.svelte.md` with mdsvex), so a `.md` page that calls `configure({ offline })` keeps the offline queue in production builds while plain Markdown files that are not compiled as Svelte remain unscanned.

@@ -51,6 +51,14 @@ describe('runtime error reference', () => {
 		}
 	});
 
+	it('lists exactly the deployment fault reasons the server reports', () => {
+		const reported = new Set(runtimeSources().flatMap(({ source }) => [...source.matchAll(/reportDeploymentFault\('([^']+)'/g)].map(call => call[1])));
+		const listed = EVENT_GUIDANCE['deployment.capability.missing'].cause.match(/The reason is one of (.+)\.$/)[1].split(/, | or /);
+		const declared = read('src/server/deployment-error.js').match(/@typedef \{(.+)\} DeploymentFault/)[1].match(/[a-z-]+/g);
+		expect(listed.sort()).toEqual([...reported].sort());
+		expect(declared.sort()).toEqual([...reported].sort());
+	});
+
 	it('validates the owning registry and rejects unknown ids', () => {
 		expect(validateErrorRegistry()).toEqual([]);
 		expect(() => realtimeErrorDefinition('REALTIME-ERR-NOT-REGISTERED')).toThrow(
