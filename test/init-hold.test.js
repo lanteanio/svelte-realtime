@@ -31,6 +31,13 @@ export const count = live.public(async () => rows().length);
 	'src/routes/+page.server.js': "import { plain } from '$live/other';\nexport const load = async ({ platform }) => ({ rows: await plain.load(platform) });\n",
 	'src/routes/+page.svelte': '<script>let { data } = $props();</script>{data.rows.length} rows'
 };
+// This one has no stream policy. A file with one runs inside realtime().init.
+const LIMITS = `import { live } from 'svelte-realtime/server';
+const rows = globalThis.db.rows;
+live.rateLimits({ default: { points: 100, window: 1000 } });
+export const list = live.stream('members', async () => rows().map(({ id }) => ({ id })), { public: true });
+export const count = live.public(async () => rows().length);
+`;
 const PREPARE = "await new Promise((done) => setTimeout(done, 1500)); globalThis.db = { rows: () => [{ id: 1, email: 'SECRET' }] };";
 const HOOKS = {
 	'own setup before realtime().init': `const hooks = realtime();
@@ -51,14 +58,14 @@ async function freePort() {
 	return port;
 }
 
-describe.each(Object.entries(HOOKS))('%s', (_, hooks) => {
+describe.each(Object.entries(HOOKS))('%s', (order, hooks) => {
 	let root;
 	beforeAll(() => {
 		root = mkdtempSync(resolve('test/__init-hold-'));
 		mkdirSync(join(root, 'node_modules'));
 		symlinkSync(resolve('.'), join(root, 'node_modules/svelte-realtime'), 'junction');
 		// init reads a stream of another file itself, which must not wait for init.
-		const files = { ...APP, 'src/hooks.ws.js': `import { realtime } from 'svelte-realtime/server';\nimport { plain } from '$live/other';\nconst list = (platform) => plain.load(platform);\n${hooks}` };
+		const files = { ...APP, ...(order.includes('after') ? { 'src/live/members.js': LIMITS } : {}), 'src/hooks.ws.js': `import { realtime } from 'svelte-realtime/server';\nimport { plain } from '$live/other';\nconst list = (platform) => plain.load(platform);\n${hooks}` };
 		for (const [name, text] of Object.entries(files)) {
 			mkdirSync(dirname(join(root, name)), { recursive: true });
 			writeFileSync(join(root, name), text);

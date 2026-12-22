@@ -115,7 +115,7 @@ import { _validateLaneTimeout } from './server/work-lane.js';
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtCurrentConfigs, _saveDocsOnShutdown, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothDropForReload, _smoothRestoreForReload, _smoothLiteralTopics, installSmooth } from './server/smooth.js';
 import { _reportEarlyLost } from './server/early-events.js';
-import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload as _beginReload, _isHmrReloading, _loadForEvents, _waitForHmrReload, __holdForInit } from './server/lazy.js';
+import { _queueLazy, _queuePolicy, _loadPolicies, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload as _beginReload, _isHmrReloading, _loadForEvents, _waitForHmrReload, __holdForInit } from './server/lazy.js';
 export { __holdForInit };
 export { _isHmrReloading };
 export function _beginHmrReload(timeoutMs) {
@@ -6079,6 +6079,7 @@ export function _activateDerived(platform) {
 	_captureAggregateCoordinator(platform, true);
 	_assertAggregateGenerationConfiguration();
 	_assertPrivacySecretConfigured();
+	_loadPolicies();
 }
 
 // Re-run each config assertion independently once the lazy queue has drained,
@@ -6141,6 +6142,16 @@ export function __registerRoomActions(basePath, loader) {
  */
 export function __registerSetup(path, loader, middleware) {
 	_queueLazy({ type: 'setup', path, loader, middleware });
+}
+
+/**
+ * Load a live module at startup because it declares stream policies. Called by
+ * the Vite-generated registry module.
+ * @param {() => unknown} loader
+ * @param {boolean} required - whether the module may redact or project
+ */
+export function __registerStreamPolicy(loader, required) {
+	_queuePolicy(loader, required);
 }
 
 let _hmrGeneration = 0;
@@ -7121,7 +7132,8 @@ export function realtime(config) {
 				_activateDerived(ctx.platform);
 				_activateLifecyclePlatform(ctx.platform, lifecycleGen);
 				activateRevocation();
-				const ready = _resumeRevocationChannels(ctx.platform);
+				const policies = _loadPolicies(), revoked = _resumeRevocationChannels(ctx.platform);
+				const ready = policies ? Promise.all([policies, revoked]) : revoked;
 				const activate = () => typeof bus?.activate === 'function' ? startSubscriber(ctx.platform) : undefined;
 				const started = ready ? ready.then(activate, (error) => {
 					if (deliveryPolicy !== null) abandonDeliveryAuthorization(ctx.platform);

@@ -163,7 +163,7 @@ export const close = pushHooks.close;
 export async function init({ platform }) {
   platform.redis = redis;             // shared lists for live.room and live.multiplayer
   await bus.activate(platform);
-  setCronPlatform(platform);
+  await setCronPlatform(platform);    // loads the modules with stream policies
   _activateDerived(platform);
 }
 

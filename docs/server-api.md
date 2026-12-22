@@ -39,7 +39,7 @@ Import from `svelte-realtime/server`.
 | `getIdentityKey(ctx)` / `getIdentityKey(ws)` | Read the smooth entity key for a connection |
 | `close` | Ready-made close hook (fires onUnsubscribe for remaining topics) |
 | `unsubscribe` | Ready-made unsubscribe hook (fires onUnsubscribe in real time) |
-| `setCronPlatform(platform)` | Capture platform for cron jobs (call from `init({ platform })`) |
+| `setCronPlatform(platform)` | Capture platform for cron jobs (call from `init({ platform })` and await the result) |
 | `configureCron({ leader, bus })` | Cluster-mode leader gate for cron (default: every worker fires); `bus` also wires the process-wide bus |
 | `onError(handler)` | Global error handler for cron, effects, derived, and smooth tick callbacks |
 | `onCronError(handler)` | Deprecated alias for `onError` |

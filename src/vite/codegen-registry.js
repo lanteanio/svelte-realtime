@@ -7,7 +7,7 @@ import { _runtimeExports } from './hooks-exports.js';
 import { _checkDeclarationOptions } from './check-options.js';
 import { _readStringLiteral, _skipStringContent, _findMatchingBrace, _extractTemplatePattern, _parseArrowReturnTemplate, _warnUnsafeExports, _locate, _findInCode } from './scanner.js';
 import { _extractAggregateWindows, _extractFlagDecl, _extractStreamScope, _liveSource, _exportInitializers, _forgetParsed, _unwrapTypedExpression } from './extract-options.js';
-import { RPC_EXPORT_PATTERNS, SETUP_CALL_RE, LIVE_EXPORT_RE, STREAM_EXPORT_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, SCOPED_EXPORT_RE, DEPRECATE_EXPORT_RE } from './patterns.js';
+import { RPC_EXPORT_PATTERNS, SETUP_CALL_RE, LIVE_EXPORT_RE, STREAM_EXPORT_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, SCOPED_EXPORT_RE, DEPRECATE_EXPORT_RE, BREAKER_EXPORT_RE } from './patterns.js';
 
 /**
  * Parse the body of a defineTopics({...}) call, returning an array of
@@ -219,7 +219,7 @@ const SECOND_ARG_PLAN_WRAPPERS = new Set(['scoped', 'gate', 'breaker']);
 
 /**
  * Return the realtime call kind for `live(...)`, `live.<method>(...)`, or `pipe(...)`.
- * Any other call (such as a user factory) returns `null` so `projectionPlan` keeps it dynamic.
+ * Any other call (such as a user factory) returns `null` so `policyPlan` keeps it dynamic.
  * @param {any} node
  * @returns {string | null}
  */
@@ -237,32 +237,44 @@ function liveCallKind(node) {
 	return null;
 }
 
-/** @type {Map<string, { raw: string, development: boolean, plan: ReturnType<typeof projectionPlan> }>} Projection plans by live file, reused while its source is unchanged */
+/**
+ * `load`: 'static' loads this module at startup, 'dynamic' also every other
+ * module that owns topics, 'owner' is loaded for such a neighbour only.
+ * `required`: the module may redact or project.
+ * @typedef {{ load: 'static' | 'dynamic' | 'owner', required: boolean }} PolicyPlan
+ */
+/** @type {Map<string, { raw: string, development: boolean, plan: PolicyPlan | null }>} Plans by live file, reused while its source is unchanged */
 const _plans = new Map();
+/** Stream options that decide how a publish from any module is sent. */
+const POLICY_OPTIONS = new Set(['transform', 'piiRedact', 'replay']);
 
 /**
  * An exported handler may be an imported stream, an alias or the result of a
  * factory. Only leave one lazy when the syntax proves it cannot carry a
- * transform. A dynamic projection also needs the other topic owners loaded so
- * a neighbouring plain stream/channel is never claimed by a broader pattern.
+ * stream policy. A policy on a topic function also needs the other topic owners
+ * loaded, so it does not claim the names of a neighbouring stream or channel.
  * @param {string} source
  * @param {string} scan
  * @param {boolean} development
+ * @returns {PolicyPlan | null}
  */
-function projectionPlan(source, scan, development) {
+function policyPlan(source, scan, development) {
 	const names = new Set();
-	for (const form of [LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, DEPRECATE_EXPORT_RE, SCOPED_EXPORT_RE, STREAM_EXPORT_RE, CHANNEL_EXPORT_RE]) {
+	for (const form of [LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, DEPRECATE_EXPORT_RE, SCOPED_EXPORT_RE, BREAKER_EXPORT_RE, STREAM_EXPORT_RE, CHANNEL_EXPORT_RE]) {
 		form.lastIndex = 0;
 		for (const match of scan.matchAll(form)) names.add(match[1]);
 	}
-	if (!names.size) return null;
+	/** @type {PolicyPlan | null} */
+	let plan = [ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE].some(form => scan.search(form) !== -1) ? { load: 'owner', required: false } : null;
+	if (!names.size) return plan;
+	/** @type {PolicyPlan} */
+	const unknown = { load: 'dynamic', required: true };
 	const initializers = _exportInitializers(source);
 	// HMR loads the edited file separately and restores the previous
 	// handlers on failure. Importing a broken save at registry top level
 	// would also break hooks.ws for every new connection. Keep the eager
 	// fallback for builds.
-	if (!initializers) return development ? null : 'dynamic';
-	let plan = null;
+	if (!initializers) return development ? null : unknown;
 	for (const [name, init] of initializers) {
 		if (!names.delete(name)) continue;
 		// Inspect the declaration under inline wrappers too. A plain wrapped
@@ -271,28 +283,27 @@ function projectionPlan(source, scan, development) {
 		let call = init;
 		let sawStreamWrapper = false;
 		for (;;) {
-			if (call?.type !== 'CallExpression' || call.arguments.some(arg => arg.type === 'SpreadElement')) return 'dynamic';
+			if (call?.type !== 'CallExpression' || call.arguments.some(arg => arg.type === 'SpreadElement')) return unknown;
 			const kind = liveCallKind(call);
-			if (kind === null) return 'dynamic';
+			if (kind === null) return unknown;
 			if (RPC_ONLY_WRAPPERS.has(kind)) {
-				if (sawStreamWrapper) return 'dynamic';
+				if (sawStreamWrapper) return unknown;
 				break;
 			}
 			if (kind === 'stream' || kind === 'channel') {
 				const [topic, , options] = call.arguments;
-				const plain = kind === 'channel' || !options || (options.type === 'ObjectExpression' && options.properties.every(property => {
-					if (property.type === 'SpreadElement' || property.computed) return false;
-					const key = property.key.type === 'Identifier' ? property.key.name : property.key.type === 'StringLiteral' ? property.key.value : null;
-					return key !== null && key !== 'transform' && key !== '__proto__';
-				}));
-				if (plain) plan ??= 'owner';
-				else if (topic?.type === 'StringLiteral') plan = 'static';
-				else return 'dynamic';
+				const policies = kind === 'channel' || !options ? [] : _policyOptions(options);
+				const required = policies === null || policies.some(key => key !== 'replay');
+				const load = policies?.length === 0 ? 'owner' : topic?.type === 'StringLiteral' ? 'static' : 'dynamic';
+				plan = {
+					load: plan === null || load === 'dynamic' || plan.load === 'owner' ? load : plan.load,
+					required: required || !!plan?.required
+				};
 				break;
 			}
 			const isFirst = FIRST_ARG_PLAN_WRAPPERS.has(kind);
 			const isSecond = SECOND_ARG_PLAN_WRAPPERS.has(kind);
-			if (!isFirst && !isSecond) return 'dynamic';
+			if (!isFirst && !isSecond) return unknown;
 			if (kind === 'pipe' || kind === 'gate') sawStreamWrapper = true;
 			const inner = _unwrapTypedExpression(call.arguments[isSecond ? 1 : 0]);
 			if (inner?.type === 'CallExpression') {
@@ -300,10 +311,27 @@ function projectionPlan(source, scan, development) {
 				continue;
 			}
 			if (!sawStreamWrapper && (inner?.type === 'ArrowFunctionExpression' || inner?.type === 'FunctionExpression')) break;
-			return 'dynamic';
+			return unknown;
 		}
 	}
-	return names.size ? 'dynamic' : plan;
+	return names.size ? unknown : plan;
+}
+
+/**
+ * The policies in the options of a stream, or null when they cannot be read.
+ * @param {any} options
+ * @returns {string[] | null}
+ */
+function _policyOptions(options) {
+	if (options.type !== 'ObjectExpression') return null;
+	const found = [];
+	for (const property of options.properties) {
+		if (property.type === 'SpreadElement' || property.computed) return null;
+		const key = property.key.type === 'Identifier' ? property.key.name : property.key.type === 'StringLiteral' ? property.key.value : null;
+		if (key === null || key === '__proto__') return null;
+		if (POLICY_OPTIONS.has(key) && !(property.value?.type === 'BooleanLiteral' && !property.value.value)) found.push(key);
+	}
+	return found;
 }
 
 /**
@@ -374,21 +402,26 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		const { scan, text: source } = _liveSource(raw, `${dir}/${rel}`);
 		let known = _plans.get(filePath);
 		if (known?.raw !== raw || known.development !== development) {
-			known = { raw, development, plan: projectionPlan(raw, scan, development) };
+			known = { raw, development, plan: policyPlan(raw, scan, development) };
 			_plans.set(filePath, known);
 		}
 		return { filePath, rel, scan, source, plan: known.plan };
 	});
 	_forgetParsed();
-	const dynamic = modules.some(mod => mod.plan === 'dynamic');
+	const dynamic = modules.some(mod => mod.plan?.load === 'dynamic');
 	const imports = [];
 	for (const { filePath, rel, scan, source, plan } of modules) {
 		const normalizedPath = filePath.split(sep).join(posix.sep);
 		const _importPath = JSON.stringify(normalizedPath);
-		const eager = plan && (dynamic || plan !== 'owner') ? '__streamModule' + imports.length : null;
-		if (eager) imports.push(development
-			? `const ${eager} = __present(${_importPath}) ? await import(${_importPath}) : null;`
-			: `import * as ${eager} from ${_importPath};`);
+		const policy = plan !== null && (dynamic || plan.load !== 'owner');
+		// Development evaluates the module with the registry. A build loads it in
+		// realtime().init, after the server init of the app.
+		const eager = policy && development ? '__streamModule' + imports.length : null;
+		if (eager) imports.push(`const ${eager} = __present(${_importPath}) ? await import(${_importPath}) : null;`);
+		else if (policy) {
+			hooks.add('__registerStreamPolicy');
+			lines.push(`__registerStreamPolicy(() => import(${_importPath}), ${plan.required});`);
+		}
 		/** @param {string} name */
 		const _lazy = (name) => eager ? `__L(() => ${eager}.${name})` : `__L(() => import(${_importPath}).then(m => m.${name}))`;
 		/** @param {string} name */

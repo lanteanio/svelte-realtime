@@ -89,6 +89,8 @@ A helper that checks its arguments or chooses between names shows no form. Realt
 
 One new name can take about 130 calls of each such helper. Realtime keeps the answers for up to 30,000 names. Keep topic functions free of side effects; publishing inside one fails while Realtime asks it. Set a captured variable, as in `region + ':' + id`, before the first publish.
 
+A build loads every module with a stream policy inside `realtime().init`. Until it resolves, publishing throws `UNAVAILABLE`. Await `hooks.init(ctx)`, or [`setCronPlatform(platform)`](cron.md#wiring-the-platform) without `realtime()`, before your own setup publishes. Prepare what such a module uses outside of its functions, such as a database client, before you call it: the module runs there. The server already answers HTTP requests while it starts, so send it traffic only once its readiness check passes. `live.webhook()` handlers wait by themselves. After 10 seconds the server names the modules it still waits for, and goes on without those that neither redact nor transform. If you register streams by hand, import their modules before the first publish.
+
 **Warning at declaration.** A name that starts with a variable, such as `id + ':' + kind` or `ctx.user.org + ':' + room`, could be any topic. Development builds warn, because only names a local subscriber has resolved are redacted. Earlier publishes are raw, even on one worker. Put a literal namespace in front, or declare a [shared namespace policy](delta-sync.md#shared-policies-for-high-cardinality-topics). Use [tenant scoping](multi-tenancy.md) to keep a trusted tenant separate. A client-supplied tenant argument can be spoofed.
 
 ## Avoid overlapping names

@@ -6239,6 +6239,9 @@ export function __directCall(
  * cron jobs, also wire a leader gate via
  * `configureCron({ leader })`.
  *
+ * Await the result before publishing: it is a promise while modules that
+ * declare `transform`, `piiRedact` or `replay` still load.
+ *
  * @example
  * ```js
  * // src/hooks.ws.js
@@ -6247,7 +6250,7 @@ export function __directCall(
  * export function upgrade() { return {}; }
  * ```
  */
-export function setCronPlatform(platform: Platform): void;
+export function setCronPlatform(platform: Platform): Promise<void> | void;
 
 /**
  * Configure cron behavior across the cluster.
@@ -6308,7 +6311,7 @@ export function setCronPlatform(platform: Platform): void;
  *
  * export async function init({ platform }) {
  *     await bus.activate(platform);
- *     setCronPlatform(platform);
+ *     await setCronPlatform(platform);
  *     configureCron({ leader: leader.isLeader, bus });
  * }
  *
@@ -7082,6 +7085,12 @@ export function __registerSetup(path: string, loader: Function, middleware: bool
  * @internal
  */
 export function __holdForInit<T>(hook: T): T;
+
+/**
+ * Load a live module at startup because it declares stream policies. Called by the Vite-generated registry module.
+ * @internal
+ */
+export function __registerStreamPolicy(loader: () => unknown, required: boolean): void;
 
 /**
  * Activate derived stream listeners after platform is available.

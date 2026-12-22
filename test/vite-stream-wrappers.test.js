@@ -362,12 +362,12 @@ describe('codegen for wrapped streams', () => {
 		['a non-live lock method', 'export const old = live.deprecate(factory.lock(dynStream));'],
 		['a non-live public method', 'export const old = live.deprecate(factory.public(async () => []));'],
 		['a non-live stream method', "export const old = live.deprecate(factory.stream('t', async () => []));"]
-	])('loads a deprecated module eagerly when the target is %s', (_label, decl) => {
+	])('loads a deprecated module at startup when the target is %s', (_label, decl) => {
 		setup({ 'factory.ts': header + decl + '\n' });
 		const plugin = createPlugin();
 		const registry = code(plugin.load('\0live:__registry', { ssr: true }));
-		expect(registry).toContain('import * as __streamModule0');
-		expect(registry).toContain('__register("factory/old", __streamModule0.old)');
+		expect(registry).toMatch(/__registerStreamPolicy\(\(\) => import\("[^"]+\/factory\.ts"\), true\);/);
+		expect(registry).not.toContain('import * as');
 	});
 
 	it.each([

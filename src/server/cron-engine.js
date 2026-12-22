@@ -12,7 +12,7 @@ import { _projectAndRedactOrDrop, REDACT_DROP, UNSEQUENCED } from './publish-hel
 import { _setBus } from './bus.js';
 import { CALL_PATH } from './registration.js';
 import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
-import { _afterInit, _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
+import { _afterInit, _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloading, _loadPolicies } from './lazy.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure, printDevStack } from './runtime-failure.js';
 import { _assertPlainOption, _plainValue } from './plain-value.js';
@@ -219,6 +219,7 @@ export function _restoreCronEntry(path, entry) {
  * the canonical extensions-package implementation).
  *
  * @param {import('svelte-adapter-uws').Platform} platform
+ * @returns {Promise<void> | void} a promise while modules with stream policies still load
  *
  * @example
  * ```js
@@ -230,7 +231,9 @@ export function _restoreCronEntry(path, entry) {
  */
 export function setCronPlatform(platform) {
 	_captureCronPlatform(platform);
-	if (platform) _startTopicBroadcast(platform);
+	if (!platform) return;
+	_startTopicBroadcast(platform);
+	return _loadPolicies() ?? undefined;
 }
 
 /** @param {import('svelte-adapter-uws').Platform} platform */
@@ -287,8 +290,8 @@ export function _captureCronPlatform(platform) {
  *
  * const leader = createLeader(redis);
  *
- * export function init({ platform }) {
- *     setCronPlatform(platform);
+ * export async function init({ platform }) {
+ *     await setCronPlatform(platform);
  *     configureCron({ leader: leader.isLeader });
  * }
  *

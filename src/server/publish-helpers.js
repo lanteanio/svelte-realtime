@@ -126,12 +126,27 @@ export function _resolveCoalesce(topic) {
 // registry is empty. Do not let its old projected topics escape unprotected.
 let heldTransforms = null;
 let hasProjectionDeclarations = false;
+/** Starts loading the modules that declare stream policies, while any is missing. @type {(() => void) | null} */
+let missingPolicies = null;
+
+/** @param {(() => void) | null} load */
+export function _holdForPolicies(load) {
+	missingPolicies = load;
+	_refreshProjectionCache();
+}
+
+/** Without every policy, nobody can tell whether a name needs a redactor or a transform. */
+function _assertPoliciesLoaded() {
+	if (missingPolicies === null) return;
+	missingPolicies();
+	throw new LiveError('UNAVAILABLE', 'The live modules that declare stream policies are not loaded yet. Await realtime().init(ctx), or setCronPlatform(platform) without realtime(), before publishing.');
+}
 
 // Recompute on declaration changes so ordinary publishing needs only the
 // active map and this flag, including while a dev reload is pending.
 export function _refreshProjectionCache() {
 	_transformMatches.clear();
-	hasProjectionDeclarations = !!(_declaredTransform.size || _declaredTransformPatterns.size || heldTransforms);
+	hasProjectionDeclarations = !!(_declaredTransform.size || _declaredTransformPatterns.size || heldTransforms || missingPolicies);
 }
 
 export function _holdTransforms(snapshot) {
@@ -159,6 +174,7 @@ function _checkHeldTransform(topic, logical) {
  * @param {boolean} [ownedOutput]
  */
 export function _resolveTransform(topic, logical, ownedOutput = false) {
+	if (missingPolicies !== null) _assertPoliciesLoaded();
 	if (typeof topic !== 'string') return null;
 	if (logical === undefined) logical = topic.charCodeAt(0) === 64 ? _stripAnyTenantTopic(topic) : topic;
 	if (heldTransforms) _checkHeldTransform(topic, logical);
@@ -458,6 +474,7 @@ function _sendDeferred(lane, entry) {
 export function _throttlePublish(platform, topic, event, data, ms) {
 	_assertPublishNames(topic, event);
 	_assertDelay('publishThrottled', ms);
+	_assertPoliciesLoaded();
 	const key = _deferredKey(topic, event, data);
 	// Uniform PII redaction: redact ONCE here (after the dedup key is taken from
 	// the original data) so every egress below - immediate, trailing-edge, and
@@ -523,6 +540,7 @@ function _sendAndWait(entry) {
 export function _debouncePublish(platform, topic, event, data, ms) {
 	_assertPublishNames(topic, event);
 	_assertDelay('publishDebounced', ms);
+	_assertPoliciesLoaded();
 	const key = _deferredKey(topic, event, data);
 	// Uniform PII redaction (see _throttlePublish): redact once, fail-closed.
 	{

@@ -8,6 +8,7 @@ import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnost
 import { emitRuntimeFailure, printDevStack } from './runtime-failure.js';
 import { isNativeError } from 'node:util/types';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { _holdForPolicies } from './publish-helpers.js';
 
 // Seam: the register fns _resolveAllLazy dispatches to live in server.js (and
 // cron-engine for registerCron); injected at init.
@@ -85,6 +86,9 @@ export function __holdForInit(hook) {
 		get: (target, key) => key === 'init' ? heldInit : Reflect.get(target, key)
 	}));
 }
+
+/** Whether somebody outside of the app's init hook asks while it still runs. */
+function _waitsForInit() { return _initHold !== null && !_insideInit.getStore(); }
 
 function _reportInitWait() {
 	emitOperationalEvent({
@@ -278,6 +282,98 @@ async function _loadLazy(item, active, generation) {
 	}
 }
 
+/** Modules whose streams decide how other modules' publishes are sent. @type {{ load: () => unknown, required: boolean, reported: boolean }[]} */
+let _policyModules = [];
+/** @type {Promise<void> | null} */
+let _policyLoad = null;
+/** Resolves when they take too long. @type {Promise<void> | null} */
+let _policyLate = null;
+/** How long to wait for a module that does not redact or project, and for server calls to wait at all. */
+const _POLICY_SLOW_MS = 10000;
+
+/**
+ * Load a module at startup because it declares transform, piiRedact or
+ * replay, or topics next to such a stream. Publishes are refused until every
+ * module is there. They load with `realtime().init`, not with the registry,
+ * so the app's own server init runs first.
+ * @param {() => unknown} load
+ * @param {boolean} required - the module can redact or project, so nothing is sent without it
+ */
+export function _queuePolicy(load, required) {
+	_lazyResolved = false;
+	_policyModules.push({ load, required, reported: false });
+	// Before init has ended, only init itself may start their import.
+	_holdForPolicies(() => { if (!_waitsForInit()) _loadPolicies(); });
+}
+
+/** @returns {Promise<void> | null} null when nothing is missing; rejects when a required module fails */
+export function _loadPolicies() {
+	if (_policyLoad === null && _policyModules.length !== 0) {
+		_policyLoad = (async () => {
+			/** @type {typeof _policyModules} */
+			const failed = [];
+			/** @type {unknown} */
+			let failure;
+			/** @type {Map<() => unknown, boolean>} */
+			const missing = new Map();
+			/** @type {any} */
+			let slow;
+			const late = _policyLate = new Promise(resolve => {
+				slow = setTimer(() => {
+					const names = Array.from(missing.keys(), String).join(', ');
+					if (Array.from(missing.values()).includes(true)) console.warn(
+						'[svelte-realtime] Nothing can be published yet, because live modules that may redact or transform are still loading after 10 seconds. ' +
+						'Check what they await outside of functions: ' + names
+					);
+					else console.warn(
+						'[svelte-realtime] Going on without live modules that are still loading after 10 seconds. Until then, their topics can miss the replay buffer ' +
+						'or lose the fields another stream redacts. Check what they await outside of functions: ' + names
+					);
+					resolve();
+				}, _POLICY_SLOW_MS);
+			});
+			slow?.unref?.();
+			while (_policyModules.length !== 0) {
+				const batch = _policyModules.splice(0);
+				const results = await Promise.allSettled(batch.map(async ({ load, required }) => {
+					missing.set(load, required);
+					const loading = (async () => { try { await load(); } finally { missing.delete(load); } })();
+					// One that never finishes its import holds up no stream but its own.
+					await (required ? loading : Promise.race([loading, late]));
+				}));
+				for (const [i, result] of results.entries()) {
+					if (result.status === 'fulfilled') continue;
+					if (!batch[i].reported) emitRuntimeFailure({
+						component: 'server.lazy', event: 'lazy.registration.failed', severity: 'error',
+						message: realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION, ' a live module.')
+					}, { error: result.reason });
+					batch[i].reported = true;
+					if (!batch[i].required) continue;
+					if (failed.length === 0) failure = result.reason;
+					failed.push(batch[i]);
+				}
+			}
+			clearTimer(slow);
+			_policyModules = failed;
+			if (failed.length !== 0) throw failure;
+			_holdForPolicies(null);
+		})().finally(() => { _policyLoad = null; });
+		// Not every caller waits. Publishes stay refused after a failure.
+		_policyLoad.catch(() => {});
+	}
+	return _policyLoad;
+}
+
+/**
+ * Settles when the modules are there, failed or take too long; null when nothing is missing. Never rejects.
+ * @returns {Promise<void> | null}
+ */
+export function _policiesSettled() {
+	if (_policyModules.length !== 0 && _waitsForInit()) return /** @type {Promise<void>} */ (_initHold).then(() => _policiesSettled() ?? undefined);
+	const loading = _loadPolicies();
+	return loading && Promise.race([loading.catch(() => {}), /** @type {Promise<void>} */ (_policyLate)]);
+}
+
 /**
  * Resolve all deferred (lazy) cron/derived/effect/aggregate/room-action registrations.
  * Concurrent callers await one drain. A later registration starts a new drain.
@@ -288,7 +384,9 @@ export async function _resolveAllLazy() {
 		if (_hmrReload !== null) return;
 	}
 	if (_lazyResolved) return;
-	if (_initHold !== null && !_insideInit.getStore() && _lazyQueue.some(item => item.type === 'setup')) {
+	// What a visitor asks for waits for the end of init, before the modules with
+	// policies are asked for: their import would run too early as well.
+	if (_waitsForInit() && (_policyModules.length !== 0 || _lazyQueue.some(item => item.type === 'setup'))) {
 		if (_initNotice === null) {
 			_initNotice = setTimer(_reportInitWait, _INIT_NOTICE_MS);
 			_initNotice?.unref?.();
@@ -296,6 +394,10 @@ export async function _resolveAllLazy() {
 		await _initHold;
 		return _resolveAllLazy();
 	}
+	// A module that fails or hangs keeps publishes refused, and other calls still run.
+	const policies = _policiesSettled();
+	if (policies !== null) await policies;
+	if (_lazyResolved) return;
 	if (_lazyInitPromise) {
 		await _lazyInitPromise;
 		if (!_isLazyResolved()) return _resolveAllLazy();

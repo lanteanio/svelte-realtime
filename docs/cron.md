@@ -59,9 +59,11 @@ export const open = pushHooks.open;
 export const close = pushHooks.close;
 
 export function init({ platform }) {
-  setCronPlatform(platform);
+  return setCronPlatform(platform);
 }
 ```
+
+Return or await the result. In a build it loads the modules with [stream policies](redaction.md#protect-dynamic-topics-across-workers), and publishing before that throws `UNAVAILABLE`.
 
 If a tick fires before a platform is available, cron skips it. In development it also warns once.
 
@@ -87,7 +89,7 @@ const bus = createPubSubBus(redis);
 
 export async function init({ platform }) {
   await bus.activate(platform);
-  setCronPlatform(platform);
+  await setCronPlatform(platform);
   configureCron({ leader: leader.isLeader, bus });
 }
 
