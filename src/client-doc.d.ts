@@ -83,9 +83,19 @@ export class DocText extends DocView {
 	toString(): string;
 	/** The reactive text value (`text.value` in templates). */
 	readonly value: string;
+	/** Length in UTF-16 units, as `String.length`. Most emoji count as two or more. */
 	readonly length: number;
-	/** Throws on a read-only mount. */
+	/**
+	 * Insert at an offset in UTF-16 units, as `selectionStart`. An offset inside an
+	 * emoji cuts it in two, and everybody reads U+FFFD in its place. Throws on a
+	 * read-only mount.
+	 */
 	insert(index: number, content: string): void;
+	/**
+	 * Delete `length` UTF-16 units (default 1) from an offset. Most emoji have two or
+	 * more. Deleting a part of one leaves U+FFFD for everybody. Throws on a read-only
+	 * mount.
+	 */
 	delete(index: number, length?: number): void;
 	/**
 	 * Encode a `[start, end)` range as a position anchor that survives concurrent edits
