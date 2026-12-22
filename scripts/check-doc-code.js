@@ -134,6 +134,7 @@ export function inventoryMarkdown(source, document = 'README.md') {
 		blocks.push({
 			document,
 			language,
+			unnamed: !token.info.trim(),
 			line: fenceLine + 1,
 			section: headings.filter(Boolean).join(' > ') || 'Document',
 			content: normalized(token.content),
@@ -753,16 +754,23 @@ function entryOf(document, rootDirectory) {
 	return { specifier: pkg.name + key.slice(1), names };
 }
 
-/** `export default live(...)`: $live exposes named exports only. */
+/** `export default live(...)`, also through a name: $live exposes named exports only. */
 function defaultLiveExport(block) {
 	const program = acorn.parse(block.language === 'ts' ? transpileTs(block.content) : block.content,
 		{ ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true, locations: true });
 	const isLive = (node) => {
 		if (node?.type === 'CallExpression') return isLive(node.callee) || node.arguments.some(isLive);
 		if (node?.type === 'MemberExpression') return isLive(node.object);
-		return node?.type === 'Identifier' && node.name === 'live';
+		return node?.type === 'Identifier' && (node.name === 'live' || liveNames.has(node.name));
 	};
-	const statement = program.body.find(node => node.type === 'ExportDefaultDeclaration' && node.declaration.type === 'CallExpression' && isLive(node.declaration));
+	const liveNames = new Set();
+	for (const { type, declaration, declarations = declaration?.declarations } of program.body) {
+		if (type === 'ExportDefaultDeclaration') continue;
+		for (const { id, init } of declarations ?? []) if (init?.type === 'CallExpression' && isLive(init)) liveNames.add(id.name);
+	}
+	const isLiveExport = (node) => node.type === 'Identifier' ? liveNames.has(node.name) : node.type === 'CallExpression' && isLive(node);
+	const statement = program.body.find(node => node.type === 'ExportDefaultDeclaration' ? isLiveExport(node.declaration)
+		: node.type === 'ExportNamedDeclaration' && !node.source && node.specifiers.some(({ local, exported }) => exported.name === 'default' && isLiveExport(local)));
 	return statement ? statement.loc.start.line : null;
 }
 
@@ -789,6 +797,7 @@ export function classifyBlock(block, rootDirectory = root) {
 	if (!compiler) {
 		return { errors: [where + ': no compiler channel for language ' + block.language + '; use a supported language or fence it as output'] };
 	}
+	if (/@ts-(?:ignore|nocheck|expect-error)\b/.test(block.content)) return { errors: [where + ': an example must not silence the type check'] };
 	const problem = syntaxProblem(block);
 	if (marker?.directive === 'fragment') {
 		if (problem === null) {
@@ -930,8 +939,9 @@ export function classifyTypeDocs(source, rootDirectory = root, document = 'src/s
 	const blocks = [];
 	const errors = [];
 	for (const block of inventoryTypeDocs(source, document)) {
-		const outcome = block.marker
-			? { errors: [document + ':' + block.line + ': type docs take no doc-code marker; complete the example or split it'] }
+		const outcome = block.marker || block.unnamed
+			? { errors: [document + ':' + block.line + (block.marker
+				? ': type docs take no doc-code marker; complete the example or split it' : ': name the language of the example')] }
 			: classifyBlock({ ...block, typeDocs: true }, rootDirectory);
 		if (outcome.errors) errors.push(...outcome.errors);
 		else blocks.push({ ...block, ...outcome.record });

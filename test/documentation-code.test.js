@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { checkExamples, checkTypeDocs, classifyBlock, classifyMarkdown, collectExamples, inventoryMarkdown, syntaxProblem, typeCheckProblem } from '../scripts/check-doc-code.js';
@@ -73,6 +76,27 @@ describe('Type-doc example verification', { timeout: 60000 }, () => {
 		expect(new Set(typeDocs.map(({ language }) => language))).toEqual(new Set(['js', 'svelte']));
 		expect(typeDocs.some(({ classification }) => classification === 'runnable')).toBe(false);
 	});
+	it('reports a wrong type-doc example beside the guides', () => {
+		const directory = mkdtempSync(join(tmpdir(), 'realtime-examples-'));
+		try {
+			const files = {
+				'package.json': JSON.stringify({ name: 'svelte-realtime', exports: { './server': { types: './src/server.d.ts' } } }),
+				'README.md': "~~~js\nimport { gone } from 'svelte-realtime/server';\n~~~\n",
+				'docs/guide.md': '# Guide\n',
+				'src/server.d.ts': comment("live('rows', 1);") + '\nexport function live(topic: string): void;\n'
+			};
+			for (const [name, text] of Object.entries(files)) {
+				mkdirSync(join(directory, name, '..'), { recursive: true });
+				writeFileSync(join(directory, name), text);
+			}
+			expect(collectExamples(directory, checkExamples).errors).toEqual([
+				'README.md:1: svelte-realtime/server has no declared export gone',
+				expect.stringContaining('src/server.d.ts:6: typescript failed: TS2554')
+			]);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
 	it('takes package names as imported and other names and modules from the app', () => {
 		const { blocks, errors } = check(comment([
 			"import { db } from '$lib/server/db';",
@@ -87,6 +111,9 @@ describe('Type-doc example verification', { timeout: 60000 }, () => {
 	it.each([
 		['a default export', 'export default live(async () => 1);', '6: $live exposes named exports only'],
 		['a wrapped default export', "\nexport default pipe(live.stream('rows', load), pipe.limit(1));", '7: $live exposes named exports only'],
+		['a default export of a name', "const rows = live.stream('rows', load);\nconst first = pipe(rows);\nexport default first;", '8: $live exposes named exports only'],
+		['a named export as default', 'const save = live(async () => 1);\nexport { save as default };', '7: $live exposes named exports only'],
+		['a silenced type check', "// @ts-ignore\nlive.missing('rows');", '5: an example must not silence the type check'],
 		['a handler that calls its own export', 'export const save = live.scoped(allowed, async (ctx, input) => save(input));', '6: typescript failed: TS7024'],
 		['TypeScript in a js block', 'export function init({ platform }: { platform: Platform }) {}', '5: acorn failed'],
 		['a member the package does not have', "live.missing('rows');", "6: typescript failed: TS2339 (column 6): Property 'missing'"],
@@ -114,6 +141,12 @@ describe('Type-doc example verification', { timeout: 60000 }, () => {
 		expect(check(comment("health.missing('x');"), 'src/client.d.ts').errors.join()).toContain('TS2339');
 		const svelte = "<script>\n  import { missing } from 'svelte-realtime/client';\n</script>\n<p>{missing}</p>";
 		expect(check(comment(svelte, 'svelte'), 'src/client.d.ts').errors.join()).toContain('no declared export missing');
+		const member = "<script>\n  import { health } from 'svelte-realtime/client';\n  health.goneMember();\n</script>";
+		expect(check(comment(member, 'svelte'), 'src/client.d.ts').errors.join()).toContain('does not mention member goneMember');
+	});
+	it('refuses an example without a language', () => {
+		expect(check(comment('live(', '')).errors).toEqual(['src/server.d.ts:5: name the language of the example']);
+		expect(check(comment('Saved', 'text')).errors).toEqual([]);
 	});
 	it('takes no marker that would exempt an example', () => {
 		const source = comment('live(').replace(' * ```js', ' * <!-- doc-code: fragment reason="Excerpt." -->\n * ```js');
@@ -123,5 +156,6 @@ describe('Type-doc example verification', { timeout: 60000 }, () => {
 		const guide = "~~~js\nimport { live } from 'svelte-realtime/server';\nexport default live(async () => 1);\n~~~";
 		expect(checkExamples(guide).errors.join()).toContain('README.md:3: $live exposes named exports only');
 		expect(checkExamples('~~~js\nexport default { live: true };\n~~~').errors).toEqual([]);
+		expect(checkExamples('~~~js\nconst options = { live: true };\nexport default options;\n~~~').errors).toEqual([]);
 	});
 });
