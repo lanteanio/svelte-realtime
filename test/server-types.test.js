@@ -635,6 +635,11 @@ live.upload(live.idempotent({ keyFrom: ctx => ctx.upload.id }, read));
 live.upload(live.scoped(ctx => !!ctx.upload.id, read));
 live.upload(live.rateLimit({ points: 2, window: 10 }, read));
 live.upload(live.volatile(async () => 1));
+declare const named: { '~standard': { validate(value: unknown): unknown; types?: { input: string; output: string } } };
+const checked = live.validated(named, noParams);
+live.lock(ctx => ctx.upload.id, checked);
+// @ts-expect-error validation keeps the upload an upload
+live.volatile(checked);
 // @ts-expect-error a parameterless upload still requires a reply
 live.volatile(live.public(noParams));
 // @ts-expect-error upload predicates receive an AbortSignal in place of the RPC signal method

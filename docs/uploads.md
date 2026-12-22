@@ -41,7 +41,7 @@ The handler signature is `(ctx, ...args)` like a regular RPC. `ctx` carries the 
 
 ## Wrapping an upload
 
-You can wrap an upload with `live.public`, `live.deprecate`, `live.rateLimit`, `live.scoped`, `live.lock` and `live.idempotent`. The client still gets an upload handle with progress and cancellation. The endpoint keeps its upload limits and timeout.
+You can wrap an upload with `live.public`, `live.deprecate`, `live.validated`, `live.rateLimit`, `live.scoped`, `live.breaker`, `live.lock` and `live.idempotent`, or put any of them inside `live.upload`. The client still gets an upload handle with progress and cancellation. The endpoint keeps its upload limits and timeout. Set those on `live.upload` itself.
 
 ```js
 import { live } from 'svelte-realtime/server';
@@ -62,7 +62,22 @@ When defining an access predicate separately, give its callback the upload conte
 
 With `live.idempotent`, derive a key from the upload arguments using `keyFrom`. Use a new key for each distinct upload. The server compares the JSON arguments on a retry. The file bytes are outside that comparison, so the same key and arguments can return the previous result even if the bytes changed. Include a content digest in the arguments if you need changes to produce a key conflict. Put access checks and rate limits outside `live.idempotent` to apply them on replays too.
 
-Uploads always return a result. An existing `live.upload(live.volatile(fn))` declaration works as an ordinary upload. Wrapping the upload itself in `live.volatile` fails at declaration and during the Vite build. Avoid `live.validated` and `live.breaker` around an upload. Upload responses carry no deprecation notice, so tell callers about a deprecated endpoint separately.
+`live.validated` checks the first argument, never the file. The handler does not run when it refuses:
+
+<!-- doc-code: ambient names="live, z, storageBreaker, storage" -->
+```js
+export const avatar = live.validated(
+  z.object({ name: z.string().min(1) }),
+  live.breaker(
+    { breaker: storageBreaker },
+    live.upload(async (ctx, meta) => storage.put(meta.name, ctx.stream, { signal: ctx.abortSignal }))
+  )
+);
+```
+
+`live.breaker` counts what fails behind the handler. With a breaker that has `guard()`, an upload ended by a cancel, a lost connection, a limit or an upload deadline does not count, because one slow client could otherwise close the endpoint for everybody. Give the storage driver its own timeout to count a store that hangs. Set `timeout` on the upload too: a recovering breaker lets one call through as a test, and a slow upload holds that place until it ends. An open breaker refuses with `SERVICE_UNAVAILABLE` or answers with its `fallback`. Put `live.scoped` outside `live.breaker`.
+
+Uploads always return a result. An existing `live.upload(live.volatile(fn))` declaration works as an ordinary upload. Wrapping the upload itself in `live.volatile` fails at declaration and during the Vite build. Upload responses carry no deprecation notice, so tell callers about a deprecated endpoint separately.
 
 ## Authorization during upload
 

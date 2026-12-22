@@ -2108,8 +2108,8 @@ export interface UploadContext<UserData = RegisteredUser> extends Omit<LiveConte
 }
 
 // Wrappers must distinguish an upload even when the handler ignores ctx.
-type UploadHandler = ((ctx: UploadContext, ...args: any[]) => any) & { readonly __isUpload?: true };
-type RegularHandler = ((ctx: LiveContext, ...args: any[]) => any) & { readonly __isUpload?: never };
+type UploadHandler<Args extends any[] = any[]> = ((ctx: UploadContext, ...args: Args) => any) & { readonly __isUpload?: true };
+type RegularHandler<Args extends any[] = any[]> = ((ctx: LiveContext, ...args: Args) => any) & { readonly __isUpload?: never };
 type AccessContext = LiveContext | UploadContext;
 type AccessPredicate<C> = (ctx: C, ...args: any[]) => boolean | Promise<boolean>;
 // The consuming endpoint types inline predicates. A set of shared checks
@@ -2142,7 +2142,7 @@ type ValidatedRpc<S, T, Input = ValidationTypes<S>['input']> = ([ValidationTypes
 		? [undefined, []] extends [Input, A]
 			? (ctx: C, input?: Input, ...args: A) => R
 			: (ctx: C, input: Input, ...args: A) => R
-		: never) & { readonly __validated?: true };
+		: never) & { readonly __validated?: true } & Pick<T, keyof T & '__isUpload'>;
 
 // Preserve validated schema input types verbatim (including explicit `null`,
 // `null | undefined`, and `never[]`) while applying default widening to trailing args.
@@ -3525,7 +3525,11 @@ export namespace live {
 	 * });
 	 * ```
 	 */
-	function validated<S extends ValidationSchema, T extends (ctx: LiveContext, input: ValidationOutput<S>, ...args: any[]) => any>(
+	function validated<S extends ValidationSchema, T extends RegularHandler<[input: ValidationOutput<S>, ...args: any[]]>>(
+		schema: S,
+		fn: T
+	): ValidatedRpc<S, T>;
+	function validated<S extends ValidationSchema, T extends UploadHandler<[input: ValidationOutput<S>, ...args: any[]]>>(
 		schema: S,
 		fn: T
 	): ValidatedRpc<S, T>;
@@ -4164,7 +4168,8 @@ export namespace live {
 	 * and LiveError codes SERVICE_UNAVAILABLE, INTERNAL_ERROR, INTERNAL and
 	 * LOCK_EXECUTION_TIMEOUT. Other typed replies, including TIMEOUT from
 	 * a peer, are neutral. A disconnect before the deadline makes a later
-	 * rejection or deadline neutral.
+	 * rejection or deadline neutral. So does an upload that ends before
+	 * its handler: by a cancel, a limit or one of its deadlines.
 	 * A returned release function returns the probe slot without a verdict.
 	 * Without release, the breaker skips `failure()` if it reports
 	 * `isHealthy === true` at admission or when the refusal settles. Otherwise

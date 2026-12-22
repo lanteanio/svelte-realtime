@@ -571,7 +571,10 @@ describe('codegen for wrapped streams', () => {
 		['live.lock(key, live.upload)', `live.lock((ctx, name) => name, ${uploadPlain})`],
 		['live.idempotent(cfg, live.upload)', `live.idempotent({ keyFrom: (_ctx, name) => name }, ${uploadPlain})`],
 		['live.deprecate(live.upload)', `live.deprecate(${uploadPlain}, { use: 'v2' })`],
-		['nested wrappers around live.upload', `live.public(live.scoped((ctx) => !!ctx.user, live.rateLimit({ points: 5, window: 60000 }, live.lock('up', live.idempotent({}, ${uploadPlain})))))`]
+		['live.validated(schema, live.upload)', `live.validated(schema, ${uploadPlain})`],
+		['live.breaker(cfg, live.upload)', `live.breaker({ breaker }, ${uploadPlain})`],
+		['live(live.upload)', `live(${uploadPlain})`],
+		['nested wrappers around live.upload', `live.public(live.scoped((ctx) => !!ctx.user, live.rateLimit({ points: 5, window: 60000 }, live.validated(schema, live.breaker({ breaker }, live.lock('up', live.idempotent({}, ${uploadPlain})))))))`]
 	])('%s generates the same upload stub, registry entry, and types as plain live.upload()', (_label, wrapped) => {
 		setup({
 			'wrapped.ts': header + `export const avatar = ${wrapped};\n`,
@@ -633,7 +636,7 @@ describe('codegen for wrapped streams', () => {
 				"import { live } from 'svelte-realtime/server';",
 				"const broken = 'unterminated",
 				"export const limited = live.public(live.rateLimit({ points: 5, window: 60000 }, live.upload(async (ctx) => 1)));",
-				"export const scoped = live.scoped(() => true, live.lock('k', live.idempotent({}, live.upload(async (ctx) => 2))));"
+				"export const scoped = live.scoped(() => true, live.validated(schema, live.breaker({ breaker }, live.lock('k', live.idempotent({}, live.upload(async (ctx) => 2))))));"
 			].join('\n')
 		});
 		const plugin = createPlugin();

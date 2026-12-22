@@ -31,7 +31,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Added
 
 - The client `failure` store exposes the adapter's [wire revision mismatch](docs/reconnection.md) on retry and exhaustion. Subscribers that arrive after the final attempt can still read its cause.
-- [Upload endpoints](docs/uploads.md#wrapping-an-upload) support `live.public`, `live.deprecate`, `live.rateLimit`, `live.scoped`, `live.lock` and `live.idempotent` in any order. Generated clients keep the upload handle and timeout. Wrapper keys and predicates receive `UploadContext` even if the handler takes no arguments.
+- [Upload endpoints](docs/uploads.md#wrapping-an-upload) support `live.public`, `live.deprecate`, `live.validated`, `live.rateLimit`, `live.scoped`, `live.breaker`, `live.lock` and `live.idempotent` in any order. Generated clients keep the upload handle and timeout. Wrapper keys and predicates receive `UploadContext` even if the handler takes no arguments.
 
 - `live.rateLimits()` accepts `maxBuckets`, the number of rate-limit windows a worker keeps for guests and again for signed-in callers (default 5,000, as before), and `overflow: 'evict'`, which admits a new caller at a full table by dropping a little-used window instead of refusing the call. See [how many callers fit](docs/rate-limiting.md#how-many-callers-fit).
 - Client `configure()` types include `upload.frameSize`, `upload.highWaterMark`, `upload.lowWaterMark` and the deprecated `upload.chunkSize` alias.
@@ -241,6 +241,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Stream rows with a `reqId` property are delivered normally. Only an unnumbered replay terminator ends replay.
 
 - A stream reloads when the replay buffer can only return part of what it missed. It used to ignore that notice from the in-memory, Redis and Postgres buffers and kept its old rows until the next live event.
+- An upload ended by a cancel, a lost connection, a limit or an upload deadline no longer counts against a `live.breaker` when the storage driver reports the abort as its own error. The breaker needs `guard()`. See [wrapping an upload](docs/uploads.md#wrapping-an-upload).
 
 - The room, document, smooth and server rendering examples follow changing page parameters. The smooth and alarm guides name the generated view factory and the stream and room options.
 

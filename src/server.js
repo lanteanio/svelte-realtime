@@ -3397,6 +3397,7 @@ live.validated = function validated(schema, fn) {
 	Object.defineProperty(wrapper, '__isValidated', { value: true });
 	Object.defineProperty(wrapper, '__schema', { value: schema });
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
+	_copyUploadMeta(wrapper, fn);
 	return wrapper;
 };
 
@@ -5592,6 +5593,7 @@ live.breaker = function breaker(options, fn) {
 		return guarded(ctx, ...args);
 	};
 	_copyStreamMeta(wrapper, fn);
+	_copyUploadMeta(wrapper, fn);
 	// Forward in-place route and volatile markers stamped directly on the
 	// validated wrapper (e.g. live(live.validated(...), { timeout, perRouteConcurrent })
 	// or live.volatile(live.validated(...))) because fn is detached from __wrappedFn.

@@ -1671,7 +1671,7 @@ const _TRANSPORT_KIND_RE = /live\.(binary|upload)\s*\(/y;
 const _STREAM_NAMESPACE_RE = /live\.(?:room|multiplayer|doc|map|array|smooth)\s*\(/y;
 const _WRAPPER_CALL_RE = /(?:live\.(public|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock|volatile)|(pipe))\s*\(/y;
 const _RPC_WRAPPER_KINDS = new Set(['validated', 'rateLimit', 'idempotent', 'lock']);
-const _UPLOAD_WRAPPER_KINDS = new Set(['public', 'deprecate', 'rateLimit', 'scoped', 'lock', 'idempotent']);
+const _UPLOAD_WRAPPER_KINDS = new Set(['live', 'public', 'deprecate', 'validated', 'rateLimit', 'scoped', 'breaker', 'lock', 'idempotent']);
 
 /**
  * Recovery for incomplete source while editing, when parsing fails.

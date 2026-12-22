@@ -5,6 +5,7 @@ import { LIVE_ERROR_BRAND, hasErrorBrand } from '../shared/error-brand.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { clearTimer, randomFloat, setTimer, wallEpoch } from '../shared/runtime.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
+import { _copyUploadMeta } from './stream-declaration.js';
 import { _RPC_DISCONNECTED, _RPC_DEADLINE, _watchRpcDeadline, _unwatchRpcDeadline, rpcTick } from './rpc-admission.js';
 
 /**
@@ -25,6 +26,18 @@ function _isNeutralReply(err) {
 		return (err instanceof LiveError || hasErrorBrand(err, LIVE_ERROR_BRAND))
 			&& !_FAILURE_CODES.has(/** @type {LiveError} */ (err).code);
 	} catch { return false; }
+}
+
+/**
+ * Whether an upload ended before its handler did: the client cancelled, left
+ * or broke a limit, or the upload ran out of time, which a slow client can
+ * cause as well. A driver watching the signal then rejects with an error of
+ * its own, which says nothing about the protected operation.
+ * @param {any} ctx
+ */
+function _uploadEnded(ctx) {
+	const signal = ctx?.upload && ctx.abortSignal;
+	return signal?.aborted === true && _isNeutralReply(signal.reason);
 }
 
 /**
@@ -328,7 +341,7 @@ export const _breakerRegister = function breaker(options, fn) {
 			return result;
 		} catch (err) {
 			if (attempt && !attempt.settle(err)) throw err;
-			if ((ctx?.[_RPC_DISCONNECTED] || _isNeutralReply(err)) && _releaseNeutral(cb, release, admittedHealthy)) throw err;
+			if ((ctx?.[_RPC_DISCONNECTED] || _isNeutralReply(err) || _uploadEnded(ctx)) && _releaseNeutral(cb, release, admittedHealthy)) throw err;
 			if (cb.failure) cb.failure(err);
 			return failed(breakerWrapper, err);
 		}
@@ -350,6 +363,7 @@ export const _breakerRegister = function breaker(options, fn) {
 	};
 	const wrapper = makeWrapper(fn);
 	_copyStreamMeta(wrapper, fn);
+	_copyUploadMeta(wrapper, fn);
 	// Mark plain-callback breaker exports as live endpoints (matching live.scoped)
 	// so createTestEnv() and dev direct-load register them.
 	/** @type {any} */ (wrapper).__isLive = true;

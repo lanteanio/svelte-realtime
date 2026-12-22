@@ -1436,3 +1436,75 @@ read.send('age');
 `);
 	expect(diagnostics(root, 'src/live', { allowJs: false, checkJs: false })).toEqual([]);
 });
+
+it('types uploads with live.validated and live.breaker around or inside them', () => {
+	const root = fixture();
+	source(root, 'uploads.ts', `
+import { live, type UploadContext } from 'svelte-realtime/server';
+interface StandardSchemaV1<Input = unknown, Output = Input> {
+	readonly '~standard': {
+		readonly version: 1;
+		readonly vendor: string;
+		readonly types?: { readonly input: Input; readonly output: Output } | undefined;
+		readonly validate: (value: unknown) => { value: Output } | { issues: readonly unknown[] };
+	};
+}
+declare const metaSchema: StandardSchemaV1<{ name: string; count: string }, { name: string; count: number }>;
+const cb = { guard: () => () => {}, isHealthy: true, success() {}, failure() {} };
+
+export const validatedOuter = live.validated(metaSchema, live.upload(async (ctx, meta, tag: string) => ({
+	id: ctx.upload.id,
+	name: meta.name,
+	count: meta.count,
+	tag
+})));
+export const validatedInner = live.upload(live.validated(metaSchema, async (ctx: UploadContext, meta, tag: string) => ({
+	id: ctx.upload.id,
+	name: meta.name,
+	count: meta.count,
+	tag
+})));
+export const breakerOuter = live.breaker({ breaker: cb }, live.upload(async (ctx, label: string) => ({
+	id: ctx.upload.id,
+	label
+})));
+export const breakerInner = live.upload(live.breaker({ breaker: cb }, async (ctx, label: string) => ({
+	id: ctx.upload.id,
+	label
+})));
+export const breakerValidated = live.breaker({ breaker: cb }, live.validated(metaSchema, live.upload(async (ctx, meta) => ({
+	id: ctx.upload.id,
+	count: meta.count
+}))));
+`);
+	writeFileSync(join(root, 'consumer.ts'), `
+import { validatedOuter, validatedInner, breakerOuter, breakerInner, breakerValidated } from '$live/uploads';
+const bytes = new Uint8Array([1, 2, 3]);
+const h1 = validatedOuter(bytes, { name: 'a.png', count: '3' }, 'v1');
+const r1: { id: string; name: string; count: number; tag: string } = await h1;
+h1.cancel();
+const h2 = validatedInner(bytes, { name: 'b.png', count: '4' }, 'v2');
+const r2: { id: string; name: string; count: number; tag: string } = await h2;
+const h3 = breakerOuter(bytes, 'logo');
+const r3: { id: string; label: string } = await h3;
+const h4 = breakerInner(bytes, 'banner');
+const r4: { id: string; label: string } = await h4;
+const h5 = breakerValidated(bytes, { name: 'c.png', count: '5' });
+const r5: { id: string; count: number } = await h5;
+void [r1, r2, r3, r4, r5];
+// @ts-expect-error raw schema input requires string count before transform
+validatedOuter(bytes, { name: 'a.png', count: 3 }, 'v1');
+// @ts-expect-error raw schema input requires string count on inner validated upload
+validatedInner(bytes, { name: 'b.png', count: 4 }, 'v2');
+// @ts-expect-error label must be a string
+breakerOuter(bytes, 42);
+// @ts-expect-error label must be a string on inner breaker upload
+breakerInner(bytes, 42);
+// @ts-expect-error upload handle does not expose RPC .fresh()
+validatedOuter.fresh;
+// @ts-expect-error upload handle does not expose RPC .with()
+breakerOuter.with;
+`);
+	realtime.generateTypes({ root });
+	expect(diagnostics(root)).toEqual([]);
+}, 60000);
