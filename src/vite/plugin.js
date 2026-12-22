@@ -15,6 +15,7 @@ import { _generateServerCalls, _serverVariant, KIT_SERVER, SERVER_VARIANTS } fro
 import { _generateClientStubs } from './codegen-client.js';
 import { _reportUnreadExports } from './unread-exports.js';
 import { _guardStoreCalls } from './store-calls.js';
+import { _routeNames } from './route-names.js';
 import { _injectSvelte5ClientInOptimizer, _isCurrentModule, _writeSvelte5Client } from './svelte5-client.js';
 import { _loadRegistryDirect, _hmrReloadRegistry, _loadServerModule, _serverModuleGraph, _serverEnvironment, _scopeHookReloads } from './hmr.js';
 import { _respellUnder, _canonicalLiveFile, _externalizeRealtime } from './paths.js';
@@ -651,6 +652,10 @@ export default function svelteRealtime(options) {
 				if (injected !== null) return { code: injected, map: null };
 			}
 			const guarded = _guardStoreCalls(code, id, liveDir, dir);
+			if (serverGraph(this, options)) {
+				const names = _routeNames(code, id, liveDir, dir);
+				if (names) return { code: names[0] + (guarded?.code ?? code) + names[1], map: guarded?.map ?? null };
+			}
 			// Co-locate the live registry with the WebSocket hooks module in
 			// dev. svelte-adapter-uws loads src/hooks.ws.* via ssrLoadModule and
 			// binds its `message` handler to whatever `svelte-realtime/server`

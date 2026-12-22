@@ -13,6 +13,13 @@ export const HANDLER = Symbol('svelte-realtime.handler');
 // proxy or a copy can show every property, and an application can overwrite it.
 /** @type {WeakMap<Function, { bind: (fn: any) => any, inner: any }>} */
 const _routeWrappers = new WeakMap();
+/**
+ * When each of these wrappers was made, how many there were when the live
+ * module of an export began to run, and which wrappers have the name that calls
+ * from other routes go by. Shared by all copies of the library.
+ * @type {{ count: number, at: WeakMap<Function, number>, begun: WeakMap<Function, number>, named: WeakSet<Function> }}
+ */
+export const _made = /** @type {any} */ (globalThis)[Symbol.for('svelte-realtime.wrappers-made')] ??= { count: 0, at: new WeakMap(), begun: new WeakMap(), named: new WeakSet() };
 /** @type {WeakMap<Function, { handler: any, source: any }>} */
 const _exports = new WeakMap();
 
@@ -24,6 +31,7 @@ const _exports = new WeakMap();
  */
 export function _setRouteWrapper(wrapper, bind, inner) {
 	_routeWrappers.set(wrapper, { bind, inner });
+	_made.at.set(wrapper, ++_made.count);
 	Object.defineProperty(wrapper, ROUTE_WRAPPER, { value: wrapper, configurable: true });
 }
 

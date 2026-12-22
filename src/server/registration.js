@@ -3,7 +3,7 @@ import { cronRegistry, registry, state } from './state.js';
 import { LiveError } from './live-error.js';
 import { _IS_DEV } from './env.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
-import { _nthName, _routeLimit } from './stream-declaration.js';
+import { _made, _nthName, _routeLimit } from './stream-declaration.js';
 
 // A wrapper can come from another copy of the library than the call. It has to
 // find the route too, or its results would be shared with every other route.
@@ -48,9 +48,13 @@ export function _assertWrapperName(helper, name) {
  * not see, because an application's own function stands in front of it.
  *
  * An inner wrapper can be shared by multiple declarations. Use the actual
- * route when it owns this wrapper. A direct call using another RPC's ctx
- * must keep its own registered namespace. Rate limits around each other are
- * numbered from the outside in, or a short window would use up a long one.
+ * route when it owns this wrapper. A call from another route goes by the name
+ * the wrapper got when its module ran, if it has one. A name that came with the
+ * registration of a route would depend on what this process has loaded, and
+ * stored results outlive it. A budget does not.
+ *
+ * Rate limits around each other are numbered from the outside in, or a short
+ * window would use up a long one.
  * @param {any} ctx
  * @param {Function} wrapper
  * @param {string | undefined} registered
@@ -67,7 +71,7 @@ function _registeredPath(ctx, wrapper, registered) {
 			fn = fn.__wrappedFn;
 		}
 	}
-	return registered || '';
+	return registered && (path === registered || _made.named.has(wrapper) || /** @type {any} */ (wrapper).__isRateLimited) ? registered : '';
 }
 
 /** The text of a wrapper's handler, also of a proxy or a function with a `toString` of its own. @param {any} wrapper @returns {string} */
@@ -125,7 +129,11 @@ export function _budgetPath(ctx, wrapper, registered, own, windowMs) {
  */
 export function _resultPath(ctx, wrapper, registered, own) {
 	const path = _registeredPath(ctx, wrapper, registered);
-	if (path) return path;
+	if (path) {
+		// A route owns it, and a handler that called it has results of its own.
+		if (own.route && !own.told && !_made.named.has(wrapper) && _isServed(own.route)) _reportNoName(path, own, 'several-routes');
+		return path;
+	}
 	const route = ctx?.[CALL_PATH] || '';
 	own.route ??= route;
 	if (own.route !== route) {

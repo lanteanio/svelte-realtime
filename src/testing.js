@@ -5,7 +5,7 @@ import { _makeBatch, _snapshotCollectorEntries, _alarmUnavailable, _alarmGetUnav
 import { _runtimeRandom, _localHlc } from './server/runtime-fallbacks.js';
 import { _compensateUnavailable } from './server/history-compensation.js';
 import { _makeTenantScope } from './server/tenant.js';
-import { __register as registerLive, __registerGuard as registerGuard, __registerCron as registerCron, __registerDerived as registerDerived, __registerEffect as registerEffect, __registerAggregate as registerAggregate, __registerWebhookOut as registerWebhookOut, handleRpc, LiveError, _unregisterForTest, _declaredExport, _activateDerived, close, _cleanupTestConnection, unsubscribe } from './server.js';
+import { __register as registerLive, __registerGuard as registerGuard, __registerCron as registerCron, __registerDerived as registerDerived, __registerEffect as registerEffect, __registerAggregate as registerAggregate, __registerWebhookOut as registerWebhookOut, handleRpc, LiveError, _unregisterForTest, _declaredExport, _nameRoutes, _activateDerived, close, _cleanupTestConnection, unsubscribe } from './server.js';
 import { registry, guards, derivedRegistry, effectRegistry, webhookOutRegistry, aggregateRegistry, cronRegistry, state as serverState, _closedWs } from './server/state.js';
 import { _reopenCursorSocket } from './server/presence.js';
 import { _unretireEnumSocket } from './server/rooms-gate.js';
@@ -894,9 +894,12 @@ export function createTestEnv(options) {
 				exported.add(cur);
 			}
 		}
+		/** @type {Record<string, any>} */
+		const routes = {};
 		for (const [name, value] of Object.entries(moduleExports)) {
 			const declared = _declaredExport(value);
 			const fn = exported.has(declared) ? value : declared;
+			if (fn?.__isRoom || (fn?.__isLive && !fn.__isCron && !fn.__isEffect) || fn?.__isDerived) routes[name] = fn;
 			if (name === '_guard') {
 				__registerGuard(moduleName, value);
 			} else if (fn?.__isRoom) {
@@ -957,6 +960,8 @@ export function createTestEnv(options) {
 				__register(moduleName + '/' + name, fn);
 			}
 		}
+		// The plugin does this for a live module when it has run. Here the module may be a plain object.
+		_nameRoutes(moduleName, routes);
 		// Activate derived/effect/aggregate reactive publish interception
 		_activateDerived(platform);
 	}

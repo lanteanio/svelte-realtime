@@ -95,7 +95,7 @@ running. Retry `IDEMPOTENCY_IN_PROGRESS` with the same key and payload.
 
 Each RPC path and tenant gets separate slots, and so does each cron job, alarm and unsubscribe hook. This also holds when the wrapper sits behind a function of your own, such as `live(audited(live.idempotent(...)))`.
 
-A wrapper that several routes call from their handlers needs a `name`, also when it is an RPC of its own. All of them then share its results:
+A wrapper that several routes call from their handlers needs a `name`, unless a module in `src/live` exports it. All of them then share its results:
 
 <!-- doc-code: ambient names="live, charge" -->
 ```js
@@ -107,6 +107,10 @@ export const retryPayment = live(async (ctx, orderId) => chargeOnce(ctx, orderId
 ```
 
 Without a `name` such a wrapper belongs to the route that ran it first. A call through another route fails before `charge` runs, with an error that names both. The same goes for a wrapper in a guard or a middleware of several routes, for a handler exported under an old and a new path, for one that a handler reaches by passing its `ctx` to another export, and for one that your code also runs outside of a route, with a context of its own. Each process only knows the routes it has served, so call all of them once in development.
+
+The wrapper in an export of a `src/live` module gets the path of that export as its name when the module runs. Handlers elsewhere that call the export `charge` of `src/live/orders` all use the results of `orders/charge`, in every worker and also before anybody has called `charge` itself. The actions and `init` of a room count as exports too. If several exports have the same wrapper inside, an export that is the wrapper itself counts first, otherwise the last one in the registry.
+
+A wrapper that the module imports from another folder gets no name this way. If `src/live/orders` exports it inside a declaration and a handler of `src/live/shop` calls it, both routes keep results of their own, and an equal key runs once in each. Set its `name` to share them. Do the same for a wrapper that is loaded with `await import()` or created on first use: its name could differ between workers.
 
 A wrapper that is created anew for each call is not refused. It keeps separate results for each route, so create it once or name it. Use a `name` as well when one route calls two different wrappers with equal keys. Two wrappers directly around each other, or with other `live` wrappers between them, need none. With a function of your own between them, give them different names if their keys can be equal: the inner one would wait for the outer one until the call times out. Realtime reports a wrapper that needs one as [`idempotency.name.missing`](errors.md#diagnostic-idempotency.name.missing).
 

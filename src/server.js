@@ -103,7 +103,7 @@ import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-ad
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
 import { installPush, pushHooks, _openPushConnection, _resetPushRegistry } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig, _closeRateLimitGuest } from './server/rate-limit.js';
-import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _exportOf, _handlerOf, _hasNestedStream, _isOwnLayer, _markLayer, _nthName, _routeLimit, _routeWrapperOf, _setExport, _setRouteWrapper, _shownRouteWrapper, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
+import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _exportOf, _handlerOf, _hasNestedStream, _isOwnLayer, _made, _markLayer, _nthName, _routeLimit, _routeWrapperOf, _setExport, _setRouteWrapper, _shownRouteWrapper, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
 import { CALL_PATH, ON_CALL_REFUSED } from './server/registration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
@@ -1669,7 +1669,7 @@ function _rollbackStreamSubscribe(ws, topic, fn, ctx, isActive) {
  * cannot collide across different RPCs. Also record on `fn` whether the
  * chain has an inner rate-limit frame so `_checkRegistryRateLimit` can
  * pre-charge calls rejected by an outer wrapper and refund once the inner
- * limiter runs.
+ * limiter runs. A wrapper that its module has named keeps that name.
  * @param {any} fn
  * @param {string} path
  */
@@ -1678,16 +1678,55 @@ function _propagateWrapperPath(fn, path) {
 	let limited = false, limits = 0;
 	let cur = fn;
 	for (let depth = 0; cur && depth < 10; depth++) {
+		const named = _made.named.has(cur[ROUTE_WRAPPER]);
 		if (cur.__isRateLimited) {
 			if (_routeLimit(cur)) limits++;
-			cur.__rateLimitPath = _nthName(path, limits);
+			if (!named) cur.__rateLimitPath = _nthName(path, limits);
 			limited = true;
 		}
-		if (cur.__isIdempotent) cur.__idempotencyPath = path;
+		if (cur.__isIdempotent && !named) cur.__idempotencyPath = path;
 		cur = cur.__wrappedFn || null;
 	}
 	fn.__rateLimitedChain = limited;
 }
+
+/**
+ * Name the exports of a live module when it has run, not when a route of it is
+ * first called: a handler elsewhere can import one and call it before that.
+ * Only wrappers made since `begun` belong to the module. One it imported can
+ * serve other modules too, which may load in any order. An export that is a
+ * wrapper itself gets its own name, a wrapper that several exports share the
+ * name of the last. A test environment does not say when the module began: that
+ * is known if the plugin loaded it, otherwise every wrapper counts as its own.
+ * @param {string} modulePath @param {Record<string, any>} exports @param {number} [begun]
+ */
+export function _nameRoutes(modulePath, exports, begun) {
+	const handlers = Object.entries(exports)
+		.flatMap(([name, value]) => (value?.__isRoom ? _roomRoutes(name, value) : [[name, value]]))
+		.filter(([, fn]) => typeof fn === 'function' && Object.isExtensible(fn));
+	if (begun === undefined) begun = Math.max(...handlers.map(([, fn]) => _made.begun.get(fn) ?? -1));
+	else for (const [, fn] of handlers) if (!_made.begun.has(fn)) _made.begun.set(fn, begun);
+	/** @type {Set<any>} */
+	const own = new Set();
+	for (let [, fn] of handlers) {
+		for (let depth = 0; fn && depth < 10; fn = fn.__wrappedFn, depth++) {
+			const wrapper = fn[ROUTE_WRAPPER];
+			if (/** @type {number} */ (_made.at.get(wrapper)) > begun) own.add(wrapper);
+		}
+	}
+	for (const wrapper of own) _made.named.delete(wrapper);
+	for (const [name, fn] of handlers) {
+		if (!own.has(fn)) continue;
+		fn[fn.__isRateLimited ? '__rateLimitPath' : '__idempotencyPath'] = modulePath + '/' + name;
+		_made.named.add(fn);
+	}
+	for (const [name, fn] of handlers) _propagateWrapperPath(fn, modulePath + '/' + name);
+	for (const wrapper of own) _made.named.add(wrapper);
+}
+/** The routes of a room that run functions of the application. @param {string} name @param {any} room @returns {[string, any][]} */
+const _roomRoutes = (name, room) => [[name + '/__data', room.__dataStream], .../** @type {[string, any][]} */ (Object.entries(room.__actions ?? {}).map(([key, fn]) => [name + '/__action/' + key, fn]))];
+
+/** @type {any} */ (globalThis)[Symbol.for('svelte-realtime.name-routes')] = { begin: () => _made.count, name: _nameRoutes };
 
 /** The route name for what runs when a subscriber leaves. @param {any} fn */
 const _leavePath = (fn) => (fn.__routePath === undefined ? undefined : fn.__routePath + '//unsubscribe');
@@ -1887,6 +1926,7 @@ const _latestExport = new WeakMap();
 const _exportPrototypes = new WeakMap();
 const _UNSHARED_HANDLER_KEYS = new Set([
 	'prototype', 'caller', 'arguments', RPC_ROUTE, HANDLER, ROUTE_WRAPPER,
+	'__routePath', '__rateLimitPath', '__idempotencyPath',
 	'__isCron', '__cronSchedule', '__cronScope', '__cronTopic', '__cronParsed',
 	'__isEffect', '__effectSources', '__effectScope', '__effectDebounce', '__effectLimits', '__effectLeaderOnly'
 ]);

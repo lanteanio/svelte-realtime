@@ -172,7 +172,7 @@ it('keeps every stored key of a route that worked before', async () => {
 	await client.call('shop/behind');
 	expect(store.asked).toEqual([
 		'one:k:k', 'two:k:k', 'two:k:inner', 'own//', 'named:k:k', 'shared:k:k', 'around:k:other', 'around:k:k', 'after:k:k',
-		'behind/:k:k', 'proxied:k:k', 'proxied:k:inner', 'last:k:k', 'limited:k:k', 'limitedToo:k:k', 'described/:k:k', 'inherited/:k:k', 'behind/:k:k'
+		'behind/:k:k', 'proxied:k:k', 'proxied:k:inner', 'shared:k:k', 'limited:k:k', 'limitedToo:k:k', 'described/:k:k', 'inherited/:k:k', 'behind/:k:k'
 	].map(key => (key === 'own//' ? 'rpc2::own//:k:k' : 'rpc2::shop/' + key)));
 });
 

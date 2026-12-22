@@ -66,6 +66,10 @@ Pass your `hooks.ws` exports or the result of `realtime(...)` as `createTestEnv(
 - The harness keeps subscriptions as in-memory membership, not as adapter wire state. It does not model presence or cursor taps, publish grants, derived taps, or the raw frames the adapter sends when a socket unsubscribes. Test those against a running adapter.
 - A subscribe on a socket after `disconnect()` answers `CONNECTION_CLOSED`. The adapter answers `null` there and counts the call as aborted on a closed socket.
 
+## Names of idempotent wrappers
+
+Keep the `svelteRealtime()` plugin in the Vite config that Vitest uses. A test then uses the same [names for `live.idempotent()`](idempotency.md#concurrent-requests-and-isolation) as the built app. Without the plugin `createTestEnv()` cannot see where a wrapper was made and counts one that a live module imports from another folder as a part of that module. A test can then see one run where the app has two.
+
 ## Reference
 
 **TestEnv API:**
