@@ -13,6 +13,7 @@ import { _getCtxHelpers, _buildCtx } from './ctx.js';
 import { _carriesLock, _outsideLocks } from './lock-signal.js';
 import { CALL_PATH } from './registration.js';
 import { _submitWebhookOut } from './webhook-out.js';
+import { _currentHops, _reactiveDepth, _stack } from './reactive-hops.js';
 import { _createLane, _laneSubmit, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
 import { _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
 import { LiveError } from './live-error.js';
@@ -1164,8 +1165,8 @@ function _wrapPlatformPublish(platform) {
 
 		const depth = _currentHops();
 		if (depth > _MAX_REACTIVE_DEPTH) return _reportReactiveCycle(topic);
-		const prevDepth = _publishDepth;
-		_publishDepth = depth + 1;
+		const prevDepth = _stack.depth;
+		_stack.depth = depth + 1;
 		const nested = collecting;
 		collecting = true;
 		try {
@@ -1174,14 +1175,14 @@ function _wrapPlatformPublish(platform) {
 			// reducer invalidates even the values we have already computed.
 			if (!nested) for (let out = firstOutput; out; out = out.next) {
 				if (out.entry._aggregateBlocked || out.generation !== out.entry._generation) continue;
-				_publishDepth = out.depth;
+				_stack.depth = out.depth;
 				try { _publishAggregateOutput(platform, out.entry, out.topic, 'set', out.data); }
 				catch (error) { _reportAggregateFailure(out.entry, error); }
 			}
 		} catch (error) {
 			_reportWatcherFailure(topic, error);
 		} finally {
-			_publishDepth = prevDepth;
+			_stack.depth = prevDepth;
 			collecting = nested;
 			if (!nested) {
 				firstOutput = lastOutput = null;
@@ -1709,45 +1710,7 @@ function _releaseDerivedRun(entry, run, outcome) {
 	_bgDone('derived', run.startedAt, outcome);
 }
 
-/**
- * Async reactive hop depth, carried across async `live.derived`, `live.effect`
- * and debounced `live.aggregate` hops so async cycles cannot bypass the depth
- * cap. Deactivated when the run settles, so a timer or listener created inside
- * a handler starts a chain of its own.
- * @type {AsyncLocalStorage<{ depth: number, active: boolean }>}
- */
-const _reactiveDepth = new AsyncLocalStorage();
-// A reducer can publish through another server in the same process.
-let _publishDepth = 0;
 const _MAX_REACTIVE_DEPTH = 8;
-
-/** How many reactive hops led to the code that runs now. */
-function _currentHops() {
-	const frame = _reactiveDepth.getStore();
-	return Math.max(_publishDepth, frame && frame.active ? frame.depth : 0);
-}
-
-/** The hop count for events that are sent later. Nothing counts hops while no topic is watched. */
-export function _reactiveHops() {
-	return _watchedTopics.size === 0 && _lazyWatchers.size === 0 ? 0 : _currentHops();
-}
-
-/**
- * Send events that were queued at an earlier point, as part of the chain that
- * published them.
- * @template T
- * @param {number} hops @param {(value: T) => void} send @param {T} value
- */
-export function _runAtHop(hops, send, value) {
-	const frame = { depth: hops, active: true };
-	const previous = _publishDepth;
-	_publishDepth = 0;
-	try { _reactiveDepth.run(frame, send, value); }
-	finally {
-		frame.active = false;
-		_publishDepth = previous;
-	}
-}
 
 /** Keep a bounded record even when applications create dynamic topics. */
 const _reportedCycles = new Set();

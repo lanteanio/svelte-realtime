@@ -1,7 +1,10 @@
 // @ts-check
-import { now as runtimeNow, setTimer, clearTimer } from '../shared/runtime.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { setTimer, clearTimer } from '../shared/runtime.js';
+import { _MAX_TIMER_DELAY_MS } from '../shared/function-timeout.js';
 import { LiveError } from './live-error.js';
 import { _assertPublishNames, _publishRefusal, _reportDeferredPublish } from './publish-guard.js';
+import { _reactiveHops, _runAtHop } from './reactive-hops.js';
 import { _IS_DEV } from './env.js';
 import { registry, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredStreamTopic, _silentTopicWatch, _declaredCoalesce, _declaredCoalescePattern, _topicTransform, _declaredTransform, _declaredTransformPatterns, _otherTransformOwners, _transformMatches } from './state.js';
 import { _stripAnyTenantTopic, _isSharedTopic, _SHARED_TOPIC_NS, _TENANT_TOPIC_NS } from './tenant.js';
@@ -450,15 +453,55 @@ let _skipGateCapWarned = false;
 /** Hard cap on throttle/debounce entries to prevent memory exhaustion */
 const _THROTTLE_DEBOUNCE_MAX = 5000;
 
-/** @type {Map<string, { timer: ReturnType<typeof setTimeout>, lastData: any, lastEvent: string, platform: any, lastRun: number }>} */
+/**
+ * A value that waits for its timer. A throttle entry also stays, with nothing
+ * held, for the interval after each send. `runInCaller` runs a function in the
+ * async context of the first call of the interval, for a trace that is active there.
+ * @typedef {{ key: string, timer: any, ms: number, held: boolean, runInCaller?: any, platform: any, topic: string, event: string, data: any }} Deferred
+ */
+/** @type {Map<string, Deferred>} */
 export const _throttles = new Map();
 
-/** @type {Map<string, ReturnType<typeof setTimeout>>} */
+/** @type {Map<string, Deferred>} */
 export const _debounces = new Map();
+
+/** @param {string} topic @param {string} event @param {any} data */
+function _deferredKey(topic, event, data) {
+	return topic + '\0' + event + (data && typeof data === 'object' && data.key !== undefined ? '\0' + data.key : '');
+}
+
+/**
+ * A longer delay overflows the timer, which then fires after 1 ms.
+ * @param {string} helper @param {unknown} ms
+ */
+function _assertDelay(helper, ms) {
+	if (typeof ms !== 'number' || !(ms >= 0 && ms <= _MAX_TIMER_DELAY_MS)) {
+		throw new LiveError('INVALID_ARG', 'ctx.' + helper + ': ms must be a number from 0 to ' + _MAX_TIMER_DELAY_MS + ' (got ' + (typeof ms === 'number' ? ms : typeof ms) + ')');
+	}
+}
+
+/**
+ * Send a held value outside the call that published it. It starts a reactive
+ * chain of its own, whoever set the timer.
+ * @param {'throttle' | 'debounce'} lane @param {Deferred} entry
+ */
+function _sendDeferred(lane, entry) {
+	const { platform, topic, event, data } = entry;
+	entry.held = false;
+	entry.data = undefined;
+	const send = () => {
+		try { _platformPublish(platform, topic, event, data, UNSEQUENCED); }
+		catch (err) { _reportDeferredPublish(lane, topic, err); }
+	};
+	if (_reactiveHops() === 0) send();
+	else _runAtHop(0, send, undefined);
+}
 
 /**
  * Throttle a publish to a topic. Sends at most once per `ms` milliseconds.
- * The last value always arrives (trailing edge).
+ * The first value goes out at once and the last value always arrives: a value
+ * from inside the interval waits for its end, and the send at that end opens
+ * the next interval.
  *
  * @param {import('svelte-adapter-uws').Platform} platform
  * @param {string} topic
@@ -468,11 +511,11 @@ export const _debounces = new Map();
  */
 export function _throttlePublish(platform, topic, event, data, ms) {
 	_assertPublishNames(topic, event);
-	const entityKey = data && typeof data === 'object' && data.key !== undefined ? '\0' + data.key : '';
-	const key = topic + '\0' + event + entityKey;
+	_assertDelay('publishThrottled', ms);
+	const key = _deferredKey(topic, event, data);
 	// Uniform PII redaction: redact ONCE here (after the dedup key is taken from
 	// the original data) so every egress below - immediate, trailing-edge, and
-	// the at-capacity path - and the stored lastData all carry redacted data.
+	// the at-capacity path - and the held value all carry redacted data.
 	// Fail-closed: a throwing redactor drops this publish entirely.
 	{
 		const d = _projectAndRedactOrDrop(topic, data);
@@ -480,7 +523,6 @@ export function _throttlePublish(platform, topic, event, data, ms) {
 		data = d;
 	}
 	const existing = _throttles.get(key);
-	const now = runtimeNow();
 
 	if (!existing) {
 		if (_throttles.size >= _THROTTLE_DEBOUNCE_MAX) {
@@ -490,25 +532,37 @@ export function _throttlePublish(platform, topic, event, data, ms) {
 			return;
 		}
 		_platformPublish(platform, topic, event, data, UNSEQUENCED);
-		_throttles.set(key, {
-			timer: setTimer(() => {
-				const entry = _throttles.get(key);
-				_throttles.delete(key);
-				if (entry && entry.lastData !== undefined) {
-					try { _platformPublish(platform, topic, event, entry.lastData, UNSEQUENCED); }
-					catch (err) { _reportDeferredPublish('throttle', topic, err); }
-				}
-			}, ms),
-			lastData: undefined,
-			lastEvent: event,
-			lastRun: now
-		});
+		/** @type {Deferred} */
+		const entry = { key, timer: null, ms, held: false, platform, topic, event, data: undefined };
+		entry.timer = setTimer(_endThrottleInterval, ms, entry);
+		_throttles.set(key, entry);
 		return;
 	}
 
-	// Subsequent calls within the window - store for trailing edge
-	existing.lastData = data;
-	existing.lastEvent = event;
+	// Subsequent calls within the interval - hold for its end
+	if (!existing.held) existing.runInCaller = AsyncLocalStorage.snapshot();
+	existing.held = true;
+	existing.data = data;
+	existing.platform = platform;
+	existing.ms = ms;
+}
+
+/** @param {Deferred} entry */
+function _endThrottleInterval(entry) {
+	if (_throttles.get(entry.key) !== entry) return;
+	if (!entry.held) {
+		_throttles.delete(entry.key);
+		return;
+	}
+	const runInCaller = entry.runInCaller;
+	entry.runInCaller = undefined;
+	runInCaller(_sendAndWait, entry);
+}
+
+/** @param {Deferred} entry */
+function _sendAndWait(entry) {
+	_sendDeferred('throttle', entry);
+	if (_throttles.get(entry.key) === entry) entry.timer = setTimer(_endThrottleInterval, entry.ms, entry);
 }
 
 /**
@@ -522,8 +576,8 @@ export function _throttlePublish(platform, topic, event, data, ms) {
  */
 export function _debouncePublish(platform, topic, event, data, ms) {
 	_assertPublishNames(topic, event);
-	const entityKey = data && typeof data === 'object' && data.key !== undefined ? '\0' + data.key : '';
-	const key = topic + '\0' + event + entityKey;
+	_assertDelay('publishDebounced', ms);
+	const key = _deferredKey(topic, event, data);
 	// Uniform PII redaction (see _throttlePublish): redact once, fail-closed.
 	{
 		const d = _projectAndRedactOrDrop(topic, data);
@@ -531,25 +585,37 @@ export function _debouncePublish(platform, topic, event, data, ms) {
 		data = d;
 	}
 	const existing = _debounces.get(key);
-	if (existing) clearTimer(existing);
+	if (existing) {
+		clearTimer(existing.timer);
+		existing.platform = platform;
+		existing.data = data;
+		existing.timer = setTimer(_endDebounce, ms, existing);
+		return;
+	}
 
-	if (!existing && _debounces.size >= _THROTTLE_DEBOUNCE_MAX) {
+	if (_debounces.size >= _THROTTLE_DEBOUNCE_MAX) {
 		// At capacity - publish immediately instead of evicting an active timer
 		_platformPublish(platform, topic, event, data, UNSEQUENCED);
 		return;
 	}
 
-	_debounces.set(key, setTimer(() => {
-		_debounces.delete(key);
-		try { _platformPublish(platform, topic, event, data, UNSEQUENCED); }
-		catch (err) { _reportDeferredPublish('debounce', topic, err); }
-	}, ms));
+	/** @type {Deferred} */
+	const entry = { key, timer: null, ms, held: true, platform, topic, event, data };
+	entry.timer = setTimer(_endDebounce, ms, entry);
+	_debounces.set(key, entry);
+}
+
+/** @param {Deferred} entry */
+function _endDebounce(entry) {
+	if (_debounces.get(entry.key) !== entry) return;
+	_debounces.delete(entry.key);
+	_sendDeferred('debounce', entry);
 }
 
 /**
  * Per-key gate state. Each entry is a setTimeout handle that self-deletes
- * the key when its cooldown window elapses. Shape mirrors `_throttles` /
- * `_debounces` so memory accounting and cap semantics are uniform.
+ * the key when its cooldown window elapses. It shares the cap of `_throttles`
+ * and `_debounces`.
  *
  * @type {Map<string, ReturnType<typeof setTimeout>>}
  */
@@ -595,8 +661,8 @@ export function _skipGate(key, ms) {
 	if (typeof key !== 'string') {
 		throw new LiveError('INVALID_ARG', 'ctx.skip: key must be a string (got ' + (typeof key) + ')');
 	}
-	if (typeof ms !== 'number' || !(ms > 0) || !Number.isFinite(ms)) {
-		throw new LiveError('INVALID_ARG', 'ctx.skip: ms must be a positive finite number (got ' + String(ms) + ')');
+	if (typeof ms !== 'number' || !(ms > 0 && ms <= _MAX_TIMER_DELAY_MS)) {
+		throw new LiveError('INVALID_ARG', 'ctx.skip: ms must be a positive number up to ' + _MAX_TIMER_DELAY_MS + ' (got ' + String(ms) + ')');
 	}
 	if (_skipGates.has(key)) return true;
 	if (_skipGates.size >= _THROTTLE_DEBOUNCE_MAX) {
@@ -619,7 +685,7 @@ export function _skipGate(key, ms) {
  * Dev-only sanity check for `ctx.publishThrottled` / `ctx.publishDebounced`
  * (and the deprecated `ctx.throttle` / `ctx.debounce` aliases). Logs a
  * one-time warning per helper name when args don't match the publish-
- * helper shape `(topic: string, event: string, data: any, ms: number > 0)`.
+ * helper shape `(topic: string, event: string, data: any, ms: number >= 0)`.
  *
  * The misuse pattern is calling `ctx.throttle('move:id', 50)` thinking it
  * gates a handler - it doesn't, it's a 4-arg publish helper. The warning
@@ -639,13 +705,13 @@ export function _checkPublishHelperArgs(name, args) {
 		&& typeof args[0] === 'string'
 		&& typeof args[1] === 'string'
 		&& typeof args[3] === 'number'
-		&& /** @type {number} */ (args[3]) > 0
+		&& /** @type {number} */ (args[3]) >= 0
 		&& Number.isFinite(/** @type {number} */ (args[3]));
 	if (ok) return;
 	_publishHelperBadArgsWarned[name] = true;
 	console.warn(
 		'[svelte-realtime] ctx.' + name + ' called with bad args -- expected ' +
-		'(topic: string, event: string, data: any, ms: number > 0). Got ' +
+		'(topic: string, event: string, data: any, ms: number >= 0). Got ' +
 		'argc=' + args.length + ', topic=' + (typeof args[0]) +
 		', event=' + (typeof args[1]) +
 		', ms=' + (typeof args[3] === 'number' ? String(args[3]) : typeof args[3]) + '. ' +

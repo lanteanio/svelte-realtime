@@ -62,7 +62,7 @@ The prefix applies at registration. Delivery and redirect checks also use it wit
 
 Delivery uses `node:http` and `node:https` without extra dependencies. The sender retries 5xx responses, 429, network errors and timeouts with jittered exponential backoff. The default is three attempts with delays from 100 ms to 5 s. Other 4xx responses end delivery immediately.
 
-`timeoutMs` covers DNS, connection, time to first byte and body for each attempt. `callbackTimeoutMs` limits each user callback.
+`timeoutMs` covers DNS, connection, time to first byte and body for each attempt. `callbackTimeoutMs` limits each user callback. Both accept 1 to 2147483647.
 
 After retries run out, or if a URL, payload or redirect is refused, the sender calls `onFailure(err, event, data, attempts)`. Failure messages include only the URL's origin. The error omits credentials, the signature and the `secret`.
 

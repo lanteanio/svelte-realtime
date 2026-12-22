@@ -5984,7 +5984,7 @@ export function _prepareHmr() {
 	// Clear orphaned throttle/debounce timers to prevent stale platform.publish refs
 	for (const [, entry] of _throttles) clearTimer(entry.timer);
 	_throttles.clear();
-	for (const [, timer] of _debounces) clearTimer(timer);
+	for (const [, entry] of _debounces) clearTimer(entry.timer);
 	_debounces.clear();
 
 	// Clear cron timers (keep state.cronPlatform and slot ledger across HMR so a

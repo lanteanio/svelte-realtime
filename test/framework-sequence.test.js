@@ -274,8 +274,8 @@ describe('framework-owned publishes declare no sequence', () => {
 		const platform = enforcedPlatform();
 		const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
 		for (let i = 0; i < 5000; i++) {
-			_throttles.set('fill' + i, { timer: null, lastData: undefined, lastEvent: 'set', platform, lastRun: 0 });
-			_debounces.set('fill' + i, null);
+			_throttles.set('fill' + i, { timer: null });
+			_debounces.set('fill' + i, { timer: null });
 		}
 		ctx.publishThrottled('seq:full', 'set', 1, 50);
 		ctx.publishDebounced('seq:full', 'set', 2, 50);

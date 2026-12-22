@@ -120,10 +120,10 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Correlate the operational event and `onError` log by request ID and path. For a document load or plugin failure, inspect the server error cause and fix the storage backend or deployment. Throw a LiveError with a specific code for application failures the client is expected to handle.'
 	}),
 	INVALID_ARG: Object.freeze({
-		cause: '`ctx.skip(key, ms)` received a key that is not a string, or an `ms` value that is not a positive finite number.',
-		consequence: '`ctx.skip` throws an INVALID_ARG LiveError, which fails the current handler unless it catches the error.',
+		cause: '`ctx.skip(key, ms)` received a key that is not a string, or `ctx.skip`, `ctx.publishThrottled` or `ctx.publishDebounced` received an `ms` value that no timer can hold: not a number, negative or above 2147483647. `ctx.skip` also refuses 0.',
+		consequence: 'The call throws an INVALID_ARG LiveError, which fails the current handler unless it catches the error.',
 		automaticRecovery: 'None.',
-		nextAction: 'Pass a string key and a positive number of milliseconds to `ctx.skip`.'
+		nextAction: 'Pass a number of milliseconds up to 2147483647, and a string key to `ctx.skip`.'
 	}),
 	INVALID_EVENT: Object.freeze({
 		cause: 'A publish receives an event name that is not a string or that holds a quote, a backslash, a control character or an unpaired surrogate, because no frame can carry it.',

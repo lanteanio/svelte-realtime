@@ -140,8 +140,8 @@ export interface CronContext {
 	 */
 	publish: Platform['publish'];
 	/**
-	 * Publish a value to a topic at most once per `ms` milliseconds.
-	 * The latest value always arrives (trailing edge). Outbound publish
+	 * Publish a value to a topic at most once per `ms` milliseconds (0 to
+	 * 2147483647). The latest value always arrives (trailing edge). Outbound publish
 	 * helper - does NOT gate handler execution. For per-key handler gating
 	 * use `ctx.skip(key, ms)`.
 	 *
@@ -154,7 +154,8 @@ export interface CronContext {
 	 */
 	publishThrottled(topic: string, event: string, data: any, ms: number): void;
 	/**
-	 * Publish a value to a topic after `ms` milliseconds of silence. Outbound
+	 * Publish a value to a topic after `ms` milliseconds of silence (0 to
+	 * 2147483647). Outbound
 	 * publish helper - does NOT gate handler execution. For per-key handler
 	 * gating use `ctx.skip(key, ms)`.
 	 *
@@ -378,8 +379,8 @@ export interface LiveContext<UserData = RegisteredUser> {
 	/** Cursor value sent by the client for paginated stream requests. `null` if not paginated. */
 	cursor: any;
 	/**
-	 * Publish a value to a topic at most once per `ms` milliseconds.
-	 * The latest value always arrives (trailing edge). Outbound publish
+	 * Publish a value to a topic at most once per `ms` milliseconds (0 to
+	 * 2147483647). The latest value always arrives (trailing edge). Outbound publish
 	 * helper - does NOT gate handler execution. For per-key handler gating
 	 * use `ctx.skip(key, ms)`.
 	 *
@@ -392,7 +393,8 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 */
 	publishThrottled(topic: string, event: string, data: any, ms: number): void;
 	/**
-	 * Publish a value to a topic after `ms` milliseconds of silence. Outbound
+	 * Publish a value to a topic after `ms` milliseconds of silence (0 to
+	 * 2147483647). Outbound
 	 * publish helper - does NOT gate handler execution. For per-key handler
 	 * gating use `ctx.skip(key, ms)`.
 	 *

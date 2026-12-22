@@ -31,7 +31,7 @@ Each server function receives a `ctx` object.
 | `ctx.connectionId` | Stable WebSocket connection id (`undefined` for direct HTTP/SSR work) |
 | `ctx.requestId` | Per-operation correlation id; a bounded RPC envelope id on WebSocket or the per-request adapter id for HTTP/SSR |
 | `ctx.abortSignal` | An `AbortSignal` you can pass to `fetch` or a database driver. See [RPC admission](rpc-admission.md). |
-| `ctx.publishThrottled` | Sends the first value immediately and the last pending value after `ms` milliseconds. Deprecated alias `ctx.throttle`. |
+| `ctx.publishThrottled` | Sends at most one value per `ms` milliseconds and key: the first immediately, then the latest at the end of each interval. Deprecated alias `ctx.throttle`. |
 | `ctx.publishDebounced` | Sends the latest value after `ms` milliseconds of silence. Deprecated alias `ctx.debounce`. |
 | `ctx.signal` | Sends a point-to-point message with `(userId, event, data)`. In [upload handlers](uploads.md), the legacy `ctx.signal` is a deprecated cancellation alias. Use `ctx.abortSignal` there. |
 | `ctx.batch` | `ctx.batch(messages)` publishes a list of messages. |

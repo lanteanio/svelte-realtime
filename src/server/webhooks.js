@@ -6,6 +6,7 @@ import { state, _webhookOutById } from './state.js';
 import { createDeadLetterStore } from './dead-letter.js';
 import { UNSEQUENCED } from './publish-helpers.js';
 import { _publishTransformedAndRedacted } from './ctx.js';
+import { _MAX_TIMER_DELAY_MS } from '../shared/function-timeout.js';
 import { LiveError } from './live-error.js';
 import { _isSharedTopic, _validateScope, _sharedTopic, _assertLogicalSharedTopic, _SHARED_TOPIC_NS } from './tenant.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
@@ -132,6 +133,10 @@ export const _webhooksOutboundRegister = function outbound(sources, config) {
 			throw new Error('[svelte-realtime] live.webhooks.outbound: previousSecret requires secret (the current key) to be set');
 		}
 	}
+	_validateDelay('timeoutMs', config.timeoutMs, 1);
+	_validateDelay('callbackTimeoutMs', config.callbackTimeoutMs, 1);
+	_validateDelay('retry.initialDelayMs', config.retry?.initialDelayMs, 0);
+	_validateDelay('retry.maxDelayMs', config.retry?.maxDelayMs, 0);
 	_validateLaneLimit('live.webhooks.outbound', 'maxConcurrent', config.maxConcurrent, 1);
 	_validateLaneLimit('live.webhooks.outbound', 'maxQueued', config.maxQueued, 0);
 	// Fail fast on a static url: the always-on scheme gate plus, in
@@ -156,6 +161,17 @@ export const _webhooksOutboundRegister = function outbound(sources, config) {
 		__webhookOutConfig: config
 	};
 };
+
+/**
+ * A longer delay overflows the timer, which then fires after 1 ms.
+ * @param {string} name @param {unknown} value @param {number} min
+ */
+function _validateDelay(name, value, min) {
+	if (value === undefined) return;
+	if (typeof value !== 'number' || !(value >= min && value <= _MAX_TIMER_DELAY_MS)) {
+		throw new Error('[svelte-realtime] live.webhooks.outbound: ' + name + ' must be a number from ' + min + ' to ' + _MAX_TIMER_DELAY_MS);
+	}
+}
 
 /** The in-process gate stays warm across repeated calls with admission: true. */
 let _defaultWebhookAdmission = null;
