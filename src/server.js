@@ -1825,8 +1825,9 @@ function _exportPrototype(parent) {
 			return true;
 		}
 	}));
-	// Dispatch reads these on every call. Answer them before the proxy.
-	for (const key of ['__lazy', '__isStream', '__deprecated', '__maxBinarySize', '__isRateLimited']) {
+	// Dispatch reads these on every call, and `await` reads `then` of an export
+	// that an async function returns. Answer them before the proxy.
+	for (const key of ['then', '__lazy', '__isStream', '__deprecated', '__maxBinarySize', '__isRateLimited']) {
 		Object.defineProperty(view, key, { value: undefined, writable: true });
 	}
 	if (parent !== null) _exportPrototypes.set(parent, view);

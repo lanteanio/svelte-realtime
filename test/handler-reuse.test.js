@@ -401,7 +401,7 @@ it('calls the handler without the export function in between', async () => {
 	} finally { env.cleanup(); }
 });
 
-it('keeps the marks that dispatch reads out of the shared lookup', async () => {
+it('keeps the properties that dispatch reads out of the shared lookup', async () => {
 	const env = createTestEnv();
 	const view = Object.getPrototypeOf(live(async () => 1));
 	const lookup = Object.getPrototypeOf(view);
@@ -424,7 +424,7 @@ it('keeps the marks that dispatch reads out of the shared lookup', async () => {
 		live.rateLimits({ default: limit });
 		Object.setPrototypeOf(view, new Proxy(lookup, {
 			get(target, key, receiver) {
-				if (typeof key === 'string' && key.startsWith('__')) slow.push(key);
+				if (key === 'then' || (typeof key === 'string' && key.startsWith('__'))) slow.push(key);
 				return Reflect.get(target, key, receiver);
 			}
 		}));
@@ -433,7 +433,7 @@ it('keeps the marks that dispatch reads out of the shared lookup', async () => {
 		for (const name of ['plain', 'again', 'open', 'old', 'limited', 'once']) await client.call('hot/' + name);
 		await client.binary('hot/binary', new Uint8Array(4));
 		await client.upload('hot/upload', new Uint8Array(4));
-		expect(slow, 'add these to the marks _exportPrototype() answers itself').toEqual([]);
+		expect(slow, 'add these to the properties _exportPrototype() answers itself').toEqual([]);
 	} finally {
 		Object.setPrototypeOf(view, lookup);
 		_resetRateLimits();
