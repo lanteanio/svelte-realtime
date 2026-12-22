@@ -119,7 +119,7 @@ describe('aggregate erasure contract', () => {
 		expect(env.entry._hydrationPromise).toBe(hydration);
 		finish({ count: 20 }); await hydration;
 		const holder = windowed ? env.entry.windowStates.get('lifetime') : env.entry;
-		expect(holder.state).toEqual({ count: 20 });
+		expect(holder.state).toEqual({ count: 21 });
 		expect(holder.cohort.size).toBe(0);
 	});
 

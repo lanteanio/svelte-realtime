@@ -3698,21 +3698,20 @@ export namespace live {
 		options: {
 			topic: string;
 			/**
-			 * Optional snapshot for the single-state form, OR (when `windows`
-			 * is set) a fallback restore for a window literally named
-			 * `lifetime`. For multi-window snapshots, prefer `snapshots`.
+			 * Restore a single total or a window named `lifetime`. Return an empty
+			 * object, null or nothing for no saved state. A failed read retries.
+			 * Each success replaces the total and applies up to 10,000 events
+			 * since that read began. One that the read already saw counts twice.
 			 */
-			snapshot?(): Promise<Record<string, any>>;
+			snapshot?(): Promise<Record<string, any> | null | void>;
 			/**
-			 * Per-window snapshot loaders. Keyed by window name (must match
-			 * a key in `windows`). Each is awaited in parallel during
-			 * registration; failure is silent (logs only) so a missing
-			 * snapshot never blocks boot. Sliding windows are not
-			 * snapshot-restorable (the bucket ring's hop boundaries are
-			 * tied to wall-clock time and would not survive a restart
-			 * coherently); pass tumbling and lifetime here.
+			 * Independent loaders for lifetime and tumbling windows. The same
+			 * retry and empty-value rules as `snapshot` apply. After a failure
+			 * readers get local values and broadcasts wait up to ten seconds.
+			 * After 60 seconds a slow read stops blocking delivery. A tumbling
+			 * boundary discards any pending result from the closed period.
 			 */
-			snapshots?: Record<string, () => Promise<Record<string, any>>>;
+			snapshots?: Record<string, () => Promise<Record<string, any> | null | void>>;
 			/**
 			 * Default debounce in milliseconds for output publishes.
 			 * Per-window override available via `WindowSpec.debounce`.
@@ -6859,18 +6858,18 @@ export function _clearCron(options?: { preserveSlots?: boolean }): void;
  */
 export function _tickCron(): Promise<void>;
 
-/** For derived recomputations and effects, source.path is the registered export path shared by all instances. */
+/** For derived recomputations, effects and aggregates, source.path is the registered export path shared by all instances. */
 export type ServerErrorHandler = (
 	path: string, error: unknown,
-	source?: { readonly kind: 'derived' | 'effect'; readonly path: string }
+	source?: { readonly kind: 'derived' | 'effect' | 'aggregate'; readonly path: string }
 ) => void;
 
 /**
  * Set a global error handler for server-side errors (cron, effects, derived,
- * and `live.smooth()` callbacks that throw inside the tick, which pass the
- * topic name and the adapter's SmoothDrainError, whose `cause` is the thrown
- * value; the tick has already delivered its `partial` output). Without this,
- * errors are logged in dev and silently swallowed in production, except a
+ * aggregate snapshots, and `live.smooth()` callbacks that throw inside the tick,
+ * which pass the topic name and the adapter's SmoothDrainError, whose `cause` is
+ * the thrown value; the tick has already delivered its `partial` output). Without
+ * this, errors are logged in dev and silently swallowed in production, except a
  * smooth callback failure, which prints a line at most once a minute per
  * declaration.
  *

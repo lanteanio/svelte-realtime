@@ -53,7 +53,7 @@ live.derived(['orders'], () => 1, { timeoutMs: '1s' });
 onError(legacyHandler);
 const report: ServerErrorHandler = (path, err, source) => {
 	if (!source) return;
-	const kind: 'derived' | 'effect' = source.kind;
+	const kind: 'derived' | 'effect' | 'aggregate' = source.kind;
 	const registered: string = source.path;
 	// @ts-expect-error a resolved topic may identify a subscriber
 	source.topic;

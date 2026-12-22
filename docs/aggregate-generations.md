@@ -22,7 +22,9 @@ The generation scope is the registered aggregate's topic, or the base topic shar
 
 ## Bootstrap and publication
 
-Every newly registered reset aggregate reads its durable generation before invoking its snapshots, serving a load or publishing. A pending read or reset quarantines that aggregate: source events still reach their ordinary subscribers but are not folded into the aggregate, and no aggregate output is emitted. Start ingestion after aggregate loaders have completed, and pause ingestion around erasure when every contribution must be retained. There is no unbounded event queue. Snapshots must read already-erased durable application data; this store retains generation metadata, not reducer snapshots.
+Every newly registered reset aggregate reads its durable generation before invoking its snapshots, serving a load or publishing. While that generation read or a reset is pending, subscribers still receive source events. The aggregate skips those events and emits nothing. If every contribution matters, wait for the generation read before starting ingestion and pause it around erasure.
+
+Once a [snapshot loader](aggregates.md#per-window-snapshots) starts, Realtime keeps up to 10,000 events for that read. A reset discards the queued events, cancels retries and ignores a late result. For a non-personal aggregate with `forget: 'retain'`, the snapshot and events survive erasure but earlier events cannot restore a contributor. Snapshots must read already-erased application data. The generation store holds only generation metadata.
 
 At erasure, old reducer, cohort and held-output references are discarded and pending debounced output is canceled before awaiting storage. Old snapshots and pending loads are invalidated. Once the advance is committed, clean initial state is published so subscribers discard their old held value, and source folding resumes. Every subsequent noisy output includes the namespace and generation in its HMAC seed alongside the topic and window boundary. The initial clean reset remains an unperturbed initial value, including below the contributor threshold.
 

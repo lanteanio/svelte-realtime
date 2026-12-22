@@ -423,6 +423,24 @@ describe('aggregate reset generations', () => {
 		expect(await store.readGeneration('output')).toEqual(second); expect(env.entry.state.count).toBe(0);
 		env.add(); await live.forget('person', { aggregateErasure: first }); expect(env.entry.state.count).toBe(1);
 	});
+	it('starts the current period after the generation read crosses a boundary', async () => {
+		vi.useFakeTimers({ now: Date.UTC(2026, 8, 1, 0, 0, 59) });
+		const store = memoryStore(), pending = deferred();
+		store.readGeneration.mockReturnValueOnce(pending.promise);
+		realtime({ aggregateGenerationStore: store });
+		const env = setup({
+			privacy: undefined,
+			snapshots: { minute: async () => ({ count: 100 }) },
+			windows: { minute: { type: 'tumbling', period: 'minute' } }
+		});
+		await vi.advanceTimersByTimeAsync(2000);
+		env.add();
+		pending.resolve({ namespace: store.namespace, sequence: '0' });
+		expect(await env.loaders[0]()).toEqual({ count: 100 });
+		env.add();
+		expect(await env.loaders[0]()).toEqual({ count: 101 });
+	});
+
 	it('fences late snapshot hydration during a persisted reset for every window', async () => {
 		vi.useFakeTimers(); const store = memoryStore(); realtime({ aggregateGenerationStore: store });
 		const snapshot = deferred(), read = vi.fn(() => snapshot.promise); const env = setup({ snapshots: { lifetime: read, minute: read }, windows: {

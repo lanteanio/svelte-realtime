@@ -172,6 +172,8 @@ export function _assertAggregateGenerationConfiguration() {
 /** Invalidate pending hydrations and wake their loaders. @param {any} entry */
 export function _invalidateAggregateGeneration(entry) {
 	entry._generation++;
+	if (entry.windowStates) for (const win of entry.windowStates.values()) win._snapshot?.stop();
+	else entry._snapshot?.stop();
 	_invalidateAggregatePublication(entry);
 }
 
@@ -279,7 +281,7 @@ export function _bootstrapAggregateGeneration(entry) {
 }
 
 /** @param {any} entry */
-export async function _awaitAggregateGeneration(entry) {
+export async function _awaitAggregateGeneration(entry, holder = entry) {
 	if (entry._requiresGenerationStore) throw _missingAggregateGenerationStore();
 	if (!configured && entry.forget === 'reset') warnLocalGeneration();
 	entry._aggregateUsed = true;
@@ -297,7 +299,7 @@ export async function _awaitAggregateGeneration(entry) {
 			if (epoch === entry._generation && entry._aggregateBlocked && !generation?.work) throw new Error('Aggregate reset is incomplete');
 		}
 		if (epoch !== entry._generation || boundary !== entry._generationChanged) continue;
-		if (entry._hydrationPromise) await Promise.race([entry._hydrationPromise, changed]);
+		if (holder?._hydrationPromise) await Promise.race([holder._hydrationPromise, changed]);
 		if (!current(entry)) throw new Error('Aggregate registration changed');
 		if (epoch === entry._generation && boundary === entry._generationChanged && !entry._aggregateBlocked && !entry._requiresGenerationStore) return;
 	}

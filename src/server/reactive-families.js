@@ -522,7 +522,7 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 					return _computeAggregateState(_createAggregateState(reducers, forget), reducers);
 				}
 				for (;;) {
-					await _awaitAggregateGeneration(entry);
+					await _awaitAggregateGeneration(entry, entry.windowStates.get(wn));
 					const generation = entry._generation;
 					const winState = entry.windowStates.get(wn);
 					if (!winState) return _computeAggregateState(_createAggregateState(reducers, forget), reducers);

@@ -3,7 +3,7 @@ import { serialize, deserialize } from 'node:v8';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { now as runtimeNow, wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
-import { SOURCE_GAP_EVENT, isValidSourceGapPayload } from '../shared/source-gap.js';
+import { SOURCE_GAP_EVENT, isPlainObject, isValidSourceGapPayload } from '../shared/source-gap.js';
 import { state, _derivedBySource, _effectBySource, _webhookOutBySource, _aggregateBySource, _aggregateByTopic, _watchedTopics, _dynamicDerivedByFn, _silentTopicWatch } from './state.js';
 import { _getBus, _registerBusRelaySync, COALESCED_RELAY_AVAILABLE } from './bus.js';
 import { releaseWatcherSource, refreshWatcherSources } from './watcher-sources.js';
@@ -110,6 +110,111 @@ export function _createAggregateState(reducers, forget) {
 	// Unlike structuredClone, this copies buffer views and rejects raw shared
 	// memory instead of keeping writable aliases. Functions also reject.
 	return forget === 'reset' ? _copyAggregateState(fresh) : fresh;
+}
+
+/**
+ * Keep the data of an event that waits for its watcher: later changes to the
+ * published object must not reach it. Plain objects and arrays are copied.
+ * Anything else, a row with a hidden property included, stays the same object:
+ * a copy would lose its methods, and with a `toJSON` the fields it leaves out.
+ * @param {any} value
+ * @param {Map<any, any>} [seen]
+ * @returns {any}
+ */
+export function _copyEventData(value, seen = new Map()) {
+	if (value === null || typeof value !== 'object') return value;
+	const known = seen.get(value);
+	if (known) return known;
+	const keys = Object.keys(value);
+	let copy;
+	if (isPlainObject(value)) {
+		if (Object.getOwnPropertyNames(value).length !== keys.length) return value;
+		// Spread defines its keys, so an own `__proto__` from a client stays a key.
+		copy = Object.getPrototypeOf(value) === null ? { __proto__: null, ...value } : { ...value };
+	} else if (Object.getPrototypeOf(value) === Array.prototype) {
+		if (keys.length !== value.length || Object.getOwnPropertyNames(value).length !== keys.length + 1) return value;
+		copy = value.slice();
+	} else return value;
+	seen.set(value, copy);
+	for (const key of keys) {
+		const item = copy[key];
+		if (item !== null && typeof item === 'object') copy[key] = _copyEventData(item, seen);
+	}
+	return copy;
+}
+
+/**
+ * Fold one event into `holder.state` and count its contributor, unless an
+ * erasure has cleared the cohort since the event (`boundary`). False when the
+ * aggregate was reset or replaced meanwhile.
+ * @param {any} entry @param {any} holder @param {string} event @param {any} data
+ * @param {number} generation @param {any} boundary
+ */
+export function _reduceAggregate(entry, holder, event, data, generation, boundary) {
+	for (const [field, reducer] of entry._reducerEntries) {
+		if (!reducer.reduce) continue;
+		const value = reducer.reduce(holder.state[field], event, data);
+		if (generation !== entry._generation) return false;
+		holder.state[field] = value;
+	}
+	if (holder.privacy?.contributor && boundary === entry._generationChanged) {
+		try {
+			const contributor = holder.privacy.contributor(data);
+			if (boundary !== entry._generationChanged) return false;
+			_cohortAdd(holder.cohort, contributor, holder.privacy.k);
+		} catch {}
+	}
+	return generation === entry._generation;
+}
+
+/**
+ * Pass a holder's current value through its privacy gate, outside the event
+ * fold. Readers get the value that passed. Returns the value to publish, or
+ * `REDACT_DROP`.
+ * @param {any} entry @param {any} holder
+ */
+export function _gateRestoredAggregate(entry, holder) {
+	const generation = entry._generation;
+	const topic = holder.outputTopic ?? entry.topic;
+	try {
+		const raw = _computeAggregateState(holder.state, entry.reducers, entry._reducerEntries);
+		if (generation !== entry._generation) return REDACT_DROP;
+		const gated = _gateAggregate(holder, raw, topic);
+		const wire = gated.publish ? _projectAndRedactOrDrop(topic, gated.value) : REDACT_DROP;
+		return generation === entry._generation ? wire : REDACT_DROP;
+	} catch (error) {
+		_reportWatcherFailure(entry.source, error);
+		return REDACT_DROP;
+	}
+}
+
+/**
+ * Publish a holder's current value outside the event fold, after its debounce.
+ * @param {any} entry @param {any} holder @param {any} platform @param {number} depth
+ */
+export function _publishRestoredAggregate(entry, holder, platform, depth) {
+	// A pending publish carries the value from before the load.
+	if (holder.timer) clearTimer(holder.timer);
+	holder.timer = null;
+	holder._pendingDepth = undefined;
+	const generation = entry._generation;
+	const wire = _gateRestoredAggregate(entry, holder);
+	if (wire === REDACT_DROP) return;
+	const publish = () => {
+		holder.timer = null;
+		holder._pendingDepth = undefined;
+		if (generation !== entry._generation || entry._aggregateBlocked) return;
+		const frame = { depth, active: true };
+		_reactiveDepth.run(frame, () => {
+			try { _publishAggregateOutput(platform, entry, holder.outputTopic ?? entry.topic, 'set', wire); }
+			catch (error) { _reportWatcherFailure(entry.source, error); }
+			finally { frame.active = false; }
+		});
+	};
+	if (holder.debounce > 0) {
+		holder._pendingDepth = depth;
+		holder.timer = setTimer(publish, holder.debounce);
+	} else publish();
 }
 
 /**
@@ -289,7 +394,8 @@ export function _rollTumblingWindow(entry, win, wall, platform) {
 	const outerClosing = _closingBoundary;
 	_closingBoundary = closing;
 	try {
-		_publishWindow(entry, win, platform);
+		// A window whose start value never arrived has no closing value to publish.
+		if (!win._snapshot || win._snapshot.closeWindow()) _publishWindow(entry, win, platform);
 	} catch (err) {
 		_warnAggregateWindowFailure(entry, err);
 	} finally {
@@ -764,7 +870,7 @@ function _throwCommitErrors(errors, message = 'batch onCommit callbacks failed')
 }
 
 /** @param {unknown} topic the source topic @param {unknown} error */
-function _reportWatcherFailure(topic, error) {
+export function _reportWatcherFailure(topic, error) {
 	emitRuntimeFailure({
 		component: 'server.reactive', event: 'reactive.watcher.failed', severity: 'error',
 		message: 'A watcher of a published event failed after the event was sent.'
@@ -1065,6 +1171,8 @@ function _wrapPlatformPublish(platform) {
 						if (win.type === 'tumbling' && win.nextBoundary < _closingBoundary && (win.near || cached >= win.nextBoundary || _closingBoundary !== Infinity)) {
 							_rollTumblingWindow(entry, win, wallEpoch(), platform);
 						}
+						if (generation !== entry._generation) break;
+						if (win._snapshot && win._snapshot.capture(event, data, platform, depth, boundary)) continue;
 						if (win.type === 'sliding') {
 							const bucket = win.buckets[win.bucketIndex];
 							for (const [field, reducer] of entry._reducerEntries) {
@@ -1074,28 +1182,16 @@ function _wrapPlatformPublish(platform) {
 									bucket[field] = value;
 								}
 							}
-						} else {
-							for (const [field, reducer] of entry._reducerEntries) {
-								if (reducer.reduce) {
-									const value = reducer.reduce(win.state[field], event, data);
-									if (generation !== entry._generation) break;
-									win.state[field] = value;
-								}
+							if (generation !== entry._generation) break;
+							if (win.privacy?.contributor) {
+								try {
+									const contributor = win.privacy.contributor(data);
+									if (boundary !== entry._generationChanged) break;
+									_cohortAdd(win.bucketCohorts[win.bucketIndex], contributor, win.privacy.k);
+								} catch {}
 							}
-						}
-						if (generation !== entry._generation) break;
+						} else if (!_reduceAggregate(entry, win, event, data, generation, boundary)) break;
 						const winRef = win;
-						// Track the k-anonymity cohort for this window from the event's
-						// contributor before gating the publish.
-						if (winRef.privacy && winRef.privacy.contributor) {
-							try {
-								const _c = winRef.privacy.contributor(data);
-								if (boundary !== entry._generationChanged) break;
-								const _k = winRef.privacy.k;
-								if (winRef.bucketCohorts) _cohortAdd(winRef.bucketCohorts[winRef.bucketIndex], _c, _k);
-								else if (winRef.cohort) _cohortAdd(winRef.cohort, _c, _k);
-							} catch {}
-						}
 						// Privacy gate (k-anon suppress / keyed noise), then uniform piiRedact
 						// (a no-op unless this output topic is also a declared piiRedact stream).
 						const raw = _computeWindowState(win, entry.reducers, entry._reducerEntries);
@@ -1128,24 +1224,8 @@ function _wrapPlatformPublish(platform) {
 					continue;
 				}
 
-				// Apply reducers (single-state)
-				for (const [field, reducer] of entry._reducerEntries) {
-					if (reducer.reduce) {
-						const value = reducer.reduce(entry.state[field], event, data);
-						if (generation !== entry._generation) break;
-						entry.state[field] = value;
-					}
-				}
-
-				if (generation !== entry._generation) continue;
-				// Track the k-anonymity cohort from the event's contributor.
-				if (entry.privacy && entry.privacy.contributor) {
-					try {
-						const contributor = entry.privacy.contributor(data);
-						if (boundary !== entry._generationChanged) continue;
-						_cohortAdd(entry.cohort, contributor, entry.privacy.k);
-					} catch {}
-				}
+				if (entry._snapshot && entry._snapshot.capture(event, data, platform, depth, boundary)) continue;
+				if (!_reduceAggregate(entry, entry, event, data, generation, boundary)) continue;
 				// Privacy gate (k-anon suppress / keyed noise), then uniform piiRedact.
 				const raw = _computeAggregateState(entry.state, entry.reducers, entry._reducerEntries);
 				if (generation !== entry._generation) continue;
@@ -1503,11 +1583,11 @@ function _currentDerivedContext(entry, platform, select = true, cursor = null) {
 /**
  * The registered export path is shared across all instances. Never use a
  * resolved topic, event, or subscriber context to identify a failure.
- * @param {'derived' | 'effect'} kind
+ * @param {'derived' | 'effect' | 'aggregate'} kind
  * @param {unknown} err
  * @param {string} path
  */
-function _reportReactiveError(kind, err, path) {
+export function _reportReactiveError(kind, err, path) {
 	if (state.serverErrorHandler) {
 		try { state.serverErrorHandler(kind, err, { kind, path }); } catch {}
 	}
@@ -1852,6 +1932,7 @@ function _purgeAggregateEntries(contributorId, platform, holders, selected) {
 					continue;
 				}
 				if (holder.timer) { clearTimer(holder.timer); holder.timer = null; holder._pendingDepth = undefined; }
+				holder._snapshotLoader = null;
 				// Drop all old references first, including when init/compute/clone
 				// fails. A subsequent live.forget retries the incomplete reset.
 				if (holder.buckets) holder.buckets = Array.from({ length: holder.bucketCount }, () => ({}));

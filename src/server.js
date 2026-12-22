@@ -1,7 +1,7 @@
 // @ts-check
 import { fatal, wireAssertionMetrics } from './shared/assert.js';
-import { safeAssign as _safeAssignSnapshot } from './shared/safe-assign.js';
 import { isPage } from './shared/merge.js';
+import { restartSnapshots, startSnapshots } from './server/aggregate-snapshot.js';
 import {
 	monotonicNow,
 	wallEpoch,
@@ -152,6 +152,7 @@ _installLifecycle(_stopBackgroundWork, platform => {
 	_resumeCronScheduler(platform);
 	_restartForgetTimers();
 	_resumeAlarms();
+	for (const entry of aggregateRegistry.values()) restartSnapshots(entry);
 }, _invalidateRpcLanes, _shutdownRoomInstances);
 export { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest };
 import { _armSilentTopicWatch, _disarmSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning, installDevWarnings } from './server/dev-warnings.js';
@@ -4222,6 +4223,7 @@ function _restoreAggregateRegistration(path, entry) {
 	if (!srcSet) { srcSet = new Set(); _aggregateBySource.set(entry.source, srcSet); }
 	srcSet.add(entry);
 	_watchedTopics.add(entry.source);
+	restartSnapshots(entry);
 	if (entry.windowStates) for (const win of entry.windowStates.values()) {
 		if (win.type === 'tumbling') _scheduleNextBoundary(entry, win);
 		else if (win.type === 'sliding') _scheduleNextSlide(entry, win);
@@ -4257,7 +4259,7 @@ export function __registerAggregate(path, fn) {
 	const privacy = /** @type {any} */ (fn).__aggregatePrivacy || null;
 	const initial = _createAggregateState(reducers, forget);
 	const entry = {
-		source, reducers, topic, state: initial, snapshot, debounce, timer: null, forget, _generation: 0, _declaration: fn,
+		path, source, reducers, topic, state: initial, snapshot, debounce, timer: null, forget, _generation: 0, _declaration: fn,
 		replay: Boolean(/** @type {any} */ (fn).__replay),
 		relayOutput: /** @type {any} */ (fn).__aggregateRelayOutput !== false,
 		leaderOnly: Boolean(/** @type {any} */ (fn).__aggregateLeaderOnly),
@@ -4274,25 +4276,7 @@ export function __registerAggregate(path, fn) {
 	};
 
 	_bootstrapAggregateGeneration(entry);
-	entry._startHydration = () => {
-		if (entry._requiresGenerationStore) return;
-		if (snapshot) {
-			const generation = entry._generation;
-			entry._hydrationPromise = (async () => {
-				try {
-					if (entry._persistedGeneration) await entry._persistedGeneration.bootstrap;
-					if (entry._generation !== generation) return;
-					const snapshotState = await snapshot();
-					if (entry._generation === generation && snapshotState && typeof snapshotState === 'object') {
-						entry._aggregateUsed = true;
-						_safeAssignSnapshot(entry.state, snapshotState);
-					}
-				} catch {}
-				if (entry._generation === generation) entry._hydrationPromise = null;
-			})();
-		}
-	};
-	entry._startHydration();
+	entry._startHydration = () => startSnapshots(entry, () => snapshot);
 
 	aggregateRegistry.set(path, entry);
 	_aggregateByTopic.set(topic, entry);
@@ -4301,6 +4285,7 @@ export function __registerAggregate(path, fn) {
 	srcSet.add(entry);
 	_watchedTopics.add(source);
 	_maybeLateActivate();
+	entry._startHydration();
 }
 
 /**
@@ -4329,6 +4314,7 @@ function _registerWindowedAggregate(path, fn) {
 	/** @type {Map<string, any>} */
 	const windowStates = new Map();
 	const entry = {
+		path,
 		source,
 		reducers,
 		_reducerEntries,
@@ -4422,27 +4408,8 @@ function _registerWindowedAggregate(path, fn) {
 	// by the legacy `snapshot` option for backwards compat with apps that
 	// adopted windows by adding a single `lifetime` slot.
 	_bootstrapAggregateGeneration(entry);
-	entry._startHydration = () => {
-		if (entry._requiresGenerationStore) return;
-		const hydrationTasks = [];
-		const generation = entry._generation;
-		for (const [wn, win] of windowStates) {
-			const perWindowSnap = snapshots[wn] || (wn === 'lifetime' ? legacySnapshot : null);
-			if (!perWindowSnap || win.type === 'sliding') continue;
-			hydrationTasks.push((async () => {
-				try {
-					if (entry._persistedGeneration) await entry._persistedGeneration.bootstrap;
-					if (entry._generation !== generation) return;
-					const s = await perWindowSnap();
-					if (entry._generation === generation && s && typeof s === 'object') { entry._aggregateUsed = true; _safeAssignSnapshot(win.state, s); }
-				} catch {}
-			})());
-		}
-		if (hydrationTasks.length > 0) {
-			entry._hydrationPromise = Promise.all(hydrationTasks).then(() => { if (entry._generation === generation) entry._hydrationPromise = null; });
-		}
-	};
-	entry._startHydration();
+	entry._startHydration = () => startSnapshots(entry, ({ name }) =>
+		(Object.hasOwn(snapshots, name) && snapshots[name]) || (name === 'lifetime' ? legacySnapshot : null));
 
 	aggregateRegistry.set(path, entry);
 	_aggregateByTopic.set(baseTopic, entry);
@@ -4451,6 +4418,7 @@ function _registerWindowedAggregate(path, fn) {
 	srcSet.add(entry);
 	_watchedTopics.add(source);
 	_maybeLateActivate();
+	entry._startHydration();
 
 	// Schedule boundary / slide timers. Captured `entry` lets the timer
 	// re-arm itself across multiple boundaries without re-registering.

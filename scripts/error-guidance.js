@@ -409,6 +409,18 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'The check runs again when new registrations finish loading.',
 		nextAction: 'Check aggregate privacy settings and provide `privacySecret` for policies that require it.'
 	}),
+	'reactive.aggregate.snapshot-failed': Object.freeze({
+		cause: 'A snapshot loader threw, rejected or did not finish in 60 seconds.',
+		consequence: 'Readers can see the local total. A failed read delays broadcasts for up to ten seconds. A timeout releases them immediately.',
+		automaticRecovery: 'Failed reads retry after 1, 2, 4 seconds and so on up to 60 seconds. A slow read can still supply its result.',
+		nextAction: 'Check the snapshot store and its query deadline. Return an empty object when no state has been saved yet.'
+	}),
+	'reactive.aggregate.snapshot-overflow': Object.freeze({
+		cause: 'More than 10,000 events arrived while one aggregate snapshot was loading.',
+		consequence: 'The oldest events were discarded. The dropped count is in `attributes.dropped`.',
+		automaticRecovery: 'The aggregate applies the newest 10,000 events and continues counting.',
+		nextAction: 'Shorten the query or reduce the input rate. Reconcile the total against the source of truth.'
+	}),
 	'reactive.aggregate.window-failed': Object.freeze({
 		cause: 'An aggregate window failed during publication (`phase` is `publish`) or reducer initialization (`phase` is `init`).',
 		consequence: 'A failed publish can leave subscribers with an old value. A failed initialization leaves the previous window state in use.',

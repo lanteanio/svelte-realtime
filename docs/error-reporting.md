@@ -64,7 +64,8 @@ export const message = createMessage({
 ## Standalone onError
 
 Register `onError` from `svelte-realtime/server` to observe cron jobs,
-effects, derived recomputations and `live.smooth()` tick callbacks.
+effects, derived recomputations, aggregate start values and
+`live.smooth()` tick callbacks.
 
 ```js
 import { onError } from 'svelte-realtime/server';
@@ -74,10 +75,14 @@ onError((path, error) => {
 });
 ```
 
-For an effect or derived recomputation, the first argument is `'effect'`
-or `'derived'`. The optional third argument, `{ kind, path }`, identifies
-the registered export. All dynamic instances of `dashboard/stats`, for
+For an effect, a derived recomputation or an aggregate, the first argument
+is `'effect'`, `'derived'` or `'aggregate'`. The optional third argument,
+`{ kind, path }`, identifies the registered export. All dynamic instances of `dashboard/stats`, for
 example, report that same path.
+
+An aggregate reports the first failure of a [snapshot loader](aggregates.md#per-window-snapshots),
+or that it gave no answer for 60 seconds. The tries that follow are not
+reported again.
 
 When a Smooth drain fails, the tick delivers its `partial` output first.
 The callback then receives the topic name and the adapter's
