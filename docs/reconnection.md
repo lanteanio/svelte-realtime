@@ -57,4 +57,4 @@ For a banner, read `status` from `svelte-realtime/client`. After the first `'ope
 
 If a deployment leaves a tab running an incompatible client, check the `failure` store. On a `ws-close` failure, adapters that check the welcome can report `wireMismatch` during `RETRY` and after retries run out (`EXHAUSTED`). It contains `clientRevision` and `serverRevision`. The latter is `null` if the server omitted its revision or sent an invalid one. A successful reconnect clears the failure.
 
-Serve matching adapter builds and refresh the tab. Changing your application's `protocolVersion` cannot fix a wire mismatch. The client sends that separate version when the connection opens.
+Serve matching adapter builds and refresh the tab. After a [rollback](0.6-upgrade.md#promotion-and-rollback) the retries never succeed, so every open page has to be loaded again. Changing your application's `protocolVersion` cannot fix a wire mismatch. The client sends that separate version when the connection opens.
