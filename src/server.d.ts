@@ -4409,7 +4409,7 @@ export namespace live {
 		 * Args are forwarded so `org` / `user` predicates compose. Sub-predicates
 		 * may be sync OR async; each is awaited in order. Returns a Promise<boolean>
 		 * (the runtime awaits the top-level predicate, so this composes with
-		 * `live.stream({ access })`, `pipe.filter()`, and `live.gate(...)`).
+		 * `live.stream({ access })` and `live.gate(...)`).
 		 */
 		any: CombineAccess;
 		/**

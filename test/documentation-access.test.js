@@ -16,6 +16,13 @@ it('recognizes advice to filter events with pipe.filter', () => {
 	expect(filterAdvice('`pipe.filter()` filters the first load only. Events go to every subscriber.')).toEqual([]);
 });
 
+it('does not name pipe.filter as a place for the predicates of live.access', () => {
+	const types = readFileSync(root + 'src/server.d.ts', 'utf8').replaceAll(/\s*\n\s*\* ?/g, ' ');
+	const composes = types.split(/(?<=[.)])\s/).filter((sentence) => /composes with/.test(sentence));
+	expect(composes.join(' ')).toContain('live.stream({ access })');
+	expect(composes.join(' ')).not.toContain('pipe.filter');
+});
+
 it('never offers pipe.filter for events', () => {
 	const files = ['README.md', 'MIGRATION.md', ...['src', 'docs'].flatMap((folder) =>
 		readdirSync(root + folder, { recursive: true }).map((file) => folder + '/' + file.replaceAll('\\', '/')))]
