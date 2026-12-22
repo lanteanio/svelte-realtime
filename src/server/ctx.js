@@ -493,6 +493,7 @@ function _snapshotBatchLevelOptions(options) {
  * async context of its publish, null while nobody could tell the difference.
  * @typedef {{ sender: any, batch: any[], scope: AsyncResource | null, next: PublishRun | null }} PublishRun
  */
+const PUBLISH_SCOPE = 'SvelteRealtimePublish';
 
 /** Dev-warn dedup: one-time "ctx.throttle is deprecated" warning. */
 let _throttleDeprecatedWarned = false;
@@ -567,18 +568,18 @@ export function _getCtxHelpers(platform) {
 				return true;
 			}
 			if (opts && opts.onCommit) opts.onCommit = _containCommit(opts.onCommit, topic);
+			// Only a bus, a commit hook or a watcher sees the async context an
+			// event leaves in. Capturing it costs as much as the whole publish.
 			let run = newest;
 			if (run === null || run.sender !== sender) {
 				/** @type {PublishRun} */
-				const next = { sender, batch: [], scope: null, next: null };
+				const next = { sender, batch: [], scope: _getBus() ? new AsyncResource(PUBLISH_SCOPE) : null, next: null };
 				if (run === null) pending = next; else run.next = next;
 				run = newest = next;
 				microtask(() => _drainRun(next));
 			}
-			// Only a commit hook, a watcher or a bus sees the async context an
-			// event leaves in. Capturing it costs as much as the whole publish.
-			if (run.scope === null && ((opts && opts.onCommit) || _watchedTopics.has(topic) || _getBus())) {
-				run.scope = new AsyncResource('SvelteRealtimePublish');
+			if (run.scope === null && ((opts && opts.onCommit) || (_watchedTopics.size > 0 && _watchedTopics.has(topic)))) {
+				run.scope = new AsyncResource(PUBLISH_SCOPE);
 			}
 			run.batch.push({ topic, event, data, options: opts });
 			return true;

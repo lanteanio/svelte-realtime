@@ -7,6 +7,7 @@ import { createTestServer } from 'svelte-adapter-uws/testing';
 import { live, realtime, __register, __registerEffect, _resetLifecycle } from '../src/server.js';
 import { _buildPersistedCtx, _getCtxHelpers } from '../src/server/ctx.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
+import { _setBus } from '../src/server/bus.js';
 
 let server;
 let users = [];
@@ -69,6 +70,7 @@ afterEach(async () => {
 	server = null;
 	users = [];
 	_resetTenantResolver();
+	_setBus(null);
 	_resetLifecycle?.();
 });
 
@@ -205,6 +207,39 @@ describe('publishes of connections that resume in the same tick', () => {
 		expect(seen).toEqual([['alice', 'alice']]);
 	});
 
+	it('relays an event in the scope of the publisher when another socket sends first', async () => {
+		const enter = barrier(2);
+		const scope = new AsyncLocalStorage();
+		const seen = [];
+		__register('iso/relay', live(async (ctx) => {
+			await enter();
+			if (ctx.user.id === 'alice') ctx.publish('relayed', 'created', { by: 'alice' });
+			else ctx.batch([{ topic: 'other', event: 'created', data: 1 }]);
+			return true;
+		}));
+		const wrapped = new WeakMap();
+		const hooks = realtime({ bus: { wrap(platform) {
+			if (!wrapped.has(platform)) wrapped.set(platform, Object.assign(Object.create(platform), {
+				publishBatched(events, options) {
+					for (const e of events) if (e.topic === 'relayed') seen.push([e.data.by, scope.getStore()]);
+					return platform.publishBatched(events, options);
+				}
+			}));
+			return wrapped.get(platform);
+		} } });
+		server = await createTestServer({ handler: {
+			...hooks,
+			upgrade: () => users.shift() ?? {},
+			message: (ws, ctx) => scope.run(ws.getUserData().id, () => hooks.message(ws, ctx))
+		} });
+		const alice = await connect({ id: 'alice' });
+		const bob = await connect({ id: 'bob' });
+		const first = alice.rpc('iso/relay');
+		await sleep(20);
+		await Promise.all([first, bob.rpc('iso/relay')]);
+		expect(seen).toEqual([['alice', 'alice']]);
+	});
+
 	it('delivers events on one topic in the order of the calls', async () => {
 		const enter = barrier(3);
 		let count = 0;
@@ -269,6 +304,20 @@ describe('publishes of connections that resume in the same tick', () => {
 		acme.publish('feed', 'created', { id: 'over' });
 		globex.publish('feed', 'created', { id: 'bob' });
 		await until(() => bob.frames.some((f) => f.data?.id === 'bob'), 'the event');
+	});
+
+	it('delivers live.shared.publish() on one topic while another topic is over its egress ceiling', async () => {
+		__register('iso/news', live.stream((ctx, id) => 'news:' + id, async () => [], { merge: 'crud', key: 'id', scope: 'shared' }));
+		server = await createTestServer({
+			egress: { windowMs: 60_000, topic: { messages: 4 } },
+			handler: { ...realtime(), upgrade: () => users.shift() ?? {} }
+		});
+		const bob = await connect({ id: 'bob' });
+		await bob.rpc('iso/news', ['quiet'], { stream: true });
+		for (let i = 0; i < 4; i++) { live.shared.publish('news:loud', 'created', { id: i }); await sleep(1); }
+		live.shared.publish('news:loud', 'created', { id: 'over' });
+		live.shared.publish('news:quiet', 'created', { id: 'quiet' });
+		await until(() => bob.frames.some((f) => f.data?.id === 'quiet'), 'the event');
 	});
 
 	it('runs each onCommit hook in the AsyncLocalStorage scope of the handler that published', async () => {

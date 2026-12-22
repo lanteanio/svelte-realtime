@@ -3535,7 +3535,9 @@ function _publishSharedFromPlatform(topic, event, data, options) {
 	if (!platform) {
 		throw reportDeploymentFault('shared-platform', new LiveError('INTERNAL', 'live.shared.publish requires an active server platform; call it after the realtime server is wired (inside a handler use ctx.shared.publish instead).'));
 	}
-	return _publishShared(_getCtxHelpers(platform).publishScoped, topic, event, data, options, 'live.shared.publish');
+	const { publishScoped } = _getCtxHelpers(platform);
+	// The topic is the sender: a batch shared with another topic would share its egress decision.
+	return _publishShared((wire, ev, value, opts) => publishScoped(wire, ev, value, opts, wire, wire), topic, event, data, options, 'live.shared.publish');
 }
 
 installReactiveFamilies({
