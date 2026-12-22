@@ -1513,6 +1513,32 @@ describe('live.doc cluster persistence and sync replies (real replica)', () => {
 		expect(crdt.calls.relayed.map(r => decode(r.bytes))).toContainEqual({ other: 2 });
 	});
 
+	it('merges the stored snapshot under a renewed lease only when another worker wrote it', async () => {
+		const crdt = fakeCrdtCluster();
+		crdt.persistWithLease = renewedLease();
+		let stored = null;
+		const persist = { load: vi.fn(() => stored), store: (_topic, bytes) => { stored = Array.from(bytes); } };
+		const { name, topic, declKey } = declare({ persist });
+		const platform = wirePlatform();
+		platform.crdt = crdt;
+		const ws = mockWs({ id: 'editor' });
+		await call(ws, platform, name + '/board/__doc/sync', []);
+		const { authority } = _crdtDecls.get(declKey);
+		const merge = vi.spyOn(authority, 'admitUpdate');
+		const save = async (key) => {
+			await fire(ws, platform, name + '/board/__doc/update', [Array.from(edit(key, 1))]);
+			merge.mockClear();
+			expect((await authority.persistNow(topic)).failed).toEqual([]);
+			return merge.mock.calls.length;
+		};
+		expect(await save('one')).toBe(0);
+		expect(await save('two')).toBe(0);
+		expect(persist.load).toHaveBeenCalledTimes(3);
+		stored = Array.from(edit('other', 2));
+		expect(await save('three')).toBe(1);
+		expect(decode(stored)).toEqual({ one: 1, two: 1, three: 1, other: 2 });
+	});
+
 	it.each(['acquirePersist', 'acquirePersistDetailed', 'persistWithLease'])('retries %s contention quietly after the last visitor leaves', async (method) => {
 		const crdt = fakeCrdtCluster();
 		const boolean = method === 'acquirePersist';

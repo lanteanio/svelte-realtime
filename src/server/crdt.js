@@ -1,4 +1,5 @@
 // @ts-check
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { live } from '../server.js';
 import { _acceptsIngressRpcBinding, _executeIngressRpc, _runGuard } from './dispatch.js';
@@ -160,7 +161,7 @@ export function _setCrdtRuntime(mod) {
  * re-attaches by key. The mutable `current` config is swapped on re-attach so
  * edited persist hooks and knobs take effect against the LIVE replicas (the
  * authority reads its hooks through a facade over `current`).
- * @type {Map<string, { key: string, authority: any, codec: any, prefix: string, platform: any, current: any, generations: Map<string, { refs: number }>, admissions: Map<string, any>, committing: Map<string, number>, accessByWs: WeakMap<any, CrdtAccessMap> }>}
+ * @type {Map<string, { key: string, authority: any, codec: any, prefix: string, platform: any, current: any, generations: Map<string, { refs: number, saved?: string }>, admissions: Map<string, any>, committing: Map<string, number>, accessByWs: WeakMap<any, CrdtAccessMap> }>}
  */
 export const _crdtDecls = new Map();
 
@@ -732,10 +733,16 @@ const LEASE_BUSY = new Error('Document persist lease unavailable');
 // this long, so that one stuck call cannot keep every other worker from saving.
 const LEASED_IO_LIMIT_MS = 60_000;
 
+/** @param {Uint8Array | number[]} bytes */
+function _digest(bytes) {
+	return createHash('sha256').update(bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes)).digest('base64');
+}
+
 async function _storeClusterSnapshot(rec, crdt, topic, p, attemptSignal) {
 	// Use the same signal for both calls so storage can associate a revision
 	// read by load with this write, even if another attempt starts meanwhile.
 	let signal = attemptSignal;
+	const generation = rec.generations.get(topic);
 	let timer;
 	const limit = new AbortController();
 	const timeUp = new Promise((_, reject) => limit.signal.addEventListener('abort', () => reject(limit.signal.reason)));
@@ -761,6 +768,9 @@ async function _storeClusterSnapshot(rec, crdt, topic, p, attemptSignal) {
 	function merge(stored) {
 		signal.throwIfAborted();
 		if (!stored?.length || !rec.authority.has(topic)) return;
+		// Skip the merge of what this replica wrote itself. Going through a large
+		// snapshot again on every write would block the event loop.
+		if (generation?.saved === _digest(stored)) return;
 		const added = _mergeAndFanOut(rec, topic, stored, true);
 		if (added && typeof crdt.relayUpdate === 'function') crdt.relayUpdate(rec.key, topic, _clusterBytes(crdt, added));
 	}
@@ -782,6 +792,7 @@ async function _storeClusterSnapshot(rec, crdt, topic, p, attemptSignal) {
 				bindLease(lease);
 				// The coordinator only reports whether the callback completed.
 				result = await Promise.race([timeUp, p.store(topic, current, { fence: lease.fence, signal })]);
+				if (generation) generation.saved = _digest(current);
 			}
 		}, { merge, getState, alwaysLoad: true }).finally(() => clearTimer(timer));
 		if (!outcome.acquired) throw LEASE_BUSY;
