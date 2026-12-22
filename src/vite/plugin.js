@@ -9,6 +9,7 @@ import { _writeTypeDeclarations } from './codegen-types.js';
 import { _checkHooksFile, _buildTopicsRegistry, _generateRegistry, _resolveFile } from './codegen-registry.js';
 import { _generateSsrStubs } from './codegen-ssr.js';
 import { _generateClientStubs } from './codegen-client.js';
+import { _reportUnreadExports } from './unread-exports.js';
 import { _guardStoreCalls } from './store-calls.js';
 import { _injectSvelte5ClientInOptimizer, _isCurrentModule, _writeSvelte5Client } from './svelte5-client.js';
 import { _loadRegistryDirect, _hmrReloadRegistry, _loadServerModule, _serverModuleGraph, _serverEnvironment, _scopeHookReloads } from './hmr.js';
@@ -565,20 +566,30 @@ export default function svelteRealtime(options) {
 					return cached.code;
 				}
 
-				let code;
 				if (ssr) {
-					code = _generateSsrStubs(filePath, modulePath, dir);
-				} else {
-					code = _generateClientStubs(filePath, modulePath, dir, reconcileIntervalMs);
+					const code = _generateSsrStubs(filePath, modulePath, dir);
+					_codeCache.set(cacheKey, { content: source, code, reconcileIntervalMs });
+					return code;
+				}
+				/** @param {Set<string>} [reported] */
+				const generate = (reported) => {
+					const code = _generateClientStubs(filePath, modulePath, dir, reconcileIntervalMs, reported);
 					const runeError = _runeSubpathError(code, modulePath, svelteVersion);
 					if (runeError) {
 						this.error(runeError);
 						return null;
 					}
-				}
-
-				_codeCache.set(cacheKey, { content: source, code, reconcileIntervalMs });
-				return code;
+					_codeCache.set(cacheKey, { content: source, code, reconcileIntervalMs });
+					return code;
+				};
+				// Only an export this file does not settle needs to ask Vite where
+				// its imports lead; every other module is generated right here.
+				const reporting = _reportUnreadExports(source, dir + '/' + modulePath, async (from, importer) => {
+					const found = await this.resolve(from, importer ?? filePath);
+					if (!found || found.external) return null;
+					return found.id.startsWith(VIRTUAL_PREFIX) ? _resolveFile(liveDir, found.id.slice(VIRTUAL_PREFIX.length)) : found.id.split('?')[0];
+				});
+				return reporting ? reporting.then(generate) : generate();
 			}
 
 			return null;

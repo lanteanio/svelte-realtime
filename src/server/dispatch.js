@@ -398,6 +398,12 @@ const _defaultMessagePolicy = { options: Object.freeze({}), transform: null };
 const _messagePolicies = new WeakMap();
 /** @type {WeakMap<Function, (args: any[]) => number>} */
 const _smoothSyncHandlers = new WeakMap();
+/**
+ * Handlers that a plain call has to reach through the general dispatcher.
+ * Filled on registration, so an ordinary call pays one lookup for all of them.
+ * @type {WeakSet<Function>}
+ */
+const _notPlain = new WeakSet();
 // Order syncs before asynchronous middleware and guards can finish out of
 // order. Direct invocations (including custom registries) get an order too.
 let _smoothSequence = 0;
@@ -459,7 +465,13 @@ export function _bindIngressRpcPolicy(ws, platform, hook) {
  * @param {{ command: Function, run: Function, contextual: boolean, center?: Function, report?: Function }} [immediate] */
 export function _registerSmoothSyncHandler(fn, version, immediate) {
 	_smoothSyncHandlers.set(fn, version);
+	_notPlain.add(fn);
 	if (immediate) _smoothCommands.set(fn, immediate);
+}
+
+/** An upload or binary function reads a payload that a plain call does not carry. @param {any} fn */
+export function _registerPayloadHandler(fn) {
+	if (fn.__isUpload || fn.__isBinary) _notPlain.add(fn);
 }
 
 /** Whether a transport binding can run calls under this connection's message hook. */
@@ -757,6 +769,29 @@ function _maskedPathReply(user) {
 }
 
 /**
+ * Refuse a plain call to a function that reads a payload. While paths are
+ * masked the caller learns nothing, so development says it in the log.
+ * @param {any} fn @param {string} path @param {any} ctx
+ */
+function _refusePlainCall(fn, path, ctx) {
+	const reason = fn.__isUpload
+		? 'This is an upload endpoint: it needs an upload, not a plain call'
+		: 'This is a binary endpoint: it needs a binary payload, not a plain call';
+	if (!state.maskNotFound) throw new LiveError('INVALID_REQUEST', reason);
+	if (_IS_DEV) {
+		console.warn(formatDiagnostic({
+			source: 'svelte-realtime',
+			component: 'server.rpc',
+			event: 'rpc.path.wrong-kind',
+			severity: 'warn',
+			message: 'A plain call reached an upload or binary endpoint.',
+			attributes: { path, reason, help: fn.__isUpload ? 'https://svti.me/uploads' : 'https://svti.me/binary' }
+		}));
+	}
+	return _maskedPathReply(ctx.user);
+}
+
+/**
  * Check whether a raw WebSocket message is an RPC request and handle it.
  *
  * @param {any} ws
@@ -949,7 +984,7 @@ function _tryExecutePlainRpc(ws, msg, platform, options) {
 	const { rpc: path, args } = msg;
 	if (!_validPathRe.test(path) || (args !== undefined && !Array.isArray(args))) return false;
 	const fn = registry.get(path);
-	if (!fn || /** @type {any} */ (fn).__lazy || /** @type {any} */ (fn).__isStream || _smoothSyncHandlers.has(fn)) return false;
+	if (!fn || /** @type {any} */ (fn).__lazy || /** @type {any} */ (fn).__isStream || _notPlain.has(fn)) return false;
 	const modulePath = /** @type {any} */ (fn).__modulePath || path.substring(0, path.lastIndexOf('/'));
 	if (_hasModuleGuard(modulePath)) return false;
 	if (_protocolRejection(ws, platform) || _isShuttingDown(platform)) return false;
@@ -2353,6 +2388,12 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 			if (state.maskNotFound) return { id, ..._maskedPathReply(ctx.user) };
 			throw new LiveError('INVALID_REQUEST', 'Streams must be subscribed, not called');
 		}
+		// Asked of the set first: reading a missing mark of an export is slow.
+		const needsPayload = _notPlain.has(fn) && (/** @type {any} */ (fn).__isUpload || /** @type {any} */ (fn).__isBinary);
+		if (needsPayload && state.maskNotFound) {
+			_checkRegistryRateLimit(fn, path, ctx);
+			return { id, ..._refusePlainCall(fn, path, ctx) };
+		}
 
 		if (options?.beforeExecute) {
 			await options.beforeExecute(ws, path, args);
@@ -2376,6 +2417,8 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 				return { id, ok: false, code: 'RATE_LIMITED', error: 'Too many requests', retryAfter: _retryAfter };
 			}
 			_assertRegistrationRevision(registrationRevision);
+			// Refused after the limit, so refused calls use it up too.
+			if (needsPayload) _refusePlainCall(fn, path, ctx);
 			let result = _handlerOf(fn)(ctx, ...args);
 			// Only objects and functions can be thenables. Let await inspect
 			// them directly, including a getter for then that can throw.

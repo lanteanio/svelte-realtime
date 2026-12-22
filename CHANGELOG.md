@@ -156,6 +156,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- A wrapped upload, binary function or stream held in a `let` that is assigned once gets the right client stub. The build warns when the endpoint is [imported from another module](docs/uploads.md#wrapping-an-upload), which used to give it a plain RPC stub or none.
+- A plain call to an upload or binary endpoint is refused with `INVALID_REQUEST` and a message that says what the endpoint needs, instead of running the handler without a payload, also when the call has arguments. Under `maskNotFound`, which is on by default, it is refused like an unknown path and development logs the reason. Refused calls count against [`live.rateLimits`](docs/rate-limiting.md), but not against a `live.rateLimit` around the endpoint, which they never reach.
 - Cron jobs, alarms and unsubscribe hooks wrapped in `live.idempotent()` no longer share their stored results. Two jobs with the same `keyFrom` value, such as the date, both run.
 - The [error reference](docs/errors.md) lists the deployment fault reason `shared-platform`, reported when `live.shared.publish` runs before the server is wired, and drops `smooth-server-entities`, which is no longer reported.
 - In devtools payload capture, a payload with an own `__proto__` key no longer changes the prototype of the captured copy, and a `redactKeys` entry for that key applies.

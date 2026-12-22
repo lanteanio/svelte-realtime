@@ -721,6 +721,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None. The call is answered with the refusal and not retried.',
 		nextAction: 'Check that the client and server builds match and that the module exporting the function is registered. Look for typos in the path or a renamed export.'
 	}),
+	'rpc.path.wrong-kind': Object.freeze({
+		cause: 'A plain JSON call names an upload or a binary endpoint while `maskNotFound` is on. Emitted only in development.',
+		consequence: 'The handler does not run. The caller gets FORBIDDEN or UNAUTHENTICATED, as for an unknown path. With `maskNotFound: false` it gets INVALID_REQUEST with the reason instead.',
+		automaticRecovery: 'None. The call is answered with the refusal and not retried.',
+		nextAction: 'Call the endpoint through its generated client function. If that function is a plain call, declare `live.upload(...)` or `live.binary(...)` in the live module that exports it; the build warns about such an export.'
+	}),
 	'revocation.transport.subscribe-failed': Object.freeze({
 		cause: 'The cross-instance revocation transport passed to `configureRevocation({ transport })` or `realtime({ revocation: { transport } })` rejected its `subscribe()` promise.',
 		consequence: 'This worker still closes locally initiated revocations and same-process cluster worker broadcasts, but revocation commands published by peer processes will not reach this worker until the transport subscription is restored.',
