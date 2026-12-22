@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import {
 	live, realtime, onError, setOperationalEventSink, __register, __registerAggregate,
-	__registerEffect, _resetAggregates, _prepareHmr, _restoreHmr, configureForget
+	__registerEffect, _resetAggregates, _prepareHmr, _restoreHmr, configureForget, combineSum
 } from '../src/server.js';
 
 let server, socket, restore;
@@ -112,7 +112,8 @@ it('answers pages after a failure, releases output at ten seconds and cancels re
 
 it('releases a stalled load at sixty seconds and accepts its eventual answer', async () => {
 	const initial = Promise.withResolvers();
-	const env = await setup({ snapshot: () => initial.promise });
+	let calls = 0;
+	const env = await setup({ snapshot: () => { calls++; return initial.promise; } });
 	const first = env.load().catch(error => error);
 	env.send();
 	await vi.advanceTimersByTimeAsync(60000);
@@ -120,6 +121,8 @@ it('releases a stalled load at sixty seconds and accepts its eventual answer', a
 	expect(env.output).toEqual([1]);
 	expect(await first).toEqual({ count: 1 });
 	env.send();
+	await vi.advanceTimersByTimeAsync(120000);
+	expect(calls).toBe(1);
 	initial.resolve({ count: 30 });
 	await vi.advanceTimersByTimeAsync(0);
 	expect(await env.load()).toEqual({ count: 32 });
@@ -226,6 +229,8 @@ it('holds broadcasts, but serves the current gated count during recovery', async
 it('starts each window at its own call even when the first loader publishes', async () => {
 	const env = await setup({ windows: { first: { type: 'lifetime' } } });
 	const read = Promise.withResolvers();
+	const totals = [];
+	__registerEffect(env.path + '/second', live.effect([env.topic + ':second'], (event, data) => { totals.push(data.count); }));
 	const fn = env.register({
 		windows: { first: { type: 'lifetime' }, second: { type: 'lifetime' }, valueOf: { type: 'lifetime' } },
 		snapshots: {
@@ -237,6 +242,7 @@ it('starts each window at its own call even when the first loader publishes', as
 	read.resolve({ count: 100 });
 	const { first, second, valueOf } = fn.__windowStreams;
 	expect(await Promise.all([first(), second(), valueOf()])).toEqual([{ count: 105 }, { count: 105 }, { count: 5 }]);
+	expect(totals).toEqual([105]);
 	expect(env.errors).toEqual([]);
 });
 
@@ -311,7 +317,8 @@ it('folds the payload as it was published, with the objects the reducer would ha
 	row.delivery = row.address;
 	const hidden = Object.defineProperty({ total: 3, secret: 1 }, 'toJSON', { value: () => ({ total: 3 }) });
 	const list = Object.assign([1], { total: 4 });
-	for (const data of [row, hidden, list]) server.platform.publish('sales', 'created', data);
+	const bare = Object.assign(Object.create(null), { total: 0 });
+	for (const data of [row, hidden, list, bare]) server.platform.publish('sales', 'created', data);
 	row.tags.push('changed');
 	row.address.city = 'Berlin';
 	row.total = new Money(99999);
@@ -323,12 +330,14 @@ it('folds the payload as it was published, with the objects the reducer would ha
 	expect(seen[0].file).toBe(file);
 	expect(seen[1]).toBe(hidden);
 	expect(seen[2]).toBe(list);
+	expect(seen[3]).not.toBe(bare);
+	expect(Object.getPrototypeOf(seen[3])).toBe(null);
 });
 
 /** A page with an open total, and a call that keeps the server draining until `finish`. */
-async function stopWhileCalling(options) {
+async function stopWhileCalling(options, clock = false) {
 	const hooks = realtime();
-	const env = await setup(options, false);
+	const env = await setup(options, clock);
 	const running = Promise.withResolvers(), finish = Promise.withResolvers();
 	__register(env.path + '/work', live(async () => { running.resolve(); await finish.promise; }));
 	const totals = [];
@@ -367,6 +376,19 @@ it.each(['slow', 'failing'])('stays quiet until it ends when the server stops du
 		expect(env.totals).toEqual([]);
 	}
 	await env.stop();
+});
+
+it('stays quiet when the ten seconds after a failure end while the server stops', async () => {
+	const env = await stopWhileCalling({ snapshot: async () => { throw new Error('unavailable'); } }, true);
+	env.send();
+	await vi.advanceTimersByTimeAsync(20000);
+	env.send();
+	await sleep(50);
+	expect(await env.load()).toEqual({ count: 2 });
+	expect(env.totals).toEqual([]);
+	const stopped = env.stop();
+	await vi.advanceTimersByTimeAsync(1000);
+	await stopped;
 });
 
 it('loads again after a development reload that stopped the server during the load', async () => {
@@ -597,6 +619,8 @@ it('answers the first reader of a window with its start value', async () => {
 	await sleep(10);
 	read.resolve({ count: 100 });
 	expect(await first).toEqual({ count: 100 });
+	await sleep(10);
+	expect(env.output).toEqual([]);
 });
 
 it('keeps the count when a later try finds nothing saved', async () => {
@@ -667,6 +691,101 @@ it('waits at most a minute between tries, and a failed try reports no timeout', 
 	await vi.advanceTimersByTimeAsync(180000);
 	expect(calls).toBe(10);
 	expect(env.errors).toEqual([['aggregate', 'unavailable']]);
+});
+
+it('sends nothing while nothing was counted, then the value of the try that succeeds', async () => {
+	let calls = 0;
+	const env = await setup({ snapshot: async () => {
+		if (++calls < 5) throw new Error('unavailable');
+		return { count: 100 };
+	} });
+	expect(await env.load()).toEqual({ count: 0 });
+	await vi.advanceTimersByTimeAsync(14999);
+	expect(env.output).toEqual([]);
+	await vi.advanceTimersByTimeAsync(1);
+	expect(env.output).toEqual([100]);
+});
+
+it('drops the count of a window that ends within ten seconds of the first failure', async () => {
+	let calls = 0;
+	const env = await setup({
+		windows: { interval: { type: 'tumbling', durationMs: 5000 } },
+		snapshots: { interval: async () => { calls++; throw new Error('unavailable'); } }
+	});
+	env.send(7);
+	await vi.advanceTimersByTimeAsync(5000);
+	expect(env.output).toEqual([]);
+	env.send(2);
+	await vi.advanceTimersByTimeAsync(0);
+	expect(env.output).toEqual([2]);
+	_restoreHmr(_prepareHmr());
+	await vi.advanceTimersByTimeAsync(60000);
+	expect(calls).toBe(3);
+});
+
+it('drops a value that arrives after the boundary, before the timer of the window has run', async () => {
+	const read = Promise.withResolvers();
+	const env = await setup({ windows: { minute: { type: 'tumbling', period: 'minute' } }, snapshots: { minute: () => read.promise } });
+	env.send();
+	vi.setSystemTime(Date.UTC(2026, 8, 1, 0, 1, 0, 5));
+	read.resolve({ count: 100 });
+	await vi.advanceTimersByTimeAsync(0);
+	expect(env.output).toEqual([]);
+	expect(await env.load.__windowStreams.minute()).toEqual({ count: 0 });
+});
+
+it('folds the kept events in order, each try with its own list, and goes on after one that a reducer rejects', async () => {
+	const env = await setup({ snapshot: () => new Promise(() => {}) });
+	const reads = [];
+	const source = env.topic + ':list';
+	const fn = live.aggregate(source, {
+		seen: { init: () => [], reduce: (list, event, { value }) => {
+			if (value === 'bad') throw new Error('cannot fold');
+			list.push(value);
+			return list;
+		} }
+	}, { topic: source + 'ed', snapshot: () => { reads.push(Promise.withResolvers()); return reads.at(-1).promise; } });
+	__registerAggregate(env.path + '/list', fn);
+	const send = value => server.platform.publish(source, 'created', { value });
+	for (let i = 0; i < 10001; i++) send(i);
+	send('bad');
+	reads[0].reject(new Error('unavailable'));
+	const { seen } = await fn();
+	expect([seen.length, seen[0], seen[1], seen.at(-1)]).toEqual([9999, 2, 3, 10000]);
+	await vi.advanceTimersByTimeAsync(1000);
+	for (const value of ['a', 'bad', 'b']) {
+		try { send(value); } catch (error) { expect(error.message).toBe('cannot fold'); }
+	}
+	reads[1].resolve({ seen: ['saved'] });
+	await vi.advanceTimersByTimeAsync(0);
+	expect((await fn()).seen).toEqual(['saved', 'a', 'b']);
+	expect(env.reports.filter(({ event }) => event.endsWith('overflow')).map(({ attributes }) => attributes.dropped)).toEqual([2]);
+});
+
+it('counts in a sliding window without calling a loader', async () => {
+	const env = await setup({}, false);
+	const read = vi.fn(async () => ({ count: 100 }));
+	const fn = live.aggregate(env.topic + ':slide', { count: { ...fields.count, combine: combineSum } }, {
+		topic: env.topic + ':slides',
+		windows: { recent: { type: 'sliding', durationMs: 60000, slideMs: 10000 } },
+		snapshots: { recent: read }
+	});
+	__registerAggregate(env.path + '/slide', fn);
+	server.platform.publish(env.topic + ':slide', 'created', { value: 2 });
+	expect(await fn.__windowStreams.recent()).toEqual({ count: 2 });
+	expect(read).not.toHaveBeenCalled();
+});
+
+it('leaves no timer behind when the aggregate is replaced', async () => {
+	const env = await setup({});
+	const idle = vi.getTimerCount();
+	env.register({ snapshot: () => new Promise(() => {}) });
+	expect(vi.getTimerCount()).toBe(idle + 1);
+	env.register({ snapshot: async () => { throw new Error('unavailable'); } });
+	await vi.advanceTimersByTimeAsync(0);
+	expect(vi.getTimerCount()).toBe(idle + 2);
+	env.register({});
+	expect(vi.getTimerCount()).toBe(idle);
 });
 
 it('counts an event that the report of discarded events publishes', async () => {
