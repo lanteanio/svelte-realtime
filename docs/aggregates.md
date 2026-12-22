@@ -196,15 +196,34 @@ const aggregateOptions = {
 };
 ```
 
-Return `{}`, `null` or no value if there is no saved state. The aggregate then goes on with what it has counted. Readers wait for the first attempt. Starting at the call to the loader, Realtime keeps the newest 10,000 events per read. It reports any discarded events and folds the rest over the saved value in order. If events arrived, subscribers receive one update, subject to debounce and the privacy policy.
+Return `{}`, `null` or no value if there is no saved state. The aggregate then goes on with what it has counted. Readers wait for the first attempt. Starting at the call to the loader, Realtime keeps the newest 10,000 events per read. It reports any discarded events and folds the rest over the saved value in order. If events arrived, subscribers receive one update, subject to debounce and the privacy policy. Plain objects and arrays in a kept event are copied. A class instance, for example a database document, is not, so do not change it after publishing it.
 
-An event published while the loader runs can already be in the value it returns, and then it counts twice. On a busy topic the total is often one or two too high after a start, and more so the longer the query waits for its connection. To rule that out, save the amount together with the sequence number of the last event it contains, in one field, and let the reducer skip events up to that number. A [derived stream](derived-streams.md) that queries the current total is exact as well.
+An event published while the loader runs can already be in the value it returns, and then it counts twice. On a busy topic the total is often one or two too high after a start, and more so the longer the query waits for its connection. If the total must be exact, use a [derived stream](derived-streams.md) that queries it.
+
+An aggregate can be exact too if the transaction that changes the amount also gives the event the next number. Read the amount and the last number in one query, keep both in one field, and skip the events the loaded amount already contains:
+
+```js
+import { live } from 'svelte-realtime/server';
+
+export const revenue = live.aggregate('orders', {
+  total: {
+    init: () => ({ amount: 0, loaded: 0 }),
+    reduce: (total, event, order) =>
+      order.number > total.loaded ? { ...total, amount: total.amount + order.amount } : total
+  }
+}, {
+  topic: 'revenue',
+  snapshot: () => db.query('select amount, last_number as loaded from revenue').then(r => ({ total: r[0] }))
+});
+```
+
+Leave `loaded` as it was read. Events from several servers can arrive out of order, so a reducer that raises it with every event would skip the late ones.
 
 If a read fails, readers get the local count from `init()` plus incoming events. Realtime reports the first failure to `onError('aggregate', error)` and the operational sink. It waits ten seconds before broadcasting the local count. Reads retry after 1, 2, 4, 8 seconds and so on up to 60 seconds. A successful retry replaces the local count with the new snapshot plus events since that retry began.
 
 After 60 seconds without an answer, readers and broadcasts proceed immediately. The outstanding read can still supply its value. Set a query timeout in the loader if a stalled read should fail and retry.
 
-A server that is told to stop before its start value has arrived broadcasts nothing more for that aggregate and does not try the loader again.
+A server that is told to stop does not try the loader again. If it still holds broadcasts back, it sends nothing for that aggregate until it ends.
 
 A tumbling window that closes during a read discards its pending snapshot and events without sending a closing value. The next period starts from `init()`. Sliding windows keep counting during other reads. Their buckets depend on wall-clock boundaries and cannot be restored.
 
