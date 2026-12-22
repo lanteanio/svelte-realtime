@@ -44,9 +44,27 @@ Upgrade both packages before relying on stream policies. With `svelte-realtime` 
 
 With both updates, the bridge applies the stream's `transform` and then [redaction](redaction.md) to the data returned by `parse`. In `all` mode each listener does this before local delivery. In `advisory` mode the leader does it before Redis relay. The receiving worker uses that same value. A failing policy drops the row and increments `notify_projection_dropped_total` when metrics are enabled.
 
-Load the stream declaration on every potential listener, even workers without local subscribers. Use synchronous policies. Give the stream the original fields it needs. Remove duplicate renames and hashes from the trigger or `parse` when you switch.
+Load the stream declaration on every potential listener, even workers without local subscribers. A Vite build can hold back a live module until its first call, so add `import './live/orders.js'` to `src/hooks.ws.js`. Use synchronous policies. Give the stream the original fields it needs. Remove duplicate renames and hashes from the trigger or `parse` when you switch.
 
-The `orders` example above reads the user from `ctx`. If you add a policy, the listener cannot infer that topic from the factory alone. For a transform, supply [`transformTopic`](0.6-upgrade.md#stream-projections). For redaction alone, declare a [shared namespace policy](redaction.md#protect-dynamic-topics-across-workers) for the user topics.
+The `orders` example above reads the user from `ctx`. Only a worker where that user has subscribed knows the topic, so in `advisory` mode the leader would relay the raw row to a user on another worker. Give the whole namespace the policy as well.
+
+```js
+// src/lib/server/order-policy.js
+const hide = ({ card_number, ...order }) => order;
+// The first load passes the whole list, a notification passes one row.
+export const redactOrders = (data) => Array.isArray(data) ? data.map(hide) : hide(data);
+```
+
+```js
+// src/hooks.ws.js
+import { realtime } from 'svelte-realtime/server';
+import { redactOrders } from './lib/server/order-policy.js';
+export const hooks = realtime({
+  topicMetadata: { families: [{ prefix: 'orders:', piiRedact: redactOrders }] }
+});
+```
+
+Pass the same function as `piiRedact` on the stream. [Shared policies](delta-sync.md#shared-policies-for-high-cardinality-topics) explain the rules for a namespace. For a `transform`, supply [`transformTopic`](0.6-upgrade.md#stream-projections).
 
 Restrict subscriptions to the intended user or tenant. A loader that filters by user cannot filter live events. The trigger must send the same per-user topic as the stream, including any tenant prefix on the wire.
 
