@@ -46,8 +46,8 @@ it.skipIf(!process.env.REDIS_URL)('closes every tab of a user on two servers wit
 		for (const tab of [here, there]) {
 			await expect.poll(() => tab.revoked, { timeout: 10000 }).toMatchObject({ code: 4403, reason: 'user_banned' });
 		}
-		// The server ends a later connection too. The tab may not hear of it: the
-		// adapter can lose the close frame when `upgrade` waited for something.
+		// The server ends a later connection too. Ask the server: a close in `open`
+		// after an upgrade that waited reaches Node's WebSocket client much later.
 		await open(1, 'ann');
 		await expect.poll(async () => {
 			const list = receive(workers[1]);
