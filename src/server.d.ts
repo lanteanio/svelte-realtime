@@ -126,7 +126,9 @@ export function sourceGap(
  * Context passed to `live.cron()` functions.
  * No `user` or `ws` since cron jobs run outside a connection.
  */
-export interface CronContext {
+export interface CronContext extends Pick<LiveContext,
+	'abortSignal' | 'hlc' | 'lockSignal' | 'now' | 'publishBatched' | 'random' | 'shed' | 'skip'
+> {
 	/** The platform API (publish, send, topic helpers). */
 	platform: Platform;
 	/**
@@ -193,6 +195,26 @@ export interface CronContext {
 	trace: OperationTrace | null;
 	/** Explicit publisher targeting `scope: 'shared'` surfaces (`@s/<logical>`). */
 	shared: SharedScope;
+	/** Publish a list of messages in one call. See `LiveContext.batch`. */
+	batch(messages: Iterable<{ topic: string; event: string; data?: any; options?: any }>): void;
+	/** Collect every publish of `fn` and send all of them, or none if it throws. See `LiveContext.batch`. */
+	batch<T>(fn: (ctx: this) => T): T;
+	/**
+	 * A job has no user, so this is what your tenant resolver returns for
+	 * `null`: usually `null`. Use `tenant(id)` to publish into one tenant.
+	 */
+	tenantId: string | null;
+	/**
+	 * Publisher for one tenant, for a job that goes through your tenants.
+	 *
+	 * @example
+	 * ```js
+	 * for (const org of await db.orgs.all()) {
+	 *   ctx.tenant(org.id).publish('stats', 'set', await db.stats(org.id));
+	 * }
+	 * ```
+	 */
+	tenant(id: string): TenantScope;
 }
 
 /**
