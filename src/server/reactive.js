@@ -19,7 +19,7 @@ import { _createLane, _laneSubmit, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFF
 import { _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
 import { LiveError } from './live-error.js';
 import { _resolveTenant, _resolveSurfaceTopic, _isTenancyEnabled } from './tenant.js';
-import { _projectAndRedactOrDrop, REDACT_DROP, _platformPublish, _platformTopics, _noteTopicPublish, _projecting, _projectingBatch, _projectingList, _projectNotify, _noteDelivered, UNSEQUENCED } from './publish-helpers.js';
+import { _projectAndRedactOrDrop, _projectEvent, REDACT_DROP, _platformPublish, _platformTopics, _noteTopicPublish, _projecting, _projectingBatch, _projectingList, _projectNotify, _noteDelivered, UNSEQUENCED } from './publish-helpers.js';
 import { _maybeReplayPublish } from './replay-routing.js';
 import { _gateAggregate, _cohortAdd } from './differential-privacy.js';
 import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advanceAggregateGeneration, _advanceLocalAggregateGeneration, _captureAggregateCoordinator, _missingAggregateGenerationStore } from './aggregate-generation.js';
@@ -1951,7 +1951,7 @@ async function _runDerived(entry, platform, run, frame) {
 		entry.retries = 0;
 		// Uniform piiRedact: a derived stream recomputes from sources and may
 		// carry PII; redact if its topic declared piiRedact (no-op otherwise).
-		const wire = _projectAndRedactOrDrop(entry.topic, result, true, !!entry.subscribers);
+		const wire = _projectEvent(entry.topic, entry.snapshotEvent, result, true, !!entry.subscribers);
 		if (wire !== REDACT_DROP && !(entry.replay && _maybeReplayPublish(platform, entry.topic, entry.snapshotEvent, wire))) {
 			_platformPublish(platform, entry.topic, entry.snapshotEvent, wire, UNSEQUENCED);
 		}

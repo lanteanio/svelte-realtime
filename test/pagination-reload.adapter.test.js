@@ -2,8 +2,8 @@ import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { connect } from 'svelte-adapter-uws/client';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
-import { live, LiveError, publish, realtime, __register, _prepareHmr, _resetLifecycle } from '../src/server.js';
-import { __stream, configure, simulateOffline, resumeOnline } from '../src/client.js';
+import { live, LiveError, publish, realtime, __register, __registerCron, _prepareHmr, _resetLifecycle, _tickCron, setOperationalEventSink } from '../src/server.js';
+import { __rpc, __stream, configure, simulateOffline, resumeOnline } from '../src/client.js';
 
 let server, conn, stream;
 const stops = [];
@@ -69,6 +69,133 @@ it.each(['invalidateOn', 'staleAfterMs'])('%s projects and redacts the rows befo
 	expect([stream.hasMore, stream.cursor]).toEqual([true, 12]);
 	expect(await stream.loadMore()).toBe(false);
 	expect(stream.current).toEqual(rows(11, 12, 13, 14));
+});
+
+const drop = ({ secret, ...row }) => row;
+const policies = {
+	transform: { transform: drop },
+	'transform that picks': { transform: ({ id }) => ({ id }) },
+	'field rules': { piiRedact: { fields: { secret: 'omit' } } },
+	'a redactor': { piiRedact: data => (Array.isArray(data) ? data.map(drop) : drop(data)) },
+	both: { transform: row => ({ ...row, more: 'private' }), piiRedact: { fields: { secret: 'omit', more: 'omit' } } }
+};
+const senders = {
+	'ctx.publish': (ctx, topic, page) => ctx.publish(topic, 'refreshed', page),
+	'ctx.batch': (ctx, topic, page) => ctx.batch([{ topic, event: 'refreshed', data: page }]),
+	'ctx.publishBatched': (ctx, topic, page) => ctx.publishBatched([{ topic, event: 'refreshed', data: page }]),
+	'ctx.publishThrottled': (ctx, topic, page) => ctx.publishThrottled(topic, 'refreshed', page, 5),
+	'ctx.publishDebounced': (ctx, topic, page) => ctx.publishDebounced(topic, 'refreshed', page, 5),
+	'publish()': (_ctx, topic, page) => publish(topic, 'refreshed', page),
+	'platform.publish': (ctx, topic, page) => ctx.platform.publish(topic, 'refreshed', page),
+	'platform.publishBatched': (ctx, topic, page) => ctx.platform.publishBatched([{ topic, event: 'refreshed', data: page }])
+};
+let sent = 0;
+it.each([
+	...Object.keys(senders).map(sender => [sender, 'transform', false]),
+	...Object.keys(policies).map(policy => ['ctx.publish', policy, true]),
+	...Object.keys(policies).map(policy => ['ctx.batch', policy, true])
+])('%s projects the rows of a page it publishes (%s, factory: %s)', async (sender, policy, factory) => {
+	const topic = 'page-' + ++sent;
+	const page = start => ({ data: rows(start + 1, start + 2).map(row => ({ ...row, secret: 'private' })), hasMore: start < 14, cursor: start + 2, owner: 'private' });
+	await open(topic, ({ cursor }) => page(cursor ?? 0), policies[policy]);
+	__register('pages/twin' + sent, live.public(live.stream(factory ? (_ctx, id) => topic + ':' + id : topic + ':x', () => [], policies[policy])));
+	__register('pages/send' + sent, live.public(ctx => {
+		senders[sender](ctx, topic, page(10));
+		senders[sender](ctx, topic + ':x', page(10));
+	}));
+	const frames = [topic, topic + ':x'].map(listen);
+	const twin = __stream('pages/twin' + sent, { merge: 'crud' }, factory);
+	const other = factory ? twin('x') : twin;
+	stops.push(() => other.detach());
+	await other.attach();
+	await __rpc('pages/send' + sent)();
+	for (const seen of frames) {
+		await poll(() => seen.length).toBe(1);
+		expect(seen[0]).toMatchObject({ event: 'refreshed', data: { data: rows(11, 12), hasMore: true, cursor: 12 } });
+	}
+	expect(JSON.stringify(frames)).not.toContain('private');
+	expect(stream.current).toEqual(rows(11, 12));
+	expect([stream.hasMore, stream.cursor]).toEqual([true, 12]);
+	expect(await stream.loadMore()).toBe(true);
+	expect(stream.current).toEqual(rows(11, 12, 13, 14));
+});
+
+it('sends a page as it is without a policy, and other events of page form too', async () => {
+	const page = { data: [{ id: 1, secret: 'shown' }], hasMore: false, total: 1 };
+	await open('openpage', () => []);
+	__register('pages/formed', live.public(live.stream('formed', () => [], { transform: value => ({ seen: Object.keys(value) }) })));
+	const [plain, formed] = [listen('openpage'), listen('formed')];
+	const view = __stream('pages/formed', { merge: 'crud' });
+	stops.push(() => view.detach());
+	await view.attach();
+	publish('openpage', 'refreshed', page);
+	publish('formed', 'updated', page);
+	__register('pages/plain', live.public(ctx => {
+		ctx.publish('openpage', 'refreshed', page, { jitterMs: 1 });
+		ctx.batch([{ topic: 'openpage', event: 'refreshed', data: page }]);
+	}));
+	await __rpc('pages/plain')();
+	await poll(() => plain.length + formed.length).toBe(4);
+	expect(plain.map(({ data }) => data)).toEqual([page, page, page]);
+	expect(formed[0].data).toEqual({ seen: ['data', 'hasMore', 'total'] });
+});
+
+it('sends only rows and page controls when the policy leaves the rows as they are, and says when their key is lost', async () => {
+	const reports = [];
+	setOperationalEventSink(record => { if (record.event === 'stream.projection.direct-publish') reports.push(record.attributes); });
+	stops.push(() => setOperationalEventSink(null));
+	const page = { data: [{ id: 1, secret: 'shown' }], hasMore: false, owner: 'private' };
+	await open('keptrows', () => [], { piiRedact: data => data });
+	const frames = listen('keptrows');
+	server.platform.publish('keptrows', 'refreshed', page);
+	await poll(() => frames.length).toBe(1);
+	expect(frames[0].data).toEqual({ data: page.data, hasMore: false });
+	expect(reports).toEqual([]);
+	stream.detach();
+	await open('keyless', () => [], { transform: ({ secret }) => ({ secret }) });
+	server.platform.publish('keyless', 'refreshed', page);
+	expect(reports).toEqual([{ stream: 'pages/keyless', reason: 'missing-key' }]);
+});
+
+it.each([['with a policy', { transform: drop }, rows(1)], ['without one', {}, [{ id: 1, secret: 'shown' }]]])('gives clients the rows of a page that a cron job returns (%s)', async (_name, options, expected) => {
+	const topic = 'cronpage-' + Object.keys(options).length;
+	const page = start => ({ data: [{ id: start, secret: 'shown' }], hasMore: true, cursor: start, owner: 'private' });
+	await open(topic, () => page(1), { merge: 'set', ...options });
+	expect(stream.current).toEqual(expected);
+	const frames = listen(topic);
+	let loads = 0;
+	__register('pages/watch-' + topic, live.public(live.stream('watch-' + topic, () => [{ id: ++loads }], { invalidateOn: topic })));
+	const watch = __stream('pages/watch-' + topic, { merge: 'crud' });
+	stops.push(() => watch.detach());
+	await watch.attach();
+	const at = new Date();
+	__registerCron('pages/cron-' + topic, live.cron('* * * * *', topic, () => page(2)));
+	await _tickCron(at);
+	await poll(() => frames.length).toBe(1);
+	const next = expected.map(row => ({ ...row, id: 2 }));
+	expect(frames[0]).toMatchObject({ event: 'refreshed', data: { data: next, hasMore: true, cursor: 2 } });
+	expect(frames[0].data).not.toHaveProperty('owner');
+	expect(stream.current).toEqual(next);
+	expect([stream.hasMore, stream.cursor]).toEqual([true, 2]);
+	await poll(() => watch.current).toEqual([{ id: 2 }]);
+});
+
+it('takes a page of a NOTIFY bridge apart, unless the bridge names another event', async () => {
+	await open('notified', () => [], { transform: ({ secret, ...row }) => row });
+	const project = server.platform[Symbol.for('svelte-realtime.project-notify.v1')];
+	const page = { data: [{ id: 1, secret: 'private' }], hasMore: false, owner: 'private' };
+	const bare = { data: page.data, hasMore: true, cursor: 1 };
+	expect(project('notified', page, 'refreshed')).toEqual({ data: { data: rows(1), hasMore: false } });
+	for (const event of [undefined, 'refreshed']) expect(project('notified', bare, event)).toEqual({ data: { data: rows(1), hasMore: true, cursor: 1 } });
+	// Rows with columns of these names stay rows.
+	for (const data of [{ ssn: 1 }, [{ ssn: 1 }], 'text']) {
+		expect(project('notified', { id: 5, data, hasMore: true, secret: 'private' })).toEqual({ data: { id: 5, data, hasMore: true } });
+	}
+	expect(project('notified', { data: { ssn: 1 }, hasMore: true })).toEqual({ data: { data: { ssn: 1 }, hasMore: true } });
+	await open('hidden', () => [], { transform: ({ data, ...row }) => row });
+	expect(project('hidden', { data: { ssn: 1 }, hasMore: true })).toEqual({ data: { hasMore: true } });
+	expect(project('notified', { id: 1, secret: 'private' }, 'updated')).toEqual({ data: { id: 1 } });
+	expect(project('notified', { ...page, secret: 'private' }, 'updated')).toEqual({ data: page });
 });
 
 it('runs both redactors in order, drops refused reloads and ignores a page serializer that returns raw rows', async () => {

@@ -10,7 +10,7 @@ import { _canRelayCoalesced, _getBus } from './bus.js';
 import { _IS_DEV } from './env.js';
 import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _watchedTopics, _lazyWatchers, _topicCoalesce, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish } from './replay-routing.js';
-import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _transformRow, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED, _hasRedactors, _sendProjected, _sendProjectedBatch, _sendProjectedBatched } from './publish-helpers.js';
+import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _transformRow, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED, _hasRedactors, _sendProjected, _sendProjectedBatch, _sendProjectedBatched, _projectEvent, _isPageEvent, _pageOf } from './publish-helpers.js';
 import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendRemaining } from './publish-guard.js';
 import { _reactiveHops, _runAtHop } from './reactive-hops.js';
 import { _validUserIdReason } from './validate.js';
@@ -359,7 +359,7 @@ export function installCtx(seams) {
  * Trigger registered invalidation watchers for `topic`.
  * @param {string} topic Resolved wire topic, including its tenant namespace.
  */
-function _fireInvalidation(topic) {
+export function _fireInvalidation(topic) {
 	// Overlapping patterns on one watcher are still one publication. Only
 	// multi-pattern watchers need tracking, scoped to this publish call.
 	let seen;
@@ -420,7 +420,7 @@ export function _publishApplicationEvent(platform, topic, event, data, options, 
  * @param {any} [options]
  */
 export function _publishTransformedAndRedacted(platform, topic, event, data, options) {
-	const wire = _projectAndRedactOrDrop(topic, data, false);
+	const wire = _projectEvent(topic, event, data, false);
 	if (wire === REDACT_DROP) return false;
 	return _publishApplicationEvent(platform, topic, event, wire, options);
 }
@@ -634,6 +634,8 @@ export function _getCtxHelpers(platform) {
 			// fan-out, so every subscriber sees the same projected shape.
 			// Arrays are projected item by item and null/undefined pass through,
 			// matching the initial-load transform contract.
+			const page = _isPageEvent(event, data) ? data : null;
+			if (page !== null) data = page.data;
 			let wireData;
 			if (t) {
 				try {
@@ -664,6 +666,7 @@ export function _getCtxHelpers(platform) {
 					}
 				}
 			}
+			if (page !== null) wireData = t || r ? _pageOf(page, wireData) : page;
 			if (!c) {
 				const _jittered = !!(finalOptions && finalOptions.jitterMs > 0);
 				if (!_jittered && (logical !== undefined
@@ -892,10 +895,11 @@ export function _getCtxHelpers(platform) {
 					}
 				}
 				const t = hasTransform ? _resolveTransform(wireTopic, logicals !== null ? logicals[i] : undefined) : null;
-				let wireData = rawData;
+				const page = (t || hasRedact) && _isPageEvent(event, rawData) && (t || _resolveRedactor(wireTopic)) ? rawData : null;
+				let wireData = page === null ? rawData : page.data;
 				if (t) {
 					try {
-						wireData = rawData == null ? rawData : (Array.isArray(rawData) ? _applyTransform(t.transform, rawData) : _transformRow(t.transform, rawData));
+						wireData = wireData == null ? wireData : (Array.isArray(wireData) ? _applyTransform(t.transform, wireData) : _transformRow(t.transform, wireData));
 					} catch (err) {
 						if (t.onError) {
 							_report(t, 'onError', err, null, wireTopic);
@@ -909,6 +913,7 @@ export function _getCtxHelpers(platform) {
 					if (redacted === REDACT_DROP) continue;
 					wireData = redacted;
 				}
+				if (page !== null) wireData = _pageOf(page, wireData);
 				if (hasStale) _resetStaleTimer(wireTopic);
 				if (hasSilent) _observeSilentTopicPublish(wireTopic);
 				const jittered = !!(entryOptions && entryOptions.jitterMs > 0);

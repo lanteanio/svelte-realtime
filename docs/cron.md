@@ -10,7 +10,7 @@ export const refreshStats = live.cron('*/5 * * * *', 'stats', async () => {
 });
 ```
 
-The cron function publishes its return value as a `set` event on the given topic. Pair it with a `merge: 'set'` stream:
+The cron function publishes its return value as a `set` event on the given topic. A [page](pagination.md) `{ data, hasMore, cursor }` goes out as `refreshed`, so clients get its rows like on the first load. Other members of the page are not sent. Pair it with a `merge: 'set'` stream:
 <!-- doc-code: ambient names="live" -->
 ```js
 export const stats = live.stream('stats', async (ctx) => {

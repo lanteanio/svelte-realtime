@@ -4,6 +4,7 @@ import { setTimer, clearTimer, monotonicNow, microtask } from '../shared/runtime
 import { _MAX_TIMER_DELAY_MS } from '../shared/function-timeout.js';
 import { isProxy } from 'node:util/types';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
+import { isPage } from '../shared/merge.js';
 import { LiveError } from './live-error.js';
 import { _assertPublishNames, _publishRefusal, _reportDeferredPublish } from './publish-guard.js';
 import { _reactiveHops, _runAtHop } from './reactive-hops.js';
@@ -279,15 +280,21 @@ function _hasPolicy(topic) {
 	catch { return true; }
 }
 
-/** The row a NOTIFY bridge is about to publish or deliver, or null. @param {string} topic @param {any} row */
-export function _projectNotify(topic, row) {
-	const data = _projectAndRedactOrDrop(topic, row);
+/**
+ * The row a NOTIFY bridge is about to publish or deliver, or null. If the
+ * bridge does not tell the event, a page is told from a row that has columns
+ * of these names by its members: a page has rows and controls, nothing else.
+ * @param {string} topic @param {any} row @param {string} [event]
+ */
+export function _projectNotify(topic, row, event) {
+	if (event === undefined) event = isPage(row) && _isArray(row.data) && Object.keys(row).every(key => key === 'data' || key === 'hasMore' || key === 'cursor') ? 'refreshed' : '';
+	const data = _projectEvent(topic, event, row);
 	if (data === REDACT_DROP) return null;
 	// The bridge publishes it next, on a platform the application may have
 	// wrapped, or delivers it.
 	if (!_hasTransforms() && !_hasRedactors()) return { data };
 	if (_notified !== null) _keepUnsent(_notified);
-	_notified = _handover([{ topic, event: '', data }], null);
+	_notified = _handover([{ topic, event, data }], null);
 	if (!_notifiedEnds) {
 		_notifiedEnds = true;
 		microtask(() => {
@@ -394,6 +401,30 @@ function _losesKey(data, wire, key) {
 	return false;
 }
 
+/**
+ * Whether an event replaces a paginated stream with a page object. Its rows
+ * are projected like those of the first load, and the page is built again
+ * from its controls, so nothing else in it goes out.
+ * @param {string} event @param {any} data
+ */
+export const _isPageEvent = (event, data) => event === 'refreshed' && isPage(data);
+
+/** @param {{ hasMore: any, cursor?: any }} page @param {any} rows projected */
+export const _pageOf = (page, rows) => ({ data: rows, hasMore: page.hasMore, cursor: page.cursor });
+
+/**
+ * `_projectAndRedactOrDrop` for an event whose name is known.
+ * @param {string} topic @param {string} event @param {any} data @param {boolean} [deferred] @param {boolean} [ownedOutput]
+ * @param {{ note: DirectNote | null }} [used]
+ */
+export function _projectEvent(topic, event, data, deferred = true, ownedOutput = false, used) {
+	if (!_isPageEvent(event, data)) return _projectAndRedactOrDrop(topic, data, deferred, ownedOutput, used);
+	const rows = _projectAndRedactOrDrop(topic, data.data, deferred, ownedOutput, used);
+	if (rows === REDACT_DROP) return rows;
+	const covered = rows !== data.data || (_hasTransforms() && _resolveTransform(topic, undefined, ownedOutput)) || (_hasRedactors() && _resolveRedactor(topic, ownedOutput));
+	return covered ? _pageOf(data, rows) : data;
+}
+
 /** Whether a publish of the application carries a row a stream may project. */
 const _carriesRow = (/** @type {any} */ topic, /** @type {any} */ event, /** @type {any} */ data) =>
 	data != null && typeof topic === 'string' && !topic.startsWith('__') && !(typeof event === 'string' && event.startsWith('__'));
@@ -414,7 +445,7 @@ export function _projectDirect(topic, event, data) {
 	/** @type {{ note: DirectNote | null }} */
 	const used = { note: null };
 	let wire;
-	try { wire = _projectAndRedactOrDrop(topic, data, false, false, used); }
+	try { wire = _projectEvent(topic, event, data, false, false, used); }
 	catch (err) {
 		_reportDirect(used.note, 'failed');
 		throw err;
@@ -422,7 +453,7 @@ export function _projectDirect(topic, event, data) {
 	const { note } = used;
 	if (note !== null && !note.reported) {
 		if (wire === REDACT_DROP) _reportDirect(note, 'failed');
-		else if (note.key !== null && _losesKey(data, wire, note.key)) _reportDirect(note, 'missing-key');
+		else if (note.key !== null && (_isPageEvent(event, data) ? _losesKey(data.data, wire.data, note.key) : _losesKey(data, wire, note.key))) _reportDirect(note, 'missing-key');
 	}
 	return wire;
 }
@@ -1033,7 +1064,7 @@ export function _throttlePublish(platform, topic, event, data, ms) {
 	// the at-capacity path - and the held value all carry redacted data.
 	// Fail-closed: a throwing redactor drops this publish entirely.
 	{
-		const d = _projectAndRedactOrDrop(topic, data);
+		const d = _projectEvent(topic, event, data);
 		if (d === REDACT_DROP) return;
 		data = d;
 	}
@@ -1096,7 +1127,7 @@ export function _debouncePublish(platform, topic, event, data, ms) {
 	const key = _deferredKey(topic, event, data);
 	// Uniform PII redaction (see _throttlePublish): redact once, fail-closed.
 	{
-		const d = _projectAndRedactOrDrop(topic, data);
+		const d = _projectEvent(topic, event, data);
 		if (d === REDACT_DROP) return;
 		data = d;
 	}

@@ -5,14 +5,15 @@ import { _IS_DEV } from './env.js';
 import { now as runtimeNow, wallEpoch, effectiveTimeZone, setTimer, clearTimer } from '../shared/runtime.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
 import { _cronDateParts, _cronFieldMatch } from './cron.js';
-import { _getCtxHelpers, _buildCtx, _markWorkOrigin, _publishApplicationEvent } from './ctx.js';
+import { _getCtxHelpers, _buildCtx, _markWorkOrigin, _publishApplicationEvent, _fireInvalidation } from './ctx.js';
 import { _ensureWrap } from './reactive.js';
 import { _startTopicBroadcast } from './topic-broadcast.js';
-import { _projectAndRedactOrDrop, REDACT_DROP, UNSEQUENCED } from './publish-helpers.js';
+import { _pageOf, _projectEvent, REDACT_DROP, UNSEQUENCED } from './publish-helpers.js';
 import { _setBus } from './bus.js';
 import { CALL_PATH } from './registration.js';
 import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
 import { _afterInit, _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloading, _loadPolicies } from './lazy.js';
+import { isPage } from '../shared/merge.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure, printDevStack } from './runtime-failure.js';
 import { _assertPlainOption, _plainValue } from './plain-value.js';
@@ -679,9 +680,13 @@ export async function _tickCron(_at, epoch) {
 				const result = await entry.fn(ctx);
 				if (result !== undefined) {
 					// Project and redact before replay and broadcast.
-					const wire = _projectAndRedactOrDrop(entry.topic, result);
+					// Clients take a page apart on `refreshed`, like the first load.
+					const page = isPage(result), event = page ? 'refreshed' : 'set';
+					const wire = _projectEvent(entry.topic, event, page ? _pageOf(result, result.data) : result);
 					if (wire !== REDACT_DROP) {
-						_publishApplicationEvent(cronPub, entry.topic, 'set', wire, UNSEQUENCED);
+						_publishApplicationEvent(cronPub, entry.topic, event, wire, UNSEQUENCED);
+						// `refreshed` reloads nobody, because a reload sends it. A job is a source.
+						if (page) _fireInvalidation(entry.topic);
 					}
 				}
 				if (state.metricsInstruments) state.metricsInstruments.cronCount.inc({ path, status: 'ok' });

@@ -44,6 +44,6 @@ A reload triggered by [`invalidateOn` or `staleAfterMs`](stream-lifecycle.md) re
 
 A `refreshed` event that your app publishes with plain rows carries no page position. It sets `hasMore` to `false` and `cursor` to `null`, so `loadMore()` has nothing left to load. Use `invalidateOn` to reload a paginated stream. The reload runs on the server that publishes the change, if a subscriber of the stream is connected to it.
 
-Do not publish the `{ data, hasMore, cursor }` object yourself. `transform` and a `piiRedact` function then receive that object instead of its rows, so private fields can reach clients.
+To move clients to a page you built yourself, publish it as `refreshed`: `ctx.publish('posts', 'refreshed', { data, hasMore, cursor })`. Its rows go through `transform` and `piiRedact` like those of the first load, and on a stream with either only `data`, `hasMore` and `cursor` are sent. The next `loadMore()` continues from that cursor. A page that a [cron job](cron.md) returns is sent the same way. Pass such an object to no other event of a stream with a policy, because there it counts as a row.
 
 If a reload, a full reconnect snapshot or [`hydrate()`](ssr-hydration.md) replaces the list while `loadMore()` is waiting, the client discards the old answer and asks again with the new cursor. It resolves with `false` if there is no next page. If the list changes again on each of three retries, the call rejects with `OVERLOADED`.
