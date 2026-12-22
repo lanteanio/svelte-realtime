@@ -416,6 +416,39 @@ export const shape = live.smooth({ topic: (ctx, id) => 'cg:' + id, topicArgs: 1,
 		}
 	});
 
+	it.each(['the subscription', 'the room lease'])('refuses a first join whose view leaves while it waits for %s', async (waitsFor) => {
+		let proceed;
+		const platform = wirePlatform();
+		if (waitsFor === 'the subscription') {
+			platform.subscribe = (ws, topic) => new Promise((resolve) => { proceed = () => { ws.subscribe(topic); resolve(null); }; });
+		} else {
+			platform.smooth = {
+				ownershipVersion: 1,
+				instanceId: 'left-early',
+				acquireOwner: () => new Promise((resolve) => { proceed = () => resolve({ epoch: '1', leaseMs: 10000 }); }),
+				renewOwner: async () => ({ epoch: '1', leaseMs: 10000 }),
+				releaseOwner() {},
+				onMessage() {},
+				relayBroadcast() {},
+				relayLeave() {}
+			};
+		}
+		const { name } = declareSmooth();
+		const ws = mockWs({ id: 'ann' });
+		const view = uuid(++_seq);
+		const id = 'r' + ++_seq;
+		handleRpc(ws, toArrayBuffer({ rpc: name + '/shape/__smooth/sync', id, args: ['early', { __smoothView: view }] }), platform);
+		await vi.advanceTimersByTimeAsync(1);
+		await sendOneWay(ws, platform, name + '/shape/__smooth/leave', ['early', { __smoothView: view }]);
+
+		proceed();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(platform.sent.find((f) => f.event === id)?.data).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+		expect(platform.wirePublished.some((m) => m.event === 'update')).toBe(false);
+		expect(_smoothTopics.has('leave:early')).toBe(false);
+		expect(ws.isSubscribed('__smooth:leave:early')).toBe(false);
+	});
+
 	it('completes room leave when a replacement view sync fails after the previous view left', async () => {
 		let releaseSub;
 		const platform = wirePlatform();
