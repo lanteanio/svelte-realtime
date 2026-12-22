@@ -4,7 +4,7 @@ import { findExample, runExample } from './helpers/doc-example.js';
 
 const example = findExample('docs/shared-documents.md', 'function difference(');
 const app = {
-	$props: () => ({ noteId: 'n1' }), $derived: (value) => value, $effect: () => {}
+	$props: () => ({ noteId: 'n1' }), $derived: (value) => value, $effect: () => {}, $state: (value) => value
 };
 const load = () => runExample(example, { '$live/notes': { notes: { doc: () => ({ text: () => ({ value: '' }) }) } } }, app, ['difference', 'follow']);
 const apply = (text, { start, end, content }) => text.slice(0, start) + content + text.slice(end);

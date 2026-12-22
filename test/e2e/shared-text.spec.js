@@ -4,10 +4,12 @@ import { test, expect } from '@playwright/test';
 // The text field example of docs/shared-documents.md on two pages with real keys.
 
 /** Two people on one note, and a third who opens it at the end. */
-async function openNote(browser, id = randomUUID()) {
+async function openNote(browser, baseURL) {
+	const id = randomUUID();
 	const contexts = [];
-	const open = async () => {
+	const open = async (user) => {
 		contexts.push(await browser.newContext());
+		if (user) await contexts.at(-1).addCookies([{ name: 'user', value: user, url: baseURL }]);
 		const page = await contexts.at(-1).newPage();
 		await page.goto('/note?id=' + id);
 		const field = page.locator('textarea');
@@ -25,7 +27,7 @@ async function openNote(browser, id = randomUUID()) {
 	};
 }
 
-/** Type until the other page has it, so that both are connected. */
+/** Type the first text, and wait until the other page has it. */
 async function write(note, text) {
 	await expect(note.ann.field).toBeEnabled();
 	await note.ann.field.pressSequentially(text);
@@ -124,10 +126,13 @@ test('puts composed text where it was typed while others type', async ({ browser
 	}
 });
 
-test('disables the field of a reader', async ({ browser }) => {
-	const note = await openNote(browser, 'locked-' + randomUUID());
+test('shows the text to a reader in a disabled field', async ({ browser, baseURL }) => {
+	const note = await openNote(browser, baseURL);
 	try {
-		await expect(note.ann.field).toBeDisabled();
+		const reader = await note.open('reader');
+		await write(note, 'one two');
+		await expect(reader.field).toHaveValue('one two');
+		await expect(reader.field).toBeDisabled();
 	} finally {
 		await note.close();
 	}
