@@ -227,6 +227,12 @@ A server that is told to stop does not try the loader again. If it still holds b
 
 A tumbling window that closes during a read discards its pending snapshot and events without sending a closing value. The next period starts from `init()`. Sliding windows keep counting during other reads. Their buckets depend on wall-clock boundaries and cannot be restored.
 
+## Reducers that throw
+
+A reducer runs after its event has gone out, so an error in it never fails the publish. Subscribers, other servers and other watchers still get the event. The aggregate counts it in all of its fields or in none, and each window of a windowed aggregate decides on its own. `onError('aggregate', error, { kind, path })` and the `reactive.watcher.failed` event report the error once per event and aggregate.
+
+Return a new value from `reduce()`. If a reducer changes its state object in place and then it or a later reducer throws, that change stays.
+
 ## Cluster mode
 
 Ordinary aggregate outputs relay by default, even to workers that follow only the output. A slide publishes only when the combined value changes.

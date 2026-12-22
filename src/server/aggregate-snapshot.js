@@ -6,7 +6,7 @@ import { state } from './state.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { _isShuttingDown } from './lifecycle.js';
 import { MAX_BYTES, _roughSize } from './early-events.js';
-import { _copyEventData, _createAggregateState, _gateRestoredAggregate, _publishRestoredAggregate, _reduceAggregate, _reportReactiveError, _reportWatcherFailure, _rollTumblingWindow } from './reactive.js';
+import { _copyEventData, _createAggregateState, _gateRestoredAggregate, _publishRestoredAggregate, _reduceAggregate, _reportAggregateFailure, _reportReactiveError, _rollTumblingWindow } from './reactive.js';
 
 /** The events one read keeps: the default queue length of an effect. */
 const MAX_EVENTS = 10_000;
@@ -176,7 +176,7 @@ export function prepareSnapshot(entry, holder, load, changed = false) {
 		for (const { event, data, boundary } of events.slice(first)) {
 			if (holder._snapshot !== pending) break;
 			try { _reduceAggregate(entry, holder, event, data, generation, boundary); }
-			catch (error) { _reportWatcherFailure(entry.source, error); }
+			catch (error) { _reportAggregateFailure(entry, error); }
 		}
 		if (dropped > 0 && holder._snapshot === pending) {
 			emitRuntimeFailure({

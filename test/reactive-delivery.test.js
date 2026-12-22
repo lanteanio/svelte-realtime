@@ -90,7 +90,7 @@ describe('reactive delivery', () => {
 		__registerDerived('sum', live.derived(['src'], () => ++derived));
 		__registerEffect('m/fx', live.effect(['src'], () => { effects++; }));
 		_activateDerived(platform);
-		expect(() => platform.publish('src', 'x', {})).toThrow('reducer');
+		platform.publish('src', 'x', {});
 		await tick();
 		expect([derived, effects]).toEqual([1, 1]);
 	});
@@ -148,10 +148,11 @@ describe('reactive delivery', () => {
 			__registerEffect('m/' + source + 'Effect', live.effect([source], () => seen.push(source)));
 		}
 		_activateDerived(platform);
-		expect(() => platform.batch([
+		const results = platform.batch([
 			{ topic: 'orders', event: 'created', data: 1 },
 			{ topic: 'other', event: 'updated', data: 2 }
-		])).toThrow('reducer');
+		]);
+		expect(results).toHaveLength(2);
 		await tick();
 		expect(seen).toEqual(['first', 'last', 'other']);
 	});

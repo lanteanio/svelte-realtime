@@ -12,6 +12,7 @@ import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, 
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish, _hasReplayRedactors } from './replay-routing.js';
 import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
 import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendRemaining } from './publish-guard.js';
+import { _reactiveHops, _runAtHop } from './reactive.js';
 import { _validUserIdReason } from './validate.js';
 import { _shouldShed } from './admission.js';
 import { NEVER_ABORTED, _RPC_DISCONNECTED, _RPC_DEADLINE, _openCallSignal } from './rpc-admission.js';
@@ -492,7 +493,9 @@ function _snapshotBatchLevelOptions(options) {
  * admits or refuses a batch as a whole and runs its commit hooks and watchers
  * inside the call, so a run holds the events of one sender only. `scope` is the
  * async context of its publish, null while nobody could tell the difference.
- * @typedef {{ sender: any, batch: any[], scope: AsyncResource | null, next: PublishRun | null }} PublishRun
+ * `hops` counts the reactive rounds that led to the publish: a synchronous
+ * effect or a reducer is over by the time its events leave.
+ * @typedef {{ sender: any, hops: number, batch: any[], scope: AsyncResource | null, next: PublishRun | null }} PublishRun
  */
 const PUBLISH_SCOPE = 'SvelteRealtimePublish';
 
@@ -526,8 +529,13 @@ export function _getCtxHelpers(platform) {
 		const _sendBatched = (entries) => { /** @type {any} */ (platform).publishBatched(entries); };
 		// The calls that queued these events have returned, so nothing may
 		// throw out of here.
-		const _sendRun = (batch) => {
+		const _sendPlain = (batch) => {
 			try { _sendBatched(batch); } catch (err) { _sendRemaining(batch, err, _sendBatched); }
+		};
+		/** @param {PublishRun} run */
+		const _sendRun = (run) => {
+			if (_reactiveHops() === run.hops) _sendPlain(run.batch);
+			else _runAtHop(run.hops, _sendPlain, run.batch);
 		};
 		const _drainRun = (run) => {
 			// An immediate send took this run along.
@@ -537,7 +545,7 @@ export function _getCtxHelpers(platform) {
 			const rest = run.next;
 			const last = newest;
 			pending = newest = null;
-			_sendRun(run.batch);
+			_sendRun(run);
 			if (rest === null) return;
 			/** @type {PublishRun} */ (last).next = pending;
 			if (pending === null) newest = last;
@@ -548,8 +556,8 @@ export function _getCtxHelpers(platform) {
 			let run = pending;
 			pending = newest = null;
 			for (; run !== null; run = run.next) {
-				if (run.scope === null) _sendRun(run.batch);
-				else run.scope.runInAsyncScope(_sendRun, undefined, run.batch);
+				if (run.scope === null) _sendRun(run);
+				else run.scope.runInAsyncScope(_sendRun, undefined, run);
 			}
 		};
 		const _deliverPlain = (sender, topic, event, data, finalOptions, jittered, logical) => {
@@ -572,9 +580,10 @@ export function _getCtxHelpers(platform) {
 			// Only a bus, a commit hook or a watcher sees the async context an
 			// event leaves in. Capturing it costs as much as the whole publish.
 			let run = newest;
-			if (run === null || run.sender !== sender) {
+			const hops = _reactiveHops();
+			if (run === null || run.sender !== sender || run.hops !== hops) {
 				/** @type {PublishRun} */
-				const next = { sender, batch: [], scope: _getBus() ? new AsyncResource(PUBLISH_SCOPE) : null, next: null };
+				const next = { sender, hops, batch: [], scope: _getBus() ? new AsyncResource(PUBLISH_SCOPE) : null, next: null };
 				if (run === null) pending = next; else run.next = next;
 				run = newest = next;
 				microtask(() => _drainRun(next));

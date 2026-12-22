@@ -64,7 +64,7 @@ export const message = createMessage({
 ## Standalone onError
 
 Register `onError` from `svelte-realtime/server` to observe cron jobs,
-effects, derived recomputations, aggregate start values and
+effects, derived recomputations, aggregates and
 `live.smooth()` tick callbacks.
 
 ```js
@@ -80,7 +80,9 @@ is `'effect'`, `'derived'` or `'aggregate'`. The optional third argument,
 `{ kind, path }`, identifies the registered export. All dynamic instances of `dashboard/stats`, for
 example, report that same path.
 
-An aggregate reports the first failure of a [snapshot loader](aggregates.md#per-window-snapshots),
+An aggregate reports each event whose reducer, computed field or output
+fails. See [reducers that throw](aggregates.md#reducers-that-throw). It also
+reports the first failure of a [snapshot loader](aggregates.md#per-window-snapshots),
 or that it gave no answer for 60 seconds. The tries that follow are not
 reported again.
 

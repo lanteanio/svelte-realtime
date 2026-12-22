@@ -777,7 +777,7 @@ export const EVENT_GUIDANCE = Object.freeze({
 	}),
 	'reactive.watcher.failed': Object.freeze({
 		cause: 'A server-side watcher of a published event threw after the event was sent: usually a reducer of `live.aggregate` that cannot read the event data, or an aggregate output the platform cannot send.',
-		consequence: 'Subscribers received the event. The aggregate that failed missed it. Other aggregates, effects and derived streams still ran.',
+		consequence: 'The publish succeeded, and subscribers and the other servers received the event. An aggregate whose reducer threw did not count it in any field. Other aggregates, effects and derived streams still ran. `onError` receives the error of an aggregate with the kind `aggregate` and its export path.',
 		automaticRecovery: 'The next event runs the watchers again.',
 		nextAction: 'Let reducers accept any data a handler can publish, and check that an aggregate privacy strategy has its `privacySecret`.'
 	}),

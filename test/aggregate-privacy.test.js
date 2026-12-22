@@ -13,7 +13,7 @@ import {
 } from '../src/server/differential-privacy.js';
 import { createSharedRandom } from 'svelte-adapter-uws/plugins/smooth/random';
 import { state } from '../src/server/state.js';
-import { live, realtime, __registerAggregate, __registerDerived, _activateDerived, _resetAggregates, setCronPlatform } from '../src/server.js';
+import { live, onError, realtime, __registerAggregate, __registerDerived, _activateDerived, _resetAggregates, setCronPlatform } from '../src/server.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 
 const tick = () => new Promise((r) => setTimeout(r, 20));
@@ -451,10 +451,12 @@ describe('live.aggregate({ privacy }) - through the real engine', () => {
 		state.privacySecret = null;
 
 		let threw = 0;
+		onError((kind, _error, source) => { if (kind === 'aggregate' && source.path === 'agg/boom') threw++; });
 		// Far more than the recursion ceiling (8), so a leaked counter is certain.
 		for (let i = 0; i < 12; i++) {
-			try { platform.publish('boom-src', 'created', {}); } catch { threw++; }
+			platform.publish('boom-src', 'created', {});
 		}
+		onError(null);
 		// Precondition: the throws actually happened, or this proves nothing.
 		expect(threw).toBe(12);
 		await tick();

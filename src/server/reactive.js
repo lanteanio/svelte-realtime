@@ -151,6 +151,34 @@ export function _copyEventData(value, seen = new Map()) {
 }
 
 /**
+ * Run the reducers of one event over `target`. The event counts in every
+ * field or in none: when a reducer throws, the fields before it get their
+ * values back. False when the aggregate was reset or replaced meanwhile.
+ * @param {any} entry @param {any} target @param {string} event @param {any} data
+ * @param {number} generation
+ */
+function _foldEvent(entry, target, event, data, generation) {
+	const reducers = entry._reducerEntries;
+	const before = reducers.length > 1 ? [] : null;
+	try {
+		for (const [field, reducer] of reducers) {
+			if (!reducer.reduce) continue;
+			const previous = target[field];
+			const value = reducer.reduce(previous, event, data);
+			if (generation !== entry._generation) return false;
+			if (before !== null) before.push(field, previous);
+			target[field] = value;
+		}
+	} catch (error) {
+		if (before !== null) {
+			for (let i = 0; i < before.length; i += 2) target[before[i]] = before[i + 1];
+		}
+		throw error;
+	}
+	return true;
+}
+
+/**
  * Fold one event into `holder.state` and count its contributor, unless an
  * erasure has cleared the cohort since the event (`boundary`). Returns false
  * after such an erasure, or when the aggregate was reset or replaced.
@@ -158,12 +186,7 @@ export function _copyEventData(value, seen = new Map()) {
  * @param {number} generation @param {any} boundary
  */
 export function _reduceAggregate(entry, holder, event, data, generation, boundary) {
-	for (const [field, reducer] of entry._reducerEntries) {
-		if (!reducer.reduce) continue;
-		const value = reducer.reduce(holder.state[field], event, data);
-		if (generation !== entry._generation) return false;
-		holder.state[field] = value;
-	}
+	if (!_foldEvent(entry, holder.state, event, data, generation)) return false;
 	if (holder.privacy?.contributor) {
 		try {
 			const contributor = holder.privacy.contributor(data);
@@ -190,7 +213,7 @@ export function _gateRestoredAggregate(entry, holder) {
 		const wire = gated.publish ? _projectAndRedactOrDrop(topic, gated.value) : REDACT_DROP;
 		return generation === entry._generation ? wire : REDACT_DROP;
 	} catch (error) {
-		_reportWatcherFailure(entry.source, error);
+		_reportAggregateFailure(entry, error);
 		return REDACT_DROP;
 	}
 }
@@ -211,7 +234,7 @@ export function _publishRestoredAggregate(entry, holder, platform) {
 		holder.timer = null;
 		if (generation !== entry._generation) return;
 		try { _publishAggregateOutput(platform, entry, holder.outputTopic ?? entry.topic, 'set', wire); }
-		catch (error) { _reportWatcherFailure(entry.source, error); }
+		catch (error) { _reportAggregateFailure(entry, error); }
 	};
 	if (holder.debounce > 0) holder.timer = setTimer(publish, holder.debounce);
 	else publish();
@@ -252,6 +275,7 @@ export function _warnAggregateWindowFailure(entry, err, what = 'publish') {
 		message: 'A live.aggregate window operation failed. The window timer remains active.',
 		attributes: { phase: what }
 	}, { topic: entry?.baseTopic || entry?.topic, error: err });
+	_reportReactiveError('aggregate', err, entry?.path);
 }
 
 /**
@@ -863,10 +887,10 @@ function _publishBatchEntries(messages, options, publishOne) {
 	return results;
 }
 
-/** @param {unknown[]} errors @param {string} [message] */
-function _throwCommitErrors(errors, message = 'batch onCommit callbacks failed') {
+/** @param {unknown[]} errors */
+function _throwCommitErrors(errors) {
 	if (errors.length === 1) throw errors[0];
-	if (errors.length > 1) throw new AggregateError(errors, message);
+	if (errors.length > 1) throw new AggregateError(errors, 'batch onCommit callbacks failed');
 }
 
 /** @param {unknown} topic the source topic @param {unknown} error */
@@ -875,6 +899,12 @@ export function _reportWatcherFailure(topic, error) {
 		component: 'server.reactive', event: 'reactive.watcher.failed', severity: 'error',
 		message: 'A watcher of a published event failed after the event was sent.'
 	}, { topic, error });
+}
+
+/** Report an aggregate that failed after its source event was sent. @param {any} entry @param {unknown} error */
+export function _reportAggregateFailure(entry, error) {
+	_reportWatcherFailure(entry.source, error);
+	_reportReactiveError('aggregate', error, entry.path);
 }
 
 // A bus can replace data with a JSON projection for commit receipts. Classify
@@ -904,8 +934,7 @@ export function _deliverEarly(type, path) {
 	if (!sources) return;
 	const events = _takeEarly(type + ':' + path, sources);
 	for (const { deliver } of type === 'derived' ? events.slice(-1) : events) {
-		try { deliver({ [type]: [entry] }); }
-		catch (error) { _reportWatcherFailure(sources[0], error); }
+		deliver({ [type]: [entry] });
 	}
 }
 
@@ -925,13 +954,10 @@ export function _deliverRestored() {
 export function _endGenerationWait(entry, error) {
 	const kept = _stopGenerationWait(entry);
 	if (!kept) return;
-	if (error !== undefined && kept.events.length > 0) _reportWatcherFailure(entry.source, error);
+	if (error !== undefined && kept.events.length > 0) _reportAggregateFailure(entry, error);
 	const lost = kept.dropped + (error === undefined ? 0 : kept.events.length);
 	if (lost > 0) _reportLostEvents(lost, entry.source);
-	if (error === undefined) for (const deliver of kept.events) {
-		try { deliver({ aggregate: [entry] }); }
-		catch (failure) { _reportWatcherFailure(entry.source, failure); }
-	}
+	if (error === undefined) for (const deliver of kept.events) deliver({ aggregate: [entry] });
 }
 
 /** @param {any} batch */
@@ -1085,12 +1111,9 @@ function _wrapPlatformPublish(platform) {
 	}
 
 	/** Keep an event for watchers that are not registered yet. */
-	function keepForWatchers(topic, event, data, publication, resolve) {
-		try {
-			const gap = event === SOURCE_GAP_EVENT ? publication?.[GAP_INPUT] : null;
-			const logical = gap ? gap.data : resolve ? resolve(data) : data;
-			_keepEarly(topic, logical, () => replayOf(topic, event, logical, gap?.notice));
-		} catch (error) { _reportWatcherFailure(topic, error); }
+	function keepForWatchers(topic, event, logical, notice) {
+		try { _keepEarly(topic, logical, () => replayOf(topic, event, logical, notice)); }
+		catch (error) { _reportWatcherFailure(topic, error); }
 		_outsideLocks(_loadForEvents);
 	}
 
@@ -1105,33 +1128,39 @@ function _wrapPlatformPublish(platform) {
 		return only => inContext(fireWatchers, topic, event, value, input, null, only);
 	}
 
+	// The event is already out, so a watcher that throws is reported and never
+	// thrown at the publisher: the bus would skip the relay to the other servers,
+	// a batch would look refused and its streams would not reload.
 	// `only` names the one watcher that an event from before its registration goes to.
 	function fireWatchers(topic, event, data, publication, resolve = null, only = null) {
-		if (only === null) {
-			if (_lazyWatchers.size !== 0) keepForWatchers(topic, event, data, publication, resolve);
-			if (!_watchedTopics.has(topic)) return;
-		}
+		const waited = only === null && _lazyWatchers.size !== 0;
+		const watched = only !== null || _watchedTopics.has(topic);
+		if (!waited && !watched) return;
+		const input = event === SOURCE_GAP_EVENT ? publication?.[GAP_INPUT] : null;
+		let logical;
+		try { logical = input ? input.data : resolve ? resolve(data) : data; }
+		catch (error) { return _reportWatcherFailure(topic, error); }
+		if (waited) keepForWatchers(topic, event, logical, input?.notice);
+		if (!watched) return;
 
-		const frame = _reactiveDepth.getStore();
-		const depth = Math.max(_publishDepth, frame && frame.active ? frame.depth : 0);
+		const depth = _currentHops();
 		if (depth > _MAX_REACTIVE_DEPTH) return _reportReactiveCycle(topic);
 		const prevDepth = _publishDepth;
 		_publishDepth = depth + 1;
 		const nested = collecting;
 		collecting = true;
 		try {
-			const input = event === SOURCE_GAP_EVENT ? publication?.[GAP_INPUT] : null;
-			const logical = input ? input.data : resolve ? resolve(data) : data;
-			let errors = _fireWatchersInner(topic, event, logical, input?.notice, depth + 1, only);
+			_fireWatchersInner(topic, event, logical, input?.notice, depth + 1, only);
 			// Follow aggregate outputs breadth first. A reset during a sibling
 			// reducer invalidates even the values we have already computed.
 			if (!nested) for (let out = firstOutput; out; out = out.next) {
 				if (out.entry._aggregateBlocked || out.generation !== out.entry._generation) continue;
 				_publishDepth = out.depth;
 				try { _publishAggregateOutput(platform, out.entry, out.topic, 'set', out.data); }
-				catch (error) { (errors ??= []).push(error); }
+				catch (error) { _reportAggregateFailure(out.entry, error); }
 			}
-			if (errors) _throwCommitErrors(errors, 'Aggregate handlers failed');
+		} catch (error) {
+			_reportWatcherFailure(topic, error);
 		} finally {
 			_publishDepth = prevDepth;
 			collecting = nested;
@@ -1216,7 +1245,6 @@ function _wrapPlatformPublish(platform) {
 		}
 
 		// An unrelated reducer must still see the event if a sibling throws.
-		let errors;
 		const aggregateEntries = only ? only.aggregate : _aggregateBySource.get(topic);
 		if (aggregateEntries) {
 			for (const entry of aggregateEntries) try {
@@ -1242,7 +1270,10 @@ function _wrapPlatformPublish(platform) {
 					// whose boundary comes before the one that state belongs to, and
 					// such a window is due: that boundary has passed.
 					const cached = entry._tumbling ? runtimeNow() : 0;
-					for (const win of entry.windowStates.values()) {
+					// Each window counts on its own; one that throws does not keep the
+					// event from the others.
+					let failed = false, failure;
+					for (const win of entry.windowStates.values()) try {
 						if (win.type === 'tumbling' && win.nextBoundary < _closingBoundary && (win.near || cached >= win.nextBoundary || _closingBoundary !== Infinity)) {
 							_rollTumblingWindow(entry, win, wallEpoch(), platform);
 						}
@@ -1250,15 +1281,7 @@ function _wrapPlatformPublish(platform) {
 						// A loader reads what was published before it was called.
 						if (win._snapshot && (only || win._snapshot.capture(event, data, platform, boundary))) continue;
 						if (win.type === 'sliding') {
-							const bucket = win.buckets[win.bucketIndex];
-							for (const [field, reducer] of entry._reducerEntries) {
-								if (reducer.reduce) {
-									const value = reducer.reduce(bucket[field], event, data);
-									if (generation !== entry._generation) break;
-									bucket[field] = value;
-								}
-							}
-							if (generation !== entry._generation) break;
+							if (!_foldEvent(entry, win.buckets[win.bucketIndex], event, data, generation)) break;
 							if (win.privacy?.contributor) {
 								try {
 									const contributor = win.privacy.contributor(data);
@@ -1287,7 +1310,7 @@ function _wrapPlatformPublish(platform) {
 								const frame = { depth: runDepth, active: true };
 								_reactiveDepth.run(frame, () => {
 									try { _publishAggregateOutput(platform, entry, winRef.outputTopic, 'set', computed); }
-									catch (err) { _reportWatcherFailure(entry.source, err); }
+									catch (err) { _reportAggregateFailure(entry, err); }
 									finally { frame.active = false; }
 								});
 							}, winRef.debounce);
@@ -1296,7 +1319,11 @@ function _wrapPlatformPublish(platform) {
 						} else {
 							enqueueOutput(entry, generation, winRef.outputTopic, computed, depth);
 						}
+					} catch (error) {
+						if (!failed) failure = error;
+						failed = true;
 					}
+					if (failed) _reportAggregateFailure(entry, failure);
 					continue;
 				}
 
@@ -1321,7 +1348,7 @@ function _wrapPlatformPublish(platform) {
 						const frame = { depth: runDepth, active: true };
 						_reactiveDepth.run(frame, () => {
 							try { _publishAggregateOutput(platform, entry, entry.topic, 'set', computed); }
-							catch (err) { _reportWatcherFailure(entry.source, err); }
+							catch (err) { _reportAggregateFailure(entry, err); }
 							finally { frame.active = false; }
 						});
 					}, entry.debounce);
@@ -1331,18 +1358,9 @@ function _wrapPlatformPublish(platform) {
 					enqueueOutput(entry, generation, entry.topic, computed, depth);
 				}
 			} catch (error) {
-				(errors ??= []).push(error);
+				_reportAggregateFailure(entry, error);
 			}
 		}
-		return errors;
-	}
-
-	// The events of a batch are already out, so a watcher that throws must not
-	// look like a refused batch: the bus would withdraw its relay and the
-	// deferred lane would send every event again.
-	function fireWatchersContained(topic, event, data, publication, resolve) {
-		try { fireWatchers(topic, event, data, publication, resolve); }
-		catch (err) { _reportWatcherFailure(topic, err); }
 	}
 
 	// Inner publish used by the bus-wrap surrogate. Does the local
@@ -1380,11 +1398,11 @@ function _wrapPlatformPublish(platform) {
 			if (event === SOURCE_GAP_EVENT && mayBeWatched(topic)) opts = captureGap(topic, data, opts);
 			_noteTopicPublish(topic);
 			if (_enumGates.size !== 0 && _enumGateIntercept(platform, topic, event, data)) {
-				fireWatchersContained(topic, event, data, opts);
+				fireWatchers(topic, event, data, opts);
 				return true;
 			}
 			const result = originalDeliverReceived(topic, event, data, opts);
-			fireWatchersContained(topic, event, data, opts);
+			fireWatchers(topic, event, data, opts);
 			return result;
 		};
 	}
@@ -1428,7 +1446,7 @@ function _wrapPlatformPublish(platform) {
 		if (Array.isArray(batch) && (_watchedTopics.size > 0 || _lazyWatchers.size > 0)) {
 			for (const item of batch) {
 				if (!item || typeof item.topic !== 'string') continue;
-				fireWatchersContained(item.topic, item.event, item.data, item, resolve);
+				fireWatchers(item.topic, item.event, item.data, item, resolve);
 			}
 		}
 		return result;
@@ -1463,15 +1481,9 @@ function _wrapPlatformPublish(platform) {
 			results = originalBatch(messages, options);
 		}
 		if (_watchedTopics.size > 0 || _lazyWatchers.size > 0) {
-			// The adapter already published the entire batch. Finish notifying
-			// its observers before returning any reducer error to the caller.
-			let errors;
 			for (const m of messages) {
-				if (!m || typeof m.topic !== 'string') continue;
-				try { fireWatchers(m.topic, m.event, m.data, m, resolve); }
-				catch (error) { (errors ??= []).push(error); }
+				if (m && typeof m.topic === 'string') fireWatchers(m.topic, m.event, m.data, m, resolve);
 			}
-			if (errors) _throwCommitErrors(errors, 'Batch watchers failed');
 		}
 		return results;
 	}
@@ -1689,6 +1701,35 @@ const _reactiveDepth = new AsyncLocalStorage();
 // A reducer can publish through another server in the same process.
 let _publishDepth = 0;
 const _MAX_REACTIVE_DEPTH = 8;
+
+/** How many reactive hops led to the code that runs now. */
+function _currentHops() {
+	const frame = _reactiveDepth.getStore();
+	return Math.max(_publishDepth, frame && frame.active ? frame.depth : 0);
+}
+
+/** The hop count for events that are sent later. Nothing counts hops while no topic is watched. */
+export function _reactiveHops() {
+	return _watchedTopics.size === 0 && _lazyWatchers.size === 0 ? 0 : _currentHops();
+}
+
+/**
+ * Send events that were queued at an earlier point, as part of the chain that
+ * published them.
+ * @template T
+ * @param {number} hops @param {(value: T) => void} send @param {T} value
+ */
+export function _runAtHop(hops, send, value) {
+	const frame = { depth: hops, active: true };
+	const previous = _publishDepth;
+	_publishDepth = 0;
+	try { _reactiveDepth.run(frame, send, value); }
+	finally {
+		frame.active = false;
+		_publishDepth = previous;
+	}
+}
+
 /** Keep a bounded record even when applications create dynamic topics. */
 const _reportedCycles = new Set();
 

@@ -6888,7 +6888,7 @@ export type ServerErrorHandler = (
 
 /**
  * Set a global error handler for server-side errors (cron, effects, derived,
- * aggregate snapshots, and `live.smooth()` callbacks that throw inside the tick,
+ * aggregates, and `live.smooth()` callbacks that throw inside the tick,
  * which pass the topic name and the adapter's SmoothDrainError, whose `cause` is
  * the thrown value; the tick has already delivered its `partial` output). Without
  * this, errors are logged in dev and silently swallowed in production, except a
