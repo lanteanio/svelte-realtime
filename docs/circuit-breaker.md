@@ -23,7 +23,7 @@ When `live.validated(schema, handler)` is passed directly to `live.breaker`, the
 
 A guard-based breaker counts unexpected throws and four `LiveError` codes as failures. Those codes are `SERVICE_UNAVAILABLE`, `INTERNAL_ERROR`, `INTERNAL` and `LOCK_EXECUTION_TIMEOUT`.
 
-Other typed replies are neutral. Examples include application errors, capacity refusals, a lock waiter timing out and a peer answering `TIMEOUT` during `live.push`. If the caller disconnects first, a subsequent rejection or deadline is also neutral.
+Other typed replies are neutral. Examples include application errors, capacity refusals, a lock waiter timing out and a peer answering `TIMEOUT` during `live.push`. If the caller disconnects first, a subsequent rejection or deadline is also neutral. So is an [upload](uploads.md#wrapping-an-upload) that ends before its handler.
 
 How the breaker handles a neutral reply depends on the guard.
 
