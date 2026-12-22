@@ -2649,9 +2649,6 @@ function _migrateItem(item, fromVersion, toVersion, migrateFns) {
 }
 
 function _respond(ws, platform, correlationId, payload, requestId, paths, isBatch = false) {
-	if (typeof correlationId !== 'string' || correlationId.length > _MAX_REQUEST_ID_LENGTH) {
-		correlationId = '';
-	}
 	const source = payload;
 	if (requestId && payload && payload.ok === false && payload.requestId === undefined) {
 		payload = { ...payload, requestId };
