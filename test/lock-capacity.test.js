@@ -170,7 +170,7 @@ describe('bounded lock queues', () => {
     const second = run({signal:peerSignal}, 'second').catch(error => error.code);
     await vi.advanceTimersByTimeAsync(10);
     expect(await first).toBe('LOCK_EXECUTION_TIMEOUT');
-    expect(signals[0].aborted).toBe(true);
+    expect(signals[0].reason).toMatchObject({code:'LOCK_EXECUTION_TIMEOUT'});
     expect(entered).toEqual(['first']);
     await expect(run({signal:peerSignal}, 'overflow')).rejects.toMatchObject({code:'LOCK_QUEUE_FULL'});
     firstGate.resolve();

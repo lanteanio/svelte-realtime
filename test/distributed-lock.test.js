@@ -34,8 +34,13 @@ it('provides a separate signal for each in-process holder and leaves a bypass un
 	const bypass = live.lock(() => null, read);
 	expect(await bypass({})).toBeUndefined();
 	expect(await live.lock('row', bypass)({})).toBeInstanceOf(AbortSignal);
-	const legacy = { withLock: async (_key, fn) => fn() };
-	expect(await live.lock({ key: 'row', lock: legacy }, read)({})).toBeInstanceOf(AbortSignal);
+	// A custom lock may pass nothing, or a value of its own that is not a signal.
+	for (const lease of [undefined, 'token', { aborted: true }]) {
+		const custom = { withLock: async (_key, fn) => fn(lease) };
+		const signal = await live.lock({ key: 'row', lock: custom }, read)({});
+		expect(signal).toBeInstanceOf(AbortSignal);
+		expect(signal.aborted).toBe(false);
+	}
 });
 
 it('builds no signal for a handler that does not read it', async () => {
@@ -179,6 +184,9 @@ it('lets an application assign ctx.lockSignal like any other property', async ()
 	await env.connect({ id: 'm' }).call('rows/assign');
 	const own = { value: 'mine', writable: true, enumerable: true, configurable: true };
 	expect(seen.splice(0)).toEqual(['mine', own, true]);
+	const plain = {};
+	await live.lock('outer', ctx => { ctx.lockSignal = 'mine'; })(plain);
+	expect(Object.getOwnPropertyDescriptor(plain, 'lockSignal')).toEqual(own);
 	await live.lock('outer', ctx => assign(Object.create(ctx)))({});
 	expect(seen).toEqual(['mine', own, true]);
 });
