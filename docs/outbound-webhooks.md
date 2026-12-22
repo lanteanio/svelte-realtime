@@ -26,9 +26,9 @@ configureCron({ leader: createLeader(redis).isLeader });
 
 Delivery is **at-least-once**. If the sender loses the response, it cannot tell whether the receiver got the request. Retrying can deliver the same event twice. A leadership change can also cause two replicas to send the same event.
 
-**Deduplicate at the receiver** using the `idempotency-key` header. The key stays the same across retries and leadership changes.
+**Deduplicate at the receiver** using the `idempotency-key` header. The key stays the same across retries and leadership changes. The signature does not cover this header, so it says nothing about a [replayed request](#verify-signatures).
 
-- With a `secret`, the sender uses a keyed hash. Someone who can trigger the same publish still cannot predict the key to replay or suppress a delivery.
+- With a `secret`, the sender uses a keyed hash. Someone who can trigger the same publish still cannot predict the key to suppress a delivery.
 - Without a secret, the default is a predictable content hash. Set a secret or supply your own `idempotencyKey: (event, data) => yourId`.
 
 ### SSRF protection
@@ -72,40 +72,36 @@ With a `secret`, the sender signs `<unix-seconds>.<body>` with HMAC-SHA256. Read
 
 During rotation, set `previousSecret` alongside `secret`. The `x-webhook-signature` header then contains two comma-separated entries, current key first. Remove `previousSecret` once every receiver has the new key.
 
-Split the header on commas and accept a match against either entry. This works with both single and dual signatures.
-
-Use the raw request body and verify freshness before checking the signature on your endpoint.
+The adapter ships the receiving side as `verifyWebhookSignature`. Pass it the headers and the raw request body, before any JSON parsing.
 
 ```js
-import { createHmac, timingSafeEqual } from 'node:crypto';
+// src/routes/webhooks/orders/+server.js
+import { verifyWebhookSignature } from 'svelte-adapter-uws/plugins/webhooks';
 
-const TOLERANCE_S = 300; // 5 minutes of clock skew / replay window
+export async function POST({ request }) {
+  const headers = Object.fromEntries(request.headers);
+  const rawBody = await request.arrayBuffer();
 
-function verifyWebhook(headers, rawBody, secrets) {
-    const entries = String(headers['x-webhook-signature'] || '').split(',');
-    const matches = (material) =>
-        secrets.some((s) => {
-            const expected = 'sha256=' + createHmac('sha256', s).update(material).digest('hex');
-            return entries.some((e) => {
-                const a = Buffer.from(e), b = Buffer.from(expected);
-                return a.length === b.length && timingSafeEqual(a, b);
-            });
-        });
-    const ts = headers['x-webhook-timestamp'];
-    if (ts !== undefined) {
-        // Current scheme: reject stale deliveries BEFORE checking the HMAC.
-        if (!/^\d+$/.test(ts)) return false;
-        if (Math.abs(Date.now() / 1000 - Number(ts)) > TOLERANCE_S) return false;
-        return matches(`${ts}.${rawBody}`);
-    }
-    // Transition only: legacy body-only signatures (no timestamp header) from
-    // a sender that has not upgraded yet. These carry no freshness guarantee -
-    // drop this branch once every sender emits x-webhook-timestamp.
-    return matches(rawBody);
+  if (!verifyWebhookSignature(headers, rawBody, { secret: process.env.WEBHOOK_SECRET })) {
+    return new Response('bad signature', { status: 401 });
+  }
+  const event = JSON.parse(new TextDecoder().decode(rawBody));
+  await handleEvent(event);
+  return new Response(null, { status: 204 });
 }
 ```
 
-Without a freshness check, a captured body and signature could verify indefinitely. Keep `TOLERANCE_S` small. The sender expects a five-minute window. Prefer `https` webhook URLs to protect signed data in transit.
+`svelte-adapter-ws` and `svelte-adapter-bunserve` export the same function from their own `plugins/webhooks`. During a rotation, pass `secrets: [next, previous]` in place of `secret`. The timestamp may be up to 300 seconds off your clock. Change that with `toleranceSeconds`, but keep it small.
+
+A receiver in another language has to check all of this:
+
+1. `x-webhook-timestamp` is present and holds digits only. Refuse the request otherwise.
+2. It is at most 300 seconds away from your clock, in either direction.
+3. HMAC-SHA256 over the timestamp, a dot and the raw body bytes equals one of the comma-separated entries of `x-webhook-signature`. Compare in constant time.
+
+Never accept a signature over the body alone. Someone who has seen one delivery could move its timestamp from the header into the body and send it again at any later time.
+
+Within the 300 seconds a captured delivery still verifies. To handle each event once, remember an event ID from inside the signed body, or the verified signature. The signature stays the same across retries but differs when another replica sends the event again after a leadership change. Do not rely on the unsigned `idempotency-key` against replays. Prefer `https` webhook URLs to protect signed data in transit.
 
 A redirect to another origin forwards only the body and `content-type`. The sender strips the signature, timestamp and `idempotency-key` headers so the next host cannot reuse a signed request. Set `maxRedirects: 0` to refuse all redirects.
 
