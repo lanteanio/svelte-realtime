@@ -432,11 +432,11 @@ export interface StreamStore<T = any> extends CurrentReadable<T> {
 	readonly hasMore: boolean;
 	/** Opaque server cursor for the next page, or null when none was supplied. */
 	readonly cursor: any;
-	/** Enable undo/redo on the client. During SSR history methods do nothing and both controls stay disabled. */
+	/** Enable undo/redo on the client. The history is kept in this tab and also holds live events from other users. During SSR history methods do nothing and both controls stay disabled. */
 	enableHistory(maxSize?: number): void;
-	/** Undo the last change. */
+	/** Show the state before the last change, which may be a live event from another user. Changes only this tab and sends nothing to the server. */
 	undo(): void;
-	/** Redo the last undone change. */
+	/** Show the state after the last undone change. Changes only this tab and sends nothing to the server. */
 	redo(): void;
 	/** Whether there are entries to undo. */
 	readonly canUndo: boolean;

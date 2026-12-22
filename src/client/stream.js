@@ -5301,7 +5301,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		},
 
 		/**
-		 * Enable history tracking for undo/redo.
+		 * Enable history tracking for undo/redo. The history is kept in this
+		 * tab and also holds live events from other users.
 		 * @param {number} [maxSize] - Maximum history entries (default 50)
 		 */
 		enableHistory(maxSize) {
@@ -5317,7 +5318,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		},
 
 		/**
-		 * Undo the last change. Restores the previous snapshot.
+		 * Show the state before the last change, which may be a live event
+		 * from another user. Changes only this tab, sends nothing to the server.
 		 */
 		undo() {
 			_drainReceivedFrames();
@@ -5343,7 +5345,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		},
 
 		/**
-		 * Redo the last undone change.
+		 * Show the state after the last undone change. Changes only this tab,
+		 * sends nothing to the server.
 		 */
 		redo() {
 			_drainReceivedFrames();

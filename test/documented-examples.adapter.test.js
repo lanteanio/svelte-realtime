@@ -313,3 +313,76 @@ it('reloads a list of large rows after a notification and after a reconnect', as
 	socket.end(1012, 'restart');
 	await expect.poll(() => changes.slice(2), { timeout: 10000 }).toEqual([{ loadedAt: expect.any(Number) }]);
 }, 20000);
+
+it('undoes in one tab with the history and for everyone with the live functions of the guide', async () => {
+	const guide = (text) => findExample('docs/undo-redo.md', text);
+	const rows = [{ id: 1, text: 'One' }, { id: 2, text: 'Two' }].map((row) => ({ ...row, deletedBy: null }));
+	const mark = (id, from, to) => {
+		const row = rows.find((candidate) => candidate.id === id && candidate.deletedBy === from);
+		if (row) row.deletedBy = to;
+		return row && { id, text: row.text };
+	};
+	const { removeTodo, restoreTodo } = await runExample(guide('restoreDeletedBy'), modules, {
+		db: { todos: { markDeleted: async (id, user) => mark(id, null, user), restoreDeletedBy: async (id, user) => mark(id, user, null) } }
+	});
+	__register('todos/todos', live.public(live.stream('todos', async () => rows.filter(({ deletedBy }) => deletedBy === null)
+		.map(({ id, text }) => ({ id, text })), { merge: 'crud', key: 'id' })));
+	__register('todos/removeTodo', removeTodo);
+	__register('todos/restoreTodo', restoreTodo);
+	const server = await start();
+	const open = async (user) => {
+		const tab = await openTab(server, user);
+		const todos = tab.__stream('todos/todos', { merge: 'crud', key: 'id' });
+		const seen = tab.watch(todos);
+		await expect.poll(() => seen.value).toHaveLength(2);
+		const calls = { todos, removeTodo: tab.__rpc('todos/removeTodo'), restoreTodo: tab.__rpc('todos/restoreTodo') };
+		const page = await runExample(guide('undoDelete'), { '$live/todos': calls }, { $state: (value) => value }, ['remove', 'undoDelete', 'deleted']);
+		return { ...calls, ...page, ids: () => seen.value.map(({ id }) => id).sort() };
+	};
+	const ann = await open('ann');
+	const ben = await open('ben');
+
+	const { handleUndo } = await runExample(guide('todos.enableHistory(100)'), { '$live/todos': ann }, {}, ['handleUndo']);
+	await ben.remove(1);
+	await expect.poll(ann.ids).toEqual([2]);
+	handleUndo();
+	expect(ann.ids()).toEqual([1, 2]);
+	expect(ben.ids()).toEqual([2]);
+	expect(rows[0].deletedBy).toBe('ben');
+
+	await expect(ann.restoreTodo(1)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+	await ben.undoDelete();
+	await expect.poll(ben.ids).toEqual([1, 2]);
+	await ann.remove(2);
+	await expect.poll(ben.ids).toEqual([1]);
+	rows[1].deletedBy = 'admin';
+	await ann.undoDelete();
+	expect([ann.deleted, ann.ids()]).toEqual([[], [1]]);
+	const late = await openTab(server, 'cleo');
+	const list = late.watch(late.__stream('todos/todos', { merge: 'crud', key: 'id' }));
+	await expect.poll(() => list.value).toEqual([{ id: 1, text: 'One' }]);
+	await expect((await openTab(server, '')).__rpc('todos/removeTodo')(1)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+});
+
+it('keeps new rows of other users away with a topic per user, not with pipe.filter', async () => {
+	const { myNotifications } = await runExample(findExample('docs/pipes.md', 'pipe.filter('), modules, {
+		db: { notifications: { forUser: async (userId) => [
+			{ id: 1, userId, authorId: 7, createdAt: 1, dismissed: false }, { id: 2, userId, authorId: 7, createdAt: 2, dismissed: true }
+		] }, users: { getName: async () => 'Dana' } }
+	});
+	const loader = async () => [{ id: 1, owner: 'ann' }, { id: 2, owner: 'ben' }];
+	__register('notes/mine', myNotifications);
+	__register('notes/shared', serverExports.pipe(live.stream('notes', loader, { merge: 'crud', key: 'id', access: live.access.owner() }),
+		serverExports.pipe.filter((ctx, { owner }) => owner === ctx.user.id)));
+	const tab = await openTab(await start(), 'ann');
+	const mine = tab.watch(tab.__stream('notes/mine', { merge: 'crud', key: 'id' }));
+	const shared = tab.watch(tab.__stream('notes/shared', { merge: 'crud', key: 'id' }));
+	await expect.poll(() => mine.value).toEqual([{ id: 1, userId: 'ann', authorId: 7, createdAt: 1, dismissed: false, authorName: 'Dana' }]);
+	await expect.poll(() => shared.value).toEqual([{ id: 1, owner: 'ann' }]);
+	publish('notifications:ben', 'created', { id: 3 });
+	publish('notes', 'created', { id: 4, owner: 'ben' });
+	publish('notifications:ann', 'created', { id: 5 });
+	await expect.poll(() => mine.value.map(({ id }) => id)).toEqual([1, 5]);
+	// What the guides warn about: the filter does not see later rows.
+	expect(shared.value).toEqual([{ id: 1, owner: 'ann' }, { id: 4, owner: 'ben' }]);
+});

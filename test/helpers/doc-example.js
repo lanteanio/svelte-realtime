@@ -19,12 +19,13 @@ export function findExample(document, text) {
  * @param {{ content: string, language: string }} example
  * @param {Record<string, any>} modules what its import statements give
  * @param {Record<string, any>} app names the example takes from the app around it, unless it imports them
+ * @param {string[]} inner names to return although the example does not export them
  */
-export async function runExample(example, modules = {}, app = {}) {
+export async function runExample(example, modules = {}, app = {}, inner = []) {
 	let code = example.content;
 	if (example.language === 'svelte') code = /<script[^>]*>([\s\S]*?)<\/script>/.exec(code)[1];
 	const program = acorn.parse(code, { ecmaVersion: 'latest', sourceType: 'module' });
-	const exported = [];
+	const exported = [...inner];
 	const given = { ...app };
 	for (const node of program.body.toReversed()) {
 		let replacement;

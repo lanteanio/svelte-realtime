@@ -86,7 +86,7 @@ Every connected visitor shares this public counter until the server restarts.
 - [Combined stores](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/combine-stores.md) bring several streams into one view.
 - [Pagination](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/pagination.md) loads older rows while new ones arrive.
 - [Optimistic updates](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/optimistic-updates.md) show edits immediately and roll back failed calls.
-- [Undo and redo](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/undo-redo.md) keep a history of local changes.
+- [Undo and redo](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/undo-redo.md) step through earlier states of a stream in one tab, including live events from others.
 - [Loading and errors](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/error-handling.md) let you show progress without discarding the last result.
 - [Connection state](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/connection-state.md) tells your UI when a connection drops.
 - [Connection hooks](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/connection-hooks.md) handle session refresh and custom endpoints.

@@ -31,7 +31,7 @@ export function start(options) {
 		...hooks,
 		open(ws, ctx) {
 			hooks.open(ws, ctx);
-			enableSignals(ws);
+			if (ws.getUserData().id) enableSignals(ws);
 		}
 	});
 }
