@@ -42,7 +42,10 @@ for (let id = 11; id <= 10 + ${TICKS}; id++) { await tick(id); global.gc({ type:
 console.log(JSON.stringify(peak / (${TICKS} * ${states} * FLOATS * 8)));
 process.exit(0);
 `;
-	const output = execFileSync(process.execPath, ['--expose-gc', '--input-type=module', '--eval', script], {
+	// V8 may decide to allocate the state objects of this game in old space. A
+	// dead state there keeps its young array alive, whoever let go of it.
+	const flags = ['--expose-gc', '--no-allocation-site-pretenuring'];
+	const output = execFileSync(process.execPath, [...flags, '--input-type=module', '--eval', script], {
 		encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true
 	});
 	return JSON.parse(output.trim().split('\n').at(-1));
