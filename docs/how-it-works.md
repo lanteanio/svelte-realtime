@@ -63,6 +63,8 @@ so avoid these two helpers for streams with `replay: true`.
 
 For stable runtime IDs, exact emitted prefixes, causes, and recovery guidance, see the generated [runtime error reference](errors.md).
 
+A publish checks its topic and event name inside the call, and an invalid topic is reported before an invalid event. Realtime remembers up to 2,048 accepted names of at most 256 UTF-16 code units, so a repeated name is not checked character by character again.
+
 ## Identify a player
 
 For per-player state, import `getIdentityKey` from `svelte-realtime/server`. `getIdentityKey(ctx)` works in guards, stream filters and RPC handlers, and `getIdentityKey(ws)` works synchronously in a close hook. Both return the opaque key `live.smooth()` uses for the entity. A missing or primitive argument throws a `TypeError`.

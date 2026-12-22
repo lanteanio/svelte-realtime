@@ -74,13 +74,21 @@ export function _assertAdapterWireName(name) {
 }
 
 /**
- * Remember an already-validated name in the bounded cache if short enough.
- * @param {string} name
+ * Check a changed name and return whether the repeat slot may hold it.
+ * @param {any} name
+ * @param {boolean} topic
  */
-function _rememberName(name) {
+function _checkName(name, topic) {
+	if (_validNames.has(name)) return true;
+	if (!_isWireName(name)) {
+		if (topic) throw new LiveError('INVALID_TOPIC', 'The topic of a publish' + NAME_RULE);
+		throw new LiveError('INVALID_EVENT', 'The event name of a publish' + NAME_RULE);
+	}
 	if (name.length > MAX_CACHED_NAME_LEN) return false;
 	if (_validNames.size >= MAX_VALID_NAMES) _validNames.clear();
-	_validNames.add(name);
+	// V8 keeps the whole source string alive for a substring of 13 or more code
+	// units. Joining two parts gives a name of its own.
+	_validNames.add(name.length < 13 ? name : [name[0], name.slice(1)].join(''));
 	return true;
 }
 
@@ -92,24 +100,8 @@ function _rememberName(name) {
  * @param {any} event
  */
 export function _assertPublishNames(topic, event) {
-	if (topic !== _lastTopic) {
-		if (typeof topic !== 'string') throw new LiveError('INVALID_TOPIC', 'The topic of a publish' + NAME_RULE);
-		if (_validNames.has(topic)) {
-			_lastTopic = topic;
-		} else {
-			if (!_isWireName(topic)) throw new LiveError('INVALID_TOPIC', 'The topic of a publish' + NAME_RULE);
-			if (_rememberName(topic)) _lastTopic = topic;
-		}
-	}
-	if (event !== _lastEvent) {
-		if (typeof event !== 'string') throw new LiveError('INVALID_EVENT', 'The event name of a publish' + NAME_RULE);
-		if (_validNames.has(event)) {
-			_lastEvent = event;
-		} else {
-			if (!_isWireName(event)) throw new LiveError('INVALID_EVENT', 'The event name of a publish' + NAME_RULE);
-			if (_rememberName(event)) _lastEvent = event;
-		}
-	}
+	if (topic !== _lastTopic && _checkName(topic, true)) _lastTopic = topic;
+	if (event !== _lastEvent && _checkName(event, false)) _lastEvent = event;
 }
 
 /**

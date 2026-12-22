@@ -169,6 +169,28 @@ describe('a name the adapter cannot write', () => {
 		expect(await run(async (ctx) => { ctx.publish('feed', bad, 1); })).toMatchObject({ ok: false, code: 'INVALID_EVENT' });
 	});
 
+	it('checks each changed name synchronously between repeated publishes', async () => {
+		const badNames = ['bad"', 'x'.repeat(256) + '\ud800', new String('feed'), new String('valid'), null];
+		const reply = await run(ctx => {
+			const codes = [];
+			for (const bad of badNames) {
+				ctx.publish('feed', 'valid', 1);
+				for (const [topic, event] of [[bad, 'valid'], ['feed', bad], [bad, bad]]) {
+					try { ctx.publish(topic, event, 2); }
+					catch (error) { codes.push(error.code); }
+				}
+				ctx.publish('feed', 'valid', 3);
+			}
+			return codes;
+		});
+		expect(reply).toMatchObject({
+			ok: true,
+			data: Array(badNames.length).fill(['INVALID_TOPIC', 'INVALID_EVENT', 'INVALID_TOPIC']).flat()
+		});
+		expect(feed()).toEqual([...Array(badNames.length * 2).fill('valid'), 'after']);
+		expect(deferred()).toEqual([]);
+	});
+
 	it('still takes names outside ASCII, an empty name and a long one', async () => {
 		const reply = await run(async (ctx) => {
 			for (const topic of ['room:K\u00f6ln', 'room:\ud83d\ude00', '', 'x'.repeat(400)]) ctx.publish(topic, 'ge\u00e4ndert', 1);
