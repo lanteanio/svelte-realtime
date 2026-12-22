@@ -68,7 +68,7 @@ While authorization is pending, uploads share a separate 64 MiB staging allowanc
 
 ## Upload deadlines
 
-By default, the server waits up to **120 seconds** for the next chunk. The wait restarts after each chunk. It pauses while the receiver withholds credit or checks authorization again, and ends with the last chunk. Socket pings do not count as progress.
+By default, the server waits up to **120 seconds** for the next chunk. The wait restarts after each chunk that carries data. It pauses while the receiver withholds credit or checks authorization again, and ends with the last chunk. Socket pings do not count as progress.
 
 For longer pauses, pass `{ chunkTimeoutMs: 300_000 }` to `live.upload` for five minutes. Set `chunkTimeoutMs: Infinity` to disable the idle limit. A stalled sender can then hold a slot indefinitely.
 

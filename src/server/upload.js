@@ -167,9 +167,8 @@ function _armTotalTimer(upload) {
 function _resetChunkTimer(upload) {
 	if (upload._chunkTimer !== null) { clearTimer(upload._chunkTimer); upload._chunkTimer = null; }
 	if (upload.phase !== 'running' || upload.lastReceived || upload._reauthInflight) return;
-	// Do not blame the client while the server has withheld flow-control credit
-	// because unread chunks are queued ahead of a slow handler.
-	if (upload.flow && upload.expectedSeq >= upload.creditEnd && upload.streamWrap.queueLength > 0) return;
+	// Do not blame the client while the server has withheld flow-control credit.
+	if (upload.flow && upload.expectedSeq >= upload.creditEnd) return;
 	const ms = upload.options?.chunkTimeoutMs;
 	if (!ms || !Number.isFinite(ms) || ms <= 0) return;
 	upload._chunkTimer = setTimer(() => {
@@ -912,6 +911,7 @@ export function _handleUploadChunkFrame(ws, data, platform, options) {
 		if (upload._chunkTimer !== null) { clearTimer(upload._chunkTimer); upload._chunkTimer = null; }
 		upload.streamWrap.end();
 	} else if (payloadLen > 0) {
+		// An empty frame is no progress: it must neither restart nor pause the wait.
 		_resetChunkTimer(upload);
 	}
 }

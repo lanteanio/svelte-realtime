@@ -281,6 +281,28 @@ describe('live.upload timeout, chunkTimeoutMs, pendingChunks cap, and reauthEver
 		expect(uploadResponses(platform, 2)[0].data).toMatchObject({ ok: true, data: 7 });
 	});
 
+	it('keeps the wait paused while a handler that stopped reading is still working', async () => {
+		vi.useFakeTimers();
+		installFakeRuntimeClock();
+		const finish = deferred();
+		__register('up/early-break', live.upload(async (ctx) => {
+			for await (const _ of ctx.stream) break;
+			await finish.promise;
+			return 'enough';
+		}, { maxBufferedChunks: 2, chunkTimeoutMs: 50 }));
+
+		handleRpc(ws, uploadChunk({ path: 'up/early-break', size: 3, credit: true }), platform);
+		await vi.advanceTimersByTimeAsync(10);
+		// The sender uses up its credit; nothing reads the chunks, so no more is granted.
+		const end = creditFrames(platform).at(-1).data.creditEnd;
+		for (let seq = 1; seq < end; seq++) handleRpc(ws, uploadChunk({ seq, size: 3, credit: true }), platform);
+		await vi.advanceTimersByTimeAsync(200);
+		expect(uploadResponses(platform)).toHaveLength(0);
+		finish.resolve();
+		await vi.advanceTimersByTimeAsync(10);
+		expect(uploadResponses(platform)[0]?.data).toMatchObject({ ok: true, data: 'enough' });
+	});
+
 	it('does not pause or extend chunkTimeoutMs on zero-byte non-final frames in credit or legacy mode', async () => {
 		vi.useFakeTimers();
 		installFakeRuntimeClock();
