@@ -183,6 +183,18 @@ it('counts limiters that calls create together', async () => {
 	for (const name of ['', 'a b', 7]) expect(() => limit(1, () => 1, 1000, name)).toThrow(/name must be/);
 });
 
+it.each([
+	['has no prototype', () => Object.setPrototypeOf(() => 'ok', null)],
+	['has a toString() of its own', () => Object.assign(() => 'ok', { toString() { throw new Error('no text'); } })],
+	['is a proxy that answers nothing', () => new Proxy(() => 'ok', { get: () => undefined })]
+])('takes a handler that %s', async (_, make) => {
+	vi.spyOn(console, 'warn').mockImplementation(() => {});
+	const handler = make();
+	env.register('odd', { hit: live(ctx => limit(1, handler)(ctx)), save: live(ctx => once(handler)({ user: ctx.user, tenantId: null })) });
+	const client = env.connect({ id: 'alice' });
+	expect([await answer(client.call('odd/hit')), await answer(client.call('odd/hit')), await answer(client.call('odd/save'))]).toEqual(['ok', 'RATE_LIMITED', 'ok']);
+});
+
 it('does not renew a budget when another route loads or a shorter window counts in it', async () => {
 	vi.useFakeTimers();
 	setRuntimeEnv({ clock: { now: () => Date.now() } });

@@ -65,6 +65,9 @@ function _registeredPath(ctx, wrapper, registered) {
 	return registered || '';
 }
 
+/** The text of a wrapper's handler, also of a proxy or a function with a `toString` of its own. @param {any} wrapper @returns {string} */
+const _sourceOf = wrapper => Function.prototype.toString.call(wrapper.__wrappedFn);
+
 const _WINDOWS_CAP = 4;
 /** @type {Map<string, Map<number, string>>} Budget names by handler source and window. */
 const _sources = new Map();
@@ -87,7 +90,7 @@ export function _budgetPath(ctx, wrapper, registered, own, windowMs) {
 	if (path) return path;
 	if (own.name) return own.name;
 	if (_isLasting(ctx, own)) return own.name = '/' + ++_budgets;
-	const source = String(/** @type {any} */ (wrapper).__wrappedFn);
+	const source = _sourceOf(wrapper);
 	let windows = _sources.get(source);
 	if (!windows) _sources.set(source, windows = new Map());
 	// Past a few, the windows are computed for each call and must not start a
@@ -130,7 +133,7 @@ const _noRoute = new Set();
 /** Once per handler text: such a context does not say whether a call made the wrapper. @param {any} wrapper @param {WrapperState} own */
 function _reportNoRoute(wrapper, own) {
 	own.told = true;
-	const source = String(wrapper.__wrappedFn);
+	const source = _sourceOf(wrapper);
 	if (_noRoute.has(source)) return;
 	_noRoute.add(source);
 	_reportNoName(undefined, own, 'no-route');
