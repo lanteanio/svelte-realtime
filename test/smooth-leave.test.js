@@ -148,6 +148,53 @@ describe('live.smooth explicit view leave (unit)', () => {
 		expect(bob.isSubscribed('__smooth:leave:r1')).toBe(false);
 	});
 
+	it.each([1, 100])('shows a user who left and came back without moving to a neighbour in interest mode (%d ms apart)', async (gap) => {
+		const { name } = declareSmooth({ interest: { radius: 500, position: (s) => ({ x: s.x, y: s.y }) } });
+		const platform = wirePlatform();
+		const ann = mockWs({ id: 'ann' });
+		const bob = mockWs({ id: 'bob' });
+		const bobSees = () => platform.wireSent.filter((m) => m.ws === bob && m.event === 'update' && m.data.key === 'ann').length;
+		await call(bob, platform, name + '/shape/__smooth/sync', ['r1', { __smoothView: uuid(++_seq) }]);
+		for (let visits = 1; visits <= 3; visits++) {
+			const view = uuid(++_seq);
+			await call(ann, platform, name + '/shape/__smooth/sync', ['r1', { __smoothView: view }]);
+			await vi.advanceTimersByTimeAsync(60);
+			expect(bobSees()).toBe(visits);
+			await sendOneWay(ann, platform, name + '/shape/__smooth/leave', ['r1', { __smoothView: view }]);
+			await vi.advanceTimersByTimeAsync(gap);
+		}
+	});
+
+	it('shows a user who left and came back in the same state on a server that only relays the room', async () => {
+		let handlers;
+		const platform = wirePlatform();
+		platform.smooth = {
+			ownershipVersion: 1,
+			instanceId: 'edge-back',
+			acquireOwner: async () => null,
+			renewOwner: async () => null,
+			releaseOwner() {},
+			onMessage(h) { handlers = h; },
+			requestSync(wire, key, _origin, corr) {
+				handlers.onSyncReply(wire, corr, { ack: 0, states: [{ key, state: { x: 0, y: 0 } }] }, '1');
+			},
+			relayLeave() {}
+		};
+		const { name } = declareSmooth({ interest: { radius: 500, position: (s) => ({ x: s.x, y: s.y }) } });
+		const bob = mockWs({ id: 'bob' });
+		await call(bob, platform, name + '/shape/__smooth/sync', ['edge', { __smoothView: uuid(++_seq) }]);
+		const wire = '__smooth:leave:edge';
+		const still = { x: 5, y: 0 };
+		const bobSees = () => platform.wireSent.filter((m) => m.ws === bob && m.event === 'update' && m.data.key === 'ann').length;
+		handlers.onBroadcast(wire, 'update', { key: 'ann', data: still }, undefined, 1, 'owner', '1');
+		await vi.advanceTimersByTimeAsync(60);
+		expect(bobSees()).toBe(1);
+		handlers.onBroadcast(wire, 'remove', { key: 'ann' }, undefined, 2, 'owner', '1');
+		handlers.onBroadcast(wire, 'update', { key: 'ann', data: still }, undefined, 3, 'owner', '1');
+		await vi.advanceTimersByTimeAsync(60);
+		expect(bobSees()).toBe(2);
+	});
+
 	it('unsubscribes observers from room and cell topics and triggers onEmpty when last observer leaves', async () => {
 		let empties = 0;
 		const { name } = declareSmooth({

@@ -5459,6 +5459,7 @@ function _smoothRelayRemove(rec, key) {
 	// and (owner) relayed to the other instances inside _smoothCellRemove. No
 	// base-topic broadcast.
 	if (rec.cells) { _smoothCellRemove(rec, key, rested); return; }
+	rec.interest?.forgetEntity(key);
 	_smoothPublish(rec, 'remove', { key }, undefined);
 	const cluster = rec.platform && rec.platform.smooth;
 	if (cluster && _smoothOwnerValid(rec) && typeof cluster.relayBroadcast === 'function') {
@@ -5788,6 +5789,7 @@ function _ensureSmoothCluster(smooth) {
 					rec.sleeping?.delete(data.key);
 					rec.shadow.delete(data.key);
 					rec.pendingRelay.delete(data.key);
+					rec.interest.forgetEntity(data.key);
 				}
 			}
 			if (rec.owned) return;

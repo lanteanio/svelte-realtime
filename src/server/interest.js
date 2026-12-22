@@ -810,6 +810,14 @@ export function createInterestState(interest, isObserver) {
 		compute,
 		get owed() { return owed; },
 		/**
+		 * Forget what every subscriber was sent about an entity that was removed
+		 * for everyone. If it comes back with the same state object, it is new to them.
+		 * @param {string} key
+		 */
+		forgetEntity(key) {
+			for (const sent of lod.values()) sent.delete(key);
+		},
+		/**
 		 * Entity keys that left `identity`'s area of interest on the most recent
 		 * `compute`, or undefined when none did. The delivery layer turns these
 		 * into targeted `remove` frames so a subscriber releases an out-of-range
