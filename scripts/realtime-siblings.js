@@ -21,29 +21,23 @@ const record = directory => join(directory, 'node_modules', '.siblings.json');
 const cutsAt = directory => existsSync(record(directory)) ? read(record(directory)) : {};
 
 // npm can rewrite its hidden lock without replacing files, or reinstall a
-// different build at the same version. Compare the installed package with
-// the cut in archive order. Nested dependencies can be hoisted by npm.
+// different build at the same version. Compare the installed files with the
+// unpacked cut. Nested dependencies can be hoisted by npm.
 function matchesCut(directory, name, cut) {
 	const installed = join(directory, 'node_modules', name);
 	if (!cut.tarball || !existsSync(cut.tarball) || !existsSync(join(installed, 'package.json'))) return false;
+	const unpacked = mkdtempSync(join(tmpdir(), 'realtime-cut-'));
 	try {
-		const tar = flags => execFileSync('tar', [flags, basename(cut.tarball), '--exclude=package/node_modules'], {
-			cwd: dirname(cut.tarball), windowsHide: true, maxBuffer: 256 * 1024 * 1024
+		// Through stdin: the tar of Git for Windows accepts no drive letters.
+		execFileSync('tar', ['-xzf', '-', '--exclude=package/node_modules'], {
+			cwd: unpacked, input: readFileSync(cut.tarball), stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true
 		});
-		const files = tar('-tzf').toString().trim().split(/\r?\n/);
-		const bytes = tar('-xOzf');
-		let offset = 0;
-		for (const file of files) {
-			if (file.endsWith('/')) continue;
-			if (!file.startsWith('package/') || file.split('/').includes('..')) return false;
-			const content = readFileSync(join(installed, file.slice('package/'.length)));
-			if (!content.equals(bytes.subarray(offset, offset + content.length))) return false;
-			offset += content.length;
-		}
-		return offset === bytes.length;
+		return sameFiles(installed, join(unpacked, 'package'));
 	} catch {
 		// A cut can be pruned after the install. Never claim an unverified build.
 		return false;
+	} finally {
+		rmSync(unpacked, { recursive: true, force: true });
 	}
 }
 
@@ -55,15 +49,17 @@ export function installedCut(directory, name = adapter) {
 // An archive can be pruned while the root installation remains in use.
 // Compare both trees, including extra files that could affect resolution.
 // Installed dependencies may be hoisted differently in each app.
-function samePackage(left, right, packageRoot = true) {
-	if (packageRoot) {
-		const pkg = read(join(left, 'package.json'));
-		for (const name of pkg.bundleDependencies ?? pkg.bundledDependencies ?? []) {
-			const a = join(left, 'node_modules', name);
-			const b = join(right, 'node_modules', name);
-			if (!existsSync(a) || !existsSync(b) || !samePackage(a, b, false)) return false;
-		}
+function samePackage(left, right) {
+	const pkg = read(join(left, 'package.json'));
+	for (const name of pkg.bundleDependencies ?? pkg.bundledDependencies ?? []) {
+		const a = join(left, 'node_modules', name);
+		const b = join(right, 'node_modules', name);
+		if (!existsSync(a) || !existsSync(b) || !sameFiles(a, b, false)) return false;
 	}
+	return sameFiles(left, right);
+}
+
+function sameFiles(left, right, packageRoot = true) {
 	const entries = dir => readdirSync(dir).filter(name => !packageRoot || name !== 'node_modules');
 	const files = entries(left);
 	const other = new Set(entries(right));
@@ -72,7 +68,7 @@ function samePackage(left, right, packageRoot = true) {
 		const a = join(left, name);
 		const b = join(right, name);
 		return statSync(a).isDirectory()
-			? statSync(b).isDirectory() && samePackage(a, b, false)
+			? statSync(b).isDirectory() && sameFiles(a, b, false)
 			: statSync(b).isFile() && readFileSync(a).equals(readFileSync(b));
 	});
 }

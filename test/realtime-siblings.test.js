@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, relative } from 'node:path';
 import { execFileSync, PROCESS_TEST_TIMEOUT, removeFixture } from './process-fixtures.js';
@@ -203,6 +203,50 @@ it('installs the selected cuts in linked and packed apps and restores each with 
 	} finally {
 		vi.unstubAllEnvs();
 		removeFixture(root, 'realtime-siblings-');
+	}
+}, PROCESS_TEST_TIMEOUT);
+
+it('recognizes a cut only when every installed file is the archived one', () => {
+	const root = mkdtempSync(join(tmpdir(), 'realtime-cut-files-'));
+	try {
+		const source = join(root, 'package');
+		mkdirSync(join(source, 'src'), { recursive: true });
+		writeFileSync(join(source, 'src/first.js'), 'export const a = 1;\n');
+		writeFileSync(join(source, 'src/second.js'), 'export const b = 2;\n');
+		const cut = { version, commit: 'a1234567890b', tarball: pack(root, adapter, 'new') };
+		const installed = join(root, 'node_modules', adapter);
+		const install = () => {
+			rmSync(installed, { recursive: true, force: true });
+			mkdirSync(join(root, 'node_modules'), { recursive: true });
+			cpSync(source, installed, { recursive: true });
+		};
+		install();
+		writeFileSync(join(root, 'node_modules/.siblings.json'), JSON.stringify({ [adapter]: cut }));
+		expect(installedCut(root)).toEqual(cut);
+
+		// npm may put dependencies below the package.
+		mkdirSync(join(installed, 'node_modules/dep'), { recursive: true });
+		writeFileSync(join(installed, 'node_modules/dep/index.js'), '');
+		expect(installedCut(root)).toEqual(cut);
+
+		writeFileSync(join(installed, 'src/stale.js'), '');
+		expect(installedCut(root)).toBeNull();
+
+		install();
+		writeFileSync(join(installed, 'src/first.js'), 'export const a = 1;');
+		writeFileSync(join(installed, 'src/second.js'), '\nexport const b = 2;\n');
+		expect(installedCut(root)).toBeNull();
+
+		install();
+		rmSync(join(installed, 'src/second.js'));
+		expect(installedCut(root)).toBeNull();
+
+		install();
+		expect(installedCut(root)).toEqual(cut);
+		writeFileSync(cut.tarball, 'not an archive');
+		expect(installedCut(root)).toBeNull();
+	} finally {
+		removeFixture(root, 'realtime-cut-files-');
 	}
 }, PROCESS_TEST_TIMEOUT);
 
