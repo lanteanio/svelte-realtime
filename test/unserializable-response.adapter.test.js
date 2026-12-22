@@ -471,6 +471,28 @@ describe('unserializable RPC, binary RPC, stream and upload responses', () => {
 		expect(received.some((f) => f.topic === 'batch:bad-topic')).toBe(false);
 	});
 
+	it('passes the context to onUnsubscribe for a stream whose answer cannot be sent, without onError too', async () => {
+		const left = [];
+		__register('hook/bad', live.stream('hook:bad-topic', async () => ({ id: 7n }), {
+			merge: 'set',
+			onUnsubscribe(ctx, topic, remaining) { left.push({ user: ctx?.user?.id, topic, remaining }); }
+		}));
+		await startServer({ message: createMessage({}) });
+
+		const ws = new WebSocket(server.wsUrl);
+		rawSockets.push(ws);
+		await expect.poll(() => ws.readyState, { timeout: 3000 }).toBe(WebSocket.OPEN);
+
+		const open = (id) => ({ rpc: 'hook/bad', id, args: [], stream: true });
+		const frames = [open('h-1'), { batch: [open('h-2')] }, { batch: [open('h-3')], sequential: true }];
+		for (const [i, frame] of frames.entries()) {
+			ws.send(JSON.stringify(frame));
+			await expect.poll(() => left.length, { timeout: 2000 }).toBe(i + 1);
+		}
+		expect(left).toEqual(frames.map(() => ({ user: 'user-1', topic: 'hook:bad-topic', remaining: 0 })));
+		expect(server.platform.subscribers('hook:bad-topic')).toBe(0);
+	});
+
 	it('keeps topic membership for a surviving sibling stream sharing the same topic when another stream fails', async () => {
 		__register('shared/good', live.stream('shared:topic', async () => ({ ok: true }), { merge: 'set' }));
 		__register('shared/bad', live.stream('shared:topic', async () => ({ bad: 1n }), { merge: 'set' }));

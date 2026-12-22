@@ -211,6 +211,30 @@ function _isFailureEnvelope(v) {
 }
 
 /**
+ * What is needed to undo or report a call whose answer cannot be sent.
+ * @typedef {object} RpcTrack
+ * @property {Promise<void>} [pending]
+ * @property {string} [requestId]
+ * @property {any} [ctx]
+ * @property {any} [fn]
+ * @property {{ topic: any, isActive?: () => boolean }} [opened]
+ */
+
+/**
+ * Release the subscribe of a stream whose answer the client never gets.
+ * Every stream open fills a track, so it holds plain values: creating a
+ * rollback closure per open cost a measurable share of the whole call.
+ * @param {any} ws
+ * @param {RpcTrack | undefined} track
+ */
+function _rollbackOpened(ws, track) {
+	const opened = track?.opened;
+	if (!opened) return;
+	track.opened = undefined;
+	_rollbackStreamSubscribe(ws, opened.topic, track.fn, track.ctx, opened.isActive);
+}
+
+/**
  * Run an RPC's guard/handler chain inside the global middleware and return the
  * answer. Without middleware the chain's own outcome is the answer.
  *
@@ -1315,7 +1339,7 @@ async function _executeBatch(ws, msg, platform, options) {
 
 	/** @type {Array<{ id: string, ok: boolean, data?: any, code?: string, error?: string }>} */
 	let results;
-	/** @type {Array<{ rollbackStream?: () => void, ctx?: any, requestId?: string }> | undefined} */
+	/** @type {RpcTrack[] | undefined} */
 	let streamTracks;
 
 	if (sequential) {
@@ -1329,7 +1353,7 @@ async function _executeBatch(ws, msg, platform, options) {
 			}
 			// An entry a middleware answered early may still be running; the
 			// next entry starts only after it ends.
-			/** @type {{ pending?: Promise<void>, rollbackStream?: () => void, ctx?: any, requestId?: string }} */
+			/** @type {RpcTrack} */
 			const track = {};
 			if (call.stream === true || options?.onError) (streamTracks ||= [])[i] = track;
 			results[i] = await _executeSingleRpc(ws, call, platform, options, track);
@@ -1350,7 +1374,7 @@ async function _executeBatch(ws, msg, platform, options) {
 			if (result.ok !== true) return result;
 			// The client never accepts this stream result. Give up only the
 			// ownership this entry admitted; another call can keep the topic.
-			streamTracks?.[i]?.rollbackStream?.();
+			_rollbackOpened(ws, streamTracks?.[i]);
 			return { id: result.id, ok: false, code: 'UNAVAILABLE', error: 'Live handlers changed; retry the request', requestId: result.requestId };
 		});
 	}
@@ -2248,7 +2272,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 	}
 	if (track) {
 		track.requestId = requestId;
-		if (options?.onError) track.ctx = ctx;
+		track.ctx = ctx;
 	}
 	if (accepts && _ingressData.has(msg)) _ingressData.set(ctx, _ingressData.get(msg));
 	const smoothVersion = _smoothSyncHandlers.get(fn);
@@ -2379,10 +2403,8 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		// A stream can finish before its batch siblings. Keep its cleanup
 		// until the batch decides whether this successful result may be sent.
 		if (track && _result.ok === true && _subscribedRef.topic && !_subscribedRef.cancelled) {
-			track.rollbackStream = () => {
-				track.rollbackStream = undefined;
-				_rollbackStreamSubscribe(ws, _subscribedRef.topic, fn, ctx, _subscribedRef.isActive);
-			};
+			track.fn = fn;
+			track.opened = _subscribedRef;
 		}
 		return _result;
 	} catch (err) {
@@ -2758,7 +2780,7 @@ function _respond(ws, platform, correlationId, payload, requestId, paths, isBatc
 						if (typeof json !== 'string') throw new TypeError('Value has no JSON representation');
 						replaced[i] = JSON.parse(json);
 					} catch (memberErr) {
-						tracks?.[i]?.rollbackStream?.();
+						_rollbackOpened(ws, tracks?.[i]);
 						const memberId = typeof batchCalls?.[i]?.id === 'string'
 							? batchCalls[i].id
 							: (_safeStringProp(member, 'id') ?? '');
@@ -2834,13 +2856,13 @@ function _respond(ws, platform, correlationId, payload, requestId, paths, isBatc
 				const fallbackDropped = fallbackThrew || fallbackResult === 2 || (trackDelivery && platform.closedWsAborts > closedBefore);
 				const serErr = fallbackDropped ? _serializationError(payload) : undefined;
 				if (!fallbackDropped || serErr !== undefined) {
-					trackOrTracks?.rollbackStream?.();
+					_rollbackOpened(ws, trackOrTracks);
 					const path = typeof paths === 'string' ? paths : '__unknown__';
 					const ctx = ctxOrBatch !== undefined ? ctxOrBatch : (trackOrTracks?.ctx ?? null);
 					_reportUnserializableResponse('server.rpc', path, resolvedRequestId, serErr ?? err, payload, options?.onError, ctx);
 					handled = true;
 				} else {
-					trackOrTracks?.rollbackStream?.();
+					_rollbackOpened(ws, trackOrTracks);
 				}
 			}
 		}
