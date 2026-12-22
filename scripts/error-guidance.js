@@ -345,10 +345,10 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'For `REPLAY_SEQ_NOT_INCREASING`, concurrent writers are expected to route gaps through `delta.fromSeq`; for `REPLAY_SEQ_MODE`, retire or replace legacy counter-numbered replay buffers when convenient. For other outcomes, inspect the backing store, repair retention for `retention-failed`, or reconcile the application event before retrying an `indeterminate` result.'
 	}),
 	'replay.factory.unresolved': Object.freeze({
-		cause: 'The topic function of a replay stream reads the connection context or rejects every value taken from a published topic, so this worker cannot tell which topics belong to the stream.',
-		consequence: 'A worker without a subscriber for a topic delivers its events live but does not store them for replay. A client that reconnects can miss those events.',
+		cause: 'The topic function of a replay stream does not show all its topics: they begin with an argument, a variable or a `ctx` value, a helper builds them from `ctx` or an object, or a client subscribed with a value that contains `:` or `/`.',
+		consequence: 'A worker without a subscriber for a topic delivers its events live but can leave them out of the replay buffer. A client that reconnects can miss those events.',
 		automaticRecovery: 'The worker stores events for a topic once one of its own clients has subscribed to it.',
-		nextAction: 'Build the topic from the stream arguments alone, or declare the prefix as a `topicMetadata` family with `replay: true` on every worker that publishes.'
+		nextAction: 'Start the name with literal text in the topic function itself, as in `(ctx, id) => \'inbox:\' + check(id)`, and refuse values with `:` or `/` there, or declare the prefix as a `topicMetadata` family with `replay: true` on every worker that publishes.'
 	}),
 	'subscribe.tenant.unscoped': Object.freeze({
 		cause: 'A connection with a tenant requested a bare wire topic.',

@@ -87,7 +87,7 @@ import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore, _dropGenerationWait, _dropGenerationWaits } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
 import { createTopicInference } from './server/topic-inference.js';
-import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _registerReplayPattern, _checkReplayFamilies, _installReplayFamilies, _registerFactoryOwner, _snapshotPendingReplayPatterns, _clearPendingReplayPatterns, _restorePendingReplayPatterns } from './server/replay-routing.js';
+import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _enableOwnerReplay, _inspectReplayOwners, _checkReplayFamilies, _installReplayFamilies, _forgetUnresolvedReplay } from './server/replay-routing.js';
 import { _configureTopicMetadata, topicFamily } from './server/topic-reservations.js';
 import { _createTopicOwner, _addTopicOwner, _removeTopicOwner, _clearTopicOwners, _retireTopicOwners, _finishTopicOwners, _restoreTopicOwners, _ownerCoverage } from './server/topic-owners.js';
 import { _recordRpcMetrics, _rpcClosedSockets, installMetrics } from './server/metrics.js';
@@ -2190,60 +2190,12 @@ function _deriveCoalesceTopicPattern(factory, providedArgs) {
  * for a factory that reads its context, starts with an argument or returns a
  * constant: those yield no safe pattern.
  * @param {Function} factory
- * @param {'tenant' | 'shared'} [scope]
  * @returns {{ pattern: string, prefix: string, verify: (topic: string) => boolean } | null}
  */
-function _topicPatternOf(factory, scope = 'tenant') {
+function _topicPatternOf(factory) {
 	const pattern = _deriveCoalesceTopicPattern(factory);
 	const compiled = _compileTopicPattern(pattern);
-	if (!compiled) return null;
-	const baseVerify = _coalesceTopicVerifier(factory, pattern);
-	if (scope === 'shared') {
-		return {
-			pattern: _SHARED_TOPIC_NS + pattern,
-			prefix: _SHARED_TOPIC_NS + compiled.prefix,
-			verify: (t) => typeof t === 'string' && t.startsWith(_SHARED_TOPIC_NS) && baseVerify(t.slice(_SHARED_TOPIC_NS.length))
-		};
-	}
-	return {
-		pattern,
-		prefix: compiled.prefix,
-		verify: (t) => typeof t === 'string' && !t.startsWith(_SHARED_TOPIC_NS) && !t.startsWith(_TENANT_TOPIC_NS) && baseVerify(t)
-	};
-}
-
-/**
- * Unique key for a `scope: 'shared'` factory closure in pending pattern maps
- * so two helper-built closures with identical source never overwrite each
- * other while the same function reference still deduplicates.
- * @type {WeakMap<Function, symbol>}
- */
-const _sharedPatternKeys = new WeakMap();
-/** @param {Function} factory */
-function _sharedPatternKey(factory) {
-	let key = _sharedPatternKeys.get(factory);
-	if (key === undefined) {
-		key = Symbol('shared:' + (factory.name || 'factory'));
-		_sharedPatternKeys.set(factory, key);
-	}
-	return key;
-}
-
-/**
- * Stable Symbol key per factory reference for inferred replay patterns so
- * re-registering a cached module after HMR overwrites its own entry idempotently
- * while a freshly-reloaded closure gets a new key.
- * @type {WeakMap<Function, symbol>}
- */
-const _inferredPatternKeys = new WeakMap();
-/** @param {Function} factory */
-function _inferredPatternKey(factory) {
-	let key = _inferredPatternKeys.get(factory);
-	if (key === undefined) {
-		key = Symbol(factory.name);
-		_inferredPatternKeys.set(factory, key);
-	}
-	return key;
+	return compiled && { pattern, prefix: compiled.prefix, verify: _coalesceTopicVerifier(factory, pattern) };
 }
 
 /**
@@ -2272,34 +2224,31 @@ function _topicCaller(factory, onContext) {
  * converts or branches on its arguments is recognized from the names of
  * published topics instead.
  * @param {Function} factory
- * @param {'tenant' | 'shared'} scope
- * @param {(() => void) | undefined} [onContext] the topic depends on the subscriber
- * @returns {import('./server/replay-routing.js').TopicPattern[]}
+ * @returns {import('./server/topic-owners.js').TopicPattern[]} of names without tenant or shared prefix
  */
-function _topicPatternsOf(factory, scope, onContext) {
+function _topicPatternsOf(factory) {
 	const arity = Math.max(0, factory.length - 1);
 	let contextual = false;
-	const call = _topicCaller(factory, () => { contextual = true; onContext?.(); });
+	const call = _topicCaller(factory, () => { contextual = true; });
 	const patterns = [];
-	const plain = _topicPatternOf(factory, scope);
+	const plain = _topicPatternOf(factory);
 	if (plain) {
 		const fixed = plain.pattern.replace(/\{arg\d+\}/g, '').length;
 		patterns.push({ ...plain, literal: () => fixed });
-		const body = scope === 'shared' ? plain.pattern.slice(_SHARED_TOPIC_NS.length) : plain.pattern;
 		// Every declared parameter must appear in the template, and extra or
 		// varied arguments must not steer the function onto another branch.
 		let usesAll = true;
 		for (let i = 1; i <= arity; i++) {
-			if (!body.includes('{arg' + i + '}')) { usesAll = false; break; }
+			if (!plain.pattern.includes('{arg' + i + '}')) { usesAll = false; break; }
 		}
 		const agrees = usesAll && [i => String(7 + i), i => 7 + i, i => 'k' + i + 'x'].every(sample => {
 			const args = Array.from({ length: arity }, (_, i) => sample(i + 1));
-			const expected = body.replace(/\{arg(\d+)\}/g, (_, i) => String(args[i - 1]));
+			const expected = plain.pattern.replace(/\{arg(\d+)\}/g, (_, i) => String(args[i - 1]));
 			return call(args) === expected && call([...args, 'k9x']) === expected && call([...args, true]) === expected;
 		}) && Array.from({ length: arity }, (_, count) => count).every(count => {
 			// Without its last arguments it may make a shorter name.
 			const args = Array.from({ length: count }, (_, i) => String(7 + i)), name = call(args);
-			return name === undefined || /undefined|null|NaN/.test(name) || name === body.replace(/\{arg(\d+)\}/g, (_, i) => args[i - 1] ?? '');
+			return name === undefined || /undefined|null|NaN/.test(name) || name === plain.pattern.replace(/\{arg(\d+)\}/g, (_, i) => args[i - 1] ?? '');
 		});
 		if (agrees) {
 			patterns[0].always = true;
@@ -2308,10 +2257,7 @@ function _topicPatternsOf(factory, scope, onContext) {
 	} else {
 		const name = call(Array.from({ length: arity }, (_, i) => '{arg' + (i + 1) + '}'));
 		// Without a namespace of its own it could claim any topic.
-		if (contextual || name?.startsWith('{arg')) {
-			if (!contextual) onContext?.();
-			return patterns;
-		}
+		if (contextual || name?.startsWith('{arg')) return patterns;
 	}
 	const infer = createTopicInference(call, arity);
 	let apart = false;
@@ -2332,17 +2278,11 @@ function _topicPatternsOf(factory, scope, onContext) {
 				if (/\bundefined\b|\[object /.test(outA)) apart = true;
 				// Or takes a default instead, and then another string changes nothing.
 				for (let i = 0; i < arity && !apart; i++) apart = call(Array.from({ length: arity }, (_, k) => k === i ? b : a)) === outA;
-				if (infer(outA) < 0) {
-					onContext?.();
-					return patterns;
-				}
+				if (infer(outA) < 0) return patterns;
 				const outB = call(Array.from({ length: arity }, () => b));
 				if (contextual) return patterns;
 				if (typeof outB === 'string' && outB.length > 0) {
-					if (infer(outB) < 0) {
-						onContext?.();
-						return patterns;
-					}
+					if (infer(outB) < 0) return patterns;
 					if (outA !== outB) anyVaried = true;
 				}
 			}
@@ -2369,20 +2309,15 @@ function _topicPatternsOf(factory, scope, onContext) {
 				}
 			}));
 			call(objArgs);
-			if (contextual) return patterns;
-			if (readObjectProp) {
-				onContext?.();
-				return patterns;
-			}
+			if (contextual || readObjectProp) return patterns;
 		}
 	}
-	const prefix = scope === 'shared' ? _SHARED_TOPIC_NS : '';
-	const size = (/** @type {string} */ topic) => topic.startsWith(_TENANT_TOPIC_NS) || topic.startsWith(_SHARED_TOPIC_NS) !== (prefix !== '')
-		? -1 : infer(topic.slice(prefix.length));
+	let size = -1;
 	patterns.push({
-		pattern: _inferredPatternKey(factory), prefix, inferred: true, apart,
-		verify: (/** @type {string} */ topic) => size(topic) >= 0,
-		literal: (/** @type {string} */ topic) => topic.length - size(topic)
+		pattern: '', prefix: '', inferred: true, apart,
+		verify: topic => (size = infer(topic)) >= 0,
+		// Asked right after verify.
+		literal: topic => topic.length - size
 	});
 	return patterns;
 }
@@ -2686,17 +2621,16 @@ function _registerStreamProjection(fn) {
 		_otherTransformOwners.add(entry);
 	}
 	if (entry.owner) _addTopicOwner(entry.owner);
-	if (entry.replayRegistration) entry.replayRegistration();
 	_refreshProjectionCache();
 }
 
-/** @param {Function} factory @param {boolean} shared @param {{ redact: Function, onError: Function | null } | null} redaction */
-function _topicOwner(factory, shared, redaction) {
-	return _createTopicOwner(factory, shared, redaction, () => _topicPatternsOf(factory, 'tenant'));
+/** @param {Function} factory @param {boolean} shared @param {{ redact: Function, onError: Function | null } | null} [redaction] @param {boolean} [replay] */
+function _topicOwner(factory, shared, redaction, replay) {
+	return _createTopicOwner(factory, shared, redaction, replay, () => _topicPatternsOf(factory));
 }
 
-/** @param {any} fn @param {any} [projection] @param {any} [pattern] @param {any} [coalescing] @param {(() => void) | undefined} [replayRegistration] @param {any} [owner] */
-function _installProjection(fn, projection, pattern, coalescing, replayRegistration, owner) {
+/** @param {any} fn @param {any} [projection] @param {any} [pattern] @param {any} [coalescing] @param {any} [owner] */
+function _installProjection(fn, projection, pattern, coalescing, owner) {
 	const shared = fn.__streamScope === 'shared';
 	const topic = shared && typeof fn.__streamTopic === 'string' ? _sharedTopic(fn.__streamTopic) : fn.__streamTopic;
 	if (typeof topic === 'function' && projection && !pattern) {
@@ -2706,7 +2640,6 @@ function _installProjection(fn, projection, pattern, coalescing, replayRegistrat
 		? { topic, resolve: () => _scopePattern(_projectionPattern(topic), shared) }
 		: { topic, ...projection, ...pattern };
 	if (coalescing) fn.__streamProjection.coalescing = coalescing;
-	if (replayRegistration) fn.__streamProjection.replayRegistration = replayRegistration;
 	if (owner) fn.__streamProjection.owner = owner;
 	_registerStreamProjection(fn);
 }
@@ -2890,34 +2823,17 @@ live.stream = function stream(topic, initFn, options) {
 		delete w.__scopedPredicate;
 		w.__wrappedFn = loader;
 	}
-	/** @type {(() => void) | undefined} */
-	let replayRegistration;
 	if (replay) {
 		/** @type {any} */ (initFn).__replay = typeof replay === 'object' ? replay : {};
 		// Auto-routing registry: static topics register at declaration time so
 		// any publisher (RPC handler, cron tick, derived watcher, etc.) gets
 		// auto-routed through `platform.replay.publish` on first publish.
-		// A topic factory registers its pattern, so a process with no local
-		// subscriber of a resolved topic still writes the buffer; a factory
-		// that yields no safe pattern registers each resolved topic at
-		// subscribe time inside `_executeStreamRpc`.
+		// A topic function gets its names stored through its owner entry, also in
+		// a process with no local subscriber (topic-owners.js). One whose names
+		// cannot be told registers each resolved topic at subscribe time inside
+		// `_executeStreamRpc`.
 		if (metaTopic !== null) _declareReplayTopic(metaTopic);
-		else if (transform) {
-			// Share one replay matcher across selectors, including factory closures
-			// with identical source. Look up the current owner after each reload.
-			replayRegistration = () => _registerReplayPattern(_resolveTransform, () => ({
-				pattern: '<transformTopic>', prefix: '', ownerVerified: true,
-				verify: logical => _resolveTransform(logical, logical)?.projectionReplay === true
-			}));
-		} else if (typeof topic === 'function') {
-			const patternKey = isShared ? _sharedPatternKey(topic) : topic;
-			replayRegistration = () => _registerReplayPattern(patternKey, onContext => _topicPatternsOf(topic, scope, onContext), topic);
-		}
-	} else if (typeof topic === 'function') {
-		// A factory stream without replay owns its topic shape too, so a replay
-		// pattern that also matches its topics does not claim them.
-		const patternKey = isShared ? _sharedPatternKey(topic) : topic;
-		replayRegistration = () => _registerFactoryOwner(patternKey, () => _topicPatternsOf(topic, scope));
+		else _enableOwnerReplay(!!transform);
 	}
 	if (delta) /** @type {any} */ (initFn).__delta = delta;
 	if (classOfService) /** @type {any} */ (initFn).__classOfService = classOfService;
@@ -2946,10 +2862,12 @@ live.stream = function stream(topic, initFn, options) {
 	if (transformTopic) {
 		pattern = _scopePattern({ prefix: '', verify: transformTopic, explicit: true }, isShared);
 	}
-	// A transformTopic selector names its topics itself, redaction included.
-	const owner = typeof topic === 'function' && !(transformTopic && _piiRedactor)
-		? _topicOwner(topic, isShared, _piiRedactor ? { redact: _piiRedactor, onError: streamOnError || null } : null) : undefined;
-	_installProjection(initFn, projection, pattern, coalescing, replayRegistration, owner);
+	// A transformTopic selector names its topics itself, redaction included, and
+	// any projection decides about replay (replay-routing.js).
+	const redaction = _piiRedactor ? { redact: _piiRedactor, onError: streamOnError || null } : null;
+	const owner = typeof topic === 'function'
+		? _topicOwner(topic, isShared, transformTopic && redaction ? undefined : redaction, transform && replay ? undefined : !!replay) : undefined;
+	_installProjection(initFn, projection, pattern, coalescing, owner);
 	if (_piiRedactor) {
 		/** @type {any} */ (initFn).__streamPiiRedact = _piiRedactor;
 		// Register the redactor at DECLARATION time for static topics so a
@@ -2962,7 +2880,7 @@ live.stream = function stream(topic, initFn, options) {
 		// topics this instance never subscribed to (the cluster-transient case).
 		if (metaTopic !== null) {
 			_declaredRedact.set(metaTopic, { redact: _piiRedactor, onError: streamOnError || null });
-		} else if (_IS_DEV && owner) {
+		} else if (_IS_DEV && owner?.redaction) {
 			// The redactor of a topic function is found through its owner entry.
 			// Two streams with the same names cannot both be served, so say it.
 			const _rawPattern = _deriveTopicPattern(topic);
@@ -3098,11 +3016,8 @@ live.channel = function channel(topic, options) {
 	// Ownership index (see `_declaredStreamTopic`): a static channel topic is an
 	// explicit declaration, so a neighbouring piiRedact factory pattern must not
 	// claim it - the typing-indicator-beside-chat case is exactly this.
-	const channelReplayRegistration = typeof topic === 'function'
-		? () => _registerFactoryOwner(isShared ? _sharedPatternKey(topic) : topic, () => _topicPatternsOf(topic, scope))
-		: undefined;
-	_installProjection(initFn, undefined, undefined, undefined, channelReplayRegistration,
-		typeof topic === 'function' ? _topicOwner(topic, isShared, null) : undefined);
+	_installProjection(initFn, undefined, undefined, undefined,
+		typeof topic === 'function' ? _topicOwner(topic, isShared, null, false) : undefined);
 	return initFn;
 };
 
@@ -3603,7 +3518,6 @@ export function _resetCoalesceRegistry() {
 	_topicCoalesce.clear();
 	_declaredCoalesce.clear();
 	_declaredCoalescePattern.clear();
-	_clearPendingReplayPatterns();
 }
 
 /**
@@ -6186,7 +6100,6 @@ export function _prepareHmr() {
 		declaredTransform: new Map(_declaredTransform),
 		declaredTransformPatterns: new Set(_declaredTransformPatterns),
 		otherTransformOwners: new Set(_otherTransformOwners),
-		pendingReplayPatterns: _snapshotPendingReplayPatterns(),
 		crdtConfigs: new Map(_crdtCurrentConfigs),
 		smoothLiteralTopics: new Map(_smoothLiteralTopics),
 	};
@@ -6242,7 +6155,7 @@ export function _prepareHmr() {
 	_declaredTransformPatterns.clear();
 	_otherTransformOwners.clear();
 	_refreshProjectionCache();
-	_clearPendingReplayPatterns();
+	_forgetUnresolvedReplay();
 	guards.clear();
 	derivedRegistry.clear();
 	effectRegistry.clear();
@@ -6313,7 +6226,6 @@ export function _restoreHmr(snap) {
 	_hasDynamicDerived = snap.hasDynamicDerived || false;
 	_declaredCoalesce.clear();
 	_declaredCoalescePattern.clear();
-	_clearPendingReplayPatterns();
 	for (const [key, value] of snap.declaredCoalesce || []) _declaredCoalesce.set(key, value);
 	for (const [key, value] of snap.declaredCoalescePattern || []) _declaredCoalescePattern.set(key, value);
 	for (const topic of snap.declaredStreamTopic || []) _declaredStreamTopic.add(topic);
@@ -6322,7 +6234,6 @@ export function _restoreHmr(snap) {
 	for (const owner of snap.otherTransformOwners || []) _otherTransformOwners.add(owner);
 	_restoreTopicOwners(snap.topicOwners || []);
 	_refreshProjectionCache();
-	_restorePendingReplayPatterns(snap.pendingReplayPatterns);
 	for (const [key, value] of snap.crdtConfigs || []) _crdtCurrentConfigs.set(key, value);
 	for (const [key, value] of snap.smoothLiteralTopics || []) _smoothLiteralTopics.set(key, value);
 	for (const [k, v] of snap.registry) {
@@ -7134,7 +7045,7 @@ export function realtime(config) {
 				activateRevocation();
 				const policies = _loadPolicies(), revoked = _resumeRevocationChannels(ctx.platform);
 				const ready = policies ? Promise.all([policies, revoked]) : revoked;
-				const activate = () => typeof bus?.activate === 'function' ? startSubscriber(ctx.platform) : undefined;
+				const activate = () => { _inspectReplayOwners(ctx.platform); return typeof bus?.activate === 'function' ? startSubscriber(ctx.platform) : undefined; };
 				const started = ready ? ready.then(activate, (error) => {
 					if (deliveryPolicy !== null) abandonDeliveryAuthorization(ctx.platform);
 					throw error;

@@ -2,11 +2,12 @@
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { monotonicNow } from '../shared/runtime.js';
 import { _IS_DEV } from './env.js';
-import { UNSEQUENCED, _noteTopicPublish, _platformPublish, _resolveRedactor } from './publish-helpers.js';
+import { UNSEQUENCED, _noteTopicPublish, _platformPublish, _resolveRedactor, _resolveTransform } from './publish-helpers.js';
 import { workerData } from 'node:worker_threads';
 import { _getBus } from './bus.js';
 import { _declaredStreamTopic, registry } from './state.js';
 import { _stripAnyTenantTopic, _SHARED_TOPIC_NS, _TENANT_TOPIC_NS } from './tenant.js';
+import { _ownerReplays, _takeUnknownOwners } from './topic-owners.js';
 import { createTopicReservations, hasReplayFamilies, topicFamily } from './topic-reservations.js';
 
 /**
@@ -23,47 +24,20 @@ import { createTopicReservations, hasReplayFamilies, topicFamily } from './topic
  * @type {Set<string>}
  */
 const _replayEligibleTopics = new Set();
-// Bounded wire registrations for resolved dynamic topics without a static or pattern match.
+// Bounded wire registrations for resolved dynamic topics that nothing else tells.
 const _replayWireTopics = new Set();
 const _replayReservations = createTopicReservations();
 const _DEV_UNBUFFERED_TOPIC_LIMIT = 10_000;
 // Dev-only logical topic tracker for missing-extension warnings when subscribed without platform.replay.
 const _replayUnbufferedTopics = new Set();
-/** Fast-path flag: false while no static topic, wire topic, or pattern is registered. */
+/** Fast-path flag: false while nothing declares or subscribes to replay. */
 let _hasAnyReplay = false;
-/** True when non-`@` publishes may match a replay pattern, dynamic wire topic, or dev unbuffered warning. */
+/** True when non-`@` publishes may match a topic function, family, dynamic wire topic, or dev unbuffered warning. */
 let _hasPlainSlow = false;
-
-/**
- * @typedef {object} TopicPattern
- * @property {string | symbol} pattern
- * @property {string} prefix
- * @property {(topic: string) => boolean} verify
- * @property {(topic: string) => number} [literal] - characters of a matching name the factory supplies itself
- * @property {boolean} [always] - other arguments make no name of another form, as far as calls can tell
- * @property {boolean} [inferred] - recognized from the name alone, see topic-inference.js
- * @property {boolean} [apart] - the calls gave names with a value missing in them
- * @property {boolean} [alike] - goes by the texts alone, so the factory may not make every name
- * @property {boolean} [ownerVerified]
- * @property {boolean} [family]
- */
-/** @typedef {TopicPattern | TopicPattern[] | null} Resolved */
-
-/**
- * Replay streams whose topic is a factory. Pending resolvers are keyed by
- * factory function reference (deduplicating repeated registrations of the same
- * function while keeping distinct helper-built closures separate), flushed
- * lazily on first use with a replay buffer, and deduplicated by resolved
- * pattern string so HMR reloads stay idempotent.
- *
- * @type {Map<Function | string | symbol, () => Resolved>}
- */
-const _pendingReplayPatterns = new Map();
-/** @type {Map<string | symbol, TopicPattern>} */
-const _resolvedReplayPatterns = new Map();
-/** Flat array mirror of `_resolvedReplayPatterns` values so pattern scans allocate zero Map iterators. */
-/** @type {TopicPattern[]} */
-let _replayPatternList = [];
+/** Whether a stream with a topic function or a family declares replay. */
+let _hasNameRules = false;
+/** Whether such a stream also has a projection, which then decides about its names. */
+let _hasProjectedReplay = false;
 
 /**
  * Dev-warn dedup for "stream declared replay: true but the adapter does
@@ -123,8 +97,7 @@ export function _declareReplayTopic(topic, implicit) {
 }
 
 /**
- * Reserve a resolved wire topic when neither a static topic nor a replay
- * pattern already covers it. Pass `hasReplay = false` when no replay extension
+ * Reserve a resolved wire topic when its declaration does not already cover it. Pass `hasReplay = false` when no replay extension
  * is installed on the subscribing platform so lazy factories are never probed
  * without a buffer while dev mode still tracks logical topics for the one-shot
  * missing-extension warning.
@@ -147,7 +120,7 @@ export function _reserveReplayTopic(topic, hasReplay = true, caller, stream = un
 			_hasAnyReplay = true;
 		};
 	}
-	if (_replayReservations.retained(topic) || _matchesReplayPattern(logical)) return null;
+	if (_replayReservations.retained(topic) || _isReplayName(logical)) return null;
 	if (stream && !_notedStreams.has(stream)) {
 		_notedStreams.add(stream);
 		_noteUnresolved(stream.__streamTopic);
@@ -215,6 +188,27 @@ function _observeReplayBuffer(replay) {
 		_reportUnresolved();
 	}
 }
+
+/**
+ * Tell at startup which replay streams can miss events in a process without a
+ * subscriber, instead of at the first publish.
+ * @param {any} platform
+ */
+export function _inspectReplayOwners(platform) {
+	const replay = platform?.replay;
+	if (!_hasNameRules || typeof replay?.publish !== 'function' || platform[WRAPPED_FOR_REPLAY]) return;
+	_observeReplayBuffer(replay);
+	_noteUnknownOwners();
+}
+
+function _noteUnknownOwners() {
+	const factories = _takeUnknownOwners();
+	// A namespace declared for every publisher answers for its topics.
+	// The next subscriber outside of one reports the factory instead.
+	if (factories === null || hasReplayFamilies()) return;
+	for (const factory of factories) _noteUnresolved(factory);
+}
+
 /** @type {Set<Function>} */
 const _unresolvedFactories = new Set();
 /** @type {Set<string>} */
@@ -245,55 +239,19 @@ function _reportUnresolved() {
 		emitOperationalEvent({
 			source: 'svelte-realtime', component: 'server.replay', event: 'replay.factory.unresolved',
 			severity: 'warn', dataClass: 'operational',
-			message: 'Only a process that served a subscriber of a topic stores its events for replay. Declare a topicMetadata family for the topics of this stream.',
+			message: 'The topic function of this stream does not show all its topics, so a process without a subscriber of a topic can miss events to store for replay. Start the name with literal text in the function and keep : and / out of its values, or declare a topicMetadata family.',
 			attributes: { stream: path }
 		});
 	}
 	for (const factory of matched) _unresolvedFactories.delete(factory);
 }
 
-/**
- * Register the topic pattern of a replay stream whose topic is a factory.
- * The pattern is resolved on first use with a replay buffer, so a factory is
- * never probed in an app without a buffer. Keyed by factory function reference
- * before flush and deduplicated by resolved pattern after flush, so distinct
- * helper-built factories coexist while repeated registrations and HMR reloads
- * stay idempotent.
- *
- * @param {Function | string | symbol} key
- * @param {(onContext?: () => void) => Resolved} resolve
- * @param {Function} [factory]
- */
-export function _registerReplayPattern(key, resolve, factory) {
-	_pendingReplayPatterns.set(key, factory === undefined ? resolve : () => resolve(() => {
-		// A namespace declared for every publisher answers for its topics.
-		// The next subscriber outside of one reports the factory instead.
-		if (!hasReplayFamilies()) _noteUnresolved(factory);
-	}));
+/** Route by name from now on: a stream with a topic function or a family declares replay. @param {boolean} [projected] */
+export function _enableOwnerReplay(projected = false) {
+	if (projected) _hasProjectedReplay = true;
+	_hasNameRules = true;
 	_hasPlainSlow = true;
 	_hasAnyReplay = true;
-}
-
-/**
- * Factory streams and channels without replay. A replay pattern does not
- * claim a topic one of them also produces under a different pattern:
- * `'room-' + id` would otherwise take `'room-' + id + '-typing'`.
- * @type {Map<Function | string | symbol, () => Resolved>}
- */
-const _pendingOtherPatterns = new Map();
-/** @type {Map<string | symbol, TopicPattern>} */
-const _resolvedOtherPatterns = new Map();
-/** @type {TopicPattern[]} */
-let _otherFactoryList = [];
-
-/**
- * Register a factory stream or channel without replay; resolved lazily like
- * `_registerReplayPattern`.
- * @param {Function | string | symbol} key
- * @param {() => Resolved} resolve
- */
-export function _registerFactoryOwner(key, resolve) {
-	_pendingOtherPatterns.set(key, resolve);
 }
 
 /** @param {Map<string, import('./topic-reservations.js').TopicFamily>} families */
@@ -311,50 +269,8 @@ export function _checkReplayFamilies(families) {
 
 /** @param {Map<string, import('./topic-reservations.js').TopicFamily>} families */
 export function _installReplayFamilies(families) {
-	for (const { prefix, replay } of families.values()) {
-		if (!replay) continue;
-		const pattern = '\0' + prefix;
-		_resolvedReplayPatterns.set(pattern, { pattern, prefix, ownerVerified: true, family: true, verify: () => true });
-	}
-	_replayPatternList = Array.from(_resolvedReplayPatterns.values());
+	for (const { replay } of families.values()) if (replay) _enableOwnerReplay();
 	_replayReservations.promoteIdle((name, family) => !!family.replay && _replayWireTopics.delete(name));
-	_recomputeReplayFlags();
-}
-
-/**
- * Resolve the registrations made since the last look.
- * @param {Map<Function | string | symbol, () => Resolved>} waiting
- * @param {Map<string | symbol, TopicPattern>} resolved
- */
-function _flushPatterns(waiting, resolved) {
-	const pending = Array.from(waiting.values());
-	waiting.clear();
-	for (const resolve of pending) {
-		let patterns = null;
-		try { patterns = resolve(); } catch {}
-		if (patterns === null) continue;
-		for (const pattern of Array.isArray(patterns) ? patterns : [patterns]) resolved.set(pattern.pattern, pattern);
-	}
-	return Array.from(resolved.values());
-}
-
-/**
- * Whether a factory without replay, of another pattern, also produces `logical`.
- * @param {string} logical
- * @param {TopicPattern} own
- */
-function _producedByOtherFactory(logical, own) {
-	if (_pendingOtherPatterns.size !== 0) _otherFactoryList = _flushPatterns(_pendingOtherPatterns, _resolvedOtherPatterns);
-	const len = _otherFactoryList.length;
-	for (let i = 0; i < len; i++) {
-		const other = _otherFactoryList[i];
-		if (other.pattern === own.pattern || !logical.startsWith(other.prefix) || !other.verify(logical)) continue;
-		if (!own.inferred && !other.inferred) return true;
-		// An inferred shape can be as loose as its check. The factory that
-		// supplies more of the name itself is the one meant.
-		if (/** @type {Function} */ (other.literal)(logical) > /** @type {Function} */ (own.literal)(logical)) return true;
-	}
-	return false;
 }
 
 /** @internal Fast-path check for whether any replay topic or pattern exists. */
@@ -379,13 +295,12 @@ export function _wouldReplayPublish(platform, topic, logical) {
 	const replay = platform && /** @type {any} */ (platform).replay;
 	if (!replay || typeof replay.publish !== 'function' || /** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
 	if (logical !== undefined) {
-		if (_replayEligibleTopics.has(logical) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic))) return true;
-		return (_replayPatternList.length !== 0 || _pendingReplayPatterns.size !== 0) && _matchesReplayPattern(logical);
+		return _replayEligibleTopics.has(logical) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic)) || _isReplayName(logical);
 	}
 	if (_replayEligibleTopics.has(topic) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic))) return true;
 	const resolved = _logicalForWire(topic);
 	if (resolved !== topic && _replayEligibleTopics.has(resolved)) return true;
-	return (_replayPatternList.length !== 0 || _pendingReplayPatterns.size !== 0) && _matchesReplayPattern(resolved);
+	return _isReplayName(resolved);
 }
 
 /** @internal Number of retained replay topic entries. */
@@ -393,33 +308,19 @@ export function _registeredReplayTopicCount() {
 	return _replayEligibleTopics.size + _replayWireTopics.size;
 }
 
-/** @param {string} logical */
-function _matchesReplayPattern(logical) {
-	return _replayPatternFor(logical) !== null;
-}
-
-// Answers for a namespace another policy already decides.
-const _FAMILY = Object.freeze({ pattern: '', prefix: '', verify: () => true });
-
-/** @param {string} logical @returns {TopicPattern | null} */
-function _replayPatternFor(logical) {
-	if (_pendingReplayPatterns.size !== 0) _replayPatternList = _flushPatterns(_pendingReplayPatterns, _resolvedReplayPatterns);
-	const len = _replayPatternList.length;
-	if (len === 0 || typeof logical !== 'string') return null;
+/**
+ * Whether a family, a projecting stream or a topic function stores this name.
+ * A topic declared as a string answers for itself.
+ * @param {string} logical
+ */
+function _isReplayName(logical) {
+	if (!_hasNameRules || typeof logical !== 'string') return false;
 	const family = topicFamily(logical);
-	if (family) return family.replay ? _FAMILY : null;
-	/** @type {TopicPattern | null} */
-	let inferred = null;
-	for (let i = 0; i < len; i++) {
-		const own = _replayPatternList[i];
-		if (!logical.startsWith(own.prefix) || !own.verify(logical)) continue;
-		// Projection selectors check all current owners themselves. A stale
-		// pre-reload non-replay pattern cannot veto that current decision.
-		if (own.ownerVerified) return _declaredStreamTopic.has(logical) ? null : own;
-		if (!own.inferred) return _declaredStreamTopic.has(logical) || _producedByOtherFactory(logical, own) ? null : own;
-		if (inferred === null || /** @type {Function} */ (own.literal)(logical) > /** @type {Function} */ (inferred.literal)(logical)) inferred = own;
-	}
-	return inferred === null || _declaredStreamTopic.has(logical) || _producedByOtherFactory(logical, inferred) ? null : inferred;
+	if (family) return !!family.replay;
+	if (_declaredStreamTopic.has(logical)) return false;
+	if (_hasProjectedReplay && _resolveTransform(logical, logical)?.projectionReplay === true) return true;
+	const shared = logical.charCodeAt(0) === 64 && logical.startsWith(_SHARED_TOPIC_NS);
+	return _ownerReplays(shared ? logical.slice(_SHARED_TOPIC_NS.length) : logical, shared);
 }
 
 /** @param {string} topic */
@@ -461,9 +362,10 @@ function _maybeReplayPlainSlow(platform, topic, event, data, options) {
 		}
 		return false;
 	}
-	const pattern = _replayPatternFor(topic);
+	const stored = _isReplayName(topic);
 	_observeReplayBuffer(replay);
-	if (pattern === null || /** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
+	_noteUnknownOwners();
+	if (!stored || /** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
 	return _dispatchReplay(platform, replay, topic, event, data, options);
 }
 
@@ -497,7 +399,7 @@ function _maybeReplaySlow(platform, topic, event, data, options) {
 		const isTenantStripped = logical !== topic;
 		if (isTenantStripped && (logical.startsWith(_SHARED_TOPIC_NS) || logical.startsWith(_TENANT_TOPIC_NS))) return false;
 		const registered = logical !== topic && _replayEligibleTopics.has(logical);
-		if (!registered && _replayPatternList.length === 0 && _pendingReplayPatterns.size === 0 && _replayUnbufferedTopics.size === 0) return false;
+		if (!registered && !_hasNameRules && _replayUnbufferedTopics.size === 0) return false;
 		return _publishReplayCandidate(platform, topic, event, data, logical, registered, options);
 	}
 	return _publishReplayCandidate(platform, topic, event, data, topic, false, options);
@@ -519,7 +421,7 @@ export function _maybeReplayPublishScoped(platform, topic, event, data, logical,
 	if (!_hasAnyReplay) return false;
 	const registered = _replayEligibleTopics.has(logical)
 		|| (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic));
-	if (!registered && _replayPatternList.length === 0 && _pendingReplayPatterns.size === 0 && _replayUnbufferedTopics.size === 0) return false;
+	if (!registered && !_hasNameRules && _replayUnbufferedTopics.size === 0) return false;
 	return _publishReplayCandidate(platform, topic, event, data, logical, registered, options);
 }
 
@@ -541,18 +443,19 @@ function _warnMissingReplay(topic, logical) {
 function _publishReplayCandidate(platform, topic, event, data, logical, registered, options) {
 	const replay = platform && /** @type {any} */ (platform).replay;
 	if (!replay || typeof replay.publish !== 'function') {
-		// Without a buffer only the missing-extension warning needs an answer,
-		// and a pattern match never warns: internal streams declare factory
-		// topics with an implicit buffer, and a user's factory stream warns once
-		// a subscribe resolves its topic. So no pattern is evaluated here.
+		// Without a buffer only the missing-extension warning needs an answer.
+		// Internal streams declare topic functions with an implicit buffer, and a
+		// user's stream warns once a subscribe resolves its topic, so no topic
+		// function is asked here.
 		if (!_IS_DEV || _implicitReplayTopics.has(logical)) return false;
 		if (!registered && (_replayUnbufferedTopics.size === 0 || !_replayUnbufferedTopics.has(logical))) return false;
 		_warnMissingReplay(topic, logical);
 		return false;
 	}
-	const pattern = registered ? undefined : _replayPatternFor(logical);
+	const stored = registered || _isReplayName(logical);
 	_observeReplayBuffer(replay);
-	if (pattern === null || /** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
+	_noteUnknownOwners();
+	if (!stored || /** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
 	return _dispatchReplay(platform, replay, topic, event, data, options);
 }
 
@@ -684,8 +587,9 @@ export function _confirmedReplayPublish(platform, topic, event, data) {
 	const logical = _logicalForWire(topic);
 	const registered = _replayEligibleTopics.has(logical)
 		|| (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic));
-	const matched = registered || _matchesReplayPattern(logical);
+	const matched = registered || _isReplayName(logical);
 	_observeReplayBuffer(replay);
+	_noteUnknownOwners();
 	if (!matched) return false;
 	return Promise.resolve(_writeReplay(platform, replay, topic, event, data, undefined));
 }
@@ -700,103 +604,18 @@ export function _resetReplayRouting() {
 	_replayWireTopics.clear();
 	_replayReservations.clear();
 	_replayUnbufferedTopics.clear();
-	_pendingReplayPatterns.clear();
-	_resolvedReplayPatterns.clear();
-	_replayPatternList = [];
-	_pendingOtherPatterns.clear();
-	_resolvedOtherPatterns.clear();
-	_otherFactoryList = [];
+	_hasNameRules = _hasProjectedReplay = false;
 	_sharedBuffer = false;
-	_unresolvedFactories.clear();
-	_unresolvedReported.clear();
-	_notedStreams = new WeakSet();
+	_forgetUnresolvedReplay();
 	_replayMissingWarned.clear();
 	_implicitReplayTopics.clear();
 	_hasPlainSlow = false;
 	_hasAnyReplay = false;
 }
 
-function _recomputeReplayFlags() {
-	let hasPlainWire = false;
-	for (const topic of _replayWireTopics) {
-		if (topic.charCodeAt(0) !== 64) { hasPlainWire = true; break; }
-	}
-	let hasPlainUnbuffered = false;
-	for (const topic of _replayUnbufferedTopics) {
-		if (topic.charCodeAt(0) !== 64) { hasPlainUnbuffered = true; break; }
-	}
-	_hasPlainSlow = _replayPatternList.length > 0 || _pendingReplayPatterns.size > 0 || hasPlainWire || hasPlainUnbuffered;
-	_hasAnyReplay = _replayEligibleTopics.size > 0 || _replayWireTopics.size > 0 || _replayPatternList.length > 0 || _pendingReplayPatterns.size > 0 || _replayUnbufferedTopics.size > 0;
-}
-
-/** @internal Capture pending and resolved module pattern state before a dev HMR reload. */
-export function _snapshotPendingReplayPatterns() {
-	/** @type {Map<string | symbol, TopicPattern>} */
-	const resolvedReplay = new Map();
-	for (const [k, v] of _resolvedReplayPatterns) {
-		if (!v.family) resolvedReplay.set(k, v);
-	}
-	return {
-		replay: new Map(_pendingReplayPatterns),
-		other: new Map(_pendingOtherPatterns),
-		resolvedReplay,
-		resolvedOther: new Map(_resolvedOtherPatterns),
-		unresolvedFactories: new Set(_unresolvedFactories),
-		unresolvedReported: new Set(_unresolvedReported)
-	};
-}
-
-/** @internal Drop module-registered pattern resolvers and resolved patterns during dev HMR teardown. */
-export function _clearPendingReplayPatterns() {
-	_pendingReplayPatterns.clear();
-	_pendingOtherPatterns.clear();
-	for (const [k, v] of _resolvedReplayPatterns) {
-		if (!v.family) _resolvedReplayPatterns.delete(k);
-	}
-	_replayPatternList = Array.from(_resolvedReplayPatterns.values());
-	_resolvedOtherPatterns.clear();
-	_otherFactoryList = [];
+/** Report again after a development reload. */
+export function _forgetUnresolvedReplay() {
 	_unresolvedFactories.clear();
 	_unresolvedReported.clear();
 	_notedStreams = new WeakSet();
-	_recomputeReplayFlags();
-}
-
-/** @internal Restore module pattern state after a failed dev HMR reload. */
-export function _restorePendingReplayPatterns(saved) {
-	_pendingReplayPatterns.clear();
-	if (saved?.replay) {
-		for (const [k, v] of saved.replay) _pendingReplayPatterns.set(k, v);
-	}
-	_pendingOtherPatterns.clear();
-	if (saved?.other) {
-		for (const [k, v] of saved.other) _pendingOtherPatterns.set(k, v);
-	}
-	for (const [k, v] of _resolvedReplayPatterns) {
-		if (!v.family) _resolvedReplayPatterns.delete(k);
-	}
-	if (saved?.resolvedReplay) {
-		for (const [k, v] of saved.resolvedReplay) _resolvedReplayPatterns.set(k, v);
-	}
-	_replayPatternList = Array.from(_resolvedReplayPatterns.values());
-	_resolvedOtherPatterns.clear();
-	if (saved?.resolvedOther) {
-		for (const [k, v] of saved.resolvedOther) _resolvedOtherPatterns.set(k, v);
-	}
-	_otherFactoryList = Array.from(_resolvedOtherPatterns.values());
-	_unresolvedFactories.clear();
-	if (saved?.unresolvedFactories) {
-		for (const factory of saved.unresolvedFactories) _unresolvedFactories.add(factory);
-	}
-	_unresolvedReported.clear();
-	if (saved?.unresolvedReported) {
-		for (const path of saved.unresolvedReported) _unresolvedReported.add(path);
-	}
-	_notedStreams = new WeakSet();
-	_recomputeReplayFlags();
-}
-
-/** @internal Count of pending (unflushed) pattern resolvers. Tests only. */
-export function _pendingReplayPatternCount() {
-	return _pendingReplayPatterns.size + _pendingOtherPatterns.size;
 }

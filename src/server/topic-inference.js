@@ -7,8 +7,6 @@
 
 /** Calls spent on one topic name for one function. */
 export const INFERENCE_CALLS = 64;
-/** Topic names a function remembers its answer for. */
-export const INFERENCE_NAMES = 4096;
 /** Learned argument positions, newest first. */
 const LAYOUTS_MAX = 16;
 const NAME_MAX = 512;
@@ -193,8 +191,6 @@ function* assignments(slots, count) {
 export function createTopicInference(call, arity) {
 	/** @type {{ slots: Slot[], convert: number }[]} */
 	let layouts = [];
-	/** @type {Map<string, number>} */
-	const answers = new Map();
 
 	/** @param {string} topic @param {Slot[]} slots @param {string[]} texts @param {any[]} args @param {number} size @param {number} leadingIdx */
 	function verifyHit(topic, slots, texts, args, size, leadingIdx) {
@@ -317,12 +313,5 @@ export function createTopicInference(call, arity) {
 		return -1;
 	}
 
-	return topic => {
-		const known = answers.get(topic);
-		if (known !== undefined) return known;
-		const size = infer(topic);
-		if (answers.size === INFERENCE_NAMES) answers.delete(answers.keys().next().value);
-		answers.set(topic, size);
-		return size;
-	};
+	return infer;
 }

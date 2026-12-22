@@ -1626,11 +1626,11 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 
 - Severity: warn
 - Delivered to: operational event sink
-- Message patterns: <code>Only a process that served a subscriber of a topic stores its events for replay. Declare a topicMetadata family for the topics of this stream.</code>
-- Cause: The topic function of a replay stream reads the connection context or rejects every value taken from a published topic, so this worker cannot tell which topics belong to the stream.
-- Consequence: A worker without a subscriber for a topic delivers its events live but does not store them for replay. A client that reconnects can miss those events.
+- Message patterns: <code>The topic function of this stream does not show all its topics, so a process without a subscriber of a topic can miss events to store for replay. Start the name with literal text in the function and keep : and / out of its values, or declare a topicMetadata family.</code>
+- Cause: The topic function of a replay stream does not show all its topics: they begin with an argument, a variable or a `ctx` value, a helper builds them from `ctx` or an object, or a client subscribed with a value that contains `:` or `/`.
+- Consequence: A worker without a subscriber for a topic delivers its events live but can leave them out of the replay buffer. A client that reconnects can miss those events.
 - Automatic recovery: The worker stores events for a topic once one of its own clients has subscribed to it.
-- Next action: Build the topic from the stream arguments alone, or declare the prefix as a `topicMetadata` family with `replay: true` on every worker that publishes.
+- Next action: Start the name with literal text in the topic function itself, as in `(ctx, id) => 'inbox:' + check(id)`, and refuse values with `:` or `/` there, or declare the prefix as a `topicMetadata` family with `replay: true` on every worker that publishes.
 - Owning sources: [src/server/replay-routing.js](../src/server/replay-routing.js)
 
 <a id="diagnostic-replay.publish.incomplete"></a>

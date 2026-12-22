@@ -157,17 +157,19 @@ Set `platform.replay = createReplay(redisClient)` in your hooks. A worker that l
 | Declaration | When replay starts |
 | --- | --- |
 | `live.stream(topic, loader, { replay: true })` with a string | At declaration. |
-| Leading literal namespace and one argument per segment, e.g. `(ctx, roomId) => 'chat:' + roomId` | The pattern registers at declaration. |
-| Pure function whose primitive inputs round-trip through topic segments, such as a numeric validator (`Number(id)`) or `live.topic` | Any worker can verify a published name by calling the function with its segments. |
-| Factory that needs `ctx` or object arguments, or rejects its own output on re-entry | Replay starts when a local subscriber joins the resolved topic. |
+| A function whose names start with literal text, e.g. `(ctx, id) => 'inbox:' + uuid(id)` or `(ctx) => 'user:' + ctx.user.id` | At declaration, on every worker that loads the module. |
+| A helper that builds the whole name from its arguments, e.g. `(ctx, id) => TOPICS.inbox(id)` or `live.topic` | At declaration, for names the helper makes from their own parts. |
+| Any other function, e.g. `(ctx) => TOPICS.inbox(ctx.user.id)`, `(ctx) => ctx.user.inbox` or `(ctx, a, b) => a + ':' + b` | When a local subscriber joins the resolved topic. |
 
-A function accepting only lowercase input but emitting uppercase segments cannot round-trip. With a shared or async buffer or multiple workers, Realtime emits `replay.factory.unresolved` once per unresolved stream, even without local readers.
+A replay stream stores every published name that has its literal texts and as many parts between `:` and `/`, or that its function makes. With `'room:' + check(id)`, `room:5` is stored even if `check` refuses `5`, and `room:5:typing` is not. If your IDs contain `:` or `/` and the function reads `ctx`, declare a family instead. A stream or channel without `replay` keeps a name out of the buffer if its function makes the name and the replay stream's function does not, or if it has more text in it: with `'room-' + id` stored, `'room-' + id + '-typing'` is not. While a `piiRedact` stream exists whose names Realtime [cannot tell](redaction.md#protect-dynamic-topics-across-workers), a name the function refuses is only stored if its row was redacted.
 
-Across replicas, prefer functions that round-trip or declare a `topicMetadata` family so every publisher buffers the events.
+Realtime calls a helper with sample arguments and with the parts of published names, without a subscriber. One new name can take about 130 calls, and Realtime keeps the answers for up to 30,000 names. Keep topic functions synchronous, deterministic and free of side effects. Load what a helper checks against, such as a list of allowed rooms, before the first publish.
 
-Workers can call a topic function with published name segments and no `ctx`, even with no local subscribers. Keep it synchronous, deterministic and free of side effects.
+With a shared or async buffer or several workers, Realtime reports each stream of the last row once at startup as `replay.factory.unresolved`. A `topicMetadata` family with `replay` turns that off, because the topics may belong to it. Write the start in the topic function itself, or declare a [`topicMetadata` family](#shared-policies-for-high-cardinality-topics).
 
-Static, pattern-matched and inferred topics consume no exact-topic capacity.
+A stream with a `transform` follows its [projection](stream-options.md) instead: a static topic, a plain template or `transformTopic` is stored from declaration.
+
+Topics a worker recognizes consume no exact-topic capacity.
 
 ## Size exact-topic registries
 
