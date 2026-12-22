@@ -207,6 +207,16 @@ it.each(['hydrate', 'gap', 'reconnect'])('asks for page two again when the old p
 	expect([stream.hasMore, stream.cursor]).toEqual([true, 14]);
 });
 
+it('ends paging on a refreshed event with plain rows', async () => {
+	const topic = 'plain-refreshed';
+	await open(topic, ({ cursor }) => ({ data: rows((cursor ?? 0) + 1), hasMore: true, cursor: (cursor ?? 0) + 1 }));
+	expect(await stream.loadMore()).toBe(true);
+	server.platform.publish(topic, 'refreshed', rows(1));
+	await poll(() => stream.current).toEqual(rows(1));
+	expect([stream.hasMore, stream.cursor]).toEqual([false, null]);
+	expect(await stream.loadMore()).toBe(false);
+});
+
 it.each([[true, false], [false, false], [true, true], [false, true]])('follows the new cursor (hasMore %s, old page refused %s)', async (hasMore, refused) => {
 	const requests = [];
 	const gate = Promise.withResolvers();
