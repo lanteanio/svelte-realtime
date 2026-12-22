@@ -63,8 +63,9 @@ const toStore = /* @__PURE__ */ optionalStore('toStore');
 const _SVELTE5_CLIENT = null;
 // A direct ESM import can hydrate inside $derived before the lifecycle
 // probe loads. Keep this a namespace lookup since Svelte 4 lacks untrack.
-const client = _SVELTE5_CLIENT ?? Svelte;
-export const _untrack = client.untrack ?? (fn => fn());
+// The plugin replaces it too, or a build would keep every Svelte export.
+const _SVELTE = Svelte;
+export const _untrack = _SVELTE.untrack ?? (fn => fn());
 /** @type {any} */
 let runtime;
 let fallback = false;

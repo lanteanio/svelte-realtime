@@ -13,6 +13,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { _generateClientStubs } from '../src/vite/codegen-client.js';
 import { _writeOfflineFlag } from '../src/vite/offline-flag.js';
+import { _writeSvelte5Client } from '../src/vite/svelte5-client.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const ENTRY = '\0size-entry';
@@ -21,8 +22,9 @@ const ENTRY = '\0size-entry';
  * @param {string} code Entry source; `#/` stands for this package's src/, and
  *   `svelte-realtime/<subpath>` resolves through package.json exports
  * @param {boolean} [offlineLeftOut]
+ * @param {boolean} [svelte5] Supply the client runtime as the Vite plugin does
  */
-async function measure(code, offlineLeftOut = false) {
+async function measure(code, offlineLeftOut = false, svelte5 = false) {
 	const source = code.replaceAll('#/', join(root, 'src').split(sep).join('/') + '/');
 	const bundle = await rolldown({
 		input: ENTRY,
@@ -33,6 +35,7 @@ async function measure(code, offlineLeftOut = false) {
 		transform: { define: { 'import.meta.env.PROD': 'true', 'import.meta.env.DEV': 'false', 'import.meta.env.SSR': 'false', 'import.meta.env.MODE': '"production"' } },
 		plugins: [
 			...(offlineLeftOut ? [{ name: 'offline-left-out', transform: (code) => _writeOfflineFlag(code, false) }] : []),
+			...(svelte5 ? [{ name: 'svelte5-client', transform: _writeSvelte5Client }] : []),
 			{ name: 'size-entry', resolveId: (id) => (id === ENTRY ? id : null), load: (id) => (id === ENTRY ? source : null) },
 			{
 				name: 'compile-runes',
@@ -54,7 +57,7 @@ async function measure(code, offlineLeftOut = false) {
 			.filter((id) => id !== ENTRY)
 			.map((id) => relative(root, id).split(sep).join('/'))
 			.sort();
-		return { modules, brotli, lazyChunks: chunks.length - 1, hasReplay: chunks.some((chunk) => chunk.code.includes('beforeReplay')) };
+		return { modules, brotli, lazyChunks: chunks.length - 1, hasReplay: chunks.some((chunk) => chunk.code.includes('beforeReplay')), code: entry.code };
 	} finally {
 		await bundle.close();
 	}
@@ -97,6 +100,16 @@ describe('browser bundle composition', () => {
 		const result = await measure("import { __rpc } from '#/client.js'; export const ping = __rpc('chat/ping');", true);
 		expect(result.modules).toContain('src/client/rpc.js');
 		expect(result.modules).not.toContain('src/client/current.js');
+	});
+
+	it('imports the whole of svelte only without the client runtime from the plugin', async () => {
+		const source = "import { __stream } from '#/client.js'; export const stream = __stream('todos');";
+		// An import of the namespace keeps every export in the app's bundle.
+		const namespace = /import\s*\*\s*as\s*[\w$]+\s*from\s*["']svelte["']/;
+		expect((await measure(source)).code).toMatch(namespace);
+		const built = (await measure(source, false, true)).code;
+		expect(built).toMatch(/["']svelte\/internal\/client["']/);
+		expect(built).not.toMatch(namespace);
 	});
 
 	it('keeps stream jitter and quiescence tracking without system health stores', async () => {

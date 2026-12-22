@@ -8,6 +8,7 @@ const _SVELTE5_CLIENT = {
 	render_effect: __srt.render_effect, mutable_source: __srt.mutable_source,
 	untrack: __srt.untrack, derived: __srt.derived, effect_root: __srt.effect_root
 };`;
+const SVELTE_MARKER = 'const _SVELTE = Svelte;';
 const CURRENT_FILE_FILTER = /[\\/]client[\\/]current\.js(?:\?|$)/;
 
 /**
@@ -28,7 +29,8 @@ export function _isCurrentModule(id) {
  */
 export function _writeSvelte5Client(code) {
 	if (!code.includes(RUNTIME_MARKER)) return null;
-	return code.replace(RUNTIME_MARKER, RUNTIME_IMPORT);
+	return code.replace(RUNTIME_MARKER, RUNTIME_IMPORT)
+		.replace(SVELTE_MARKER, 'const _SVELTE = _SVELTE5_CLIENT;');
 }
 
 /**
