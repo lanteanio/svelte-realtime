@@ -441,6 +441,9 @@ const _smoothClustersWired = new WeakSet();
 /** How long an entity waits without an owner for an older tab to rejoin. */
 const _SMOOTH_HANDOVER_MS = 5000;
 
+/** How often the older tabs are prompted again meanwhile. */
+const _SMOOTH_HANDOVER_PROMPT_MS = 1000;
+
 /** Check ownership again after each missed reply, through the default 10 s lease. */
 const _SMOOTH_SYNC_TIMEOUT_MS = 2000;
 const _SMOOTH_SYNC_WINDOW_MS = 12000;
@@ -1936,7 +1939,7 @@ function _smoothNotifyStandby(rec, key, localEdge) {
 	if (hasSurrogate && !localEdge) {
 		const cluster = rec.platform && rec.platform.smooth;
 		if (cluster && _smoothOwnerValid(rec) && typeof cluster.relayBroadcast === 'function') {
-			cluster.relayBroadcast(rec.wireTopic, 'resync', { key }, undefined, rec.eventSeq++, rec.ownerEpoch);
+			_smoothSendSyncFrame(rec, () => cluster.relayBroadcast(rec.wireTopic, 'resync', { key }, undefined, rec.eventSeq++, rec.ownerEpoch));
 		}
 	}
 }
@@ -1984,7 +1987,17 @@ function _smoothStartHandover(rec, key, sentinelWs, localEdge, closing) {
 	const map = rec.handovers ??= new Map();
 	const handover = { timer: null, ws: sentinelWs, localEdge, closing };
 	map.set(key, handover);
-	handover.timer = setTimer(() => _smoothFinishHandover(rec, key, handover), _SMOOTH_HANDOVER_MS);
+	// A tab whose own join is still running misses the first prompt.
+	let left = _SMOOTH_HANDOVER_MS;
+	const wait = () => {
+		handover.timer = setTimer(() => {
+			left -= _SMOOTH_HANDOVER_PROMPT_MS;
+			if (left <= 0) { _smoothFinishHandover(rec, key, handover); return; }
+			wait();
+			_smoothNotifyStandby(rec, key, localEdge);
+		}, _SMOOTH_HANDOVER_PROMPT_MS);
+	};
+	wait();
 	_smoothNotifyStandby(rec, key, localEdge);
 }
 
@@ -2107,7 +2120,7 @@ function _smoothEnsureJoined(rec, key, ws, initial, view = undefined, order = 0)
 		if (_isSmoothSurrogate(previousWs)) {
 			const cluster = rec.platform && rec.platform.smooth;
 			if (cluster && _smoothOwnerValid(rec) && typeof cluster.relayBroadcast === 'function') {
-				cluster.relayBroadcast(rec.wireTopic, '__displaced', { key, origin: previousWs.originInstance }, undefined, rec.eventSeq++, rec.ownerEpoch);
+				_smoothSendSyncFrame(rec, () => cluster.relayBroadcast(rec.wireTopic, '__displaced', { key, origin: previousWs.originInstance }, undefined, rec.eventSeq++, rec.ownerEpoch));
 			}
 		}
 	}
@@ -5641,9 +5654,9 @@ function _ensureSmoothCluster(smooth) {
 			let ack = 0;
 			if (!observer) {
 				const surrogate = _smoothSurrogate(rec, originInstance, identity);
-				if (typeof corr === 'string' && surrogate.syncCorr === corr) {
+				const entity = rec.authority.get(identity);
+				if (typeof corr === 'string' && surrogate.syncCorr === corr && !entity?.ws?.__smoothHandover) {
 					// The reply was lost. A retry must not displace a newer join.
-					const entity = rec.authority.get(identity);
 					if (entity?.ws !== surrogate) return;
 					ack = entity.lastAckedId;
 				} else {

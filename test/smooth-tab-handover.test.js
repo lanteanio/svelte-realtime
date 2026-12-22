@@ -247,6 +247,65 @@ describe('live.smooth multi-tab handover (unit)', () => {
 		expect(_smoothTopics.has('handover:edge2')).toBe(false);
 	});
 
+	it('prompts the older tab again each second until it rejoins', async () => {
+		const { name } = declareSmooth();
+		const platform = wirePlatform();
+		const tab1 = mockWs({ id: 'ann' });
+		const tab2 = mockWs({ id: 'ann' });
+		await call(tab1, platform, name + '/shape/__smooth/sync', ['again']);
+		await call(tab2, platform, name + '/shape/__smooth/sync', ['again']);
+		const prompts = () => platform.wireSent.filter((m) => m.event === 'resync' && m.ws === tab1).length;
+		close(tab2, { platform });
+		expect(prompts()).toBe(1);
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(prompts()).toBe(3);
+
+		expect((await call(tab1, platform, name + '/shape/__smooth/sync', ['again'])).ok).toBe(true);
+		await vi.advanceTimersByTimeAsync(6000);
+		expect(prompts()).toBe(3);
+		expect(_smoothTopics.get('handover:again').authority.get('ann')?.ws).toBe(tab1);
+	});
+
+	it('gives the kept entity to a join whose reply was lost, and survives a coordinator that throws', async () => {
+		let handlers;
+		const relayBroadcast = vi.fn();
+		const sendSyncReply = vi.fn();
+		const platform = wirePlatform();
+		platform.smooth = {
+			ownershipVersion: 1,
+			instanceId: 'owner-4',
+			acquireOwner: async () => ({ epoch: '1', leaseMs: 10000 }),
+			renewOwner: async () => ({ epoch: '1', leaseMs: 10000 }),
+			releaseOwner() {},
+			onMessage(h) { handlers = h; },
+			sendSyncReply,
+			relayBroadcast,
+			relayAck() {}
+		};
+		const { name } = declareSmooth({ initial: { x: 7, y: 0 } });
+		const bob = mockWs({ id: 'bob' });
+		await call(bob, platform, name + '/shape/__smooth/sync', ['retry']);
+		const wire = '__smooth:handover:retry';
+		handlers.onSync(wire, 'ann', 'edge-1', 'edge-1:1');
+		handlers.onSync(wire, 'ann', 'edge-2', 'edge-2:1');
+		handlers.onCommand(wire, 'ann', 'edge-2', [{ id: 1, cmd: { dx: 13 } }]);
+		await vi.advanceTimersByTimeAsync(25);
+
+		relayBroadcast.mockImplementation((_wire, event) => { if (event === 'resync') throw new Error('Redis is away'); });
+		handlers.onLeave(wire, 'ann', 'edge-2');
+		await vi.advanceTimersByTimeAsync(1500);
+		const rec = _smoothTopics.get('handover:retry');
+		expect(relayBroadcast.mock.calls.filter((c) => c[1] === 'resync')).toHaveLength(2);
+		expect(rec.handovers.size).toBe(1);
+
+		sendSyncReply.mockClear();
+		handlers.onSync(wire, 'ann', 'edge-1', 'edge-1:1');
+		expect(sendSyncReply).toHaveBeenCalledTimes(1);
+		expect(sendSyncReply.mock.calls[0][3].states.find((s) => s.key === 'ann').state).toEqual({ x: 20, y: 0 });
+		expect(rec.authority.get('ann').ws.originInstance).toBe('edge-1');
+		expect(rec.handovers).toBe(null);
+	});
+
 	it('preserves first tab when a failed second-tab join on a non-owner sends onLeave to the owner', async () => {
 		let handlers;
 		const relayed = [];
