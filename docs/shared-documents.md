@@ -197,7 +197,7 @@ and how to opt into typed state vectors and replies with `binaryBytes: true`.
 
 ## Persistence and ownership
 
-Each worker serves its own replica and relays edits to peers. With `persist` and a coordinator that offers `persistWithLease`, the worker takes a lease for each write. It syncs with peers, merges the stored snapshot into its replica and sends recovered edits to local subscribers and peers. It then writes the current full state. The Redis coordinator renews the lease during storage and releases it when the write settles. Budget for a snapshot read and a sync round per write. Redis Cluster waits the full sync window, 2 seconds by default.
+Each worker serves its own replica and relays edits to peers. With `persist` and a coordinator that offers `persistWithLease`, the worker takes a lease for each write. It merges the stored snapshot into its replica and sends recovered edits to local subscribers and peers. It then writes the current full state. The Redis coordinator renews the lease during storage, releases it when the write settles and syncs with the other workers first if one of them wrote in between. Budget for a snapshot read per write.
 
 `load` and `store` have 60 seconds together. After that their signal aborts, another worker can take the lease, and the failure is reported and retried like any other.
 
@@ -210,10 +210,34 @@ If another worker holds the lease, the replica stays in memory even after the la
 To prevent that overwrite, merge updates atomically in storage or enforce both checks below in the same transaction that writes the snapshot.
 
 1. Store the numeric fence in a 64-bit integer column and require `stored_fence < incoming_fence`. Fences can skip values.
-2. Require the exact revision read by the merge load, then advance it. If that read found no row, insert only if still absent. A `WeakMap` keyed by `signal` can carry the revision between hooks. This check also protects against a stalled writer with a larger fence after Redis loses its counter and the clock moves backwards.
+2. Require the exact revision read by the merge load, then advance it. If that read found no row, insert only if still absent. This check also protects against a stalled writer with a larger fence after Redis loses its counter and the clock moves backwards.
+
+In PostgreSQL, with `fence bigint` and `revision bigint` next to the snapshot, a `WeakMap` keyed by `signal` carries the revision between the hooks. The example needs a coordinator with `persistWithLease`. Without one the third argument is missing.
+
+```js
+const revisions = new WeakMap();
+
+const persist = {
+  async load(topic, { signal }) {
+    const { rows: [saved] } = await pool.query(
+      'SELECT state, revision FROM documents WHERE topic = $1', [topic]);
+    revisions.set(signal, saved?.revision);
+    return saved?.state;
+  },
+  async store(topic, bytes, { fence, signal }) {
+    const revision = revisions.get(signal);
+    const { rowCount } = revision === undefined
+      ? await pool.query(`INSERT INTO documents (topic, state, fence, revision)
+          VALUES ($1, $2, $3, 1) ON CONFLICT DO NOTHING`, [topic, bytes, fence])
+      : await pool.query(`UPDATE documents SET state = $2, fence = $3, revision = revision + 1
+          WHERE topic = $1 AND fence < $3 AND revision = $4`, [topic, bytes, fence, revision]);
+    if (rowCount === 0) throw new Error('Another worker saved this document');
+  }
+};
+```
 
 Throw on a conflict or an uncertain result so the next attempt reloads and merges. Return `false` only when the edits are safe elsewhere and an idle replica may unload. For [erasure](right-to-erasure.md), drop the replica on every worker and drain outstanding writes before deleting durable data.
 
-Two-argument stores still run but receive no protection from late writes unless they merge atomically. A single worker without a coordinator and older coordinators call `store(topic, bytes)` without lease information. `acquirePersistDetailed` still merges the snapshot on a fresh lease. With only `acquirePersist`, an edit missing from the relay can be overwritten. Upgrade all writers before relying on fences.
+Two-argument stores still run but receive no protection from late writes unless they merge atomically. A single worker without a coordinator and older coordinators call `store(topic, bytes)` without the third argument. `acquirePersistDetailed` still merges the snapshot on a fresh lease. With only `acquirePersist`, an edit missing from the relay can be overwritten. Upgrade all writers before relying on fences.
 
 The stores use rune classes and require Svelte 5.
