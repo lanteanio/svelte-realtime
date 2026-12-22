@@ -4,7 +4,7 @@ import { inventoryMarkdown, inventoryTypeDocs } from '../../scripts/check-doc-co
 
 const AsyncFunction = (async () => {}).constructor;
 
-/** The one js or svelte example of a guide or declaration file that contains `text`. */
+/** The one example of a guide or declaration file that contains `text`. */
 export function findExample(document, text) {
 	const source = readFileSync(new URL('../../' + document, import.meta.url), 'utf8');
 	const inventory = document.endsWith('.d.ts') ? inventoryTypeDocs : inventoryMarkdown;
@@ -18,13 +18,14 @@ export function findExample(document, text) {
  *
  * @param {{ content: string, language: string }} example
  * @param {Record<string, any>} modules what its import statements give
- * @param {Record<string, any>} app names the example takes from the app around it
+ * @param {Record<string, any>} app names the example takes from the app around it, unless it imports them
  */
 export async function runExample(example, modules = {}, app = {}) {
 	let code = example.content;
 	if (example.language === 'svelte') code = /<script[^>]*>([\s\S]*?)<\/script>/.exec(code)[1];
 	const program = acorn.parse(code, { ecmaVersion: 'latest', sourceType: 'module' });
 	const exported = [];
+	const given = { ...app };
 	for (const node of program.body.toReversed()) {
 		let replacement;
 		if (node.type === 'ImportDeclaration') {
@@ -32,6 +33,7 @@ export async function runExample(example, modules = {}, app = {}) {
 			if (!module) throw new Error('No module for ' + node.source.value);
 			const names = node.specifiers.map(({ imported, local }) => {
 				if (!(imported.name in module)) throw new Error(node.source.value + ' has no ' + imported.name);
+				delete given[local.name];
 				return `${imported.name}: ${local.name}`;
 			});
 			replacement = `const { ${names.join(', ')} } = $modules[${node.source.raw}];`;
@@ -45,5 +47,5 @@ export async function runExample(example, modules = {}, app = {}) {
 		} else continue;
 		code = code.slice(0, node.start) + replacement + code.slice(node.end);
 	}
-	return new AsyncFunction('$modules', ...Object.keys(app), `${code}\nreturn { ${exported.join(', ')} };`)(modules, ...Object.values(app));
+	return new AsyncFunction('$modules', ...Object.keys(given), `${code}\nreturn { ${exported.join(', ')} };`)(modules, ...Object.values(given));
 }

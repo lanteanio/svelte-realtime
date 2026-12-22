@@ -195,7 +195,9 @@ This covers events published before the first subscription and while all readers
 import { live, realtime } from 'svelte-realtime/server';
 
 // Share the policy between the hooks and the stream declaration.
-const redact = ({ id, title }) => ({ id, title });
+const row = ({ id, title }) => ({ id, title });
+// The first load passes the whole list, a live event passes one row.
+const redact = (data) => Array.isArray(data) ? data.map(row) : row(data);
 const policy = { replay: true, piiRedact: redact };
 
 export const hooks = realtime({

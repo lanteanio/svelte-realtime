@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
+import { findExample, runExample } from './helpers/doc-example.js';
 
 const reader = { id: 'reader', namespace: 'archive' };
 let api, server, nextCall, nextUser;
@@ -357,4 +358,20 @@ it('drops an asynchronous projection and consumes a rejected error hook', async 
 	api.publish('archive:cold', 'created', { id: 'one', private: 'example' });
 	expect(onError).toHaveBeenCalledWith(expect.any(TypeError), null, 'archive:cold');
 	expect(await server.platform.replay.seq('archive:cold')).toBe(0);
+});
+
+it('loads and publishes rows of the documented family policy without their other columns', async () => {
+	let options;
+	const { entries } = await runExample(findExample('docs/delta-sync.md', "prefix: 'archive:'"),
+		{ 'svelte-realtime/server': { live: api.live, realtime: (value) => { options = value; } } },
+		{ loadEntries: async (org, room) => [1, 2].map((id) => ({ id, title: org + ' ' + room, secret: 'private' })) });
+	api.__register('archive/entries', entries);
+	await start(undefined, options.topicMetadata);
+	const loaded = [{ id: 1, title: 'acme r1' }, { id: 2, title: 'acme r1' }];
+	const client = await connect({ id: 'reader', org: 'acme' });
+	expect(await subscribe(client, 'archive/entries', ['r1'])).toMatchObject({ ok: true, data: loaded });
+	api.publish('archive:acme:r1', 'created', { id: 3, title: 'New', secret: 'private' });
+	await vi.waitFor(() => expect(client.frames.find(({ event }) => event === 'created')?.data).toEqual({ id: 3, title: 'New' }));
+	expect(await subscribe(await connect({ id: 'later', org: 'acme' }), 'archive/entries', ['r1'])).toMatchObject({ ok: true, data: loaded });
+	expect(JSON.stringify(client.frames)).not.toContain('private');
 });
