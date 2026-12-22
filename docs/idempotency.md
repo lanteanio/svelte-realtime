@@ -46,7 +46,7 @@ For multiple instances, pass `store: createIdempotencyStore(redis)` from `svelte
 
 Store keys now start with `rpc2:`. They separate the tenant, RPC path, caller and request key without NUL bytes, so PostgreSQL can store them as text. Anonymous calls, authenticated calls and application-defined `keyFrom` values use separate namespaces. Treat the full stored key as opaque.
 
-**Upgrading from `0.6.0-next.93` or earlier causes a one-time cold miss per durable key.** Old records expire on their normal schedule. During a rolling deploy, old and new workers cannot reuse each other's results. A retry routed to the other version can repeat the effect. Drain outstanding retries before switching workers or enforce uniqueness at the point where the effect commits.
+**Upgrading from 0.5 or from `0.6.0-next.93` and earlier causes a one-time cold miss per durable key.** Rolling back does the same. Old records expire on their normal schedule. During a rolling deploy, old and new workers cannot reuse each other's results. A retry routed to the other version can repeat the effect. Drain outstanding retries before switching workers or enforce uniqueness at the point where the effect commits.
 
 ## Concurrent requests and isolation
 
