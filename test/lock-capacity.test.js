@@ -88,6 +88,7 @@ describe('bounded lock queues', () => {
     gate.resolve();
     await Promise.all([holder, ...waiting, replacement]);
     expect(entered).toEqual(['holder', ...[0, 1, 2].filter(i => i !== expired), 'replacement']);
+    await vi.advanceTimersByTimeAsync(0);
     expect(vi.getTimerCount()).toBe(0);
   });
 

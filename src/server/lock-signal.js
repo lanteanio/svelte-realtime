@@ -1,12 +1,31 @@
 // @ts-check
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { setImmediateTimer } from '../shared/runtime.js';
 
 /**
- * The innermost `live.lock` the running code is in. A bundle can load this
- * module twice, and both copies must see the same locks.
- * @type {AsyncLocalStorage<HeldLock>}
+ * The innermost `live.lock` the running code is in, and how many locks are
+ * held. A bundle can load this module twice, and both copies must see the
+ * same locks.
+ * @type {AsyncLocalStorage<HeldLock | undefined> & { held: number }}
  */
-const _scope = /** @type {any} */ (globalThis)[Symbol.for('svelte-realtime.lock-scope')] ??= new AsyncLocalStorage();
+const _scope = /** @type {any} */ (globalThis)[Symbol.for('svelte-realtime.lock-scope')] ??= Object.assign(new AsyncLocalStorage(), { held: 0 });
+
+// Before Node 24, `run` slows down every promise of the process until the
+// storage is disabled. Do that while no lock is held, once per turn.
+let _releasing = parseInt(process.versions.node) >= 24;
+function _releaseHooks() {
+	_releasing = false;
+	if (_scope.held === 0) _scope.disable();
+}
+
+/**
+ * Start work that a publish or an alarm triggers. It has a caller of its own,
+ * so the lock of the code that triggered it says nothing about it.
+ * @template {any[]} A
+ * @param {(...args: A) => any} fn
+ * @param {A} args
+ */
+export const _outsideLocks = (fn, ...args) => _scope.getStore() ? _scope.run(undefined, fn, ...args) : fn(...args);
 
 /**
  * Skip settled locks: work that a handler left running still carries its lock.
@@ -29,10 +48,10 @@ class HeldLock {
 		this.deadline = deadline;
 	}
 
-	/** Built on the first read. It also covers the outer locks that are still held then. */
+	/** Built on the first read. It also covers the outer locks that were held when this one started. */
 	get signal() {
 		if (this.#signal) return this.#signal;
-		const signals = [_stillHeld(this.parent)?.signal, this.lease, this.deadline].filter(signal => signal instanceof AbortSignal);
+		const signals = [this.parent?.signal, this.lease, this.deadline].filter(signal => signal instanceof AbortSignal);
 		return (this.#signal = signals.length === 1 ? signals[0] : AbortSignal.any(signals));
 	}
 }
@@ -40,9 +59,12 @@ class HeldLock {
 /** Read this where a lock is requested: some locks start a queued callback in the async context of the previous holder. */
 export const _currentLock = () => _stillHeld(_scope.getStore());
 
-/** `ctx.lockSignal`. It sits on the prototype of a call's context, and on any other object that is passed as one. */
+/**
+ * `ctx.lockSignal`. It sits on the prototype of a call's context, and on any other object that is passed as one.
+ * Work that a handler left running still reads the signal of its lock, or a loop that polls it would miss the loss.
+ */
 export const _lockSignalAccessor = {
-	get: () => _currentLock()?.signal,
+	get: () => _scope.getStore()?.signal,
 	/** @param {any} value */
 	set(value) { Object.defineProperty(this, 'lockSignal', { value, writable: true, enumerable: true, configurable: true }); },
 	configurable: true
@@ -55,6 +77,10 @@ async function _settle(lock, run) {
 		lock.settled = true;
 		// Locks that keep starting one another must not build an endless chain.
 		lock.parent = _stillHeld(lock.parent);
+		if (--_scope.held === 0 && !_releasing) {
+			_releasing = true;
+			setImmediateTimer(_releaseHooks)?.unref?.();
+		}
 	}
 }
 
@@ -71,6 +97,7 @@ async function _settle(lock, run) {
 export function _runLocked(ctx, parent, lease, deadline, run) {
 	// An object that has a `lockSignal`, or takes no new property, stays as it is.
 	try { if (!('lockSignal' in ctx)) Reflect.defineProperty(ctx, 'lockSignal', _lockSignalAccessor); } catch {}
-	const lock = new HeldLock(parent, lease, deadline);
+	const lock = new HeldLock(_stillHeld(parent), lease, deadline);
+	_scope.held++;
 	return _scope.run(lock, _settle, lock, run);
 }

@@ -27,6 +27,7 @@ import { reportDeploymentFault } from './server/deployment-error.js';
 import { emitOperationalEvent } from './shared/diagnostic.js';
 import { reportObserverFailure } from './server/runtime-failure.js';
 import { _subscribeTracked } from './server/membership.js';
+import { _outsideLocks } from './server/lock-signal.js';
 import { releaseSubscription } from 'svelte-adapter-uws/subscriptions';
 import { _runtimeRandom, _localHlc } from './server/runtime-fallbacks.js';
 import { _validPathRe, _validSegmentRe, _validUserIdReason, _MAX_USER_ID_LENGTH, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './server/validate.js';
@@ -1233,7 +1234,7 @@ function _invalidationReload(watcher, pendingOrigin) {
 	watcher.reloading = true;
 	/** @type {{ path: symbol[] | null }} */
 	const frame = { path: [...origin, watcher.token] };
-	_invalidationOrigin.run(frame, async () => {
+	_outsideLocks(() => _invalidationOrigin.run(frame, async () => {
 		/** @type {any} */
 		let run = null;
 		let heldBack = false;
@@ -1259,7 +1260,7 @@ function _invalidationReload(watcher, pendingOrigin) {
 				if (pending) _invalidationReload(watcher, pending);
 			}
 		}
-	});
+	}));
 }
 
 /**

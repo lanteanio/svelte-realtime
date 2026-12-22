@@ -1,6 +1,7 @@
 // @ts-check
 import { setIntervalTimer, clearIntervalTimer, monotonicNow } from '../shared/runtime.js';
 import { state } from './state.js';
+import { _outsideLocks } from './lock-signal.js';
 import { _bgDone, _bgCount, _bgTotals, _bgChanged, _bgQueuedAt, _bgQueueWaiting, _bgQueueIdle } from './background-metrics.js';
 
 // Bounded execution for work a publish schedules off its own path: effect
@@ -183,7 +184,7 @@ export function _validateLaneTimeout(where, value) {
  * @param {any} [d]
  */
 export function _laneSubmit(lane, a, b, c, d) {
-	_resolved.then(() => _admit(lane, a, b, c, d));
+	_resolved.then(() => _outsideLocks(_admit, lane, a, b, c, d));
 }
 
 /** One settled promise to schedule admissions on, instead of a new one per job. */

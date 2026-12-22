@@ -8,6 +8,7 @@ import { state, _derivedBySource, _effectBySource, _webhookOutBySource, _aggrega
 import { _getBus, _registerBusRelaySync, COALESCED_RELAY_AVAILABLE } from './bus.js';
 import { releaseWatcherSource, refreshWatcherSources } from './watcher-sources.js';
 import { _getCtxHelpers, _buildCtx } from './ctx.js';
+import { _outsideLocks } from './lock-signal.js';
 import { _submitWebhookOut } from './webhook-out.js';
 import { _createLane, _laneSubmit, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
 import { _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
@@ -1663,7 +1664,7 @@ function _recomputeDerived(entry, platform) {
 	const run = entry.running = { startedAt: _bgClock(), deadline: null, allowLate: false };
 	entry.pending = false;
 	_bgInflight('derived', 1);
-	_reactiveDepth.run(frame, _runDerived, entry, platform, run, frame);
+	_outsideLocks(() => _reactiveDepth.run(frame, _runDerived, entry, platform, run, frame));
 	// The first await resumes before this microtask for synchronous and
 	// already-fulfilled values. Only genuinely pending calls need a timer.
 	if (entry.timeoutMs !== Infinity && entry.running === run) Promise.resolve().then(() => {

@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { createLock } from 'svelte-adapter-uws/plugins/lock';
 import { createDistributedLock, LockAcquireTimeoutError, LockLostError } from 'svelte-adapter-uws-extensions/redis/lock';
 import { mockRedisClient } from 'svelte-adapter-uws-extensions/testing';
-import { live, LiveError, setOperationalEventSink } from '../src/server.js';
+import { live, LiveError, setCronPlatform, setOperationalEventSink } from '../src/server.js';
 import { _resetTenantResolver, _setTenantResolver } from '../src/server/tenant.js';
 import { createTestEnv } from '../src/testing.js';
 
@@ -233,8 +233,8 @@ it.each([
 	expect(second.reason?.key).toBe('second');
 });
 
-it.each([false, true])('shows work a handler left running only the locks still held around it (throws=%j)', async fail => {
-	const { lock } = leases('outer', 'inner', 'other');
+it.each([false, true])('shows work a handler left running the signal of its own lock (throws=%j)', async fail => {
+	const { lock, lose } = leases('outer', 'inner', 'other');
 	const ctx = {};
 	const settled = Promise.withResolvers(), released = Promise.withResolvers();
 	const left = [];
@@ -246,13 +246,93 @@ it.each([false, true])('shows work a handler left running only the locks still h
 		const result = await inner(held).catch(error => error.message);
 		expect(result).toBe(fail ? 'failed' : undefined);
 		settled.resolve();
-		expect(await left[0]).toBe(held.lockSignal);
+		const signal = await left[0];
+		expect(signal).not.toBe(held.lockSignal);
+		expect(signal.aborted).toBe(false);
+		lose('outer');
+		expect(signal.reason?.key).toBe('outer');
 	})(ctx);
 	await live.lock({ key: 'other', lock }, async held => {
 		released.resolve();
-		expect(await left[1]).toBeUndefined();
-		expect(held.lockSignal).toBeInstanceOf(AbortSignal);
+		expect(await left[1]).toBe(await left[0]);
+		expect(held.lockSignal.aborted).toBe(false);
 	})(ctx);
+});
+
+it.skipIf(parseInt(process.versions.node) < 24)('stops a loop that polls the signal after the deadline has ended the handler', async () => {
+	let polling;
+	const run = live.lock({ key: 'poll', maxExecutionMs: 20 }, async ctx => {
+		polling = (async () => {
+			for (let polls = 0; polls < 200; polls++) {
+				if (ctx.lockSignal?.aborted) return ctx.lockSignal.reason.code;
+				await new Promise(resolve => setTimeout(resolve, 5));
+			}
+		})();
+		const lost = new Promise((_, reject) => ctx.lockSignal.addEventListener('abort', () => reject(ctx.lockSignal.reason)));
+		await Promise.all([polling, lost]);
+	});
+	await expect(run({})).rejects.toMatchObject({ code: 'LOCK_EXECUTION_TIMEOUT' });
+	expect(await polling).toBe('LOCK_EXECUTION_TIMEOUT');
+});
+
+it('tells a nested call that is still running about an outer lock lost before both reads', async () => {
+	const { lock, lose } = leases('outer');
+	const over = Promise.withResolvers();
+	let left;
+	const inner = live.lock('inner', async ctx => { await over.promise; return ctx.lockSignal.reason?.key; });
+	await live.lock({ key: 'outer', lock }, ctx => { left = inner(ctx); lose('outer'); })({});
+	over.resolve();
+	expect(await left).toBe('outer');
+});
+
+it.each(deadlines)('keeps the lost lock of a publisher out of the work it triggers with %j', async options => {
+	const { lock, lose } = leases('order');
+	const ran = [];
+	const own = (key, value) => live.lock({ key, ...options }, async ctx => {
+		// An effect gets the event name here. The others get a context.
+		if (typeof ctx === 'object') ctx.lockSignal.throwIfAborted();
+		ran.push(key);
+		return value;
+	});
+	env = createTestEnv();
+	setCronPlatform(env.platform);
+	env.register('shop', {
+		mail: live.effect(['orders'], own('mail')),
+		list: live.stream('list', own('list', []), { invalidateOn: 'orders' }),
+		total: live.derived(() => ['orders'], own('total', 1), { topic: () => 'total' }),
+		order: live.stream('order', live.lock({ key: 'order', lock }, async ctx => {
+			lose('order');
+			ctx.publish('orders', 'created', { id: 1 });
+			await ctx.setAlarm(Date.now());
+			await vi.waitFor(() => expect(ran.toSorted()).toEqual(['alarm', 'list', 'mail', 'total']));
+			return [];
+		}), { alarm: { onAlarm: own('alarm') } })
+	});
+	const client = env.connect({ id: 'm' });
+	const list = client.subscribe('shop/list'), total = client.subscribe('shop/total');
+	await vi.waitFor(() => expect([list.value, total.value]).toEqual([[], 1]));
+	ran.length = 0;
+	const order = client.subscribe('shop/order');
+	await vi.waitFor(() => expect(order.value).toEqual([]), { timeout: 3000 });
+});
+
+it.skipIf(parseInt(process.versions.node) >= 24)('stops tracking async work while no lock is held', async () => {
+	const scope = globalThis[Symbol.for('svelte-realtime.lock-scope')];
+	const disable = vi.spyOn(scope, 'disable');
+	try {
+		const gate = Promise.withResolvers();
+		const held = live.lock('held', () => gate.promise)({});
+		await live.lock('other', () => {})({});
+		await new Promise(setImmediate);
+		expect(disable).not.toHaveBeenCalled();
+		gate.resolve();
+		await held;
+		await new Promise(setImmediate);
+		expect(disable).toHaveBeenCalledOnce();
+		expect(await live.lock('again', ctx => ctx.lockSignal)({})).toBeInstanceOf(AbortSignal);
+	} finally {
+		disable.mockRestore();
+	}
 });
 
 it('answers for the code that reads it, so a callback needs the signal its handler read', async () => {

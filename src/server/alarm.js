@@ -19,6 +19,7 @@ import { _MAX_TIMER_DELAY_MS } from '../shared/function-timeout.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
 import { _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
 import { _getCtxHelpers, _buildPersistedCtx } from './ctx.js';
+import { _outsideLocks } from './lock-signal.js';
 import { LiveError } from './live-error.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
@@ -560,7 +561,7 @@ async function _fireClaim(wireTopic, entry) {
 		return;
 	}
 
-	const succeeded = await _invokeAlarm(wireTopic, entry.onAlarm, entry.meta, { at: entry.at, firedAt, lateMs, recovered: false, misfireMs: entry.misfireMs, generation: entry.generation ?? null, attempt });
+	const succeeded = await _outsideLocks(_invokeAlarm, wireTopic, entry.onAlarm, entry.meta, { at: entry.at, firedAt, lateMs, recovered: false, misfireMs: entry.misfireMs, generation: entry.generation ?? null, attempt });
 	if (entry.store) await _settleAlarm(entry.store, wireTopic, entry.generation, attempt, succeeded);
 }
 
