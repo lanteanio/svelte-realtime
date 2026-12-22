@@ -1,9 +1,11 @@
 // @ts-check
 import { clearTimer, setTimer, wallEpoch } from '../shared/runtime.js';
 import { safeAssign } from '../shared/safe-assign.js';
+import { _outsideLocks } from './lock-signal.js';
 import { state } from './state.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { _isShuttingDown } from './lifecycle.js';
+import { MAX_BYTES, _roughSize } from './early-events.js';
 import { _copyEventData, _createAggregateState, _gateRestoredAggregate, _publishRestoredAggregate, _reduceAggregate, _reportReactiveError, _reportWatcherFailure, _rollTumblingWindow } from './reactive.js';
 
 /** The events one read keeps: the default queue length of an effect. */
@@ -34,8 +36,10 @@ export function prepareSnapshot(entry, holder, load, changed = false) {
 	const generation = entry._generation;
 	const topic = holder.outputTopic ?? entry.topic;
 	const ready = Promise.withResolvers();
-	/** @type {{ event: string, data: any, boundary: any }[]} */
+	/** @type {{ event: string, data: any, boundary: any, bytes: number }[]} */
 	let events = [];
+	let first = 0; // the oldest one that is still kept
+	let bytes = 0;
 	let dropped = 0;
 	let started = false;
 	let reading = false;
@@ -64,14 +68,30 @@ export function prepareSnapshot(entry, holder, load, changed = false) {
 		if (!started) return true;
 		platform = target;
 		changed = true;
-		if (reading) {
-			const item = { event, data: _copyEventData(data), boundary };
-			if (events.length < MAX_EVENTS) events.push(item);
-			else events[dropped++ % MAX_EVENTS] = item;
-		}
+		if (reading) keep(event, data, boundary);
 		if (visible) return false;
 		if (counting && _reduceAggregate(entry, holder, event, data, generation, boundary)) refreshReaders();
 		return true;
+	}
+
+	/** Keep an event for the value that is being loaded. The oldest ones make room. */
+	function keep(event, data, boundary) {
+		const size = _roughSize(data);
+		if (size > MAX_BYTES) {
+			dropped++;
+			return;
+		}
+		while (events.length - first >= MAX_EVENTS || bytes + size > MAX_BYTES) {
+			bytes -= events[first].bytes;
+			events[first++] = /** @type {any} */ (null);
+			dropped++;
+		}
+		if (first >= MAX_EVENTS) {
+			events = events.slice(first);
+			first = 0;
+		}
+		events.push({ event, data: _copyEventData(data), boundary, bytes: size });
+		bytes += size;
 	}
 
 	/** The period ends. Returns whether its closing value may be published. */
@@ -90,8 +110,13 @@ export function prepareSnapshot(entry, holder, load, changed = false) {
 		clearTimer(deadline);
 		clearTimer(retry);
 		clearTimer(release);
-		events = [];
+		forget();
 		unblock();
+	}
+
+	function forget() {
+		events = [];
+		first = bytes = 0;
 	}
 
 	function unblock() {
@@ -122,7 +147,7 @@ export function prepareSnapshot(entry, holder, load, changed = false) {
 			reading = false;
 			clearTimer(deadline);
 			failed(error, false);
-			events = [];
+			forget();
 			dropped = 0;
 			return;
 		}
@@ -148,10 +173,8 @@ export function prepareSnapshot(entry, holder, load, changed = false) {
 	function replay() {
 		counting = true;
 		// After a timeout the read still collects events, so its list can grow meanwhile.
-		const kept = events.slice();
-		const first = dropped % MAX_EVENTS;
-		for (let i = 0; i < kept.length && holder._snapshot === pending; i++) {
-			const { event, data, boundary } = kept[(first + i) % kept.length];
+		for (const { event, data, boundary } of events.slice(first)) {
+			if (holder._snapshot !== pending) break;
 			try { _reduceAggregate(entry, holder, event, data, generation, boundary); }
 			catch (error) { _reportWatcherFailure(entry.source, error); }
 		}
@@ -229,7 +252,7 @@ export function startSnapshots(entry, loaderOf, changed) {
 		const load = holder.type === 'sliding' ? null : loaderOf(holder);
 		if (load) starts.push(prepareSnapshot(entry, holder, load, changed));
 	}
-	for (const start of starts) start();
+	for (const start of starts) _outsideLocks(start);
 }
 
 /**

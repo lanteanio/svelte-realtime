@@ -81,7 +81,7 @@ import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConf
 import { _parseCron, _cronDateParts, _cronFieldMatch } from './server/cron.js';
 import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _applyTransform, _redactOrDrop, REDACT_DROP, _resolveTransform, _holdTransforms, _refreshProjectionCache, _resolveRedactor, _declareRedactPattern, _installRedactFamilies, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
 import { _resetNoiseBlockCache } from './server/differential-privacy.js';
-import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore } from './server/aggregate-generation.js';
+import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore, _dropGenerationWait, _dropGenerationWaits } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
 import { createTopicInference } from './server/topic-inference.js';
 import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _registerReplayPattern, _checkReplayFamilies, _installReplayFamilies, _registerFactoryOwner, _snapshotPendingReplayPatterns, _clearPendingReplayPatterns, _restorePendingReplayPatterns, _clearReplayRedactors } from './server/replay-routing.js';
@@ -106,10 +106,11 @@ import { _setBus, _getBus } from './server/bus.js';
 import { startWatcherSources, stopWatcherSources, refreshWatcherSources } from './server/watcher-sources.js';
 import { _publishTransformedAndRedacted, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
-import { _pruneWatchedTopic, _stopDerivedEntry, _stopEffectEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
+import { _pruneWatchedTopic, _stopDerivedEntry, _stopEffectEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, _deliverEarly, _deliverRestored, installReactive } from './server/reactive.js';
 import { _validateLaneTimeout } from './server/work-lane.js';
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothDropForReload, _smoothRestoreForReload, _smoothLiteralTopics, installSmooth } from './server/smooth.js';
+import { _reportEarlyLost } from './server/early-events.js';
 import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload as _beginReload, _isHmrReloading, _waitForHmrReload } from './server/lazy.js';
 export { _isHmrReloading };
 export function _beginHmrReload(timeoutMs) {
@@ -153,7 +154,7 @@ _installLifecycle(_stopBackgroundWork, platform => {
 	_restartForgetTimers();
 	_resumeAlarms();
 	for (const entry of aggregateRegistry.values()) restartSnapshots(entry);
-}, _invalidateRpcLanes, _shutdownRoomInstances);
+}, _invalidateRpcLanes, _shutdownRoomInstances, () => { _reportEarlyLost(); _dropGenerationWaits(); });
 export { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest };
 import { _armSilentTopicWatch, _disarmSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning, installDevWarnings } from './server/dev-warnings.js';
 import { _drainUploadsOnClose, _drainUploadsForTest, _resetUploadAutoDiscovery, installUpload } from './server/upload.js';
@@ -3664,27 +3665,6 @@ live.derived = function derived(sources, fn, options) {
 /** @type {boolean} Whether any dynamic derived streams have been registered */
 let _hasDynamicDerived = false;
 
-/**
- * Eagerly set to `true` the moment any reactive registration (live.derived,
- * live.effect, live.aggregate - static or dynamic) hits the lazy queue,
- * BEFORE the queue resolves and populates the source-watch indices.
- *
- * Why this exists: `_activateDerived(platform)` early-returns when every
- * source-watch index is empty, to avoid wrapping `platform.publish` for
- * apps that never use the reactive primitives. But the README's
- * recommended call site for `_activateDerived` is `init({ platform })`,
- * which fires BEFORE the lazy queue drains. So at activation time the
- * indices look empty even though registrations are pending. Without this
- * flag, the wrap never installs and the first cron-driven publish (or
- * any publish that fires before the first WS connect) silently bypasses
- * watchers. This eager flag tells `_activateDerived` "registrations are
- * coming, install the wrap now" - and `_maybeLateActivate` covers the
- * symmetric case where activation runs *after* a registration resolves.
- *
- * @type {boolean}
- */
-let _hasLazyReactive = false;
-
 // live.effect: registration body in src/server/reactive-families.js.
 live.effect = function effect(...args) { return _effectRegister(...args); };
 
@@ -3697,7 +3677,6 @@ export function __registerEffect(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
 		_queueLazy({ type: 'effect', path, loader: fn });
 		refreshWatcherSources();
-		_hasLazyReactive = true;
 		return;
 	}
 	const sources = /** @type {any} */ (fn).__effectSources;
@@ -3744,7 +3723,6 @@ function _removeEffectRegistration(path) {
 export function __registerWebhookOut(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
 		_queueLazy({ type: 'webhookOut', path, loader: fn });
-		_hasLazyReactive = true;
 		return;
 	}
 	const sources = /** @type {any} */ (fn).__webhookOutSources;
@@ -4215,6 +4193,7 @@ function _removeAggregateRegistration(path) {
 		}
 	}
 	aggregateRegistry.delete(path);
+	_dropGenerationWait(prev);
 }
 
 /** @param {string} path @param {any} entry */
@@ -4245,7 +4224,6 @@ export function __registerAggregate(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
 		_queueLazy({ type: 'aggregate', path, loader: fn });
 		refreshWatcherSources();
-		_hasLazyReactive = true;
 		return;
 	}
 	const windowsSpec = /** @type {any} */ (fn).__aggregateWindows;
@@ -4598,6 +4576,7 @@ function _clearAggregateTimers(entry) {
  */
 export function _resetAggregates() {
 	for (const e of aggregateRegistry.values()) {
+		_dropGenerationWait(e);
 		_invalidateAggregateGeneration(e);
 		e._aggregateBlocked = true;
 		if (e.timer) { clearTimer(e.timer); e.timer = null; e._pendingDepth = undefined; }
@@ -5772,7 +5751,6 @@ export function __registerDerived(path, fn) {
 		_queueLazy({ type: 'derived', path, loader: fn });
 		refreshWatcherSources();
 		_hasDynamicDerived = true;
-		_hasLazyReactive = true;
 		return;
 	}
 
@@ -5932,7 +5910,7 @@ function _assertPrivacySecretConfigured() {
 	);
 }
 
-installLazy({ registerCron: __registerCron, register: __register, registerDerived: __registerDerived, registerEffect: __registerEffect, registerWebhookOut: __registerWebhookOut, registerAggregate: __registerAggregate });
+installLazy({ registerCron: __registerCron, register: __register, registerDerived: __registerDerived, registerEffect: __registerEffect, registerWebhookOut: __registerWebhookOut, registerAggregate: __registerAggregate, deliverEarly: _deliverEarly });
 
 /**
  * Register room actions lazily. Called by the Vite-generated registry module
@@ -5956,7 +5934,6 @@ export function _prepareHmr() {
 	state.registrationRevision++;
 	const snap = {
 		lazyQueue: _snapshotLazyQueue(),
-		hasLazyReactive: _hasLazyReactive,
 		hasDynamicDerived: _hasDynamicDerived,
 		generation: ++_hmrGeneration,
 		registry: new Map(registry),
@@ -5989,6 +5966,7 @@ export function _prepareHmr() {
 	}
 	for (const e of effectRegistry.values()) _stopEffectEntry(e);
 	for (const e of aggregateRegistry.values()) {
+		_dropGenerationWait(e);
 		_invalidateAggregateGeneration(e);
 		e._aggregateBlocked = true;
 		if (e.timer) { clearTimer(e.timer); e.timer = null; e._pendingDepth = undefined; }
@@ -6051,7 +6029,6 @@ export function _prepareHmr() {
 	_flagWatchers.clear();
 	_streamsWithUnsubscribe.clear();
 	_hasDynamicDerived = false;
-	_hasLazyReactive = false;
 	_dynamicDerivedByFn.clear();
 	state.activateDerivedCalled = false;
 	state.warnedActivateDerived = false;
@@ -6090,8 +6067,7 @@ export async function _rehydrateHmrStreams(snap) {
 export function _restoreHmr(snap) {
 	if (snap.generation !== undefined && snap.generation !== _hmrGeneration) return;
 	_prepareHmr();
-	_lazyQueue.push(...(snap.lazyQueue || []));
-	_hasLazyReactive = snap.hasLazyReactive || false;
+	for (const entry of snap.lazyQueue || []) _queueLazy(entry);
 	_hasDynamicDerived = snap.hasDynamicDerived || false;
 	_declaredCoalesce.clear();
 	_declaredCoalescePattern.clear();
@@ -6184,6 +6160,7 @@ export function _restoreHmr(snap) {
 	// Reinstall the flag watchers. They bind to the value cells, which survive
 	// HMR, so a restored flag keeps following inbound sets.
 	if (snap.flags) for (const topic of snap.flags) _installFlagWatcher(topic);
+	_deliverRestored();
 }
 
 // live.webhook bridges an external HTTP webhook into a topic; the body lives in

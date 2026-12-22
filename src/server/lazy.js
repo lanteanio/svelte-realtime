@@ -1,14 +1,15 @@
 // @ts-check
-import { _lazyQueue } from './state.js';
+import { _lazyQueue, _lazyWatchers } from './state.js';
+import { _clearEarly, _hasEarly, _reloadEarly } from './early-events.js';
 import { _validSegmentRe } from './validate.js';
-import { setTimer, clearTimer } from '../shared/runtime.js';
+import { setTimer, clearTimer, microtask } from '../shared/runtime.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { isNativeError } from 'node:util/types';
 
 // Seam: the register fns _resolveAllLazy dispatches to live in server.js (and
 // cron-engine for registerCron); injected at init.
-let __registerCron, __register, __registerDerived, __registerEffect, __registerWebhookOut, __registerAggregate;
+let __registerCron, __register, __registerDerived, __registerEffect, __registerWebhookOut, __registerAggregate, _deliverEarly;
 export function installLazy(seams) {
 	__registerCron = seams.registerCron;
 	__register = seams.register;
@@ -16,6 +17,7 @@ export function installLazy(seams) {
 	__registerEffect = seams.registerEffect;
 	__registerWebhookOut = seams.registerWebhookOut;
 	__registerAggregate = seams.registerAggregate;
+	_deliverEarly = seams.deliverEarly;
 }
 
 /** @type {Promise<void> | null} */
@@ -24,8 +26,12 @@ let _lazyInitPromise = null;
 /** @type {boolean} Set to true once all lazy entries have been resolved */
 let _lazyResolved = false;
 export let _lazyGeneration = 0;
-/** @type {{ queue: any[], index: number, promise: Promise<any> | null } | null} */
+/** @type {Map<any, Promise<any>> | null} Registrations of the active drain that are not done, with their modules. */
 let _activeQueue = null;
+
+/** After this long a module that has not loaded is reported, and its events are no longer kept. */
+const _STALLED_MS = 60_000;
+const _WATCHER_TYPES = new Set(['effect', 'webhookOut', 'aggregate', 'derived']);
 
 /** Default safety bound on holding incoming calls while a dev HMR reload awaits Vite. */
 const _HMR_RELOAD_HOLD_MS = 10000;
@@ -91,8 +97,88 @@ export async function _waitForHmrReload() {
 export function _queueLazy(entry) {
 	_lazyResolved = false;
 	const existing = _lazyQueue.findIndex(item => item.type === entry.type && item.path === entry.path);
-	if (existing >= 0) _lazyQueue[existing] = entry;
-	else _lazyQueue.push(entry);
+	if (existing >= 0) {
+		_lazyWatchers.delete(_lazyQueue[existing]);
+		_lazyQueue[existing] = entry;
+	} else _lazyQueue.push(entry);
+	if (_WATCHER_TYPES.has(entry.type)) _lazyWatchers.add(entry);
+}
+
+/** Stop keeping events for a registration that is done, failed or stalled. @param {any} item */
+function _releaseWatcher(item) {
+	if (_lazyWatchers.delete(item) && _lazyWatchers.size === 0) _clearEarly();
+}
+
+/**
+ * Load one queued module and register its export.
+ * @param {any} item @param {Map<any, Promise<any>>} active @param {number} generation
+ */
+async function _loadLazy(item, active, generation) {
+	const { type, path, loader } = item;
+	const stalled = setTimer(() => {
+		if (generation !== _lazyGeneration) return;
+		emitRuntimeFailure({
+			component: 'server.lazy', event: 'lazy.registration.stalled', severity: 'error',
+			message: 'A live module has not finished loading. What it declares stays inactive until it has.'
+		}, { path });
+		_releaseWatcher(item);
+	}, _STALLED_MS);
+	stalled.unref?.();
+	try {
+		const module = Promise.resolve(loader());
+		active.set(item, module);
+		const fn = await module;
+		if (generation !== _lazyGeneration || !fn) return;
+		switch (type) {
+			case 'cron':
+				__registerCron(path, fn);
+				break;
+			case 'derived':
+				__register(path, fn);
+				__registerDerived(path, fn);
+				break;
+			case 'effect':
+				__registerEffect(path, fn);
+				break;
+			case 'webhookOut':
+				__registerWebhookOut(path, fn);
+				break;
+			case 'aggregate':
+				__register(path, fn);
+				__registerAggregate(path, fn);
+				break;
+			case 'room-actions': {
+				const modulePath = path.substring(0, path.lastIndexOf('/'));
+				// Bind the room's enumeration identity to its stable module
+				// path so cluster replicas of one export agree on the
+				// roster key and pub/sub topic. `path` is `rel/name`.
+				if (typeof (/** @type {any} */ (fn).__setEnumId) === 'function') {
+					/** @type {any} */ (fn).__setEnumId(path);
+				}
+				if (/** @type {any} */ (fn).__actions) {
+					for (const [k, v] of Object.entries(/** @type {any} */ (fn).__actions)) {
+						if (_validSegmentRe.test(k)) {
+							__register(path + '/__action/' + k, v, modulePath);
+						}
+					}
+				}
+				break;
+			}
+		}
+		if (_lazyWatchers.has(item)) _deliverEarly(type, path);
+	} catch (err) {
+		if (generation !== _lazyGeneration) return;
+		emitRuntimeFailure({
+			component: 'server.lazy', event: 'lazy.registration.failed', severity: 'error',
+			message: realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION, ' a live module.')
+		}, { path, error: err });
+	} finally {
+		clearTimer(stalled);
+		if (generation === _lazyGeneration) {
+			active.delete(item);
+			_releaseWatcher(item);
+		}
+	}
 }
 
 /**
@@ -110,71 +196,25 @@ export async function _resolveAllLazy() {
 		if (!_isLazyResolved()) return _resolveAllLazy();
 		return;
 	}
-	if (_lazyQueue.length === 0) { _lazyResolved = true; return; }
+	if (_lazyQueue.length === 0) {
+		_lazyResolved = true;
+		_clearEarly();
+		return;
+	}
 	const generation = _lazyGeneration;
 	const loading = Promise.resolve().then(async () => {
 		if (generation !== _lazyGeneration) return;
-		const queue = _lazyQueue.splice(0);
-		/** @type {{ queue: any[], index: number, promise: Promise<any> | null }} */
-		const active = { queue, index: 0, promise: null };
-		_activeQueue = active;
-		for (; active.index < queue.length || _lazyQueue.length > 0; active.index++) {
+		const active = _activeQueue = new Map();
+		// Side by side, so that a module which never finishes its import holds up
+		// no registration but its own.
+		while (_lazyQueue.length > 0) {
+			await Promise.all(_lazyQueue.splice(0).map(item => _loadLazy(item, active, generation)));
 			if (generation !== _lazyGeneration) return;
-			if (active.index === queue.length) queue.push(..._lazyQueue.splice(0));
-			const { type, path, loader } = queue[active.index];
-			try {
-				active.promise = Promise.resolve(loader());
-				const fn = await active.promise;
-				if (generation !== _lazyGeneration) return;
-				if (!fn) continue;
-				switch (type) {
-					case 'cron':
-						__registerCron(path, fn);
-						break;
-					case 'derived':
-						__register(path, fn);
-						__registerDerived(path, fn);
-						break;
-					case 'effect':
-						__registerEffect(path, fn);
-						break;
-					case 'webhookOut':
-						__registerWebhookOut(path, fn);
-						break;
-					case 'aggregate':
-						__register(path, fn);
-						__registerAggregate(path, fn);
-						break;
-					case 'room-actions': {
-						const modulePath = path.substring(0, path.lastIndexOf('/'));
-						// Bind the room's enumeration identity to its stable module
-						// path so cluster replicas of one export agree on the
-						// roster key and pub/sub topic. `path` is `rel/name`.
-						if (typeof (/** @type {any} */ (fn).__setEnumId) === 'function') {
-							/** @type {any} */ (fn).__setEnumId(path);
-						}
-						if (/** @type {any} */ (fn).__actions) {
-							for (const [k, v] of Object.entries(/** @type {any} */ (fn).__actions)) {
-								if (_validSegmentRe.test(k)) {
-									__register(path + '/__action/' + k, v, modulePath);
-								}
-							}
-						}
-						break;
-					}
-				}
-			} catch (err) {
-				if (generation !== _lazyGeneration) return;
-				emitRuntimeFailure({
-					component: 'server.lazy', event: 'lazy.registration.failed', severity: 'error',
-					message: realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION, ' a live module.')
-				}, { path, error: err });
-			} finally { active.promise = null; }
 		}
-		if (generation !== _lazyGeneration) return;
 		if (_activeQueue === active) _activeQueue = null;
 		_lazyInitPromise = null;
 		_lazyResolved = true;
+		if (_lazyWatchers.size === 0) _clearEarly();
 		// Config assertions that need the FULL registration set have to re-run
 		// here: the Vite codegen registers every aggregate lazily, so at
 		// `_activateDerived` time the registry is still empty and an init-time
@@ -225,14 +265,27 @@ export function _setAfterLazyResolve(...fns) {
 /** Live read of the lazy-resolved flag - the staying RPC / cron paths gate on it. */
 export function _isLazyResolved() { return _lazyResolved && _hmrReload === null; }
 
+/** Whether waiting events have started the load of the live modules. */
+let _loadingForEvents = false;
+
+/**
+ * Load the live modules for events that wait for them. One load serves them
+ * all; only one that a development reload held up is tried again.
+ */
+export function _loadForEvents() {
+	if (_loadingForEvents) return;
+	_loadingForEvents = true;
+	const generation = _lazyGeneration;
+	const done = () => {
+		if (generation === _lazyGeneration && (_hmrReload !== null || _lazyWatchers.size === 0)) _loadingForEvents = false;
+	};
+	_resolveAllLazy().then(done, done);
+}
+
 /** Capture queued declarations and the uncommitted tail of an active drain. */
 export function _snapshotLazyQueue() {
-	const active = _activeQueue;
-	const pending = active ? active.queue.slice(active.index) : [];
-	if (active?.promise && pending.length) {
-		const promise = active.promise;
-		pending[0] = { ...pending[0], loader: () => promise };
-	}
+	const pending = [];
+	for (const [item, module] of _activeQueue ?? []) pending.push({ ...item, loader: () => module });
 	return [...pending, ..._lazyQueue];
 }
 
@@ -240,6 +293,11 @@ export function _snapshotLazyQueue() {
 export function _resetLazy() {
 	_lazyGeneration++;
 	_activeQueue = null;
+	_lazyWatchers.clear();
 	_lazyResolved = false;
 	_lazyInitPromise = null;
+	_loadingForEvents = false;
+	_reloadEarly();
+	// The next registry receives the events that wait, or releases them.
+	if (_hasEarly()) microtask(_loadForEvents);
 }

@@ -11,7 +11,7 @@ export const slackAlerts = live.webhooks.outbound(['alerts'], {
 });
 ```
 
-This example forwards every application event published to `alerts`, whether local or relayed across the cluster. [Source gap notices](delta-sync.md#external-change-source-gaps) skip both `transform` and the request. You don't need a `+server.js` route or client code. The default body is `{ event, data }`. Return `null` from `transform` to skip an event.
+This example forwards every application event published to `alerts`, whether local or relayed across the cluster. [Source gap notices](delta-sync.md#external-change-source-gaps) skip both `transform` and the request. You don't need a `+server.js` route or client code. Export `init` from `realtime()`, so that [events before the first browser call](effects.md#effects) are sent too. The default body is `{ event, data }`. Return `null` from `transform` to skip an event.
 
 ### Cluster delivery and retries
 

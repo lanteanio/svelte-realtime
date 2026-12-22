@@ -4,6 +4,8 @@ import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { state, aggregateRegistry, _aggregateByTopic } from './state.js';
 import { LiveError } from './live-error.js';
+import { _reportLostEvents, _startGenerationWait, _stopGenerationWait } from './early-events.js';
+import { _endGenerationWait } from './reactive.js';
 
 const MAX_SEQUENCE = (1n << 128n) - 1n;
 /** @type {any} */
@@ -258,9 +260,11 @@ export function _bootstrapAggregateGeneration(entry) {
 	if (entry.windowStates) for (const holder of entry.windowStates.values()) holder._noiseGeneration = '';
 	if (!configured || entry.forget !== 'reset') {
 		if (entry.forget === 'reset' && !entry._requiresGenerationStore && state.activateDerivedCalled) warnLocalGeneration();
+		_stopGenerationWait(entry);
 		return;
 	}
 	entry._aggregateBlocked = true;
+	_startGenerationWait(entry);
 	const store = configured;
 	const epoch = entry._generation;
 	/** @type {any} */
@@ -271,13 +275,29 @@ export function _bootstrapAggregateGeneration(entry) {
 		generation.value = restored;
 		assign(entry, restored);
 		entry._aggregateBlocked = false;
+		_endGenerationWait(entry);
 	}).catch(() => {
 		const error = new Error('Aggregate generation bootstrap failed');
-		if (current(entry) && entry._generation === epoch) generation.error = error;
+		if (current(entry) && entry._generation === epoch) {
+			generation.error = error;
+			_endGenerationWait(entry, error);
+		}
 		throw error;
 	});
 	// A registration has no awaiting caller; its loader observes this failure.
 	generation.bootstrap.catch(() => {});
+}
+
+/** Give up the events that an aggregate keeps, because it is removed while it reads its generation. @param {any} entry */
+export function _dropGenerationWait(entry) {
+	const kept = _stopGenerationWait(entry);
+	const lost = kept ? kept.events.length + kept.dropped : 0;
+	if (lost > 0) _reportLostEvents(lost, entry.source);
+}
+
+/** The server stops. */
+export function _dropGenerationWaits() {
+	for (const entry of aggregateRegistry.values()) _dropGenerationWait(entry);
 }
 
 /** @param {any} entry */
@@ -321,6 +341,8 @@ export function _advanceAggregateGeneration(entry, next, discard, reset, wait) {
 	if (!entry._aggregateBlocked && generation.value && BigInt(requested.sequence) <= BigInt(generation.value.sequence)) return Promise.resolve(0);
 	if (!generation.target || BigInt(requested.sequence) > BigInt(generation.target.sequence)) {
 		generation.target = requested;
+		// The reset covers what came before it, also the events that wait.
+		_stopGenerationWait(entry);
 		_invalidateAggregateGeneration(entry);
 	}
 	if (generation.work) return generation.work;

@@ -385,7 +385,8 @@ describe('aggregate reset generations', () => {
 		env.add(); await Promise.resolve();
 		expect(env.output()).toEqual([]); expect(loaded).toBe(false);
 		read.resolve({ namespace: store.namespace, sequence: '0' }); await load;
-		env.add(); expect(env.output()).toHaveLength(1);
+		expect(env.output()).toHaveLength(1); expect(env.entry.state.count).toBe(1);
+		env.add(); expect(env.output()).toHaveLength(2); expect(env.entry.state.count).toBe(2);
 	});
 	it('reuses a persisted generation after restart and does not reset twice for one token', async () => {
 		const store = memoryStore(); realtime({ aggregateGenerationStore: store });

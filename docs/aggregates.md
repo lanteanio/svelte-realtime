@@ -13,7 +13,7 @@ export const orderStats = live.aggregate('orders', {
 }, { topic: 'order-stats' });
 ```
 
-The aggregate publishes its state to the output topic on every application event. Clients subscribe to the output topic as a regular stream. While a [start value loads](#per-window-snapshots), events are kept and published as one total afterwards.
+The aggregate publishes its state to the output topic on every application event. Clients subscribe to the output topic as a regular stream. Export `init` from `realtime()`, so that [events before the first browser call](effects.md#effects) count too. While a [start value loads](#per-window-snapshots), events are kept and published as one total afterwards.
 
 Reducers skip [source gap notices](delta-sync.md#external-change-source-gaps), so the aggregate keeps its current value and any events missed during the outage remain missing.
 
@@ -196,7 +196,7 @@ const aggregateOptions = {
 };
 ```
 
-Return `{}`, `null` or no value if there is no saved state. The aggregate then goes on with what it has counted. Readers wait for the first attempt. Starting at the call to the loader, Realtime keeps the newest 10,000 events per read. It reports any discarded events and folds the rest over the saved value in order. If events arrived, subscribers receive one update, subject to debounce and the privacy policy. Plain objects and arrays in a kept event are copied. A class instance, for example a database document, is not, so do not change it after publishing it.
+Return `{}`, `null` or no value if there is no saved state. The aggregate then goes on with what it has counted. Readers wait for the first attempt. Starting at the call to the loader, Realtime keeps the newest 10,000 events, at most about 64 MB of data, per read. It reports any discarded events and folds the rest over the saved value in order. If events arrived, subscribers receive one update, subject to debounce and the privacy policy. Plain objects and arrays in a kept event are copied. A class instance, for example a database document, is not, so do not change it after publishing it.
 
 An event published while the loader runs can already be in the value it returns, and then it counts twice. On a busy topic the total is often one or two too high after a start, and more so the longer the query waits for its connection. If the total must be exact, use a [derived stream](derived-streams.md) that queries it.
 

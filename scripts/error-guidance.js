@@ -403,6 +403,18 @@ export const EVENT_GUIDANCE = Object.freeze({
 	'smooth.tick.callback-failed': registryGuidance(REALTIME_ERROR_IDS.SMOOTH_DRAIN),
 	'lazy.registration.failed': registryGuidance(REALTIME_ERROR_IDS.LAZY_REGISTRATION),
 	'reactive.chain.stopped': registryGuidance(REALTIME_ERROR_IDS.REACTIVE_CHAIN_STOPPED),
+	'lazy.registration.stalled': Object.freeze({
+		cause: 'The import of a live module has not finished after 60 seconds, usually because of a top-level `await`.',
+		consequence: 'Its streams, effects, webhooks, aggregates and jobs are not active. Events published meanwhile are lost for them.',
+		automaticRecovery: 'The module becomes active if its import finishes later.',
+		nextAction: 'Find the top-level `await` that does not settle and give it a timeout, or move the work into a function.'
+	}),
+	'reactive.early-events.dropped': Object.freeze({
+		cause: 'Live modules were still loading and more than 10,000 events, 64 MB of data or 20,000 topics waited for them, or the server stopped first. An aggregate that reads its reset generation keeps up to 10,000 events of its own, and all of them together 64 MB.',
+		consequence: 'Effects, webhooks, aggregates or derived streams missed `attributes.dropped` events. With a `topic` a watcher of that topic missed them. Without one it is not known whether any of them had a watcher.',
+		automaticRecovery: 'None for the lost events. Later events are delivered.',
+		nextAction: 'Shorten the start of the live modules, or start busy sources later. Compare the affected data with the source of truth.'
+	}),
 	'lazy.configuration.failed': Object.freeze({
 		cause: 'A configuration assertion failed after the lazy registration queue drained.',
 		consequence: 'Requests can continue. The privacy gate still rejects invalid publishes.',
@@ -416,9 +428,9 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'Check the snapshot store and its query deadline. Return an empty object when no state has been saved yet.'
 	}),
 	'reactive.aggregate.snapshot-overflow': Object.freeze({
-		cause: 'More than 10,000 events arrived while one aggregate snapshot was loading.',
+		cause: 'More than 10,000 events or 64 MB of data arrived while one aggregate snapshot was loading.',
 		consequence: 'The oldest events were discarded. The dropped count is in `attributes.dropped`.',
-		automaticRecovery: 'The aggregate applies the newest 10,000 events and continues counting.',
+		automaticRecovery: 'The aggregate applies the newest events that fit and continues counting.',
 		nextAction: 'Shorten the query or reduce the input rate. Reconcile the total against the source of truth.'
 	}),
 	'reactive.aggregate.window-failed': Object.freeze({

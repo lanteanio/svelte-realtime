@@ -267,10 +267,18 @@ export const _aggregateByTopic = new Map();
 /**
  * Queue of deferred registrations for cron/derived/effect/aggregate/room-actions.
  * Populated when lazy loaders are passed to __registerCron, __registerDerived, etc.
- * Resolved on first RPC call or cron tick via _resolveAllLazy().
+ * Resolved via _resolveAllLazy() on the first RPC call, cron tick or, with an
+ * effect, webhook, aggregate or derived stream among them, published event.
  * @type {Array<{ type: string, path: string, loader: Function }>}
  */
 export const _lazyQueue = [];
+
+/**
+ * The queued or loading registrations that watch topics. While there are any,
+ * a publish cannot know whether somebody watches its topic.
+ * @type {Set<{ type: string, path: string, loader: Function }>}
+ */
+export const _lazyWatchers = new Set();
 
 /** Topic-local roster order mirrors the global eviction map. Refs share in-place changes.
  * @type {Map<string, Map<string, { data: any }>>} */

@@ -71,6 +71,8 @@ let _resumeScheduler = null;
 let _onPlatformReplaced = null;
 /** @type {((platform: any) => Promise<void> | void) | null} shorten room instance leases on graceful shutdown. */
 let _shutdownRooms = null;
+/** @type {(() => void) | null} report events whose watchers never loaded, once the drain is over. */
+let _reportEarlyEvents = null;
 /** @type {Promise<ShutdownDrainResult> | null} latched so concurrent shutdown calls share one run. */
 let _shutdownPromise = null;
 /** @type {Promise<{ ctx: { platform?: any }, drain: ShutdownDrainResult, claimedHandlers: any } > | null} latched drain promise. */
@@ -337,11 +339,12 @@ function _activateDevPlatform(platform) {
  * @param {() => void} stopScheduler
  * @param {(platform: any) => void} resumeScheduler
  */
-export function _installLifecycle(stopScheduler, resumeScheduler, onPlatformReplaced = null, shutdownRooms = null) {
+export function _installLifecycle(stopScheduler, resumeScheduler, onPlatformReplaced = null, shutdownRooms = null, reportEarlyEvents = null) {
 	_stopScheduler = stopScheduler;
 	_resumeScheduler = resumeScheduler;
 	_onPlatformReplaced = onPlatformReplaced;
 	_shutdownRooms = shutdownRooms;
+	_reportEarlyEvents = reportEarlyEvents;
 }
 
 /**
@@ -721,6 +724,7 @@ async function _doDrain(ctx, generation = 0) {
 	const specified = /** @type {number[]} */ (budgetSource.map((h) => h.drainMs).filter((ms) => ms !== undefined));
 	const budget = specified.length ? Math.max(...specified) : _DEFAULT_DRAIN_MS;
 	const drain = await _drainInFlight(budget);
+	_reportEarlyEvents?.();
 	try {
 		emitOperationalEvent({
 			source: 'svelte-realtime', component: 'server.lifecycle',

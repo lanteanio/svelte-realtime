@@ -4,7 +4,9 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { now as runtimeNow, wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
 import { SOURCE_GAP_EVENT, isPlainObject, isValidSourceGapPayload } from '../shared/source-gap.js';
-import { state, _derivedBySource, _effectBySource, _webhookOutBySource, _aggregateBySource, _aggregateByTopic, _watchedTopics, _dynamicDerivedByFn, _silentTopicWatch } from './state.js';
+import { state, _derivedBySource, _effectBySource, _webhookOutBySource, _aggregateBySource, _aggregateByTopic, _watchedTopics, _dynamicDerivedByFn, _silentTopicWatch, _lazyWatchers, effectRegistry, webhookOutRegistry, aggregateRegistry, derivedRegistry } from './state.js';
+import { WATCHERS, _earlyReceivers, _keepEarly, _keepUntilGeneration, _reportLostEvents, _stopGenerationWait, _takeEarly } from './early-events.js';
+import { _loadForEvents } from './lazy.js';
 import { _getBus, _registerBusRelaySync, COALESCED_RELAY_AVAILABLE } from './bus.js';
 import { releaseWatcherSource, refreshWatcherSources } from './watcher-sources.js';
 import { _getCtxHelpers, _buildCtx } from './ctx.js';
@@ -113,6 +115,15 @@ export function _createAggregateState(reducers, forget) {
 	return forget === 'reset' ? _copyAggregateState(fresh) : fresh;
 }
 
+/** The keys of an object that `_copyEventData` copies, null for one that stays the same object. @param {any} value */
+export function _copiedKeys(value) {
+	const plain = isPlainObject(value);
+	if (!plain && Object.getPrototypeOf(value) !== Array.prototype) return null;
+	const keys = Object.keys(value);
+	const hidden = Object.getOwnPropertyNames(value).length - keys.length;
+	return (plain ? hidden === 0 : hidden === 1 && keys.length === value.length) ? keys : null;
+}
+
 /**
  * Keep the data of an event that waits for its watcher: later changes to the
  * published object must not reach it. Plain objects and arrays are copied.
@@ -126,16 +137,11 @@ export function _copyEventData(value, seen = new Map()) {
 	if (value === null || typeof value !== 'object') return value;
 	const known = seen.get(value);
 	if (known) return known;
-	const keys = Object.keys(value);
-	let copy;
-	if (isPlainObject(value)) {
-		if (Object.getOwnPropertyNames(value).length !== keys.length) return value;
-		// Spread defines its keys, so an own `__proto__` from a client stays a key.
-		copy = Object.getPrototypeOf(value) === null ? { __proto__: null, ...value } : { ...value };
-	} else if (Object.getPrototypeOf(value) === Array.prototype) {
-		if (keys.length !== value.length || Object.getOwnPropertyNames(value).length !== keys.length + 1) return value;
-		copy = value.slice();
-	} else return value;
+	const keys = _copiedKeys(value);
+	if (!keys) return value;
+	// Spread defines its keys, so an own `__proto__` from a client stays a key.
+	const copy = Array.isArray(value) ? value.slice()
+		: Object.getPrototypeOf(value) === null ? { __proto__: null, ...value } : { ...value };
 	seen.set(value, copy);
 	for (const key of keys) {
 		const item = copy[key];
@@ -881,13 +887,60 @@ function captureGap(topic, data, opts) {
 	return { ...opts, [GAP_INPUT]: { data, notice: opts?.seq === false && isValidSourceGapPayload(topic, data) } };
 }
 
+/** Whether an event on this topic has a watcher, or may get one from a module that is still to load. @param {string} topic */
+function mayBeWatched(topic) {
+	return _lazyWatchers.size !== 0 || _watchedTopics.has(topic);
+}
+
+/**
+ * Hand a watcher that a lazy module has just registered the events that were
+ * published before, each in the async context of its publish. A derived stream
+ * reads its sources itself, so one recompute covers them all.
+ * @param {string} type @param {string} path
+ */
+export function _deliverEarly(type, path) {
+	const entry = WATCHERS[type].get(path);
+	const sources = entry?.sources ?? (entry?.source ? [entry.source] : null);
+	if (!sources) return;
+	const events = _takeEarly(type + ':' + path, sources);
+	for (const { deliver } of type === 'derived' ? events.slice(-1) : events) {
+		try { deliver({ [type]: [entry] }); }
+		catch (error) { _reportWatcherFailure(sources[0], error); }
+	}
+}
+
+/** A development reload was undone: give the restored watchers the events of the meantime. */
+export function _deliverRestored() {
+	for (const watcher of _earlyReceivers()) {
+		const at = watcher.indexOf(':');
+		_deliverEarly(watcher.slice(0, at), watcher.slice(at + 1));
+	}
+}
+
+/**
+ * An aggregate has read its reset generation: count the events of that time.
+ * With an error it never will, and they are lost.
+ * @param {any} entry @param {unknown} [error]
+ */
+export function _endGenerationWait(entry, error) {
+	const kept = _stopGenerationWait(entry);
+	if (!kept) return;
+	if (error !== undefined && kept.events.length > 0) _reportWatcherFailure(entry.source, error);
+	const lost = kept.dropped + (error === undefined ? 0 : kept.events.length);
+	if (lost > 0) _reportLostEvents(lost, entry.source);
+	if (error === undefined) for (const deliver of kept.events) {
+		try { deliver({ aggregate: [entry] }); }
+		catch (failure) { _reportWatcherFailure(entry.source, failure); }
+	}
+}
+
 /** @param {any} batch */
 function captureBatchGaps(batch) {
-	if (!_watchedTopics.size || !Array.isArray(batch)) return batch;
+	if ((!_watchedTopics.size && !_lazyWatchers.size) || !Array.isArray(batch)) return batch;
 	let result = batch;
 	for (let i = 0; i < batch.length; i++) {
 		const item = batch[i];
-		if (item?.event !== SOURCE_GAP_EVENT || !_watchedTopics.has(item.topic)) continue;
+		if (item?.event !== SOURCE_GAP_EVENT || !mayBeWatched(item.topic)) continue;
 		if (result === batch) result = batch.slice();
 		const options = captureGap(item.topic, item.data, item.options);
 		result[i] = { ...item, options, [GAP_INPUT]: options[GAP_INPUT] };
@@ -1031,8 +1084,33 @@ function _wrapPlatformPublish(platform) {
 		lastOutput = out;
 	}
 
-	function fireWatchers(topic, event, data, publication, resolve = null) {
-		if (!_watchedTopics.has(topic)) return;
+	/** Keep an event for watchers that are not registered yet. */
+	function keepForWatchers(topic, event, data, publication, resolve) {
+		try {
+			const gap = event === SOURCE_GAP_EVENT ? publication?.[GAP_INPUT] : null;
+			const logical = gap ? gap.data : resolve ? resolve(data) : data;
+			_keepEarly(topic, logical, () => replayOf(topic, event, logical, gap?.notice));
+		} catch (error) { _reportWatcherFailure(topic, error); }
+		_outsideLocks(_loadForEvents);
+	}
+
+	/**
+	 * A function that delivers this event again later, to one watcher, in the
+	 * async context of now.
+	 */
+	function replayOf(topic, event, logical, notice) {
+		const value = _copyEventData(logical);
+		const input = event === SOURCE_GAP_EVENT ? { [GAP_INPUT]: { data: value, notice } } : undefined;
+		const inContext = AsyncLocalStorage.snapshot();
+		return only => inContext(fireWatchers, topic, event, value, input, null, only);
+	}
+
+	// `only` names the one watcher that an event from before its registration goes to.
+	function fireWatchers(topic, event, data, publication, resolve = null, only = null) {
+		if (only === null) {
+			if (_lazyWatchers.size !== 0) keepForWatchers(topic, event, data, publication, resolve);
+			if (!_watchedTopics.has(topic)) return;
+		}
 
 		const frame = _reactiveDepth.getStore();
 		const depth = Math.max(_publishDepth, frame && frame.active ? frame.depth : 0);
@@ -1044,7 +1122,7 @@ function _wrapPlatformPublish(platform) {
 		try {
 			const input = event === SOURCE_GAP_EVENT ? publication?.[GAP_INPUT] : null;
 			const logical = input ? input.data : resolve ? resolve(data) : data;
-			let errors = _fireWatchersInner(topic, event, logical, input?.notice, depth + 1);
+			let errors = _fireWatchersInner(topic, event, logical, input?.notice, depth + 1, only);
 			// Follow aggregate outputs breadth first. A reset during a sibling
 			// reducer invalidates even the values we have already computed.
 			if (!nested) for (let out = firstOutput; out; out = out.next) {
@@ -1083,8 +1161,8 @@ function _wrapPlatformPublish(platform) {
 		}
 	}
 
-	function _fireWatchersInner(topic, event, data, notice, depth) {
-		const derivedEntries = _derivedBySource.get(topic);
+	function _fireWatchersInner(topic, event, data, notice, depth, only) {
+		const derivedEntries = only ? only.derived : _derivedBySource.get(topic);
 		if (derivedEntries) {
 			for (const entry of derivedEntries) {
 				if (entry.leaderOnly && !_isReactiveLeader()) continue;
@@ -1108,7 +1186,7 @@ function _wrapPlatformPublish(platform) {
 		// Fire matching effects. An effect gets every event of every source it
 		// watches: each call goes through its lane, which starts it off the publish
 		// path, after the synchronous aggregates of this event have settled.
-		const effectEntries = _effectBySource.get(topic);
+		const effectEntries = only ? only.effect : _effectBySource.get(topic);
 		if (effectEntries) {
 			for (const entry of effectEntries) {
 				if (entry.leaderOnly && !_isReactiveLeader()) continue;
@@ -1123,7 +1201,7 @@ function _wrapPlatformPublish(platform) {
 		// `configureCron({ leader })` for cluster dedup. At-least-once by design
 		// (strict exactly-once over HTTP is unachievable); each POST carries an
 		// idempotency-key header so receivers can dedup to effectively-once.
-		const webhookOutEntries = _webhookOutBySource.get(topic);
+		const webhookOutEntries = only ? only.webhookOut : _webhookOutBySource.get(topic);
 		if (webhookOutEntries) {
 			let _isLeader = true;
 			const _cl = _cronLeaderGet();
@@ -1139,10 +1217,13 @@ function _wrapPlatformPublish(platform) {
 
 		// An unrelated reducer must still see the event if a sibling throws.
 		let errors;
-		const aggregateEntries = _aggregateBySource.get(topic);
+		const aggregateEntries = only ? only.aggregate : _aggregateBySource.get(topic);
 		if (aggregateEntries) {
 			for (const entry of aggregateEntries) try {
-				if (entry._aggregateBlocked || entry._requiresGenerationStore) continue;
+				if (entry._aggregateBlocked || entry._requiresGenerationStore) {
+					if (entry._untilGeneration) _keepUntilGeneration(entry, data, () => replayOf(topic, event, data, undefined));
+					continue;
+				}
 				entry._aggregateUsed = true;
 				const generation = entry._generation;
 				const boundary = entry._generationChanged;
@@ -1165,7 +1246,9 @@ function _wrapPlatformPublish(platform) {
 						if (win.type === 'tumbling' && win.nextBoundary < _closingBoundary && (win.near || cached >= win.nextBoundary || _closingBoundary !== Infinity)) {
 							_rollTumblingWindow(entry, win, wallEpoch(), platform);
 						}
-						if (win._snapshot && win._snapshot.capture(event, data, platform, boundary)) continue;
+						if (generation !== entry._generation) break;
+						// A loader reads what was published before it was called.
+						if (win._snapshot && (only || win._snapshot.capture(event, data, platform, boundary))) continue;
 						if (win.type === 'sliding') {
 							const bucket = win.buckets[win.bucketIndex];
 							for (const [field, reducer] of entry._reducerEntries) {
@@ -1217,7 +1300,7 @@ function _wrapPlatformPublish(platform) {
 					continue;
 				}
 
-				if (entry._snapshot && entry._snapshot.capture(event, data, platform, boundary)) continue;
+				if (entry._snapshot && (only || entry._snapshot.capture(event, data, platform, boundary))) continue;
 				if (!_reduceAggregate(entry, entry, event, data, generation, boundary)) continue;
 				// Privacy gate (k-anon suppress / keyed noise), then uniform piiRedact.
 				const raw = _computeAggregateState(entry.state, entry.reducers, entry._reducerEntries);
@@ -1294,7 +1377,7 @@ function _wrapPlatformPublish(platform) {
 	// replacing it here holds whichever of bus activation and this wrap ran first.
 	if (originalDeliverReceived) {
 		/** @type {any} */ (platform).deliverReceived = function derivedDeliverReceived(topic, event, data, opts) {
-			if (event === SOURCE_GAP_EVENT && _watchedTopics.has(topic)) opts = captureGap(topic, data, opts);
+			if (event === SOURCE_GAP_EVENT && mayBeWatched(topic)) opts = captureGap(topic, data, opts);
 			_noteTopicPublish(topic);
 			if (_enumGates.size !== 0 && _enumGateIntercept(platform, topic, event, data)) {
 				fireWatchersContained(topic, event, data, opts);
@@ -1342,7 +1425,7 @@ function _wrapPlatformPublish(platform) {
 				result = deliver(rest, opts);
 			}
 		}
-		if (Array.isArray(batch) && _watchedTopics.size > 0) {
+		if (Array.isArray(batch) && (_watchedTopics.size > 0 || _lazyWatchers.size > 0)) {
 			for (const item of batch) {
 				if (!item || typeof item.topic !== 'string') continue;
 				fireWatchersContained(item.topic, item.event, item.data, item, resolve);
@@ -1379,7 +1462,7 @@ function _wrapPlatformPublish(platform) {
 		} else {
 			results = originalBatch(messages, options);
 		}
-		if (_watchedTopics.size > 0) {
+		if (_watchedTopics.size > 0 || _lazyWatchers.size > 0) {
 			// The adapter already published the entire batch. Finish notifying
 			// its observers before returning any reducer error to the caller.
 			let errors;
@@ -1398,7 +1481,7 @@ function _wrapPlatformPublish(platform) {
 	// locally (with watchers) and relays to the cluster in one step.
 	// Without a bus, identical to the legacy local-only path.
 	platform.publish = function derivedPublish(topic, event, data, opts) {
-		if (event === SOURCE_GAP_EVENT && _watchedTopics.has(topic)) opts = captureGap(topic, data, opts);
+		if (event === SOURCE_GAP_EVENT && mayBeWatched(topic)) opts = captureGap(topic, data, opts);
 		if (_localOnlyTarget === platform && _localOnlyTopic === topic) {
 			_localOnlyTarget = null;
 			_localOnlyTopic = null;

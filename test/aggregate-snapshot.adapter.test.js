@@ -860,3 +860,35 @@ it('updates initial reader wire value for perturb privacy snapshots even when ze
 	const initial = await fn();
 	expect(initial.count).toBeGreaterThan(500);
 });
+
+it('keeps the newest events when far more than the limit arrive, also for the next try', async () => {
+	const first = Promise.withResolvers(), second = Promise.withResolvers();
+	let tries = 0;
+	const env = await setup({ snapshot: () => (tries++ ? second : first).promise });
+	const note = 'x'.repeat(1024 * 1024);
+	for (let i = 0; i < 60; i++) env.send({ value: 0, note });
+	first.reject(new Error('down'));
+	await vi.advanceTimersByTimeAsync(1000);
+	// The first try no longer takes any room.
+	for (let i = 0; i < 60; i++) env.send({ value: 1, note });
+	for (let i = 0; i < 25_003; i++) env.send(i < 15_003 ? 1000 : 2);
+	for (let i = 0; i < 30; i++) env.send({ value: 5, note });
+	second.resolve({ count: 1 });
+	await vi.advanceTimersByTimeAsync(0);
+	expect(await env.load()).toEqual({ count: 1 + 30 * 5 + 9970 * 2 });
+	expect(env.reports.at(-1).attributes.dropped).toBe(60 + 15_033);
+});
+
+it('keeps the newest 64 MB of the events of a read', async () => {
+	const saved = Promise.withResolvers();
+	const env = await setup({ snapshot: () => saved.promise }, false);
+	const note = 'x'.repeat(1024 * 1024);
+	for (let i = 0; i < 70; i++) env.send({ value: 1, note });
+	env.send({ value: 1000, note: 'x'.repeat(65 * 1024 * 1024) });
+	for (let i = 0; i < 5; i++) env.send({ value: 100 });
+	saved.resolve({ count: 10_000 });
+	const { count } = await env.load();
+	const dropped = env.reports.find(record => record.event === 'reactive.aggregate.snapshot-overflow').attributes.dropped;
+	expect(count).toBe(10_500 + 71 - dropped);
+	expect(dropped).toBe(8);
+});

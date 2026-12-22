@@ -8,7 +8,7 @@ import { LiveError } from './live-error.js';
 import { CALL_BORN, _wrapperCount, CALL_HANDLER, CALL_ONE_WAY, CALL_PATH } from './registration.js';
 import { _canRelayCoalesced, _getBus } from './bus.js';
 import { _IS_DEV } from './env.js';
-import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _watchedTopics, _topicCoalesce, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
+import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _watchedTopics, _lazyWatchers, _topicCoalesce, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish, _hasReplayRedactors } from './replay-routing.js';
 import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
 import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendRemaining } from './publish-guard.js';
@@ -579,7 +579,7 @@ export function _getCtxHelpers(platform) {
 				run = newest = next;
 				microtask(() => _drainRun(next));
 			}
-			if (run.scope === null && ((opts && opts.onCommit) || (_watchedTopics.size > 0 && _watchedTopics.has(topic)))) {
+			if (run.scope === null && ((opts && opts.onCommit) || _lazyWatchers.size > 0 || (_watchedTopics.size > 0 && _watchedTopics.has(topic)))) {
 				run.scope = new AsyncResource(PUBLISH_SCOPE);
 			}
 			run.batch.push({ topic, event, data, options: opts });
