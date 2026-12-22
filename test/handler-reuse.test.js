@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { live, LiveError, _clearCron, _tickCron, setCronPlatform } from '../src/server.js';
+import { live, guard, LiveError, __directCall, _clearCron, _tickCron, setCronPlatform } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 import { _generateRegistry } from '../src/vite/codegen-registry.js';
 
@@ -379,6 +379,66 @@ it.each(wrappers)('runs the accessors of a handler on the handler through %s', (
 	expect(out.after).toBe(handler);
 });
 
+it('calls the handler without the export function in between', async () => {
+	const env = createTestEnv();
+	const callers = {};
+	/** @param {string} kind */
+	const save = kind => ({ async save() { callers[kind] = new Error().stack.split('\n').filter(line => /\bsave\b/.test(line)).length; } }).save;
+	try {
+		const direct = live(save('direct'));
+		await direct();
+		expect(callers.direct).toBeGreaterThan(1);
+		env.register('straight', { plain: live(save('plain')), again: live(live(save('again'))), binary: live.binary(save('binary')), upload: live.upload(save('upload')), direct });
+		env.register('checked', { _guard: guard(() => {}), checked: live(save('checked')) });
+		const client = env.connect({ id: 'user' });
+		await client.call('straight/plain');
+		await client.call('straight/again');
+		await client.binary('straight/binary', new Uint8Array(4));
+		await client.upload('straight/upload', new Uint8Array(4));
+		await client.call('checked/checked');
+		await __directCall('straight/direct', [], env.platform);
+		expect(callers).toEqual({ plain: 1, again: 1, binary: 1, upload: 1, checked: 1, direct: 1 });
+	} finally { env.cleanup(); }
+});
+
+it('keeps the marks that dispatch reads out of the shared lookup', async () => {
+	const env = createTestEnv();
+	const view = Object.getPrototypeOf(live(async () => 1));
+	const lookup = Object.getPrototypeOf(view);
+	/** @type {string[]} */
+	const slow = [];
+	try {
+		const limit = { points: 100, window: 60000 };
+		const size = async (_ctx, data) => data?.byteLength;
+		env.register('hot', {
+			plain: live(size),
+			again: live(live(size)),
+			open: live.public(size),
+			old: live.deprecate(size, {}),
+			limited: live(live.rateLimit(limit, size)),
+			once: live(live.idempotent({ keyFrom: () => null }, size)),
+			binary: live.binary(size),
+			upload: live.upload(size)
+		});
+		const client = env.connect({ id: 'user' });
+		Object.setPrototypeOf(view, new Proxy(lookup, {
+			get(target, key, receiver) {
+				if (typeof key === 'string' && key.startsWith('__')) slow.push(key);
+				return Reflect.get(target, key, receiver);
+			}
+		}));
+		expect(live(size).__probe).toBeUndefined();
+		expect(slow.splice(0)).toContain('__probe');
+		for (const name of ['plain', 'again', 'open', 'old', 'limited', 'once']) await client.call('hot/' + name);
+		await client.binary('hot/binary', new Uint8Array(4));
+		await client.upload('hot/upload', new Uint8Array(4));
+		expect(slow, 'add these to the marks _exportPrototype() answers itself').toEqual([]);
+	} finally {
+		Object.setPrototypeOf(view, lookup);
+		env.cleanup();
+	}
+});
+
 it('keeps a declaration unchanged when its handler is declared again', async () => {
 	const env = createTestEnv();
 	try {
@@ -390,6 +450,7 @@ it('keeps a declaration unchanged when its handler is declared again', async () 
 		live.binary(save, { maxSize: 1 });
 		live.cron('* * * * *', 'feed', answered);
 		expect(again.__volatileRpc).toBeUndefined();
+		expect(Object.getPrototypeOf(again)).toBe(Object.getPrototypeOf(answered));
 		expect(again.__isCron).toBeUndefined();
 		env.register('notes', { again });
 		await expect(env.connect({ id: 'user' }).call('notes/again', 5)).resolves.toBe(5);
