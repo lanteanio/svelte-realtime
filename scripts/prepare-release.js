@@ -48,7 +48,7 @@ export function validateReleaseContext(env, pkg, git, scaffold = { realtime: SCA
 	if (env.GITHUB_SHA !== git.head && env.GITHUB_SHA !== git.tagObject) {
 		errors.push('release event SHA is bound to neither the checked-out HEAD nor the annotated tag object');
 	}
-	if (!git.clean) errors.push('release checkout is dirty at the identity check');
+	if (!git.clean) errors.push('release checkout is dirty at the identity check' + (git.changes ? ':\n' + git.changes : ''));
 	return errors;
 }
 
@@ -80,12 +80,14 @@ function main() {
 	const pkg = JSON.parse(readFileSync(packagePath, 'utf8'));
 	const ref = process.env.GITHUB_REF || '';
 	const sourceBranch = !String(pkg.version).includes('-') ? 'origin/main' : 'origin/dev';
+	const changes = git(['status', '--porcelain=v1']);
 	const details = {
 		tagType: ref ? git(['cat-file', '-t', ref]) : '',
 		tagCommit: ref ? git(['rev-list', '-n', '1', ref]) : '',
 		tagObject: ref ? git(['rev-parse', ref]) : '',
 		head: git(['rev-parse', 'HEAD']),
-		clean: git(['status', '--porcelain=v1']).length === 0,
+		clean: changes.length === 0,
+		changes,
 		sourceBranch,
 		sourceContainsHead: isAncestor('HEAD', sourceBranch)
 	};

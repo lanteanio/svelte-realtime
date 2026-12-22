@@ -460,5 +460,6 @@ describe('release source identity', () => {
 		for (const [env, details] of cases) {
 			expect(validateReleaseContext(env, pkg, details).length).toBeGreaterThan(0);
 		}
+		expect(validateReleaseContext(context, pkg, { ...git, clean: false, changes: 'M docs/errors.md' }).join()).toContain('docs/errors.md');
 	});
 });
