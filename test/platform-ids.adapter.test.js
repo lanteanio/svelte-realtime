@@ -42,6 +42,8 @@ it('keeps the adapter connection id and operation ids distinct on concurrent soc
 		expect(await Promise.all(sockets.map((s, i) => read(s, 'next-' + i)))).toEqual(first);
 		expect(new Set(views.map(view => Object.getPrototypeOf(view))).size).toBe(1);
 		expect(new Set(views).size).toBe(4);
+		// The adapter's empty trace field is inherited, not defined again on every call.
+		for (const view of views) expect(Reflect.ownKeys(view)).toEqual(['requestId', 'connectionId']);
 		expect(views.filter(view => view.requestId === 'same').map(view => view.connectionId).sort()).toEqual([...first].sort());
 	} finally {
 		for (const socket of sockets) socket.close();

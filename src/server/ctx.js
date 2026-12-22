@@ -1562,8 +1562,9 @@ export function _buildCtx(user, ws, platform, helpers, cursor, idempotencyKey, o
 		const Ctor = _getOperationPlatformCtor(base);
 		contextPlatform = new Ctor(requestId, connectionId);
 		if (base !== platform && Object.prototype.hasOwnProperty.call(platform, 'connectionTraceContext')) {
-			const traceCtx = platform.connectionTraceContext;
-			if (traceCtx !== base.connectionTraceContext) {
+			const traceCtx = platform.connectionTraceContext ?? null;
+			// Untraced sockets carry null. Defining it again would double the cost of a call.
+			if (traceCtx !== (base.connectionTraceContext ?? null)) {
 				Object.defineProperty(contextPlatform, 'connectionTraceContext', {
 					value: traceCtx,
 					writable: false,

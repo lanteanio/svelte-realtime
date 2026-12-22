@@ -68,6 +68,12 @@ describe('server and client hot-path optimizations', () => {
 		expect(ctx2.platform.connectionTraceContext).toEqual({ traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' });
 		expect(ctx1.platform.connectionTraceContext).toBeUndefined();
 
+		// An untraced socket never shows a trace found further up the chain.
+		const untraced = Object.create({ __proto__: base, publish: base.publish, connectionTraceContext: { traceparent: 'other' } });
+		untraced.requestId = 'conn-4';
+		Object.defineProperty(untraced, 'connectionTraceContext', { value: null });
+		expect(_buildCtx({ id: 'u4' }, ws1, untraced, h1, null, undefined, 'op-4').platform.connectionTraceContext).toBeNull();
+
 		// Destructured ctx.tenant remains bound and cached per helper bag.
 		expect(ctx1.tenant).toBe(ctx2.tenant);
 		const { tenant } = ctx1;
