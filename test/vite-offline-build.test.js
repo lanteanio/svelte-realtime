@@ -41,6 +41,24 @@ function write(root, files) {
 	return root;
 }
 
+/**
+ * Change a file that a polling watcher lists. The watcher lists it before its
+ * first stat, so a write in between is taken for the old state and never
+ * reported. Writes again until the change is reported, and not after that.
+ */
+async function change(server, file, content) {
+	const { watcher } = server;
+	let reported = false;
+	const listen = (path) => { reported ||= resolve(path) === resolve(file); };
+	watcher.on('change', listen);
+	for (let tries = 0; !reported && tries < 20; tries++) {
+		writeFileSync(file, content + '\n'.repeat(tries));
+		await vi.waitFor(() => expect(reported).toBe(true), { timeout: 500, interval: 10 }).catch(() => {});
+	}
+	watcher.off('change', listen);
+	expect(reported).toBe(true);
+}
+
 /** A temporary folder removed after the test. */
 function folder() {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), 'realtime-offline-')));
@@ -1162,8 +1180,10 @@ describe('a dev server following the project', () => {
 			rmSync(join(root, 'src/a.js'));
 			await vi.waitFor(() => expect(watching('index.js')).toBe(true), { timeout: 5000 });
 			expect(starts).toBe(1);
-			write(dep, { 'index.js': 'export {};' });
+			await change(server, join(dep, 'index.js'), 'export {};');
 			await vi.waitFor(() => expect(starts).toBe(2), { timeout: 15000 });
+			await new Promise((done) => setTimeout(done, 300));
+			expect(starts).toBe(2);
 		} finally {
 			await server.close();
 			unlinkSync(join(root, 'node_modules/setup'));
@@ -1264,7 +1284,7 @@ describe('a dev server following the project', () => {
 			expect(transformed()).toContain(FLAG_FALSE);
 			// Wait until Vite has registered this file with its real watcher.
 			await vi.waitFor(() => expect(Object.values(server.watcher.getWatched()).some((files) => files.includes('hooks.client.js'))).toBe(true), { timeout: 5000, interval: 25 });
-			write(root, { 'src/hooks.client.js': "import { configure } from 'svelte-realtime/client';\nconfigure({ offline: { queue: true } });" });
+			await change(server, join(root, 'src/hooks.client.js'), OFFLINE_SETUP);
 			await vi.waitFor(() => expect(starts).toBe(2), { timeout: 15000, interval: 50 });
 			expect(transformed()).toContain(FLAG_TRUE);
 		} finally {
