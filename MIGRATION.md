@@ -323,17 +323,21 @@ Not required. Adopting these gets you the full 0.5 experience.
 **What's new.** A per-key gate primitive on `LiveContext`. Returns `true` to skip the call (key is within its cooldown window), `false` to run it. Pairs with `ctx.shed` semantically so call sites read uniformly with an early `return`:
 
 ```js
-export const moveNote = live(async (ctx, noteId, x, y) => {
-  if (ctx.shed('background')) return;           // pressure shed
-  if (ctx.skip(`move:${noteId}`, 16)) return;   // per-key handler gate
-  await dbUpdateNote(noteId, x, y);
-  ctx.publish(TOPICS.notes, 'updated', { noteId, x, y });
+export const nudge = live(async (ctx, targetUserId) => {
+  if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED', 'Sign in first');
+  // A second click within a second sends nothing new.
+  if (ctx.skip(`nudge:${ctx.user.id}:${targetUserId}`, 1000)) return;
+  ctx.signal(targetUserId, 'nudge', { from: ctx.user.name });
 });
 ```
 
+A skipped call is dropped and never runs later. Build the key from everything that makes one call different from the next, so a repeat inside the window carries nothing new.
+
+The last value of a series, such as the final position of a drag or slider, must not depend on `ctx.skip`. Save it in a call without the gate, for example on pointer up. For the live updates before it, use [`ctx.publishThrottled`](docs/throttle-debounce.md) and pass the row ID as `key` in the data, for example `{ key: id, id, x, y }`. It sends the latest pending value at the end of its interval, and moves of different rows don't replace each other.
+
 State is per-replica (CPU/DB shed, not cluster-wide rate limit; for cross-replica gating use `svelte-adapter-uws-extensions/redis/ratelimit`). Capped at 5000 active entries with fail-open semantics on overflow (returns `false`, dev-warns once). Throws `LiveError('INVALID_ARG', ...)` on `key` not a string or `ms` not a positive finite number.
 
-This is the primitive developers were reaching for when they wrote `ctx.throttle('move:id', 50)` thinking it gated handler execution. The old `ctx.throttle` / `ctx.debounce` are outbound publish helpers (renamed to `publishThrottled` / `publishDebounced` - see [Cosmetic](#cosmetic)); the new `ctx.skip` is the actual handler gate.
+`ctx.throttle('move:id', 50)` never gated a handler. The old `ctx.throttle` / `ctx.debounce` are outbound publish helpers (renamed to `publishThrottled` / `publishDebounced` - see [Cosmetic](#cosmetic)). Use `ctx.skip` when the handler itself should not run and the dropped call loses nothing.
 
 ### `createMessage({ onJsonMessage(ws, msg, platform) })` for plugin-layer JSON dispatch
 
@@ -483,7 +487,7 @@ For the gate-handler use case the developer was actually after, `ctx.skip(key, m
 
 The old names keep working as aliases indefinitely. A one-time dev warning per process per name fires on first call to the old name; production behaviour is unchanged. To silence the dev warning, rename. `live.cron()` and `live()` contexts both gained the new names; both keep the old aliases.
 
-If you wrote `ctx.throttle('move:id', 50)` thinking it would gate handler execution, the fix is `if (ctx.skip('move:id', 50)) return` at the top of the handler body. See the `ctx.skip` migration entry in [Recommended new patterns](#recommended-new-patterns).
+If you wrote `ctx.throttle('move:id', 50)` thinking it would gate handler execution, use `if (ctx.skip(key, 50)) return` at the top of the handler body, but only where a dropped call loses nothing: it never runs later. See the `ctx.skip` migration entry in [Recommended new patterns](#recommended-new-patterns).
 
 ### `pushHooks.close` now drains stream-subscription bookkeeping when called with `ctx`
 

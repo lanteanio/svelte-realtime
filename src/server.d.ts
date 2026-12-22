@@ -506,6 +506,12 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * its cooldown window), `false` to run it (no entry, or window elapsed).
 	 * Pair with an early `return` inside the handler body.
 	 *
+	 * A skipped call is dropped and never runs later, so put everything that
+	 * makes one call different from the next into the key. The last value of a
+	 * series (the final position of a drag, a slider) must not depend on this:
+	 * save it in a call without the gate and send the live updates before it
+	 * with `ctx.publishThrottled`, which delivers the latest pending value.
+	 *
 	 * State is per-replica - this is a CPU/DB shed, not a cluster-wide rate
 	 * limit. For cross-replica gating use
 	 * `svelte-adapter-uws-extensions/redis/ratelimit`.
@@ -520,10 +526,11 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 *
 	 * @example
 	 * ```js
-	 * export const moveNote = live(async (ctx, noteId, x, y) => {
-	 *   if (ctx.skip(`move:${noteId}`, 16)) return;  // drop calls within 16ms
-	 *   await dbUpdateNote(noteId, x, y);
-	 *   ctx.publish(TOPICS.notes, 'updated', { noteId, x, y });
+	 * export const nudge = live(async (ctx, targetUserId) => {
+	 *   if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED', 'Sign in first');
+	 *   // A second click within a second sends nothing new.
+	 *   if (ctx.skip(`nudge:${ctx.user.id}:${targetUserId}`, 1000)) return;
+	 *   ctx.signal(targetUserId, 'nudge', { from: ctx.user.name });
 	 * });
 	 * ```
 	 */

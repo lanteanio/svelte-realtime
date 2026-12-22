@@ -560,11 +560,16 @@ const _skipGates = new Map();
  * cooldown window), `false` to run it (no entry, or window elapsed). The
  * caller pairs this with an early `return` inside an RPC handler:
  *
- *     export const moveNote = live(async (ctx, noteId, x, y) => {
- *       if (ctx.skip(`move:${noteId}`, 16)) return;  // drop calls within 16ms
- *       await dbUpdateNote(noteId, x, y);
- *       ctx.publish(TOPICS.notes, 'updated', { noteId, x, y });
+ *     export const nudge = live(async (ctx, targetUserId) => {
+ *       if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED', 'Sign in first');
+ *       // A second click within a second sends nothing new.
+ *       if (ctx.skip(`nudge:${ctx.user.id}:${targetUserId}`, 1000)) return;
+ *       ctx.signal(targetUserId, 'nudge', { from: ctx.user.name });
  *     });
+ *
+ * A skipped call is dropped and never runs later. A last value (the end of a
+ * drag) has to come in a call without the gate; `ctx.publishThrottled` delivers
+ * the latest pending value of a series.
  *
  * Pairs with `ctx.shed` semantically (both return `true` to early-return),
  * so call sites read uniformly. Different from `ctx.publishThrottled` /
