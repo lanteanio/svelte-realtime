@@ -360,7 +360,7 @@ const _liveRateLimit = function rateLimit(config, fn) {
 	};
 
 	const wrapper = bind(fn);
-	_setRouteWrapper(wrapper, bind);
+	_setRouteWrapper(wrapper, bind, fn);
 	/** @type {any} */ (wrapper).__isLive = true;
 	/** @type {any} */ (wrapper).__isRateLimited = true;
 	/** @type {any} */ (wrapper).__rateLimitPath = '';

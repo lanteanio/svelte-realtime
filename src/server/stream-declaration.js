@@ -2,69 +2,54 @@
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 import { LiveError } from './live-error.js';
 
-// Path-aware wrappers close over their own registration. A second export
-// needs its own callable even when both share one configured wrapper.
-export const ROUTE_WRAPPER = Symbol.for('svelte-realtime.route-wrapper');
-
+// Each of the library's own functions shows itself under one of these, so the
+// function behind an application's proxy or copy can still be found. They are
+// configurable: a read-only one would make reading it throw on a proxy that
+// answers something else for unknown symbols.
+export const ROUTE_WRAPPER = Symbol('svelte-realtime.route-wrapper');
 export const HANDLER = Symbol('svelte-realtime.handler');
 
-// An application's proxy or copy can show everything a library function has,
-// and a proxy can name itself as the owner of it. What only the library's own
-// function may do is therefore decided without asking the function: by this
-// set, which two copies of the library share, and by a private field below.
-/** @type {WeakSet<Function>} */
-const _routeWrappers = /** @type {any} */ (globalThis)[Symbol.for('svelte-realtime.route-wrappers')] ??= new WeakSet();
-
-/** Whether the library made this very function as a path-aware wrapper. @param {any} fn */
-export const _isRouteWrapper = fn => _routeWrappers.has(fn);
-
-// Both entries are configurable: a read-only one would make reading it throw
-// on an application's proxy that answers something else for unknown symbols.
-/** @param {any} wrapper @param {(fn: any) => any} bind */
-export function _setRouteWrapper(wrapper, bind) {
-	_routeWrappers.add(wrapper);
-	Object.defineProperty(wrapper, ROUTE_WRAPPER, { value: { owner: wrapper, bind }, configurable: true });
-}
+// What the library knows about its functions is kept here and not on them. A
+// proxy or a copy can show every property, and an application can overwrite it.
+/** @type {WeakMap<Function, { bind: (fn: any) => any, inner: any }>} */
+const _routeWrappers = new WeakMap();
+/** @type {WeakMap<Function, { handler: any, source: any }>} */
+const _exports = new WeakMap();
 
 /**
- * The wrapper `fn` is, or the one it shows when it is a proxy or a copy that
- * an application put around a wrapper. `bind` makes the wrapper again around
- * another function.
- * @param {any} fn
- * @returns {{ owner: any, bind: (fn: any) => any } | undefined}
+ * Path-aware wrappers close over their own registration. A second export needs
+ * its own callable even when both share one configured wrapper, so remember how
+ * `bind` makes `wrapper` around `inner`.
+ * @param {any} wrapper @param {(fn: any) => any} bind @param {any} inner
  */
-export function _routeWrapperOf(fn) {
-	return fn?.[ROUTE_WRAPPER];
+export function _setRouteWrapper(wrapper, bind, inner) {
+	_routeWrappers.set(wrapper, { bind, inner });
+	Object.defineProperty(wrapper, ROUTE_WRAPPER, { value: wrapper, configurable: true });
 }
 
-/** What an export knows about itself, under `HANDLER`. */
-export class ExportEntry {
-	#owner;
-	/** @param {any} owner @param {any} handler the function dispatch calls @param {any} source the declared function */
-	constructor(owner, handler, source) {
-		this.#owner = owner;
-		this.handler = handler;
-		this.source = source;
-	}
+/** @param {any} fn */
+export const _routeWrapperOf = fn => _routeWrappers.get(fn);
 
-	/** @param {any} entry @param {any} fn the function that showed the entry */
-	static owns(entry, fn) {
-		return typeof entry === 'object' && entry !== null && #owner in entry && entry.#owner === fn;
-	}
+/** The wrapper behind an application's proxy or copy. @param {any} fn */
+export const _shownRouteWrapper = fn => _routeWrappers.has(fn[ROUTE_WRAPPER]) ? fn[ROUTE_WRAPPER] : undefined;
+
+/** @param {any} fn @param {any} handler the function dispatch calls @param {any} source the declared function */
+export function _setExport(fn, handler, source) {
+	_exports.set(fn, { handler, source });
+	Object.defineProperty(fn, HANDLER, { value: fn, configurable: true });
 }
+
+/** @param {any} fn */
+export const _exportOf = fn => _exports.get(fn);
 
 /**
  * The function to call for an export. The library's own export only passes a
  * call on, so dispatch calls the handler behind it. A proxy, a mock or a
- * wrapper that an application puts around an export can show the export's
- * entry too; it is not the owner and is called itself.
+ * wrapper that an application puts around an export is called itself.
  * @param {any} fn
  * @returns {any}
  */
-export function _handlerOf(fn) {
-	const entry = fn[HANDLER];
-	return entry !== undefined && ExportEntry.owns(entry, fn) ? entry.handler : fn;
-}
+export const _handlerOf = fn => _exports.get(fn)?.handler ?? fn;
 
 /** @param {unknown} merge @param {string} declaration */
 export function _assertMergeStrategy(merge, declaration) {

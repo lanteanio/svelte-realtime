@@ -99,7 +99,7 @@ import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-ad
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
 import { installPush, pushHooks, _openPushConnection, _resetPushRegistry } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig, _closeRateLimitGuest } from './server/rate-limit.js';
-import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _handlerOf, _hasNestedStream, _isRouteWrapper, _routeWrapperOf, _setRouteWrapper, ExportEntry, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
+import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _exportOf, _handlerOf, _hasNestedStream, _routeWrapperOf, _setExport, _setRouteWrapper, _shownRouteWrapper, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
 import { ON_CALL_REFUSED } from './server/registration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
@@ -1811,13 +1811,12 @@ function _exportPrototype(parent) {
 	view = Object.create(new Proxy(Object.create(parent), {
 		get(target, key, receiver) {
 			if (_isHandlerMark(key)) return undefined;
-			const entry = receiver[HANDLER];
+			const entry = _exportOf(receiver[HANDLER]);
 			return entry ? entry.source[key] : Reflect.get(target, key, receiver);
 		},
 		set(_, key, value, receiver) {
 			// A function that inherits from an export or copies it keeps its own properties.
-			const entry = _isHandlerMark(key) ? undefined : receiver[HANDLER];
-			const fn = ExportEntry.owns(entry, receiver) && Object.isExtensible(receiver) ? entry.source : null;
+			const fn = !_isHandlerMark(key) && Object.isExtensible(receiver) ? _exportOf(receiver)?.source : null;
 			if (!fn || (!Object.isExtensible(fn) && !Object.hasOwn(fn, key))) return Reflect.defineProperty(receiver, key, { value, writable: true, enumerable: true, configurable: true });
 			if (!Reflect.set(fn, key, value)) return false;
 			// Own from now on, so `in`, Object.keys() and a spread of the export show it.
@@ -1868,12 +1867,11 @@ function _forwarder(fn) {
  */
 function _handlerExport(fn, recordLatest = true) {
 	if (typeof fn !== 'function') throw new TypeError('[svelte-realtime] Expected a handler function');
-	const shown = _routeWrapperOf(fn);
-	const bind = _isRouteWrapper(fn) ? shown?.bind : undefined;
-	const source = bind ? /** @type {any} */ (fn).__wrappedFn : fn;
-	const inner = bind && _isRouteWrapper(source) ? _handlerExport(source, recordLatest) : source;
+	const wrapper = _routeWrapperOf(fn);
+	const source = wrapper ? wrapper.inner : fn;
+	const inner = wrapper && _routeWrapperOf(source) ? _handlerExport(source, recordLatest) : source;
 	/** @type {any} */
-	const handler = bind ? bind(inner) : _forwarder(fn);
+	const handler = wrapper ? wrapper.bind(inner) : _forwarder(fn);
 	for (const key of Reflect.ownKeys(fn)) {
 		if (_UNSHARED_HANDLER_KEYS.has(key)) continue;
 		const property = /** @type {PropertyDescriptor} */ (Object.getOwnPropertyDescriptor(fn, key));
@@ -1885,10 +1883,14 @@ function _handlerExport(fn, recordLatest = true) {
 	// The route is stamped along this chain. It has to reach the wrapper behind
 	// an application's own function, or its routes would share budgets and keys.
 	// A proxy that hides the wrapper's entry still passes the stamp on.
-	if (shown?.owner && !bind) handler.__wrappedFn = shown.owner;
-	else if (bind || !handler.__wrappedFn || handler.__isRateLimited || handler.__isIdempotent) handler.__wrappedFn = inner;
-	if (bind) _setRouteWrapper(handler, bind);
-	Object.defineProperty(handler, HANDLER, { value: new ExportEntry(handler, bind ? handler : _handlerOf(fn), fn), configurable: true });
+	if (wrapper) {
+		if (handler.__wrappedFn === source) handler.__wrappedFn = inner;
+		_setRouteWrapper(handler, wrapper.bind, inner);
+	} else {
+		const shown = _shownRouteWrapper(fn);
+		if (shown || !handler.__wrappedFn || handler.__isRateLimited || handler.__isIdempotent) handler.__wrappedFn = shown ?? fn;
+	}
+	_setExport(handler, wrapper ? handler : _handlerOf(fn), fn);
 	Object.setPrototypeOf(handler, _exportPrototype(Object.getPrototypeOf(fn)));
 	if (recordLatest) _latestExport.set(fn, handler);
 	return handler;

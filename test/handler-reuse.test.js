@@ -600,6 +600,51 @@ it.each([
 	} finally { env.cleanup(); }
 });
 
+const loose = { points: 100, window: 60000 };
+const copied = [
+	['a rate limit', fn => live.rateLimit({ points: 1, window: 60000 }, fn)],
+	['an idempotent call', fn => live.idempotent({ keyFrom: () => null }, fn)],
+	['an export', fn => live(fn)]
+].flatMap(([a, outer]) => [
+	['an export', fn => live(fn)],
+	['a rate limit', fn => live.rateLimit(loose, fn)],
+	['an exported idempotent call', fn => live(live.idempotent({ keyFrom: () => null }, fn))]
+].flatMap(([b, inner]) => [['nothing', fn => fn], ...again].map(([c, declare]) => [a, b, c, outer, inner, declare])));
+
+it.each(copied)('keeps %s that shows everything of %s and is declared with %s', async (a, b, c, outer, inner, declare) => {
+	const env = createTestEnv();
+	try {
+		const saved = inner(async () => 'saved');
+		// An application's helper that hands on what it wraps.
+		const show = made => Object.defineProperties(made, Object.fromEntries(Reflect.ownKeys(saved)
+			.filter(key => !['length', 'name', 'prototype'].includes(key))
+			.map(key => [key, Object.getOwnPropertyDescriptor(saved, key)])));
+		const relinked = outer(async () => { throw new LiveError('FORBIDDEN', 'no'); });
+		relinked.__wrappedFn = inner(async () => 'saved');
+		env.register('copy', { open: declare(show(outer(saved))), closed: declare(show(outer(async () => { throw new LiveError('FORBIDDEN', 'no'); }))), relinked: declare(relinked) });
+		const client = env.connect({ id: a + b + c });
+		expect(await client.call('copy/open')).toBe('saved');
+		if (a === 'a rate limit') await expect(client.call('copy/open')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		for (const name of ['closed', 'relinked']) await expect(client.call('copy/' + name), name).rejects.toMatchObject({ code: 'FORBIDDEN' });
+	} finally { env.cleanup(); }
+});
+
+it.each(again)('keeps the link an application set on a wrapper through %s', async (_name, declare) => {
+	const env = createTestEnv();
+	try {
+		const linked = value => {
+			const keyed = live.idempotent({ keyFrom: () => 'same' }, async () => value);
+			const made = live.rateLimit(loose, (...args) => keyed(...args));
+			made.__wrappedFn = keyed;
+			return declare(made);
+		};
+		env.register('link', { one: linked('one'), two: linked('two') });
+		const client = env.connect({ id: 'user' });
+		expect(await client.call('link/one')).toBe('one');
+		expect(await client.call('link/two')).toBe('two');
+	} finally { env.cleanup(); }
+});
+
 it('gives an exported rate limit a budget for each route that declares it again', async () => {
 	const env = createTestEnv();
 	try {
@@ -648,6 +693,8 @@ it('keeps properties of functions that inherit from an export apart', () => {
 	});
 	expect([admin.role, guest.role, out.role, handler.role]).toEqual(['admin', 'guest', 'none', 'none']);
 	expect([admin.added, guest.added, out.added, handler.added]).toEqual(['admin', 'guest', undefined, undefined]);
+	handler.late = 'late';
+	expect([out.late, new Proxy(out, {}).late, admin.late]).toEqual(['late', 'late', 'late']);
 	const [first, second] = ['first', 'second'].map(role => {
 		const copy = Object.setPrototypeOf(Object.defineProperties(() => 1, Object.getOwnPropertyDescriptors(live(() => 1))), live(() => 1));
 		copy.team = role;

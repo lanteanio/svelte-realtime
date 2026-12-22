@@ -1058,7 +1058,7 @@ const _liveIdempotent = function idempotent(config, fn) {
 	};
 
 	const wrapper = bind(fn);
-	_setRouteWrapper(wrapper, bind);
+	_setRouteWrapper(wrapper, bind, fn);
 	/** @type {any} */ (wrapper).__isLive = true;
 	/** @type {any} */ (wrapper).__isIdempotent = true;
 	/** @type {any} */ (wrapper).__idempotency = { keyFrom, store: customStore, ttl: ttlSec };
