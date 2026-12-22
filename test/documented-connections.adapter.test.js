@@ -219,8 +219,13 @@ it('tells clients about an open breaker with the hooks file of the Redis guide',
 });
 
 it('stops deliveries as soon as the state in memory changes with the policy of the guide', async () => {
-	const revokedSessions = new Set();
-	const scannersOf = new Map([['e1', new Set(['ann', 'ben'])]]);
+	const load = (building) => runExample(findExample('docs/delivery-authorization.md', 'export const revokedSessions'), { '$app/environment': { building } }, { db: {
+		sessions: { revokedIds: async () => ['s-old'] },
+		scanners: { byEvent: async () => [['e1', new Set(['ann', 'ben'])]] }
+	} });
+	expect((await load(true)).revokedSessions.size).toBe(0);
+	const { revokedSessions, scannersOf } = await load(false);
+	expect(revokedSessions).toEqual(new Set(['s-old']));
 	const hooks = await runExample(findExample('docs/delivery-authorization.md', 'revokedSessions.has('), {
 		...modules, '#lib/server/access.js': { revokedSessions, scannersOf }
 	});

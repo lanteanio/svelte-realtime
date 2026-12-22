@@ -64,9 +64,22 @@ export const { open, close, message, unsubscribe, init, shutdown } = realtime({
 ```
 
 Answer from memory and without `await`. The policy runs for every message to
-every recipient: one publish to 1,000 subscribers is 1,000 calls. Load the
-access state before the server accepts connections, and apply every change to it
-on each worker.
+every recipient: one publish to 1,000 subscribers is 1,000 calls. Apply every
+change of the access state on each worker.
+
+Load that state with a top-level `await` in its module. The server accepts
+connections only after the modules that `hooks.ws` imports have loaded. The
+`init` hook is too late: the adapter calls it when the server already listens,
+and with an empty `revokedSessions` a revoked session passes.
+
+<!-- doc-code: ambient names="db" -->
+```js
+// src/lib/server/access.js
+import { building } from '$app/environment';
+
+export const revokedSessions = new Set(building ? [] : await db.sessions.revokedIds());
+export const scannersOf = new Map(building ? [] : await db.scanners.byEvent());
+```
 
 A policy may also return a promise. This is the expensive way: here each message
 costs one query per recipient, and [later messages to that connection
