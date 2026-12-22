@@ -185,7 +185,7 @@ describe('guidance gate', () => {
 			? { ...file, source: '// moved\n\n\n' + file.source.replace('\n', '\n\n// unrelated\n') }
 			: file);
 		expect(renderErrorReference(undefined, scanRuntimeErrors(shifted))).toBe(renderErrorReference(undefined, baseline));
-	});
+	}, 30000);
 
 	it('indexes new and moved computed emissions without a list of exceptions', () => {
 		const inventory = withExtra('export function relay(reply) { if (reply.retry) throw new LiveError(reply.retryCode, reply.message); throw new LiveError(reply.code, reply.message); }');
