@@ -22,7 +22,7 @@ import {
 	_resetMiddleware,
 	setOperationalEventSink
 } from '../src/server.js';
-import { _findUnserializableLocation, _isSerializableJson } from '../src/server/response-serialize.js';
+import { _findUnserializableLocation, _serializationError } from '../src/server/response-serialize.js';
 import { state } from '../src/server/state.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 
@@ -728,7 +728,7 @@ describe('unserializable RPC, binary RPC, stream and upload responses', () => {
 		const { proxy: revokedProxy, revoke } = Proxy.revocable([], {});
 		revoke();
 		expect(_findUnserializableLocation({ ok: true, data: revokedProxy })).toBe('data');
-		expect(_isSerializableJson({ ok: true, toJSON() { return undefined; } })).toBe(false);
+		expect(_serializationError({ ok: true, toJSON() { return undefined; } })).toBeInstanceOf(TypeError);
 	});
 
 	it('recovers cleanly from revoked Proxies, stateful toJSON in batches, and hostile middleware envelopes', async () => {

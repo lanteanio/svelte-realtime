@@ -2,10 +2,7 @@
 import { _IS_DEV } from './env.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 
-const MAX_WALK_DEPTH = 128;
-const MAX_WALK_NODES = 10_000;
 const IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-const bigIntValueOf = BigInt.prototype.valueOf;
 
 /**
  * Return the error thrown while JSON-serializing `value` (or a TypeError when
@@ -25,16 +22,6 @@ export function _serializationError(value) {
 }
 
 /**
- * Test whether a value can be serialized as a JSON string. Called only on the
- * failure path after `platform.send` has already thrown.
- * @param {any} value
- * @returns {boolean}
- */
-export function _isSerializableJson(value) {
-	return _serializationError(value) === undefined;
-}
-
-/**
  * Join a property key onto a dotted/bracketed path expression.
  * @param {string} parent
  * @param {string} key
@@ -45,128 +32,42 @@ function joinProp(parent, key) {
 	return `${parent}[${JSON.stringify(key)}]`;
 }
 
-/**
- * True when `val` is a boxed BigInt (including cross-realm), without invoking
- * `getPrototypeOf` Proxy traps.
- * @param {object} val
- * @returns {boolean}
- */
-function isBoxedBigInt(val) {
-	try {
-		bigIntValueOf.call(val);
-		return true;
-	} catch {
-		return false;
-	}
+/** @param {any} value */
+function throwsInJson(value) {
+	try { JSON.stringify(value); return false; } catch { return true; }
 }
 
 /**
- * Walk `root` depth-first to find the first value that cannot be serialized as
- * JSON (a BigInt, a cycle, a throwing `toJSON`, or a throwing property/keys
- * trap). Runs only in development after `platform.send` has already failed.
- * @param {any} root
- * @param {string} rootLabel
+ * Follow the first property that JSON.stringify refuses, down to the value it
+ * stops at. Runs only in development, after the send has failed. The depth
+ * bound keeps a deeply nested result from being serialized at every level.
+ * @param {any} value
+ * @param {string} label the name of the whole value
  * @returns {string | null}
  */
-function findInValue(root, rootLabel) {
-	/** @type {Set<object>} */
-	const ancestors = new Set();
-	let visited = 0;
-
-	/**
-	 * @param {any} val
-	 * @param {string} path
-	 * @param {string} keyForToJson
-	 * @param {number} depth
-	 * @param {boolean} allowToJson
-	 * @returns {string | null}
-	 */
-	function walk(val, path, keyForToJson, depth, allowToJson) {
-		if (++visited > MAX_WALK_NODES || depth > MAX_WALK_DEPTH) return null;
-		if (val === null || val === undefined) return null;
-		const type = typeof val;
-		if (type === 'bigint') return path || rootLabel;
-		if (type !== 'object' && type !== 'function') return null;
-
-		if (allowToJson) {
-			let toJson;
-			try {
-				toJson = val.toJSON;
-			} catch {
-				return path || rootLabel;
-			}
-			if (typeof toJson === 'function') {
-				let replacement;
-				try {
-					replacement = toJson.call(val, keyForToJson);
-				} catch {
-					return path || rootLabel;
-				}
-				if (replacement !== val) {
-					return walk(replacement, path, keyForToJson, depth + 1, false);
-				}
-			}
-		}
-
-		if (type === 'function') return null;
-		if (isBoxedBigInt(val)) return path || rootLabel;
-
-		if (ancestors.has(val)) return path || rootLabel;
-		ancestors.add(val);
+function locate(value, label) {
+	if (!throwsInJson(value)) return null;
+	const seen = new Set();
+	let path = '';
+	for (let depth = 0; depth < 64 && value !== null && typeof value === 'object' && !seen.has(value); depth++) {
+		seen.add(value);
+		let refused = false;
 		try {
-			let isArr;
-			try {
-				isArr = Array.isArray(val);
-			} catch {
-				return path || rootLabel;
+			const list = Array.isArray(value);
+			for (const key of Object.keys(value)) {
+				const at = list ? `${path}[${key}]` : joinProp(path, key);
+				let child;
+				try { child = value[key]; } catch { return at; }
+				if (!throwsInJson(child)) continue;
+				value = child;
+				path = at;
+				refused = true;
+				break;
 			}
-			if (isArr) {
-				let len;
-				try {
-					len = val.length;
-				} catch {
-					return path || rootLabel;
-				}
-				for (let i = 0; i < len; i++) {
-					if (visited >= MAX_WALK_NODES) return null;
-					const childPath = `${path}[${i}]`;
-					let elem;
-					try {
-						elem = val[i];
-					} catch {
-						return childPath;
-					}
-					const found = walk(elem, childPath, String(i), depth + 1, true);
-					if (found !== null) return found;
-				}
-				return null;
-			}
-			let keys;
-			try {
-				keys = Object.keys(val);
-			} catch {
-				return path || rootLabel;
-			}
-			for (let i = 0; i < keys.length; i++) {
-				if (visited >= MAX_WALK_NODES) return null;
-				const key = keys[i];
-				const childPath = joinProp(path, key);
-				let prop;
-				try {
-					prop = val[key];
-				} catch {
-					return childPath;
-				}
-				const found = walk(prop, childPath, key, depth + 1, true);
-				if (found !== null) return found;
-			}
-			return null;
-		} finally {
-			ancestors.delete(val);
-		}
+		} catch { /* A proxy that hides its keys is itself the position. */ }
+		if (!refused) break;
 	}
-
-	return walk(root, '', '', 0, true);
+	return path || label;
 }
 
 /**
@@ -176,25 +77,9 @@ function findInValue(root, rootLabel) {
  * @returns {string | null}
  */
 export function _findUnserializableLocation(envelope) {
-	if (envelope && typeof envelope === 'object') {
-		let hasData = false;
-		try {
-			hasData = Object.prototype.hasOwnProperty.call(envelope, 'data');
-		} catch {
-			return 'response';
-		}
-		if (hasData) {
-			let data;
-			try {
-				data = envelope.data;
-			} catch {
-				return 'data';
-			}
-			const inData = findInValue(data, 'data');
-			if (inData !== null) return inData;
-		}
-	}
-	return findInValue(envelope, 'response');
+	let data;
+	try { data = envelope?.data; } catch { return 'data'; }
+	return locate(data, 'data') ?? locate(envelope, 'response');
 }
 
 /**
