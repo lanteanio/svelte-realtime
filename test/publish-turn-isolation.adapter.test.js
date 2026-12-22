@@ -250,7 +250,7 @@ describe('publishes of connections that resume in the same tick', () => {
 		expect(ids().filter(id => !id.endsWith('-hook'))).toEqual(['a1', 'a2', 'b1', 'b2']);
 	});
 
-	it('delivers the event of a tenant without a socket while another one is over its egress ceiling', async () => {
+	it.each(['an alarm', 'live.tenant()'])('delivers the event of %s while another tenant is over its egress ceiling', async (source) => {
 		__register('iso/feed', live.stream('feed', async () => [], { merge: 'crud', key: 'id' }));
 		server = await createTestServer({
 			egress: { windowMs: 60_000, tenant: { messages: 4 } },
@@ -262,12 +262,13 @@ describe('publishes of connections that resume in the same tick', () => {
 		});
 		const bob = await connect({ id: 'bob', org: 'globex' });
 		await bob.rpc('iso/feed', [], { stream: true });
-		// The contexts a room alarm runs in.
-		const [acme, globex] = ['acme', 'globex'].map((org) => _buildPersistedCtx(server.platform, _getCtxHelpers(server.platform), org));
+		const [acme, globex] = ['acme', 'globex'].map((org) => source === 'live.tenant()'
+			? live.tenant(org)
+			: _buildPersistedCtx(server.platform, _getCtxHelpers(server.platform), org));
 		for (let i = 0; i < 4; i++) { acme.publish('feed', 'created', { id: i }); await sleep(1); }
 		acme.publish('feed', 'created', { id: 'over' });
-		globex.publish('feed', 'created', { id: 'alarm' });
-		await until(() => bob.frames.some((f) => f.data?.id === 'alarm'), 'the alarm event');
+		globex.publish('feed', 'created', { id: 'bob' });
+		await until(() => bob.frames.some((f) => f.data?.id === 'bob'), 'the event');
 	});
 
 	it('runs each onCommit hook in the AsyncLocalStorage scope of the handler that published', async () => {

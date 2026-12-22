@@ -5633,7 +5633,9 @@ live.tenant = function tenant(id, config) {
 			if (!platform) {
 				throw reportDeploymentFault('tenant-platform', new LiveError('INTERNAL', 'live.tenant(...).publish requires an active server platform; call it after the realtime server is wired (inside a handler use ctx.tenant(id).publish instead).'));
 			}
-			return _makeTenantScope(_getCtxHelpers(platform).publishScoped, tenantId).publish(topic, event, data, options);
+			const { publishScoped } = _getCtxHelpers(platform);
+			// The tenant is the sender: a batch shared with another tenant would share its egress decision.
+			return _makeTenantScope((wire, ev, value, opts, logical) => publishScoped(wire, ev, value, opts, logical, tenantId), tenantId).publish(topic, event, data, options);
 		}
 	};
 };
