@@ -108,6 +108,24 @@ function _browserInputs(environment) {
 }
 
 const VALID_COMPONENT_EXTENSION = /^\.[^\\/]+$/;
+const SVELTE_PLUGINS = new Set(['vite-plugin-sveltekit-setup', 'vite-plugin-svelte:config', 'vite-plugin-svelte']);
+
+/** @param {any[]} plugins @returns {any[]} the options each Svelte plugin has published so far */
+function _svelteOptions(plugins) {
+	return plugins.filter((plugin) => SVELTE_PLUGINS.has(plugin?.name)).map((plugin) => plugin.api?.options)
+		.filter((options) => options && typeof options === 'object' && !Array.isArray(options));
+}
+
+/**
+ * Whether a Svelte plugin is present and none has published its options.
+ * vite-plugin-svelte 3 to 5 does so in its own configResolved hook, later
+ * versions and SvelteKit do it before ours.
+ * @param {any[]} plugins
+ * @returns {boolean}
+ */
+export function _svelteOptionsPending(plugins) {
+	return plugins.some((plugin) => SVELTE_PLUGINS.has(plugin?.name)) && !_svelteOptions(plugins).length;
+}
 
 /**
  * Collect extra Svelte component extensions configured by SvelteKit or
@@ -120,23 +138,8 @@ const VALID_COMPONENT_EXTENSION = /^\.[^\\/]+$/;
 function _svelteComponentExtensions(plugins) {
 	/** @type {Set<string>} */
 	const extensions = new Set();
-	let sawSvelte = false;
-	let sawResolvedSvelte = false;
-	for (const plugin of plugins) {
-		if (!plugin || typeof plugin !== 'object') continue;
-		const name = plugin.name;
-		if (name !== 'vite-plugin-sveltekit-setup' && name !== 'vite-plugin-svelte:config' && name !== 'vite-plugin-svelte') {
-			continue;
-		}
-		// vite-plugin-svelte v3-v5 sets api.options in its own configResolved,
-		// and v6+ populates api.options on vite-plugin-svelte:config in
-		// configResolved (order: 'pre'). If any Svelte plugin is present without
-		// a resolved options object, keep the queue rather than guessing.
-		sawSvelte = true;
-		const options = plugin.api?.options;
-		if (!options || typeof options !== 'object' || Array.isArray(options)) continue;
-		sawResolvedSvelte = true;
-		const configured = options.extensions;
+	if (_svelteOptionsPending(plugins)) return { extensions: [], unknown: true };
+	for (const { extensions: configured } of _svelteOptions(plugins)) {
 		if (configured === undefined) continue;
 		if (!Array.isArray(configured)) return { extensions: [], unknown: true };
 		for (const ext of configured) {
@@ -151,7 +154,6 @@ function _svelteComponentExtensions(plugins) {
 			}
 		}
 	}
-	if (sawSvelte && !sawResolvedSvelte) return { extensions: [], unknown: true };
 	return { extensions: [...extensions], unknown: false };
 }
 

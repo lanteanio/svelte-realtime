@@ -442,12 +442,12 @@ function configured(root, options, env, context = {}) {
 	const p = realtime({ typedImports: false, devtools: false, ...options });
 	const config = { root, ...env.config };
 	p.config.call(context, config, { command: env.command, mode: env.mode ?? 'development', isPreview: env.isPreview });
-	p.configResolved.call(context, Object.assign(config, {
+	const resolved = p.configResolved.call(context, Object.assign(config, {
 		root, command: env.command, isPreview: env.isPreview,
 		build: config.build ?? {}, plugins: (config.plugins ?? []).flat(Infinity),
 		logger: { info: vi.fn() }
 	}));
-	return { p, config };
+	return { p, config, resolved };
 }
 
 const CLIENT = { environment: { config: { consumer: 'client' } } };
@@ -577,7 +577,7 @@ describe('when the client leaves the queue out', () => {
 		expect(written(configured(root, {}, { command: 'build', config: config(generated) }).p)).toBe('kept');
 	});
 
-	it('reads Svelte component extensions from vite-plugin-svelte plugins and fails safe when unresolved or invalid', () => {
+	it('reads Svelte component extensions from vite-plugin-svelte plugins and fails safe when unresolved or invalid', async () => {
 		const mdPage = '<script>\n' + OFFLINE_SETUP + '\n</script>\n# Page\n';
 		const withMd = project({ 'src/Page.md': mdPage });
 		const withoutOffline = project({ 'src/Page.md': '# Plain\n' });
@@ -597,11 +597,11 @@ describe('when the client leaves the queue out', () => {
 		expect(written(configured(withMd, {}, { command: 'build', config: { plugins: v6Resolved } }).p)).toBe('kept');
 		expect(written(configured(withoutOffline, {}, { command: 'build', config: { plugins: v6Resolved } }).p)).toBe('left out');
 		expect(written(configured(withMd, {}, { command: 'build', config: { plugins: v6Default } }).p)).toBe('left out');
-		expect(written(configured(withoutOffline, {}, { command: 'build', config: { plugins: v5Unresolved } }).p)).toBe('kept');
-		expect(written(configured(withoutOffline, {}, { command: 'build', config: { plugins: v6Unresolved } }).p)).toBe('kept');
-		expect(written(configured(withoutOffline, {}, { command: 'build', config: { plugins: v6NullOptions } }).p)).toBe('kept');
-		expect(written(configured(withoutOffline, {}, { command: 'build', config: { plugins: v6NonObjectOptions } }).p)).toBe('kept');
-		expect(written(configured(withoutOffline, {}, { command: 'build', config: { plugins: bareSvelte } }).p)).toBe('kept');
+		for (const plugins of [v5Unresolved, v6Unresolved, v6NullOptions, v6NonObjectOptions, bareSvelte]) {
+			const { p, resolved } = configured(withoutOffline, {}, { command: 'build', config: { plugins } });
+			await resolved;
+			expect(written(p)).toBe('kept');
+		}
 	});
 
 	it('keeps it for Vitest\'s own server, but not for a Vite run that inherited its variable', () => {
@@ -868,6 +868,31 @@ describe('resolved Vite browser builds', () => {
 		const output = await build({ ...config, build: { minify: false, write: false, target: 'esnext' } });
 		const chunks = [output].flat().flatMap(result => result.output).filter(item => item.type === 'chunk');
 		expect(chunks.some(chunk => chunk.code.includes('/md-offline-test'))).toBe(true);
+		expect(chunks.some(chunk => includesQueue(chunk.code))).toBe(expected);
+	});
+
+	it.each([
+		['queue in a .md page', ['.svelte', '.md'], configureOffline, true],
+		['no queue in a .md page', ['.svelte', '.md'], "import { configure } from 'svelte-realtime/client';\nconfigure({ url: '/late-test' });", false],
+		['queue only in plain Markdown', ['.svelte'], configureOffline, false]
+	])('waits for a Svelte plugin that publishes its extensions after realtime() ran (%s)', async (_label, extensions, script, expected) => {
+		const root = project({
+			'index.html': '<script type="module" src="/src/main.js"></script>',
+			'src/main.js': (extensions.includes('.md') ? "import './Page.md'; " : '') + "import { configure } from 'svelte-realtime/client'; configure({ url: '/late-test' });",
+			'src/Page.md': '# Page\n\n<script>\n' + script + '\n</script>\n'
+		});
+		// vite-plugin-svelte 3 to 5 sets api.options in configResolved.
+		const api = {};
+		const late = {
+			name: 'vite-plugin-svelte', enforce: 'pre', api,
+			async configResolved() { api.options = { extensions }; },
+			transform: (code, id) => id.endsWith('.md') ? /<script>([\s\S]*)<\/script>/.exec(code)[1] : undefined
+		};
+		const config = configFor(root);
+		config.plugins = [...config.plugins, late];
+		const output = await build({ ...config, build: { minify: false, write: false, target: 'esnext' } });
+		const chunks = [output].flat().flatMap(result => result.output).filter(item => item.type === 'chunk');
+		expect(chunks.some(chunk => chunk.code.includes('/late-test'))).toBe(true);
 		expect(chunks.some(chunk => includesQueue(chunk.code))).toBe(expected);
 	});
 
