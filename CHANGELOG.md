@@ -54,6 +54,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Topic factories can return a `live.topic` tagged template. Each substitution must be a string, a finite number or a boolean. See [topic factories](docs/0.6-upgrade.md#topic-factories).
 
 - External replay stores can use `authorizeReplay` from `svelte-realtime/server` to wait for confirmed membership and guard each send against subscription changes.
+- With a tracing provider on the adapter, binary RPCs, direct server calls and alarms get their own spans (`realtime.rpc.binary`, `realtime.direct` and `realtime.alarm`). An alarm continues the trace that scheduled it, also after a restart. See [distributed tracing](docs/request-correlation.md#distributed-tracing).
+- `realtime()` also returns `dispose`. An adapter or custom server can call `shutdown({ platform, deferDispose: true })` to drain first, and `dispose({ platform })` once connections are closed to release the bus and run `onShutdown` callbacks. `shutdown({ platform })` still does both. See [shutdown in two steps](docs/graceful-shutdown.md#shutdown-in-two-steps).
 - Generated `$live` RPCs and room actions type `.fresh`, `.with()`, `.fireAndForget()`, `.send()` and `.createOptimistic()` with the handler's arguments and result, including each of up to twelve overloads.
 
 ### Changed

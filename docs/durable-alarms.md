@@ -28,6 +28,8 @@ To read the durable schedule, use `await store.get(wireTopic)` on the server. St
 
 Storage claim failures do not run callbacks. Precise timers retry their same generation, while recovery retries on a later sweep. Graceful shutdown counts an active claim through callback completion and persisted outcome before teardown.
 
+The row also keeps the trace that scheduled the alarm, so `onAlarm` continues it after a restart. See [distributed tracing](request-correlation.md#distributed-tracing).
+
 ### Recovery pages
 
 The leader starts with `due(nowMs)`, then passes the last row's `at` as `fireAt` and its wire topic as `topic`. For equal deadlines, return the topics that sort strictly after the cursor, even if the store has already removed the cursor row. This lets recovery pass rows whose handler is missing or whose claim fails.

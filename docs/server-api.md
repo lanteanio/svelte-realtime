@@ -29,7 +29,7 @@ Import from `svelte-realtime/server`.
 | `handleRpc(ws, data, platform, options?)` | Low-level RPC handler |
 | `message` | Ready-made message hook (auto bus-wraps when `setBus` is wired) |
 | `createMessage(options?)` | Custom message hook factory (auto bus-wraps unless `options.platform` is provided) |
-| `realtime(config?)` | One-call setup returning `{ open, close, message, unsubscribe, init, shutdown, upgrade? }` - wires bus + leader + platform from a single declaration of cluster intent |
+| `realtime(config?)` | One-call setup returning `{ open, close, message, unsubscribe, init, shutdown, dispose, upgrade? }` - wires bus + leader + platform from a single declaration of cluster intent |
 | `onShutdown(handler, { drainMs }?)` | Register a teardown handler run on graceful shutdown after in-flight work drains; returns an unregister fn (re-export `shutdown` from `realtime()` for it to fire) |
 | `setBus(bus)` | Configure the process-wide bus consulted by every framework publish surface (alias for `configureCron({ bus })`) |
 | `getBus()` | Read the process-wide bus, or `null` |

@@ -34,6 +34,16 @@ The count covers RPC, SSR, upload, cron, alarm and erasure handlers. A timeout n
 
 `onShutdown(handler, { drainMs })` returns an unregister function. A handler that throws is logged and the others continue. Keep `drainMs` (default 5,000 ms) well below the adapter's hard `SHUTDOWN_TIMEOUT` (default 30 seconds).
 
+## Shutdown in two steps
+
+`shutdown({ platform })` drains, then tears down: it releases the cluster bus and runs your `onShutdown` callbacks. WebSocket close hooks that run later find the bus already gone. A custom server or an adapter that wants them to run first can split the call:
+
+1. `shutdown({ platform, deferDispose: true })` refuses new work, waits for in-flight work and resolves with the drain result. The bus stays up and no `onShutdown` callback has run.
+2. Close the WebSockets and finish the open HTTP requests.
+3. `dispose({ platform })` releases the bus, runs the `onShutdown` callbacks and resolves with the same drain result.
+
+Export `dispose` next to `shutdown` only when your adapter documents that it calls it. With every other adapter `shutdown` alone does the whole job. A second `dispose`, or one after a plain `shutdown({ platform })`, does nothing and returns the recorded result. If you wrap `shutdown`, pass its context through unchanged so `deferDispose` arrives.
+
 ## Development reloads
 
 Vite calls the exported hook when it retires a hooks instance. Compose per-instance cleanup with that instance's `realtime().shutdown`. This keeps a replacement module from registering callbacks in the retiring drain.

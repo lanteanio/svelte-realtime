@@ -66,9 +66,17 @@ If you also instrument with [Prometheus metrics](metrics.md), include `requestId
 When the adapter has an optional
 [tracing provider](https://github.com/lanteanio/svelte-adapter-uws#distributed-tracing-with-platformtrace),
 every live handler also receives `ctx.traceContext` and `ctx.trace`.
-Realtime creates one `realtime.rpc` child span per RPC, including concurrent
-calls on the same WebSocket, and the operation-scoped `ctx.platform` exposes
-that same context:
+Realtime creates one child span per operation, including concurrent calls on
+the same WebSocket:
+
+| Operation | Span |
+|---|---|
+| RPC and stream subscribe | `realtime.rpc` |
+| [Binary RPC](binary-rpc.md) | `realtime.rpc.binary` |
+| Direct server call, such as `.load()` during SSR | `realtime.direct` |
+| Alarm set with `ctx.setAlarm()` | `realtime.alarm` |
+
+The operation-scoped `ctx.platform` exposes that same context:
 <!-- doc-code: ambient names="live" -->
 ```js
 export const submitOrder = live(async (ctx, input) => {
@@ -94,7 +102,12 @@ receive trace fields.
 Inbound webhook handlers extract the carrier before verification, transform,
 and publish. Outbound deliveries inject the active child context as HTTP
 headers; a failed delivery retains that context in its dead-letter record so a
-later replay can continue the chain. With no configured adapter provider,
+later replay can continue the chain. An alarm keeps the trace that was active
+at `ctx.setAlarm()`, also in its durable row, and its span is a child of that
+trace. An alarm set outside a trace starts a new one.
+`realtime.alarm.recovered` is true on the span when recovery ran the alarm
+after a restart. A worker without tracing still hands a stored trace to
+`onAlarm` in `ctx.traceContext`. Otherwise, with no configured adapter provider,
 `ctx.traceContext` is `null`, `ctx.trace.enabled` is `false`, and realtime
 takes the existing no-span path. Older custom Platforms without the trace
 surface project both trace fields as `null`.
