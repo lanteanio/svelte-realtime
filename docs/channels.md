@@ -35,7 +35,7 @@ export const cursors = live.channel(
 );
 ```
 
-An entry of a `presence` channel stays until your app publishes `leave` for its key, an entry of a `cursor` channel until `remove`. Closing the tab publishes neither, and a subscriber that misses the event keeps the entry, also across a reconnect. To show who is here, use [room presence](rooms.md). To show who is typing, use the [typing field](multiplayer.md#typing) of a room. Both clear themselves when a visitor disconnects.
+An entry of a `presence` channel stays until your app publishes `leave` for its key, an entry of a `cursor` channel until `remove`. Closing the tab publishes neither, and a subscriber that misses the event keeps the entry, also across a reconnect. To show who is here, use [room presence](rooms.md). To show who is typing, use the [typing field](multiplayer.md#typing) of a room. For cursors that clear themselves, set `cursors: true` on a [multiplayer room](multiplayer.md). All of these end when a visitor disconnects.
 
 For high-frequency streams where a missed frame is acceptable (telemetry pings, raw cursor positions you don't need replayed on reconnect), set `volatile: true` on the stream:
 <!-- doc-code: ambient names="live" -->

@@ -95,7 +95,9 @@ export const increment = live(async (ctx) => {
 
 ## presence
 
-Tracks connected users with `join` and `leave` events. Items are keyed by `.key`.
+Keeps a roster from the `join` and `leave` events your app publishes. Items are keyed by `.key`.
+
+An entry stays until your app publishes `leave` for it. Closing the tab does not. To show who is connected, use [room presence](rooms.md), which clears itself when a visitor disconnects.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const presence = live.stream(
@@ -106,6 +108,10 @@ export const presence = live.stream(
 
 export const join = live(async (ctx, roomId) => {
   ctx.publish('presence:' + roomId, 'join', { key: ctx.user.id, name: ctx.user.name });
+});
+
+export const leave = live(async (ctx, roomId) => {
+  ctx.publish('presence:' + roomId, 'leave', { key: ctx.user.id });
 });
 ```
 
@@ -144,6 +150,8 @@ export const moveCursor = live(async (ctx, docId, x, y) => {
 ```
 
 Events: `update` (add/update by key), `remove` (remove by key), `set` (replace all).
+
+A cursor stays until your app publishes `remove` for it, also when its tab was closed. `cursors: true` on a [multiplayer room](multiplayer.md) clears it on disconnect.
 
 ## Reserved keys in keyed rows
 

@@ -3222,7 +3222,7 @@ live.public = function publicMarker(fn) {
  * void synchronously.
  *
  * Use for high-frequency one-way RPCs where the caller has no reply to
- * await: cursor moves, drag updates, typing indicators, telemetry beacons,
+ * await: cursor moves, drag updates, telemetry beacons,
  * heartbeats. The handler-level marker is intent + documentation; the wire
  * shape (no `id` field) is the actual contract, so calling
  * `.fireAndForget()` on a non-volatile handler also works (server processes

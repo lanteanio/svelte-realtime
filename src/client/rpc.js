@@ -195,7 +195,7 @@ export function __rpc(path, defaults) {
 	 * write a response. Errors are silently dropped on the wire.
 	 *
 	 * Pair with `live.volatile(fn)` server-side. Use for high-frequency
-	 * one-way RPCs - cursor moves, drag updates, typing indicators,
+	 * one-way RPCs - cursor moves, drag updates,
 	 * telemetry beacons, heartbeats. Skips: `_nextId()`, the Promise
 	 * allocation, the dedup map, the pending Map entry, the timer
 	 * allocation, the devtools-pending entry.
