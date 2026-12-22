@@ -78,7 +78,7 @@ export function claimSlot({ workers, taken }) {
 }
 ```
 
-Create the store with these `workers` and start with this `worker`. A thread that crashed keeps its slot, so restart the whole process and take the slots over as above. Without `CLUSTER_WORKERS`, `workerData` is `null`.
+Create the store with these `workers` and start with this `worker`. A thread that crashed keeps its slot, so restart the whole process and take the slots over as above. Without `CLUSTER_WORKERS`, `workerData` is `null`. With Vite 8, `svelte-adapter-uws` 0.6.0-next.99 needs `esbuild` as a development dependency to bundle `cluster.js`. Later versions do not.
 
 ### Storage and receipts
 
