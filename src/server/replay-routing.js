@@ -2,7 +2,7 @@
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { monotonicNow } from '../shared/runtime.js';
 import { _IS_DEV } from './env.js';
-import { UNSEQUENCED, _noteTopicPublish, _platformPublish, _resolveRedactor, _resolveTransform } from './publish-helpers.js';
+import { UNSEQUENCED, _noteTopicPublish, _platformPublish, _replayTarget, _resolveRedactor, _resolveTransform } from './publish-helpers.js';
 import { workerData } from 'node:worker_threads';
 import { _getBus } from './bus.js';
 import { _declaredStreamTopic, registry } from './state.js';
@@ -547,6 +547,7 @@ function _writeReplay(platform, replay, topic, event, data, options) {
 	// is the only place the framework can observe the event for the dev watchdog.
 	_noteTopicPublish(topic);
 	const seq = options === undefined ? undefined : _callerSeq(options?.seq);
+	const target = _replayTarget(platform);
 	let result;
 	try {
 		// Replay accepts only its own sequence option. Compression, relay and
@@ -555,8 +556,8 @@ function _writeReplay(platform, replay, topic, event, data, options) {
 		// Choose once before delivery. A second attempt could duplicate it.
 		const deliver = typeof replay.publishOutcome === 'function' ? replay.publishOutcome : replay.publish;
 		result = seq === undefined
-			? deliver.call(replay, platform, topic, event, data)
-			: deliver.call(replay, platform, topic, event, data, { seq });
+			? deliver.call(replay, target, topic, event, data)
+			: deliver.call(replay, target, topic, event, data, { seq });
 		if (result && typeof result.then === 'function') {
 			if (!_sharedBuffer) { _sharedBuffer = true; _reportUnresolved(); }
 			return Promise.resolve(result).then(_observeReplayOutcome, err => _deliverRefused(err, platform, replay, topic, event, data, seq));

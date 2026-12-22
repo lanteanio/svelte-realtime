@@ -38,7 +38,7 @@ process.on('message', async message => {
 		return;
 	}
 	if (message.type === 'relay') {
-		server.platform.publish(message.topic, message.event, message.data, { seq: false });
+		server.platform.deliverReceived(message.topic, message.event, message.data, { seq: false });
 		return;
 	}
 	if (message.type !== 'publish') return;

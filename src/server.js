@@ -82,7 +82,7 @@ import { _installTenantSubscribeGate, _createSubscribeHooks, _forgetGuardedTopic
 import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers, _releaseCursorPublisherTopic } from './server/presence.js';
 import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConfig, _tenantConfigRegistry, _makeTenantScope, _tenantTopic, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _isTenancyEnabled, _validateScope, _isSharedTopic, _sharedTopic, _assertLogicalSharedTopic, _assertPublishSharedTopic, _assertNotSharedPrefix, _publishShared } from './server/tenant.js';
 import { _parseCron, _cronDateParts, _cronFieldMatch } from './server/cron.js';
-import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _applyTransform, _redactOrDrop, REDACT_DROP, _resolveTransform, _holdTransforms, _refreshProjectionCache, _resolveRedactor, _installRedactFamilies, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
+import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _applyTransform, _redactOrDrop, REDACT_DROP, _resolveTransform, _holdTransforms, _resetExpected, _refreshProjectionCache, _resolveRedactor, _installRedactFamilies, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
 import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore, _dropGenerationWait, _dropGenerationWaits } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
@@ -796,6 +796,8 @@ export function _resetTransformRegistry() {
 	_declaredTransform.clear();
 	_declaredTransformPatterns.clear();
 	_otherTransformOwners.clear();
+	state.hasPolicy = false;
+	_resetExpected();
 	_refreshProjectionCache();
 }
 
@@ -803,12 +805,12 @@ export function _resetTransformRegistry() {
  *  Mirrors _wsTransformContrib so the unregister side is idempotent + ws-aware. */
 const _wsRedactContrib = new WeakMap();
 
-function _registerRedact(ws, topic, redact, onError) {
+function _registerRedact(ws, topic, redact, onError, note) {
 	let contrib = _wsRedactContrib.get(ws);
 	if (contrib?.has(topic)) return;
 	let entry = _topicRedact.get(topic);
 	if (!entry) {
-		entry = { redact, onError: onError || null, refcount: 0 };
+		entry = { redact, onError: onError || null, note, refcount: 0 };
 		_topicRedact.set(topic, entry);
 	}
 	entry.refcount++;
@@ -1469,7 +1471,8 @@ function _trackStreamSub(ws, topic, fn, ctx, route) {
 			ws,
 			topic,
 			/** @type {any} */ (fn).__streamPiiRedact,
-			/** @type {any} */ (fn).__streamOnError || null
+			/** @type {any} */ (fn).__streamOnError || null,
+			/** @type {any} */ (fn).__directNote
 		);
 	}
 	if (isFirstSubForTopic && /** @type {any} */ (fn).__streamVolatile) {
@@ -2845,7 +2848,14 @@ live.stream = function stream(topic, initFn, options) {
 	/** @type {any} */ (initFn).__streamScope = scope;
 	/** @type {any} */ (initFn).__streamTopic = topic;
 	/** @type {any} */ (initFn).__streamOptions = merged;
-	const projection = transform ? { transform, onError: streamOnError || null, projectionReplay: !!replay, redact: _piiRedactor } : null;
+	const note = transform || _piiRedactor
+		? { key: merged.merge === 'crud' ? merged.key : merged.merge === 'presence' || merged.merge === 'cursor' ? 'key' : null, reported: false }
+		: null;
+	if (note) {
+		/** @type {any} */ (initFn).__directNote = note;
+		state.hasPolicy = true;
+	}
+	const projection = transform ? { transform, onError: streamOnError || null, projectionReplay: !!replay, redact: _piiRedactor, note } : null;
 	let pattern = typeof topic === 'function' && (coalesceBy || (transform && !transformTopic)) ? _scopePattern(_projectionPattern(topic), isShared) : null;
 	let coalescing;
 	if (coalesceBy) {
@@ -2864,7 +2874,7 @@ live.stream = function stream(topic, initFn, options) {
 	}
 	// A transformTopic selector names its topics itself, redaction included, and
 	// any projection decides about replay (replay-routing.js).
-	const redaction = _piiRedactor ? { redact: _piiRedactor, onError: streamOnError || null } : null;
+	const redaction = _piiRedactor ? { redact: _piiRedactor, onError: streamOnError || null, note } : null;
 	const owner = typeof topic === 'function'
 		? _topicOwner(topic, isShared, transformTopic && redaction ? undefined : redaction, transform && replay ? undefined : !!replay) : undefined;
 	_installProjection(initFn, projection, pattern, coalescing, owner);
@@ -2879,7 +2889,7 @@ live.stream = function stream(topic, initFn, options) {
 		// on THIS instance; the pattern registration below covers the resolved
 		// topics this instance never subscribed to (the cluster-transient case).
 		if (metaTopic !== null) {
-			_declaredRedact.set(metaTopic, { redact: _piiRedactor, onError: streamOnError || null });
+			_declaredRedact.set(metaTopic, { redact: _piiRedactor, onError: streamOnError || null, note });
 		} else if (_IS_DEV && owner?.redaction) {
 			// The redactor of a topic function is found through its owner entry.
 			// Two streams with the same names cannot both be served, so say it.

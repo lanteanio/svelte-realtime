@@ -26,6 +26,35 @@ export function message(ws, { data, platform }) {
 }
 ```
 
+## Wrap the platform
+
+`createMessage({ platform })` puts your own wrapper between handlers and the adapter, for example to count publishes.
+
+<!-- doc-code: ambient names="createMessage,metrics,realtime" -->
+```js
+export const { open, close, unsubscribe, init, shutdown } = realtime();
+const wrapped = new WeakMap();
+export const message = createMessage({
+  platform(p) {
+    if (!wrapped.has(p)) {
+      wrapped.set(p, Object.assign(Object.create(p), {
+        publish(topic, event, data, options) {
+          metrics.count(topic);
+          return p.publish(topic, event, data, options);
+        }
+      }));
+    }
+    return wrapped.get(p);
+  }
+});
+```
+
+Your wrapper receives each row after the stream's `transform` and `piiRedact`. Pass it on unchanged. `p` recognizes such a row, also in another order, as a copy or several times, and projects any other one, such as an event your wrapper adds or a changed copy. Fields your wrapper sets on the row itself are sent as they are.
+
+A row you hold back is recognized by its content, once within 10 seconds and up to about 4 MB of rows in total. After that `p` projects it a second time, so a queue that waits longer needs streams whose `transform` accepts its own result. If you hold a row back for good, one row with the same content that is published on `p` in that time goes out without a projection.
+
+Realtime replaces `publish`, `publishBatched`, `batch` and `topic` on the object you return, and `ctx.platform` inherits from it. A `Proxy`, a frozen object or one whose methods cannot be replaced itself stays as it is.
+
 **Progression:** `realtime()` -> `createMessage({...})` -> manual `handleRpc`. Start simple with `export const { open, close, message, unsubscribe, init, shutdown } = realtime()`, swap `message` for `createMessage({...})` when needed, and drop to `handleRpc` only for custom protocols.
 
 Export `init` directly or call `await hooks.init(ctx)` before awaiting your own setup. If setup must run first, export `open` from the same hook set. A worker can accept connections during asynchronous setup. See [when strict mode starts](multi-tenancy.md#arm-strict-mode-before-accepting-connections) for the other hook combinations and startup reconnects.

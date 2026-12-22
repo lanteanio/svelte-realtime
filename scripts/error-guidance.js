@@ -350,6 +350,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'The worker stores events for a topic once one of its own clients has subscribed to it.',
 		nextAction: 'Start the name with literal text in the topic function itself, as in `(ctx, id) => \'inbox:\' + check(id)`, and refuse values with `:` or `/` there, or declare the prefix as a `topicMetadata` family with `replay: true` on every worker that publishes.'
 	}),
+	'stream.projection.direct-publish': Object.freeze({
+		cause: 'The application published a row with `platform.publish`, `batch`, `publishBatched` or `topic()`, and the `transform` or `piiRedact` of the stream threw (reason `failed`) or removed the key the stream merges by (reason `missing-key`). Usually the application had projected the row already.',
+		consequence: 'With `failed` the event is dropped, and without an `onError` the call throws. With `missing-key` the row goes out without its key, and clients cannot match it. Each stream reports once.',
+		automaticRecovery: 'None for this event. The next publish runs the projection again.',
+		nextAction: 'Pass the original row, also to `deleted` events and in tests that publish on `env.platform`. If a policy omits the key on purpose, set the stream\'s `key` to a field that stays.'
+	}),
 	'subscribe.tenant.unscoped': Object.freeze({
 		cause: 'A connection with a tenant requested a bare wire topic.',
 		consequence: 'The subscription returns FORBIDDEN before the application hook runs.',

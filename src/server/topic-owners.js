@@ -15,7 +15,7 @@ import { _IS_DEV } from './env.js';
 import { topicBase } from './topic-input.js';
 import { readNamespace } from './topic-namespace.js';
 
-/** @typedef {{ redact: Function, onError: Function | null }} Redaction */
+/** @typedef {{ redact: Function, onError: Function | null, note?: import('./publish-helpers.js').DirectNote | null }} Redaction */
 /**
  * @typedef {object} TopicPattern
  * @property {string} pattern

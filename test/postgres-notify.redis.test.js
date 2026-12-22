@@ -109,8 +109,11 @@ for (const mode of ['all', 'advisory', 'pubsub', 'sharded', 'standalone']) {
 			const notify = name => pg.query('SELECT pg_notify($1, $2)', [channel, JSON.stringify({ topic: name, event: 'changed', data: row })]);
 			if (!standalone) await notify(topic + ':bad');
 			await notify(topic);
-			for (const frames of received) {
-				await expect.poll(() => frames.filter(f => f.event === 'changed').map(f => f.data)).toEqual([covered ? expected : row]);
+			for (const [i, frames] of received.entries()) {
+				// Without its own step, a bridge in advisory mode publishes the raw row
+				// here, and a bus wrapped around that platform relays it as it is.
+				const projected = covered || (!standalone && mode !== 'all' && i === 0);
+				await expect.poll(() => frames.filter(f => f.event === 'changed').map(f => f.data)).toEqual([projected ? expected : row]);
 			}
 			if (covered) {
 				expect(metrics.serialize()).toContain(`notify_projection_dropped_total{channel="${channel}"} 1`);

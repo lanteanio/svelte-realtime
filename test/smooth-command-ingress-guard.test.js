@@ -203,6 +203,18 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		await vi.waitFor(() => expect(calls).toEqual([['start', 0], ['end', 1]]));
 	});
 
+	it('projects what middleware publishes on a wrapped platform before the wrapper gets it', async () => {
+		const seen = [];
+		const hook = api.createMessage({ platform: p => Object.assign(Object.create(p), {
+			publish(topic, event, data) { seen.push(data); return p.publish(topic, event, data); }
+		}) });
+		const { send } = await joined({}, hook);
+		api.__register('rows/list', api.live.stream('rows', () => [], { transform: ({ id }) => ({ id }) }));
+		api.live.middleware(async (ctx, next) => { ctx.platform.publish('rows', 'updated', { id: 1, secret: 'raw' }); await next(); });
+		send();
+		await vi.waitFor(() => expect(seen).toEqual([{ id: 1 }]));
+	});
+
 	it('applies live.rateLimits to a literal room even when enabled after sync', async () => {
 		const { send, applied, cmdPath } = await joined();
 		api.live.rateLimits({ overrides: { [cmdPath]: { points: 1, window: 60000 } } });

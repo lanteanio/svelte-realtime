@@ -463,6 +463,9 @@ export const state = {
 	 */
 	busEpoch: 0,
 
+	/** Whether a stream with `transform` or `piiRedact` was declared, also one whose topics are not known yet. */
+	hasPolicy: false,
+
 	/** @type {import('svelte-adapter-uws').Platform | null} */
 	cronPlatform: null,
 

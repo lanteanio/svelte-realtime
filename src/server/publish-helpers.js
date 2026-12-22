@@ -1,12 +1,14 @@
 // @ts-check
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { setTimer, clearTimer } from '../shared/runtime.js';
+import { setTimer, clearTimer, monotonicNow, microtask } from '../shared/runtime.js';
 import { _MAX_TIMER_DELAY_MS } from '../shared/function-timeout.js';
+import { isProxy } from 'node:util/types';
+import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { LiveError } from './live-error.js';
 import { _assertPublishNames, _publishRefusal, _reportDeferredPublish } from './publish-guard.js';
 import { _reactiveHops, _runAtHop } from './reactive-hops.js';
 import { _IS_DEV } from './env.js';
-import { registry, _topicRedact, _declaredRedact, _declaredStreamTopic, _silentTopicWatch, _declaredCoalesce, _declaredCoalescePattern, _topicTransform, _declaredTransform, _declaredTransformPatterns, _otherTransformOwners, _transformMatches } from './state.js';
+import { state, registry, _topicRedact, _declaredRedact, _declaredStreamTopic, _silentTopicWatch, _declaredCoalesce, _declaredCoalescePattern, _topicTransform, _declaredTransform, _declaredTransformPatterns, _otherTransformOwners, _transformMatches } from './state.js';
 import { _stripAnyTenantTopic, _isSharedTopic, _SHARED_TOPIC_NS, _TENANT_TOPIC_NS } from './tenant.js';
 import { _observeSilentTopicPublish } from './dev-warnings.js';
 import { _isPromised } from './plain-value.js';
@@ -46,8 +48,553 @@ export function _noteTopicPublish(topic) {
 export function _platformPublish(platform, topic, event, data, options) {
 	_assertPublishNames(topic, event);
 	_noteTopicPublish(topic);
-	try { return platform.publish(topic, event, data, options); }
+	try { return _sendProjected(platform, topic, event, data, options); }
 	catch (err) { throw _publishRefusal(err, topic, event, data); }
+}
+
+/**
+ * On a publish method that projects the rows an application hands it: the
+ * same method for a row that was projected already. Every publish of this
+ * package takes it, so no row is projected twice. It names its method,
+ * because a spy or another wrapper may copy the properties of what it wraps.
+ */
+const PROJECTED = Symbol('svelte-realtime.projected');
+
+/** @param {any} method @returns {((...args: any[]) => any) | undefined} */
+function _projectedEntry(method) {
+	const entry = method[PROJECTED];
+	return entry !== undefined && entry.method === method ? entry.send : undefined;
+}
+
+/** `platform.publish` for a projected row. @param {any} platform @param {string} topic @param {string} event @param {any} data @param {any} [options] */
+export function _sendProjected(platform, topic, event, data, options) {
+	const send = _projectedEntry(platform.publish);
+	if (send !== undefined) return send(topic, event, data, options);
+	return _handOver([{ topic, event, data }], () => platform.publish(topic, event, data, options));
+}
+
+/** `platform.publishBatched` for projected rows. @param {any} platform @param {any} messages @param {any} [options] */
+export function _sendProjectedBatched(platform, messages, options) {
+	const send = _projectedEntry(platform.publishBatched);
+	if (send !== undefined) return send(messages, options);
+	return _handOver(messages, () => platform.publishBatched(messages, options));
+}
+
+/** `platform.batch` for projected rows. @param {any} platform @param {any} messages @param {any} [options] */
+export function _sendProjectedBatch(platform, messages, options) {
+	const send = _projectedEntry(platform.batch);
+	if (send !== undefined) return send(messages, options);
+	return _handOver(messages, () => platform.batch(messages, options));
+}
+
+// A publish method of the application (a wrapper, a replacement, the platform
+// it passed to handleRpc) usually ends in one that projects. While it runs, a
+// row it was handed is recognized there: the row itself, or a copy by its
+// content. A row it kept back is recognized by content later, for a while: a
+// raw row equal to it holds only what clients were about to get.
+
+/**
+ * @typedef {{ count: number, sent: number, event: any }} HandedRow
+ * @typedef {{ entries: any[], next: number, rows: Map<any, Map<any, HandedRow>> | null, texts: Map<any, Map<string, HandedRow>> | null, outer: Handover | null }} Handover
+ */
+
+/** The innermost method of the application that is running with projected rows. @type {Handover | null} */
+let _open = null;
+/** The row a NOTIFY bridge got last, until the end of this run. @type {Handover | null} */
+let _notified = null;
+let _notifiedEnds = false;
+
+/** @param {any[]} entries @param {Handover | null} outer @returns {Handover} */
+const _handover = (entries, outer) => ({ entries, next: 0, rows: null, texts: null, outer });
+
+/** @param {any} entry */
+const _isRow = (entry) => entry != null && _carriesRow(entry.topic, entry.event, entry.data);
+
+/** @param {Handover} handover */
+function _handedRows(handover) {
+	if (handover.rows !== null) return handover.rows;
+	const rows = handover.rows = new Map();
+	for (const [i, entry] of handover.entries.entries()) {
+		if (!_isRow(entry)) continue;
+		let own = rows.get(entry.topic);
+		if (own === undefined) rows.set(entry.topic, own = new Map());
+		let row = own.get(entry.data);
+		if (row === undefined) own.set(entry.data, row = { count: 0, sent: 0, event: entry.event });
+		row.count++;
+		if (i < handover.next) row.sent++;
+	}
+	return rows;
+}
+
+/** @template T @param {any} messages projected rows @param {() => T} run @returns {T} */
+function _handOver(messages, run) {
+	if (!_isArray(messages) || (!_hasTransforms() && !_hasRedactors())) return run();
+	// The method may change the list, its entries and what they point to.
+	const entries = messages.map(entry => (entry == null ? null : { topic: entry.topic, event: entry.event, data: entry.data }));
+	const handover = _open = _handover(entries, _open);
+	try { return run(); }
+	finally {
+		_open = handover.outer;
+		_keepUnsent(handover);
+	}
+}
+
+/**
+ * What runs while a row goes out, such as `onCommit`, does not belong to the
+ * method that sent it.
+ * @template T @param {() => T} run @returns {T}
+ */
+function _apart(run) {
+	const open = _open;
+	_open = null;
+	try { return run(); }
+	finally { _open = open; }
+}
+
+/** @param {Handover} handover */
+function _keepUnsent(handover) {
+	if (handover.rows === null) {
+		while (handover.next < handover.entries.length && !_isRow(handover.entries[handover.next])) handover.next++;
+		if (handover.next === handover.entries.length) return;
+	}
+	for (const [topic, own] of _handedRows(handover)) {
+		for (const [data, row] of own) for (; row.sent < row.count; row.sent++) if (!_giveBack(handover.outer, topic, data)) _expectProjected(topic, row.event, data);
+	}
+}
+
+/** A method around this one that was handed the same row may still send it. @param {Handover | null} handover @param {string} topic @param {any} data */
+function _giveBack(handover, topic, data) {
+	for (; handover !== null; handover = handover.outer) {
+		const row = _handedRows(handover).get(topic)?.get(data);
+		if (row === undefined) continue;
+		row.sent--;
+		return true;
+	}
+	return false;
+}
+
+/** Whether this is one of the rows, and counts it as sent. @param {Handover} handover @param {string} topic @param {any} data */
+function _isHanded(handover, topic, data) {
+	if (handover.rows === null) {
+		// Most methods pass their rows on in order.
+		const { entries } = handover;
+		while (handover.next < entries.length && !_isRow(entries[handover.next])) handover.next++;
+		const entry = entries[handover.next];
+		if (entry !== undefined && entry.topic === topic && entry.data === data) {
+			handover.next++;
+			return true;
+		}
+	}
+	const own = _handedRows(handover).get(topic);
+	if (own === undefined) return false;
+	let row = own.get(data);
+	if (row === undefined) {
+		handover.texts ??= new Map();
+		let texts = handover.texts.get(topic);
+		if (texts === undefined) {
+			handover.texts.set(topic, texts = new Map());
+			for (const [handed, entry] of own) {
+				const key = _contentKey(topic, handed);
+				const same = key === null ? undefined : texts.get(key);
+				if (same === undefined) { if (key !== null) texts.set(key, entry); }
+				else {
+					// Equal rows are counted together.
+					same.count += entry.count;
+					same.sent += entry.sent;
+					own.set(handed, same);
+				}
+			}
+		}
+		const key = _contentKey(topic, data);
+		row = key === null ? undefined : texts.get(key);
+		if (row === undefined) return false;
+	}
+	row.sent++;
+	return true;
+}
+
+/** Rows the application kept back, by topic and content, oldest first. @type {Map<string, { count: number, until: number }>} */
+const _expected = new Map();
+/** What `_expected` may hold, in characters and `_EXPECTED_ENTRY` for each row. A larger row is not kept. */
+const _EXPECTED_MAX = 4_000_000;
+const _EXPECTED_ENTRY = 100;
+/** How long, in milliseconds. */
+const _EXPECTED_FOR = 10_000;
+let _expectedSize = 0;
+
+/** @param {string} topic @param {any} data @returns {string | null} null when it cannot be sent as JSON */
+function _contentKey(topic, data) {
+	try {
+		const json = JSON.stringify(data);
+		return json === undefined ? null : topic + '\n' + json;
+	} catch { return null; }
+}
+
+/** @internal Tests only. */
+export function _resetExpected() {
+	_expected.clear();
+	_expectedSize = 0;
+}
+
+/** @param {string} key */
+function _dropExpected(key) {
+	_expected.delete(key);
+	_expectedSize -= key.length + _EXPECTED_ENTRY;
+}
+
+/** @param {any} topic @param {any} event @param {any} data */
+function _expectProjected(topic, event, data) {
+	if (!_carriesRow(topic, event, data) || !_hasPolicy(topic)) return;
+	const key = _contentKey(topic, data);
+	if (key === null || key.length > _EXPECTED_MAX) return;
+	const count = _expected.get(key)?.count ?? 0;
+	if (count !== 0) _dropExpected(key);
+	const at = monotonicNow();
+	_expected.set(key, { count: count + 1, until: at + _EXPECTED_FOR });
+	_expectedSize += key.length + _EXPECTED_ENTRY;
+	_dropOldest(at);
+}
+
+/** @param {number} at Drop the rows that are too old by then, or too many. */
+function _dropOldest(at) {
+	for (const [oldest, { until }] of _expected) {
+		if (_expectedSize <= _EXPECTED_MAX && until > at) break;
+		_dropExpected(oldest);
+	}
+}
+
+/** Whether this row was projected before it came here. Counts it as arrived. @param {string} topic @param {any} data */
+function _wasProjected(topic, data) {
+	_dropOldest(monotonicNow());
+	const key = _expected.size === 0 ? null : _contentKey(topic, data);
+	const entry = key === null ? undefined : _expected.get(key);
+	if (entry === undefined) return false;
+	if (--entry.count === 0) _dropExpected(/** @type {string} */ (key));
+	return true;
+}
+
+/** Whether a stream of this name projects or redacts, or may once it is known. @param {string} topic */
+function _hasPolicy(topic) {
+	try { return (_hasTransforms() && _resolveTransform(topic) != null) || (_hasRedactors() && _resolveRedactor(topic) != null); }
+	catch { return true; }
+}
+
+/** The row a NOTIFY bridge is about to publish or deliver, or null. @param {string} topic @param {any} row */
+export function _projectNotify(topic, row) {
+	const data = _projectAndRedactOrDrop(topic, row);
+	if (data === REDACT_DROP) return null;
+	// The bridge publishes it next, on a platform the application may have
+	// wrapped, or delivers it.
+	if (!_hasTransforms() && !_hasRedactors()) return { data };
+	if (_notified !== null) _keepUnsent(_notified);
+	_notified = _handover([{ topic, event: '', data }], null);
+	if (!_notifiedEnds) {
+		_notifiedEnds = true;
+		microtask(() => {
+			const last = _notified;
+			_notifiedEnds = false;
+			_notified = null;
+			if (last !== null) _keepUnsent(last);
+		});
+	}
+	return { data };
+}
+
+/** The bridge delivered its row instead of publishing it. */
+export function _noteDelivered() { _notified = null; }
+
+/** The scoped publisher of `platform.topic(name)`. @param {(topic: string, event: string, data: any, options?: any) => any} publish */
+export function _topicPublisher(publish) {
+	return (/** @type {string} */ name) => ({
+		publish: (/** @type {string} */ event, /** @type {any} */ data, /** @type {any} */ options) => publish(name, event, data, options),
+		created: (/** @type {any} */ data, /** @type {any} */ options) => publish(name, 'created', data, options),
+		updated: (/** @type {any} */ data, /** @type {any} */ options) => publish(name, 'updated', data, options),
+		deleted: (/** @type {any} */ data, /** @type {any} */ options) => publish(name, 'deleted', data, options),
+		set: (/** @type {any} */ value, /** @type {any} */ options) => publish(name, 'set', value, options),
+		increment: (amount = 1, /** @type {any} */ options) => publish(name, 'increment', amount, options),
+		decrement: (amount = 1, /** @type {any} */ options) => publish(name, 'decrement', amount, options)
+	});
+}
+
+const WRAPPED_PLATFORM = Symbol.for('svelte-adapter-uws-extensions.wrapped-platform.v1');
+
+/**
+ * An object that takes other methods and hands on the rest of a platform.
+ * One of the application can have private fields, so its own methods and
+ * getters still run on itself.
+ * @param {any} platform
+ */
+function _viewOf(platform) {
+	const view = Object.create(platform);
+	if (!isProxy(platform) && Object.getPrototypeOf(platform) === Object.prototype) return view;
+	/** @type {WeakMap<Function, Function>} */
+	const members = new WeakMap();
+	const outer = new Proxy(view, {
+		get(own, key) {
+			if (Object.hasOwn(own, key)) return own[key];
+			const value = platform[key];
+			if (typeof value !== 'function') return value;
+			let member = members.get(value);
+			if (member === undefined) {
+				members.set(value, member = new Proxy(value, {
+					apply: (method, self, args) => Reflect.apply(method, self === outer ? platform : self, args)
+				}));
+			}
+			return member;
+		}
+	});
+	return outer;
+}
+
+/** @type {WeakMap<object, any>} */
+const _replayViews = new WeakMap();
+
+/** The platform a replay store broadcasts projected rows on, which can be long after this call. @param {any} platform */
+export function _replayTarget(platform) {
+	if (!_hasTransforms() && !_hasRedactors()) return platform;
+	let view = _replayViews.get(platform);
+	if (view === undefined) {
+		_replayViews.set(platform, view = Object.defineProperties(_viewOf(platform), {
+			publish: { value: (/** @type {string} */ topic, /** @type {string} */ event, /** @type {any} */ data, /** @type {any} */ options) => _sendProjected(platform, topic, event, data, options) },
+			// State the extensions keep per platform stays with the platform itself.
+			[WRAPPED_PLATFORM]: { get: () => platform[WRAPPED_PLATFORM] ?? platform }
+		}));
+	}
+	return view;
+}
+
+/**
+ * What a stream tells about rows the application published on the platform:
+ * once per declaration that they do not fit its projection.
+ * @typedef {{ key: string | null, reported: boolean }} DirectNote
+ */
+
+/** @param {DirectNote | null} note @param {'failed' | 'missing-key'} reason */
+function _reportDirect(note, reason) {
+	if (note === null || note.reported) return;
+	note.reported = true;
+	let stream;
+	for (const [path, entry] of registry) {
+		if ((/** @type {any} */ (entry)?.__lazy ? /** @type {any} */ (entry).__loaded : entry)?.__directNote === note) { stream = path; break; }
+	}
+	emitOperationalEvent({
+		source: 'svelte-realtime', component: 'server.publish', event: 'stream.projection.direct-publish',
+		severity: 'warn', dataClass: 'operational',
+		message: reason === 'failed'
+			? 'The transform or piiRedact of a stream failed on a row published on the platform, and the event was dropped. Pass the original row, not one that is projected already.'
+			: 'A row published on the platform lost the key of its stream in transform or piiRedact, so clients cannot match it. Pass the original row, not one that is projected already.',
+		attributes: { stream, reason }
+	});
+}
+
+/** Whether a row had the key before, and not after. @param {any} data @param {any} wire @param {string} key */
+function _losesKey(data, wire, key) {
+	if (!_isArray(data)) return data?.[key] != null && wire?.[key] == null;
+	for (let i = 0; i < data.length; i++) if (data[i]?.[key] != null && wire?.[i]?.[key] == null) return true;
+	return false;
+}
+
+/** Whether a publish of the application carries a row a stream may project. */
+const _carriesRow = (/** @type {any} */ topic, /** @type {any} */ event, /** @type {any} */ data) =>
+	data != null && typeof topic === 'string' && !topic.startsWith('__') && !(typeof event === 'string' && event.startsWith('__'));
+
+/**
+ * What an application hands to `platform.publish` itself, after the stream's
+ * transform and redaction, or REDACT_DROP. Like `publish()`, a failure
+ * without an `onError` reaches the caller.
+ * @param {any} topic @param {any} event @param {any} data
+ */
+export function _projectDirect(topic, event, data) {
+	if (!_carriesRow(topic, event, data)) return data;
+	for (let handover = _open; handover !== null; handover = handover.outer) if (_isHanded(handover, topic, data)) return data;
+	if (_notified !== null && _isHanded(_notified, topic, data)) return data;
+	if (_expected.size !== 0 && _hasPolicy(topic) && _wasProjected(topic, data)) return data;
+	// A bus that reports commits hands on a stand-in whose fields are in its JSON.
+	if (typeof data.toJSON === 'function' && Object.keys(data).join() === 'toJSON' && _hasPolicy(topic)) data = data.toJSON();
+	/** @type {{ note: DirectNote | null }} */
+	const used = { note: null };
+	let wire;
+	try { wire = _projectAndRedactOrDrop(topic, data, false, false, used); }
+	catch (err) {
+		_reportDirect(used.note, 'failed');
+		throw err;
+	}
+	const { note } = used;
+	if (note !== null && !note.reported) {
+		if (wire === REDACT_DROP) _reportDirect(note, 'failed');
+		else if (note.key !== null && _losesKey(data, wire, note.key)) _reportDirect(note, 'missing-key');
+	}
+	return wire;
+}
+
+/**
+ * The same for the entries of a batch. Entries are replaced, never changed,
+ * and all are projected before the first one is sent. `kept` receives the
+ * places of the entries that go out, once a policy drops one.
+ * @param {any} messages @param {number[]} [kept]
+ */
+export function _projectDirectBatch(messages, kept) {
+	if (!Array.isArray(messages) || (!_hasTransforms() && !_hasRedactors())) return messages;
+	/** @type {any[] | null} */
+	let out = null;
+	let dropped = false;
+	for (let i = 0; i < messages.length; i++) {
+		const entry = messages[i];
+		const data = entry == null ? undefined : entry.data;
+		const wire = entry == null ? undefined : _projectDirect(entry.topic, entry.event, data);
+		if (out === null && wire === data) continue;
+		out ??= messages.slice(0, i);
+		if (wire === REDACT_DROP) {
+			if (kept && !dropped) for (let k = 0; k < i; k++) kept.push(k);
+			dropped = true;
+			continue;
+		}
+		if (dropped) kept?.push(i);
+		out.push(wire === data ? entry : { ...entry, data: wire });
+	}
+	return out ?? messages;
+}
+
+/** @type {WeakMap<object, any>} */
+const _wrapperViews = new WeakMap();
+
+/**
+ * Make a platform an application wrapped project the rows it is given before
+ * the wrapper sees them. Its publish methods are replaced in place, so the
+ * handlers get the wrapper itself. One that cannot be changed, or would pass
+ * the change on to the platform behind it, gets a view. Without a policy there
+ * is nothing to do, and a wrapper made for each message costs nothing.
+ * @param {any} wrapped
+ */
+export function _projectWrapper(wrapped) {
+	if (!state.hasPolicy && !_hasTransforms() && !_hasRedactors()) return wrapped;
+	const isRaw = (/** @type {string} */ key) => typeof wrapped[key] === 'function' && _projectedEntry(wrapped[key]) === undefined;
+	if (!isRaw('publish') && !isRaw('publishBatched') && !isRaw('batch') && !isRaw('topic')) return wrapped;
+	let platform = wrapped;
+	if (isProxy(wrapped) || !Object.isExtensible(wrapped) || ['publish', 'publishBatched', 'batch', 'topic'].some(key => Object.getOwnPropertyDescriptor(wrapped, key)?.configurable === false)) {
+		platform = _wrapperViews.get(wrapped);
+		if (platform === undefined) _wrapperViews.set(wrapped, platform = _viewOf(wrapped));
+	}
+	/** @param {string} key @param {(method: Function) => Function} project */
+	const replace = (key, project) => {
+		const method = platform[key];
+		if (typeof method !== 'function' || _projectedEntry(method) !== undefined) return;
+		Object.defineProperty(platform, key, { value: project(method), writable: true, configurable: true, enumerable: true });
+	};
+	replace('publish', method => _projecting((topic, event, data, options) =>
+		_handOver([{ topic, event, data }], () => method.call(wrapped, topic, event, data, options))));
+	const list = (/** @type {Function} */ method) => (/** @type {any} */ messages, /** @type {any} */ options) =>
+		_handOver(messages, () => method.call(wrapped, messages, options));
+	replace('publishBatched', method => _projectingBatch(list(method)));
+	replace('batch', method => _projectingList(list(method)));
+	replace('topic', method => _projectingTopic(name => method.call(wrapped, name)));
+	return platform;
+}
+
+/** A platform for `handleRpc` that says it is a bus wrapper. Any other is left as the application made it. @param {any} platform */
+export function _projectBusWrapper(platform) {
+	return platform?.[WRAPPED_PLATFORM] === undefined ? platform : _projectWrapper(platform);
+}
+
+/** `platform.topic` of a wrapper, whose helpers may go anywhere. @param {(name: string) => any} scope */
+const _projectingTopic = (scope) => _withEntry((/** @type {string} */ name) => {
+	const target = scope(name), scoped = Object.create(target);
+	const send = (/** @type {string} */ event, /** @type {any} */ data, /** @type {(wire: any) => any} */ pass) => {
+		const wire = _projectDirect(name, event, data);
+		if (wire === REDACT_DROP) return false;
+		return _handOver([{ topic: name, event, data: wire }], () => pass(wire));
+	};
+	for (const event of ['created', 'updated', 'deleted', 'set', 'increment', 'decrement']) {
+		if (typeof target[event] === 'function') scoped[event] = (/** @type {any} */ data, /** @type {any} */ options) => send(event, data, wire => target[event](wire, options));
+	}
+	if (typeof target.publish === 'function') scoped.publish = (/** @type {string} */ event, /** @type {any} */ data, /** @type {any} */ options) => send(event, data, wire => target.publish(event, wire, options));
+	return scoped;
+}, scope);
+
+/**
+ * `send` for rows of the application, with `send` itself for projected ones.
+ * @param {(topic: string, event: string, data: any, options?: any) => any} send
+ * @param {boolean} [last] No method of the application comes after it.
+ */
+export function _projecting(send, last = false) {
+	const { name } = send;
+	const publish = { [name]: (/** @type {string} */ topic, /** @type {string} */ event, /** @type {any} */ data, /** @type {any} */ options) => {
+		if (_hasTransforms() || _hasRedactors()) {
+			const wire = _projectDirect(topic, event, data);
+			if (wire === REDACT_DROP) return false;
+			if (last && _open !== null) return _apart(() => send(topic, event, wire, options));
+			data = wire;
+		}
+		return send(topic, event, data, options);
+	} }[name];
+	return _withEntry(publish, send);
+}
+
+/**
+ * @param {(messages: any, options?: any) => any} send
+ * @param {boolean} [last]
+ * @param {boolean} [receives] Rows from another instance come here too.
+ */
+export function _projectingBatch(send, last = false, receives = false) {
+	const { name } = send;
+	const publish = { [name]: (/** @type {any} */ messages, /** @type {any} */ options) => {
+		const list = receives && _isReceivedBatch(messages) ? messages : _projectDirectBatch(messages);
+		return last && _open !== null ? _apart(() => send(list, options)) : send(list, options);
+	} }[name];
+	return _withEntry(publish, send);
+}
+
+/**
+ * `batch` answers for each entry, so a dropped one keeps its place there.
+ * @param {(messages: any, options?: any) => any} send
+ * @param {boolean} [last]
+ */
+export function _projectingList(send, last = false) {
+	const pass = (/** @type {any} */ list, /** @type {any} */ options) =>
+		(last && _open !== null ? _apart(() => send(list, options)) : send(list, options));
+	const { name } = send;
+	const publish = { [name]: (/** @type {any} */ messages, /** @type {any} */ options) => {
+		/** @type {number[]} */
+		const kept = [];
+		const list = _projectDirectBatch(messages, kept);
+		if (list === messages || list.length === messages.length) return pass(list, options);
+		const onCommit = options?.onCommit;
+		const results = pass(list, typeof onCommit !== 'function' ? options : {
+			...options,
+			onCommit: (/** @type {any} */ commit) => onCommit({ ...commit, index: kept[commit.index] })
+		});
+		if (!Array.isArray(results)) return results;
+		const all = new Array(messages.length).fill(false);
+		for (let i = 0; i < results.length; i++) all[kept[i]] = results[i];
+		return all;
+	} }[name];
+	return _withEntry(publish, send);
+}
+
+/** @param {Function} publish @param {Function} send */
+function _withEntry(publish, send) {
+	/** @type {any} */ (publish)[PROJECTED] = { method: publish, send };
+	return /** @type {any} */ (publish);
+}
+
+/** @param {any} messages */
+const _isReceivedBatch = (messages) => Array.isArray(messages) && messages.length > 0
+	&& messages.every((entry) => entry?.options?.relay === false);
+
+/** `platform.topic` on the publish the platform has at each call. @param {any} platform */
+export function _platformTopics(platform) {
+	const make = _topicPublisher((topic, event, data, options) => platform.publish(topic, event, data, options));
+	/** @type {Map<string, any>} */
+	const helpers = new Map();
+	const topic = (/** @type {string} */ name) => {
+		let helper = helpers.get(name);
+		if (helper === undefined) helper = make(name);
+		else helpers.delete(name);
+		helpers.set(name, helper);
+		if (helpers.size > 256) helpers.delete(/** @type {string} */ (helpers.keys().next().value));
+		return helper;
+	};
+	return _withEntry(topic, topic);
 }
 
 /**
@@ -301,12 +848,16 @@ export function _transformRow(transform, row) {
  * publications have no application caller to catch errors, so drop on error.
  * A dynamic derived output owns its name for this publish. Skip neighbouring
  * factory patterns without permanently registering each user's output topic.
+ * `used` receives the note of the stream whose policy applied.
+ * @param {string} topic @param {any} data @param {boolean} [deferred] @param {boolean} [ownedOutput]
+ * @param {{ note: DirectNote | null }} [used]
  */
-export function _projectAndRedactOrDrop(topic, data, deferred = true, ownedOutput = false) {
+export function _projectAndRedactOrDrop(topic, data, deferred = true, ownedOutput = false, used) {
 	let entry;
 	if (_hasTransforms()) {
 		try {
 			entry = _resolveTransform(topic, undefined, ownedOutput);
+			if (used !== undefined && entry) used.note = entry.note ?? null;
 			if (entry) data = _applyTransform(entry.transform, data);
 		} catch (error) {
 			if (entry?.onError) _report(entry, 'onError', error, null, topic);
@@ -314,7 +865,7 @@ export function _projectAndRedactOrDrop(topic, data, deferred = true, ownedOutpu
 			return REDACT_DROP;
 		}
 	}
-	return entry?.redact || _hasRedactors() ? _redactOrDrop(topic, data, entry, ownedOutput) : data;
+	return entry?.redact || _hasRedactors() ? _redactOrDrop(topic, data, entry, ownedOutput, used) : data;
 }
 
 const _conflictingRedactor = {
@@ -391,9 +942,10 @@ function _isUnownedName(logical, isShared) {
  * @param {boolean} [ownedOutput]
  * @returns {any}
  */
-export function _redactOrDrop(topic, data, projection, ownedOutput = false) {
+export function _redactOrDrop(topic, data, projection, ownedOutput = false, used) {
 	const e = projection?.redact ? projection : _resolveRedactor(topic, ownedOutput);
 	if (!e) return data;
+	if (used !== undefined && used.note === null) used.note = e.note ?? null;
 	if (data == null && !e.conflict) return data;
 	try {
 		return e.redact(data);

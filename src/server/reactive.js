@@ -19,7 +19,7 @@ import { _createLane, _laneSubmit, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFF
 import { _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
 import { LiveError } from './live-error.js';
 import { _resolveTenant, _resolveSurfaceTopic, _isTenancyEnabled } from './tenant.js';
-import { _projectAndRedactOrDrop, REDACT_DROP, _platformPublish, _noteTopicPublish, UNSEQUENCED } from './publish-helpers.js';
+import { _projectAndRedactOrDrop, REDACT_DROP, _platformPublish, _platformTopics, _noteTopicPublish, _projecting, _projectingBatch, _projectingList, _projectNotify, _noteDelivered, UNSEQUENCED } from './publish-helpers.js';
 import { _maybeReplayPublish } from './replay-routing.js';
 import { _gateAggregate, _cohortAdd } from './differential-privacy.js';
 import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advanceAggregateGeneration, _advanceLocalAggregateGeneration, _captureAggregateCoordinator, _missingAggregateGenerationStore } from './aggregate-generation.js';
@@ -1031,10 +1031,7 @@ function captureBatchGaps(batch) {
 function _wrapPlatformPublish(platform) {
 	// A NOTIFY row is still raw here. Redis deliveries share the receive
 	// path but already carry the producer's projection.
-	platform[Symbol.for('svelte-realtime.project-notify.v1')] = (topic, row) => {
-		const data = _projectAndRedactOrDrop(topic, row);
-		return data === REDACT_DROP ? null : { data };
-	};
+	platform[Symbol.for('svelte-realtime.project-notify.v1')] = _projectNotify;
 
 	const originalPublish = platform.publish.bind(platform);
 	const originalPublishBatched = hasPlatformCapability(platform, 'publishBatched')
@@ -1451,6 +1448,7 @@ function _wrapPlatformPublish(platform) {
 		/** @type {any} */ (platform).deliverReceived = function derivedDeliverReceived(topic, event, data, opts) {
 			if (event === SOURCE_GAP_EVENT && mayBeWatched(topic)) opts = captureGap(topic, data, opts);
 			_noteTopicPublish(topic);
+			_noteDelivered();
 			if (_enumGates.size !== 0 && _enumGateIntercept(platform, topic, event, data)) {
 				fireWatchers(topic, event, data, opts);
 				return true;
@@ -1546,7 +1544,9 @@ function _wrapPlatformPublish(platform) {
 	// through the wrapped surrogate so the publish both broadcasts
 	// locally (with watchers) and relays to the cluster in one step.
 	// Without a bus, identical to the legacy local-only path.
-	platform.publish = function derivedPublish(topic, event, data, opts) {
+	// The application's rows are projected before any of that. Rows this
+	// package projected take the inner function (see PROJECTED).
+	platform.publish = _projecting(function derivedPublish(topic, event, data, opts) {
 		if (event === SOURCE_GAP_EVENT && mayBeWatched(topic)) opts = captureGap(topic, data, opts);
 		if (_localOnlyTarget === platform && _localOnlyTopic === topic) {
 			_localOnlyTarget = null;
@@ -1556,7 +1556,11 @@ function _wrapPlatformPublish(platform) {
 		if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
 		if (_busPublish) return _busPublish(topic, event, data, opts);
 		return derivedPublishLocal(topic, event, data, opts);
-	};
+	}, true);
+	// The adapter's own helper keeps the publish it saw first.
+	if (typeof /** @type {any} */ (platform).topic === 'function') {
+		/** @type {any} */ (platform).topic = _platformTopics(platform);
+	}
 
 	if (originalPublishBatched) {
 		// Wrap publishBatched too: ctx.publish takes the batched fast path
@@ -1565,25 +1569,28 @@ function _wrapPlatformPublish(platform) {
 		// this wrap, derived / effect / aggregate watchers never fire on
 		// publishes from the batched path - they only fire from the unbatched
 		// platform.publish path that some test mocks happen to use.
-		/** @type {any} */ (platform).publishBatched = function derivedPublishBatched(batch, opts) {
+		// An extension without deliverReceivedBatch hands a batch from another
+		// instance to publishBatched, projected there, with every relay off.
+		const receivesHere = typeof /** @type {any} */ (platform).deliverReceivedBatch !== 'function';
+		/** @type {any} */ (platform).publishBatched = _projectingBatch(function derivedPublishBatched(batch, opts) {
 			batch = captureBatchGaps(batch);
 			if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
 			if (_busPublishBatched) return _busPublishBatched(batch, opts);
 			return derivedPublishBatchedLocal(batch, opts);
-		};
+		}, true, receivesHere);
 	}
 
 	if (originalBatch) {
 		// ctx.batch publishes through platform.batch. An adapter that runs batch
 		// entries through its built-in publish never reaches the wrap above, so
 		// batch takes the same bus relay and watcher fan-out itself.
-		/** @type {any} */ (platform).batch = function derivedBatch(messages, options) {
+		/** @type {any} */ (platform).batch = _projectingList(function derivedBatch(messages, options) {
 			messages = captureBatchGaps(messages);
 			if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
 			if (_busBatch) return _busBatch(messages, options);
 			if (_busPublish && Array.isArray(messages)) return _publishBatchEntries(messages, options, _busPublish);
 			return derivedBatchLocal(messages, options);
-		};
+		}, true);
 	}
 
 	// Route platform.relayCoalesced through the active cluster bus when that

@@ -6,9 +6,22 @@ These paths apply the stream's policy.
 
 - The initial load and server-pushed reloads
 - `ctx.publish`, `ctx.publishThrottled`, `ctx.publishDebounced`, `ctx.batch` and `ctx.publishBatched`
+- `platform.publish`, `platform.batch`, `platform.publishBatched` and `platform.topic(name)`, from form actions, endpoints and hooks too
 - The top-level `publish()`, inbound `live.webhook()` and cron ticks that target the stream
 - [Postgres notifications](postgres-notify.md#protect-the-row-and-its-audience) with both packages updated. Each listener projects and redacts once in `all` mode. In `advisory` mode the leader does it before Redis relay.
 - Replay. Redaction happens before the buffer stores an event, so raw personal data never rests there.
+
+These do not apply it:
+
+- `send`, `sendTo`, `sendCoalesced`, `request`, `publishWire`, `publishWireBatch` and `relayCoalesced` on the platform send what you pass. Leave the fields out yourself.
+- A replay store whose `publish` you call yourself keeps the original row. Declare `replay: true` on the stream and call `publish()` instead.
+- `bus.wrap(platform).publish(...)` in your own code relays the original row to the other servers. So does a handler's `ctx.platform` if you pass a wrapped platform to `handleRpc` yourself. Pass the bus to [`realtime({ bus })`](redis.md) and publish on the plain platform, or wrap it in [`createMessage({ platform })`](custom-messages.md#wrap-the-platform).
+- Topics and events that start with `__` are reserved for the framework. `platform.publish` sends them unchanged.
+- Without `realtime()`, or before its `init` ran, `platform` is the adapter's own until the first message arrives. Export `init`.
+
+Pass the original row to each publish method. A row you projected yourself is projected again, and a `transform` that renames fields would lose them.
+
+A bus of your own must hand over received events with `platform.deliverReceived(...)`. Another server projected them already, and `platform.publish(...)` would do it again. If the adapter has no `deliverReceivedBatch`, entries of `publishBatched` that all set `relay: false` count as received and go out unchanged. Do not set it on all entries of a batch of your own.
 
 With Realtime through `0.6.0-next.93` or extensions through `0.6.0-next.66`, the bridge passes parsed rows through unchanged. Omit sensitive columns until every listener has both updates.
 

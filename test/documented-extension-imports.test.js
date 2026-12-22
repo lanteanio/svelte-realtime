@@ -64,6 +64,7 @@ function scanFile(file, text) {
 		if (covered.has(match.index) || /^[^/]*@[0-9]/.test(match[2])) continue;
 		const before = text.slice(0, match.index);
 		const after = text.slice(match.index + match[0].length);
+		if (/\bSymbol\.for\(\s*$/.test(before)) continue;
 		if (match[2] === PACKAGE && /\b(?:devDependencies|dependencies)(?:\?\.)?\[\s*$/.test(before) && /^\s*\]/.test(after)) continue;
 		if (match[2] === PACKAGE + '@' && /^\s*\+/.test(after)) continue;
 		problems.push(`${file}:${line(match.index)} quotes ${match[2]} outside an import form this check can read`);

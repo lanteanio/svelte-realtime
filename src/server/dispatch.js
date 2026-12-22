@@ -34,7 +34,7 @@ import { _getIdentityKey, _getSurfaceIdentityKey, _getAuthenticatedId } from './
 import { _bindAlarmCtx } from './alarm.js';
 import { topicFamily, beginTopicAdmission, endTopicAdmission } from './topic-reservations.js';
 import { _reserveReplayTopic } from './replay-routing.js';
-import { _checkProjectionOwner, _reserveRedactTopic, _resolveRedactor, _transformRow } from './publish-helpers.js';
+import { _checkProjectionOwner, _reserveRedactTopic, _resolveRedactor, _transformRow, _projectBusWrapper, _projectWrapper } from './publish-helpers.js';
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
 import { _stripAnyTenantTopic, _resolveSurfaceTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
@@ -1033,7 +1033,7 @@ export function handleRpc(ws, data, platform, options) {
 	// the platform or socket has a confirmed answer, and close with 1011 when
 	// strict mode cannot be confirmed.
 	if (!_armWireSubscribe(platform, ws, true)) return false;
-	return _handleRpc(ws, data, platform, options);
+	return _handleRpc(ws, data, _projectBusWrapper(platform), options);
 }
 
 /**
@@ -1466,12 +1466,8 @@ export function _executeIngressRpc(ws, platform, path, args, accepts, data) {
 	if (policy.transform !== null) {
 		try {
 			_ensureWrap(platform);
-			p = policy.transform(platform);
+			p = _callPlatformOption(policy.transform, platform);
 			if (!p || typeof p !== 'object') return 'platform';
-			if (p && p !== platform) {
-				linkPlatformCapabilities(p, platform);
-				if (_IS_DEV) _linkLifecyclePlatform(p, platform);
-			}
 		} catch {
 			return 'platform';
 		}
@@ -3485,6 +3481,20 @@ export function message(ws, { data, platform, msg }) {
 }
 
 /**
+ * Run the `platform` option of `createMessage`. Rows are projected before the
+ * wrapper gets them, so a bus it adds relays nothing raw.
+ * @param {(platform: any) => any} option @param {any} platform
+ */
+function _callPlatformOption(option, platform) {
+	const wrapped = option(platform);
+	if (!wrapped || wrapped === platform || typeof wrapped !== 'object') return wrapped;
+	linkPlatformCapabilities(wrapped, platform);
+	const p = _projectWrapper(wrapped);
+	if (_IS_DEV) for (const derived of new Set([wrapped, p])) _linkLifecyclePlatform(derived, platform);
+	return p;
+}
+
+/**
  * Create a custom message hook with options baked in.
  *
  * @param {{ platform?: (p: import('svelte-adapter-uws').Platform) => import('svelte-adapter-uws').Platform, beforeExecute?: (ws: any, rpcPath: string, args: any[]) => Promise<void> | void, onError?: (path: string, error: unknown, ctx: any) => void, onJsonMessage?: (ws: any, msg: any, platform: import('svelte-adapter-uws').Platform) => void, maxJsonDepth?: number, onUnhandled?: (ws: any, data: ArrayBuffer, platform: import('svelte-adapter-uws').Platform) => void }} [options]
@@ -3538,11 +3548,7 @@ export function createMessage(options) {
 					"  See: https://svti.me/cluster-relay"
 				);
 			}
-			p = transformPlatform(platform);
-			if (p && p !== platform) {
-				linkPlatformCapabilities(p, platform);
-				if (_IS_DEV) _linkLifecyclePlatform(p, platform);
-			}
+			p = _callPlatformOption(transformPlatform, platform);
 		} else {
 			p = platform;
 		}

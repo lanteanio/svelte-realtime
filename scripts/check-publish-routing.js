@@ -24,10 +24,12 @@
  *   which would hide the call as a plain function call.
  *
  * Places that already observe the topic:
- * - src/server/publish-helpers.js: the choke point itself.
- * - src/server/ctx.js: the ctx publish helper observes the topic at its own entry
- *   before choosing a route, so its direct egress branches are exempt, and the
- *   native batch route notes every topic before the hand-off.
+ * - src/server/publish-helpers.js: the choke point itself. The ctx publish helper
+ *   observes the topic at its own entry before it chooses a route, and sends
+ *   through `_sendProjected` and its batch twins there. Those also keep a row
+ *   from being projected twice.
+ * - src/server/ctx.js: the calls a handler's transaction collected, on the ctx
+ *   helpers it started with. A call on `platform` itself is refused there too.
  * - src/server.js: the tenant-scoped publish helper (a scoped ctx helper).
  *
  * The test and simulation harness (src/testing.js, src/sim.js) is out of scope
@@ -53,7 +55,7 @@ const fileExemptReceivers = new Map([
 	['src/server/revoke.js', new Set(['_transport'])]
 ]);
 const allowed = new Map([
-	['src/server/publish-helpers.js', new Set(['publish'])],
+	['src/server/publish-helpers.js', new Set(['publish', 'batch'])],
 	['src/server/ctx.js', new Set(['publish', 'batch'])],
 	['src/server.js', new Set(['publish'])]
 ]);
@@ -120,7 +122,8 @@ for (const path of [join(root, 'src', 'server.js'), ...files(serverRoot)]) {
 		const method = platformEgress(node, rel);
 		if (!method) return;
 		total++;
-		if (!allowed.has(rel) || !allowed.get(rel).has(method)) {
+		const direct = rel === 'src/server/ctx.js' && node.callee.object.type === 'Identifier' && node.callee.object.name === 'platform';
+		if (direct || !allowed.has(rel) || !allowed.get(rel).has(method)) {
 			failures.push(`${rel}:${node.loc.start.line} bare .${method}() on a platform receiver; route it through _platformPublish() / _noteTopicPublish() in src/server/publish-helpers.js`);
 		}
 	});

@@ -10,7 +10,7 @@ import { _canRelayCoalesced, _getBus } from './bus.js';
 import { _IS_DEV } from './env.js';
 import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _watchedTopics, _lazyWatchers, _topicCoalesce, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish } from './replay-routing.js';
-import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _transformRow, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED, _hasRedactors } from './publish-helpers.js';
+import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _transformRow, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED, _hasRedactors, _sendProjected, _sendProjectedBatch, _sendProjectedBatched } from './publish-helpers.js';
 import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendRemaining } from './publish-guard.js';
 import { _reactiveHops, _runAtHop } from './reactive-hops.js';
 import { _validUserIdReason } from './validate.js';
@@ -523,7 +523,7 @@ export function _getCtxHelpers(platform) {
 		const _hasBatch = hasPlatformCapability(platform, 'batch');
 		const _hasSendCoalesced = hasPlatformCapability(platform, 'sendCoalesced');
 		const _hasNativeRelay = hasPlatformCapability(platform, 'relayCoalesced');
-		const _sendBatched = (entries) => { /** @type {any} */ (platform).publishBatched(entries); };
+		const _sendBatched = (entries) => { _sendProjectedBatched(platform, entries); };
 		// The calls that queued these events have returned, so nothing may
 		// throw out of here.
 		const _sendPlain = (batch) => {
@@ -560,7 +560,7 @@ export function _getCtxHelpers(platform) {
 		const _deliverPlain = (sender, topic, event, data, finalOptions, jittered, logical) => {
 			if (jittered && _wouldReplayPublish(platform, topic, logical)) finalOptions = { ...finalOptions, seq: false };
 			if (jittered || !_hasBatched) {
-				try { return platform.publish(topic, event, data, finalOptions); }
+				try { return _sendProjected(platform, topic, event, data, finalOptions); }
 				catch (err) { throw _publishRefusal(err, topic, event, data); }
 			}
 			const opts = finalOptions != null && typeof finalOptions === 'object' ? { ...finalOptions } : finalOptions;
@@ -743,12 +743,11 @@ export function _getCtxHelpers(platform) {
 			}
 			return _publishComplex(sender, topic, event, data, finalOptions, c, logical, t, r);
 		};
-		// Single bare platform.batch choke point for scripts/check-publish-routing.js.
-		const _callNativeBatch = (list) => platform.batch(list);
+		const _callNativeBatch = (list) => _sendProjectedBatch(platform, list);
 		const _sendNativeBatch = (list, useWireBatch, batchOptions) => {
 			const wire = useWireBatch && _hasBatched;
 			try {
-				return wire ? /** @type {any} */ (platform).publishBatched(list, batchOptions) : _callNativeBatch(list);
+				return wire ? _sendProjectedBatched(platform, list, batchOptions) : _callNativeBatch(list);
 			} catch (err) {
 				if (err instanceof LiveError) throw err;
 				for (const e of list) {
@@ -763,7 +762,7 @@ export function _getCtxHelpers(platform) {
 			const len = raw.length;
 			if (len === 0) {
 				if (pending !== null) _flushBatch();
-				if (useWireBatch && _hasBatched) return /** @type {any} */ (platform).publishBatched([], batchOptions);
+				if (useWireBatch && _hasBatched) return _sendProjectedBatched(platform, [], batchOptions);
 				if (_hasBatch) return _callNativeBatch([]);
 				return;
 			}
@@ -1054,7 +1053,7 @@ export function _getCtxHelpers(platform) {
 				}
 				const topic = '__signal:' + userId;
 				_assertPublishNames(topic, event);
-				try { return platform.publish(topic, event, data, UNSEQUENCED); }
+				try { return _sendProjected(platform, topic, event, data, UNSEQUENCED); }
 				catch (err) { throw _publishRefusal(err, topic, event, data); }
 			},
 			batch: (messages) => _dispatchBatch(messages, null, 'ctx.batch', false, undefined),

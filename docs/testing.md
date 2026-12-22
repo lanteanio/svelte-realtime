@@ -108,7 +108,7 @@ Keep the `svelteRealtime()` plugin in the Vite config that Vitest uses. A test t
 | `events` | All pub/sub events received |
 | `hasMore` | Whether more pages are available |
 | `waitFor(predicate, timeout?)` | Wait for a value matching a predicate |
-| `simulatePublish(event, data)` | Send a server event with `env.platform.publish(stream.topic, event, data)`. Await the first subscription. The call throws if the topic is still unknown. |
+| `simulatePublish(event, data)` | Send a server event with `env.platform.publish(stream.topic, event, data)`. Pass the original row, because `transform` and `piiRedact` apply. Await the first subscription. The call throws if the topic is still unknown. |
 
 ## Chaos harness
 

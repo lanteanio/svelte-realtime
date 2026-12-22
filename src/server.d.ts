@@ -1204,7 +1204,8 @@ export interface StreamOptions<
 
 	/**
 	 * Server-side projection applied to the loader result, changed rows from
-	 * `delta.diff`, each `delta.fromSeq` payload and live publishes. Lets
+	 * `delta.diff`, each `delta.fromSeq` payload and live publishes, those on
+	 * `platform.publish`, `batch`, `publishBatched` and `topic()` too. Lets
 	 * you ship a wide row from the database and emit a narrow shape on
 	 * the wire (typically 80-90% payload reduction on data-heavy streams).
 	 *
@@ -1249,8 +1250,10 @@ export interface StreamOptions<
 	 * UNIFORMLY for every subscriber. Redaction runs immediately AFTER
 	 * `transform` and BEFORE the data reaches the replay buffer or the
 	 * fan-out, so raw PII never rests in the replay store and resume/gap-fill
-	 * cannot leak it. It applies on every egress path: the initial load, live
-	 * publishes, server-pushed reloads (stale / invalidation), and replay.
+	 * cannot leak it. It applies to the initial load, live publishes (also on
+	 * `platform.publish`, `batch`, `publishBatched` and `topic()`), server-pushed
+	 * reloads (stale / invalidation), and replay. `platform.send`, `sendTo` and
+	 * the wire publishes send what you pass.
 	 *
 	 * For per-audience differences (admins see a field, members do not),
 	 * compose with `guard` + separate streams - redaction here is uniform by
@@ -1496,6 +1499,9 @@ export interface CreateMessageOptions {
 	 * handlers another member on `ctx.platform`. Not for a Redis bus: that belongs
 	 * in `realtime({ bus })`, which relays every publish once and starts the
 	 * subscriber. With a bus, development warns once about any callback here.
+	 * The wrapper gets rows after the stream's `transform` and `piiRedact`. Pass
+	 * them on unchanged: the platform given here projects a row it does not know.
+	 * The publish methods of the returned object are replaced for that.
 	 * Also runs on binary smooth commands when this hook is configured in
 	 * `realtime({ message: createMessage(options) })` and its `open` hook is
 	 * exported. If the transform throws, that frame is refused without running any handler

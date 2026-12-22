@@ -6,7 +6,7 @@ import { PLATFORM_CONTRACT, TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/pl
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
 import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pubsub';
-import { live, realtime, __register, __registerEffect, __registerDerived, __registerAggregate, _activateDerived, _resetAggregates, setBus } from '../src/server.js';
+import { live, realtime, createMessage, __register, __registerEffect, __registerDerived, __registerAggregate, _activateDerived, _resetAggregates, setBus } from '../src/server.js';
 import { _clearEnumGatesForTests } from '../src/server/rooms-gate.js';
 
 const servers = [];
@@ -209,6 +209,54 @@ async function cluster(kind, order) {
 }
 
 for (const kind of ['pubsub', 'sharded']) {
+	it.each(['configured', 'wrapped by createMessage'])(`projects a row once for the viewers of two servers on a ${kind} bus %s`, async wiring => {
+		const topic = 'projected-' + ++n;
+		const raw = id => ({ id, secret: 'raw' }), shown = id => ({ id, passes: 1 });
+		__register('projected/rows' + n, live.public(live.stream(topic, () => [], {
+			merge: 'crud', key: 'id', transform: row => ({ id: row.id, passes: (row.passes ?? 0) + 1 })
+		})));
+		const send = live.public(({ platform }) => {
+			platform.publish(topic, 'updated', raw(1));
+			platform.topic(topic).updated(raw(2));
+			platform.batch([{ topic, event: 'updated', data: raw(3) }]);
+			platform.publishBatched([{ topic, event: 'updated', data: raw(4) }]);
+		});
+		__register('projected/send' + n, send);
+		const client = transport(kind);
+		const [busA, busB] = [createBus(kind, client), createBus(kind, client)];
+		buses.push(busA, busB);
+		const a = await createTestServer({ handler: realtime(wiring === 'configured' ? { bus: busA } : { message: createMessage({ platform: p => busA.wrap(p) }) }) });
+		servers.push(a);
+		await busA.activate(a.platform);
+		// The other server publishes rows its own projection has seen.
+		const b = await createTestServer({ handler: { subscribe: () => true } });
+		servers.push(b);
+		await busB.activate(b.platform);
+		if (kind === 'sharded') { await busA.follow(topic); await busB.follow(topic); }
+		const watch = async (url, frame) => {
+			const socket = new WebSocket(url), rows = [], frames = [];
+			socket.onmessage = ({ data }) => {
+				const frame = JSON.parse(data);
+				for (const item of frame.type === 'batch' ? frame.events : [frame]) (item.topic === topic && item.event === 'updated' ? rows : frames).push(item.data ?? item);
+			};
+			await once(socket, 'open');
+			socket.send(JSON.stringify(frame));
+			await vi.waitFor(() => expect(frames.some(item => item.ok || item.type === 'subscribed')).toBe(true));
+			return { socket, rows };
+		};
+		const near = await watch(a.wsUrl, { rpc: 'projected/rows' + n, id: 'rows', args: [], stream: true });
+		const far = await watch(b.wsUrl, { type: 'subscribe', topic, ref: 1 });
+		near.socket.send(JSON.stringify({ rpc: 'projected/send' + n, id: 'send', args: [] }));
+		const rows = [1, 2, 3, 4].map(shown);
+		await vi.waitFor(() => expect([near.rows, far.rows]).toEqual([rows, rows]));
+		const other = busB.wrap(b.platform);
+		other.publish(topic, 'updated', shown(5));
+		other.publishBatched([{ topic, event: 'updated', data: shown(6) }, { topic, event: 'updated', data: shown(7) }]);
+		await vi.waitFor(() => expect(near.rows.slice(4)).toEqual([5, 6, 7].map(shown)));
+		near.socket.close();
+		far.socket.close();
+	});
+
 	it.each(['batch', 'publishBatched'])(`delivers local observer values once during ${kind} %s commit callbacks`, async method => {
 		const bus = createBus(kind, transport(kind));
 		buses.push(bus);
