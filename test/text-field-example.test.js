@@ -18,7 +18,7 @@ it('finds changes that lead from one text to the other without cutting a charact
 	const { difference } = await load();
 	let seed = 1;
 	const random = (limit) => (seed = seed * 48271 % 2147483647) % limit;
-	const characters = ['a', 'b', '\n', '\u{1f600}', '\u{1f601}', '\u{1f680}', '\u{20000}'];
+	const characters = ['a', 'b', '\n', '\u{1f600}', '\u{1f601}', '\u{1f680}', '\u{20200}'];
 	const word = () => Array.from({ length: random(6) }, () => characters[random(characters.length)]).join('');
 	for (let round = 0; round < 20000; round++) {
 		const from = word();
