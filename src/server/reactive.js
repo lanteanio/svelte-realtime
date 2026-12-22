@@ -4,6 +4,7 @@ import { _plainValue } from './plain-value.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { now as runtimeNow, wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
+import { isPage } from '../shared/merge.js';
 import { SOURCE_GAP_EVENT, isPlainObject, isValidSourceGapPayload } from '../shared/source-gap.js';
 import { state, _derivedBySource, _effectBySource, _webhookOutBySource, _aggregateBySource, _aggregateByTopic, _watchedTopics, _dynamicDerivedByFn, _silentTopicWatch, _lazyWatchers, effectRegistry, webhookOutRegistry, aggregateRegistry, derivedRegistry, _topicWsCounts } from './state.js';
 import { WATCHERS, _earlyReceivers, _erasedUntil, _eraseEarly, _keepEarly, _keepUntilGeneration, _reportLostEvents, _stopGenerationWait, _takeEarly } from './early-events.js';
@@ -19,7 +20,7 @@ import { _createLane, _laneSubmit, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFF
 import { _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
 import { LiveError } from './live-error.js';
 import { _resolveTenant, _resolveSurfaceTopic, _isTenancyEnabled } from './tenant.js';
-import { _projectAndRedactOrDrop, _projectEvent, REDACT_DROP, _platformPublish, _platformTopics, _noteTopicPublish, _projecting, _projectingBatch, _projectingList, _projectNotify, _noteDelivered, UNSEQUENCED } from './publish-helpers.js';
+import { _pageOf, _projectAndRedactOrDrop, _projectEvent, REDACT_DROP, _platformPublish, _platformTopics, _noteTopicPublish, _projecting, _projectingBatch, _projectingList, _projectNotify, _noteDelivered, UNSEQUENCED } from './publish-helpers.js';
 import { _maybeReplayPublish } from './replay-routing.js';
 import { _gateAggregate, _cohortAdd } from './differential-privacy.js';
 import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advanceAggregateGeneration, _advanceLocalAggregateGeneration, _captureAggregateCoordinator, _missingAggregateGenerationStore } from './aggregate-generation.js';
@@ -1951,9 +1952,11 @@ async function _runDerived(entry, platform, run, frame) {
 		entry.retries = 0;
 		// Uniform piiRedact: a derived stream recomputes from sources and may
 		// carry PII; redact if its topic declared piiRedact (no-op otherwise).
-		const wire = _projectEvent(entry.topic, entry.snapshotEvent, result, true, !!entry.subscribers);
-		if (wire !== REDACT_DROP && !(entry.replay && _maybeReplayPublish(platform, entry.topic, entry.snapshotEvent, wire))) {
-			_platformPublish(platform, entry.topic, entry.snapshotEvent, wire, UNSEQUENCED);
+		// Clients take a page apart on `refreshed`, like the first answer.
+		const page = isPage(result), event = page ? 'refreshed' : entry.snapshotEvent;
+		const wire = _projectEvent(entry.topic, event, page ? _pageOf(result, result.data) : result, true, !!entry.subscribers);
+		if (wire !== REDACT_DROP && !(entry.replay && _maybeReplayPublish(platform, entry.topic, event, wire))) {
+			_platformPublish(platform, entry.topic, event, wire, UNSEQUENCED);
 		}
 	} catch (err) {
 		if (entry.running !== run) return;

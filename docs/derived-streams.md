@@ -143,6 +143,20 @@ If the scope changes, Realtime removes the old subscription and puts
 `FORBIDDEN` in the stream's error store. Subscribe again to get the new
 view. Treat output topics as opaque identifiers. Their format can change.
 
+## Private fields and pages
+
+Return only the fields every subscriber may see. A derived stream has no `transform` or `piiRedact`: the function decides what leaves it. If the result feeds several audiences, declare one derived stream for each.
+
+<!-- doc-code: ambient names="live" -->
+```js
+export const recentOrders = live.derived(['orders'], async () => {
+  const rows = await db.orders.recent(50);
+  return rows.map(({ id, status, total }) => ({ id, status, total }));
+}, { merge: 'crud' });
+```
+
+A function that returns `{ data, hasMore, cursor }` gives clients the rows in `data`, in the first answer and after each recomputation, with every merge strategy. Recomputations then arrive as `refreshed` events.
+
 ## Activation
 
 The `init` hook from [`realtime()`](manual-setup.md#step-3-create-the-websocket-hooks-file) activates derived listeners at startup. Only call `_activateDerived` yourself if you use custom hooks without `realtime()`.

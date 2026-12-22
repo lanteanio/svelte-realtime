@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { connect } from 'svelte-adapter-uws/client';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
-import { live, LiveError, publish, realtime, __register, __registerCron, _prepareHmr, _resetLifecycle, _tickCron, setOperationalEventSink } from '../src/server.js';
+import { live, LiveError, publish, realtime, __register, __registerCron, __registerDerived, _activateDerived, _prepareHmr, _resetLifecycle, _tickCron, setOperationalEventSink } from '../src/server.js';
 import { __rpc, __stream, configure, simulateOffline, resumeOnline } from '../src/client.js';
 
 let server, conn, stream;
@@ -196,6 +196,31 @@ it('takes a page of a NOTIFY bridge apart, unless the bridge names another event
 	expect(project('hidden', { data: { ssn: 1 }, hasMore: true })).toEqual({ data: { hasMore: true } });
 	expect(project('notified', { id: 1, secret: 'private' }, 'updated')).toEqual({ data: { id: 1 } });
 	expect(project('notified', { ...page, secret: 'private' }, 'updated')).toEqual({ data: page });
+});
+
+it.each(['set', 'latest', 'crud'].flatMap(merge => [[merge, false], [merge, true]]))('keeps the rows of a derived page after a recomputation (%s, dynamic: %s)', async (merge, dynamic) => {
+	const name = 'derived-' + merge + '-' + dynamic, source = name + '-source';
+	let runs = 0;
+	const fn = live.public(live.derived(dynamic ? () => [source] : [source], () => {
+		const start = runs++ * 10;
+		return { data: rows(start + 1, start + 2), hasMore: true, cursor: start + 2, owner: 'private' };
+	}, { merge }));
+	__register('pages/' + name, fn);
+	__registerDerived('pages/' + name, fn);
+	_activateDerived(server.platform);
+	const made = __stream('pages/' + name, { merge }, dynamic);
+	const view = dynamic ? made('x') : made;
+	stops.push(() => view.detach());
+	const replies = listen('__rpc');
+	await view.attach();
+	expect(view.current).toEqual(rows(1, 2));
+	expect([view.hasMore, view.cursor]).toEqual([true, 2]);
+	const frames = listen(replies.at(-1).data.topic);
+	publish(source, 'changed', 1);
+	await poll(() => view.current).toEqual(rows(11, 12));
+	expect(JSON.stringify(frames)).not.toContain('private');
+	expect(frames).toHaveLength(1);
+	expect([view.hasMore, view.cursor]).toEqual([true, 12]);
 });
 
 it('runs both redactors in order, drops refused reloads and ignores a page serializer that returns raw rows', async () => {
