@@ -374,6 +374,7 @@ const _liveRateLimit = function rateLimit(config, fn) {
 
 	const wrapper = bind(fn);
 	_setRouteWrapper(wrapper, bind, fn);
+	if (name !== undefined) /** @type {any} */ (wrapper).__hasOwnName = true;
 	/** @type {any} */ (wrapper).__isLive = true;
 	/** @type {any} */ (wrapper).__isRateLimited = true;
 	_markLayer(wrapper);

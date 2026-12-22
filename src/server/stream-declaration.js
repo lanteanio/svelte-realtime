@@ -6,7 +6,7 @@ import { LiveError } from './live-error.js';
 // function behind an application's proxy or copy can still be found. They are
 // configurable: a read-only one would make reading it throw on a proxy that
 // answers something else for unknown symbols.
-export const ROUTE_WRAPPER = Symbol('svelte-realtime.route-wrapper');
+export const ROUTE_WRAPPER = Symbol.for('svelte-realtime.route-wrapper');
 export const HANDLER = Symbol('svelte-realtime.handler');
 
 // What the library knows about its functions is kept here and not on them. A
@@ -26,6 +26,23 @@ export function _setRouteWrapper(wrapper, bind, inner) {
 	_routeWrappers.set(wrapper, { bind, inner });
 	Object.defineProperty(wrapper, ROUTE_WRAPPER, { value: wrapper, configurable: true });
 }
+
+/**
+ * The rate limit that `layer` is, or that an application's proxy or copy of
+ * one shows, if it goes by the name of its route.
+ * @param {any} layer
+ */
+export function _routeLimit(layer) {
+	const limit = layer[ROUTE_WRAPPER];
+	return limit?.__isRateLimited && !limit.__hasOwnName ? limit : undefined;
+}
+
+/**
+ * The name for the `nth` of several wrappers that must not meet under one
+ * name. The first keeps the plain one.
+ * @param {string} path @param {number} nth
+ */
+export const _nthName = (path, nth) => (nth > 1 ? path + '//' + nth : path);
 
 /** @param {any} fn */
 export const _routeWrapperOf = fn => _routeWrappers.get(fn);

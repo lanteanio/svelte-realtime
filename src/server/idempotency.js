@@ -5,7 +5,7 @@ import { state as serverState } from './state.js';
 import { LiveError } from './live-error.js';
 import { _assertWrapperName, _checkResultOwner, _resultPath, _wrapperState } from './registration.js';
 import { _RPC_DISCONNECTED, _RPC_DEADLINE } from './rpc-admission.js';
-import { _assertRpcWrapperTarget, _copyUploadMeta, _markLayer, _setRouteWrapper } from './stream-declaration.js';
+import { _assertRpcWrapperTarget, _copyUploadMeta, _markLayer, _nthName, _setRouteWrapper, ROUTE_WRAPPER } from './stream-declaration.js';
 import { _tenantKey, _isTenancyEnabled } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _workOrigin } from './ctx.js';
@@ -940,6 +940,49 @@ function _assertConfigShape(helperName, cfg, allowed, hints) {
 }
 
 /**
+ * The slots of running wrappers that have another one inside. `inside` holds
+ * those inner ones. A copy that an application made does not show which wrapper
+ * it calls, so what that one calls stands in for it.
+ * @typedef {{ inside: Set<Function>, store: any, key: string, outer?: HeldSlot, over: boolean }} HeldSlot
+ * @type {AsyncLocalStorage<HeldSlot>}
+ */
+const _held = new AsyncLocalStorage();
+let _nesting = false;
+
+/** The idempotent wrappers in `fn`. @param {any} fn @returns {Set<Function> | undefined} */
+function _idempotentInside(fn) {
+	/** @type {Set<Function>} */
+	const inside = new Set();
+	for (let layer = fn, depth = 0; layer && depth < 16; layer = layer.__wrappedFn, depth++) {
+		if (layer.__isIdempotent) inside.add(layer[ROUTE_WRAPPER] ?? layer.__wrappedFn);
+	}
+	if (inside.size === 0) return undefined;
+	_nesting = true;
+	return inside;
+}
+
+/** The nearest one that still runs. Work can go on after its wrapper, and must not keep it. */
+function _heldAround() {
+	let slot = _held.getStore();
+	while (slot?.over) slot = slot.outer;
+	return slot;
+}
+
+/**
+ * Whether a wrapper around this one, which calls `target`, holds the slot `key`
+ * names. It would wait for this one, and this one for the slot, so this one
+ * needs another key. A helper that a handler calls is not inside: it may run
+ * beside the handler, and waits to share the result.
+ * @param {HeldSlot | undefined} slot @param {Function} wrapper @param {Function} target @param {any} store @param {string} key
+ */
+function _isHeldAround(slot, wrapper, target, store, key) {
+	for (; slot; slot = slot.outer) {
+		if (slot.key === key && slot.store === store && (slot.inside.has(wrapper) || slot.inside.has(target))) return true;
+	}
+	return false;
+}
+
+/**
  * Wrap an RPC handler with idempotency: identical calls (by key) return the
  * cached result without re-running the handler. Composes with live(),
  * live.validated(), live.rateLimit(), etc.
@@ -1015,7 +1058,7 @@ const _liveIdempotent = function idempotent(config, fn) {
 	const keyFrom = cfg.keyFrom || null;
 	const customStore = cfg.store || null;
 
-	const bind = (/** @type {Function} */ target, own = _wrapperState(), falls = _canFallBack(target, true), breaker = _onlyFallback(target)) => async function idempotentWrapper(ctx, ...args) {
+	const bind = (/** @type {Function} */ target, own = _wrapperState(), falls = _canFallBack(target, true), breaker = _onlyFallback(target), inside = _idempotentInside(target)) => async function idempotentWrapper(ctx, ...args) {
 		const userKey = keyFrom ? _plainValue(keyFrom(ctx, ...args), 'live.idempotent: keyFrom') : ctx._idempotencyKey;
 		if (!userKey) return target(ctx, ...args);
 		// Cap key length at 256 UTF-16 code units. This
@@ -1040,11 +1083,15 @@ const _liveIdempotent = function idempotent(config, fn) {
 		}
 		const uid = _getAuthenticatedId(ctx);
 		const path = name !== undefined ? name + '//' : _resultPath(ctx, idempotentWrapper, /** @type {any} */ (idempotentWrapper).__idempotencyPath, own);
-		const key = _rpcIdempotencyKey(ctx.tenantId, path, uid, !!keyFrom, userKey);
+		let key = _rpcIdempotencyKey(ctx.tenantId, path, uid, !!keyFrom, userKey);
 		// Fingerprint the request payload so a replayed key carrying a DIFFERENT
 		// body is rejected, not silently answered with the first call's result.
 		const fp = _fingerprintArgs(args);
 		const store = customStore || _getDefaultIdempotencyStore();
+		const around = _nesting ? _heldAround() : undefined;
+		for (let nth = 2; around && _isHeldAround(around, idempotentWrapper, target, store, key); nth++) {
+			key = _rpcIdempotencyKey(ctx.tenantId, _nthName(path, nth), uid, !!keyFrom, userKey);
+		}
 		_checkResultOwner(ctx, key, own, store);
 		// Pass the raw (user, tenant) so the store can record this entry under the
 		// user for live.forget right-to-erasure - the in-memory store folds them
@@ -1060,14 +1107,24 @@ const _liveIdempotent = function idempotent(config, fn) {
 		for (;;) {
 			if (slot && slot.acquired) {
 				let data, run;
+				const held = inside && { inside, store, key, outer: around, over: false };
 				try {
-					if (falls) run = _callTracked(target, ctx, args, breaker);
-					data = await (run ? run.answer : target(ctx, ...args));
+					if (held) {
+						data = await _held.run(held, () => {
+							if (falls) run = _callTracked(target, ctx, args, breaker);
+							return run ? run.answer : target(ctx, ...args);
+						});
+					} else {
+						if (falls) run = _callTracked(target, ctx, args, breaker);
+						data = await (run ? run.answer : target(ctx, ...args));
+					}
 				} catch (err) {
 					// PRE-COMMIT handler failure: nothing was recorded, so release the
 					// slot and let a legitimate retry run the handler again.
 					try { await slot.abort(); } catch {}
 					throw err;
+				} finally {
+					if (held) held.over = true;
 				}
 				// A breaker answered and the handler did not run, so a retry has to.
 				if (run?.fallback) {

@@ -103,7 +103,7 @@ import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-ad
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
 import { installPush, pushHooks, _openPushConnection, _resetPushRegistry } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig, _closeRateLimitGuest } from './server/rate-limit.js';
-import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _exportOf, _handlerOf, _hasNestedStream, _isOwnLayer, _markLayer, _routeWrapperOf, _setExport, _setRouteWrapper, _shownRouteWrapper, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
+import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _exportOf, _handlerOf, _hasNestedStream, _isOwnLayer, _markLayer, _nthName, _routeLimit, _routeWrapperOf, _setExport, _setRouteWrapper, _shownRouteWrapper, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
 import { CALL_PATH, ON_CALL_REFUSED } from './server/registration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
@@ -1675,11 +1675,12 @@ function _rollbackStreamSubscribe(ws, topic, fn, ctx, isActive) {
  */
 function _propagateWrapperPath(fn, path) {
 	fn.__routePath = path;
-	let limited = false;
+	let limited = false, limits = 0;
 	let cur = fn;
 	for (let depth = 0; cur && depth < 10; depth++) {
 		if (cur.__isRateLimited) {
-			cur.__rateLimitPath = path;
+			if (_routeLimit(cur)) limits++;
+			cur.__rateLimitPath = _nthName(path, limits);
 			limited = true;
 		}
 		if (cur.__isIdempotent) cur.__idempotencyPath = path;

@@ -16,6 +16,14 @@ export const sendMessage = live.rateLimit({ points: 5, window: 10000 }, async (c
 
 Each route has its own budget, also when the limiter sits behind a function of your own, such as `live(audited(live.rateLimit(...)))`. One limiter that a guard, a middleware or several handlers call keeps a single budget for all of them.
 
+Put a burst limit inside a long one to have both. Each counts by itself, and the outer one counts the calls that the inner one refuses:
+
+<!-- doc-code: ambient names="live, handler" -->
+```js
+export const send = live.rateLimit({ points: 100, window: 60_000 },
+  live.rateLimit({ points: 1, window: 1_000 }, handler));
+```
+
 Create a limiter once, next to your handlers. One that you create inside a call, for example with other `points` for each plan, counts together with all others created around the same handler code with a `window` of about the same length. One that you create earlier and keep, for example for each connection, counts by itself, so a user who connects again starts afresh. That ends after a hundred limiters around the same handler code: later ones count together. Set a `name` (1 to 128 printable ASCII characters without spaces) to avoid both. Limiters with the same `name` share a budget wherever they are created. Give them the same `window`: a limiter with a short window ends the count of one with a long window. A `window` that is computed for each call, such as the time until midnight, ends its own count in the same way as it shrinks. Use a fixed `window` and put the date into `key` instead.
 
 <!-- doc-code: ambient names="live, guard" -->

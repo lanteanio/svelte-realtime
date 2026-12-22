@@ -3,6 +3,7 @@ import { cronRegistry, registry, state } from './state.js';
 import { LiveError } from './live-error.js';
 import { _IS_DEV } from './env.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
+import { _nthName, _routeLimit } from './stream-declaration.js';
 
 // A wrapper can come from another copy of the library than the call. It has to
 // find the route too, or its results would be shared with every other route.
@@ -48,7 +49,8 @@ export function _assertWrapperName(helper, name) {
  *
  * An inner wrapper can be shared by multiple declarations. Use the actual
  * route when it owns this wrapper. A direct call using another RPC's ctx
- * must keep its own registered namespace.
+ * must keep its own registered namespace. Rate limits around each other are
+ * numbered from the outside in, or a short window would use up a long one.
  * @param {any} ctx
  * @param {Function} wrapper
  * @param {string | undefined} registered
@@ -59,8 +61,9 @@ function _registeredPath(ctx, wrapper, registered) {
 	if (path && path !== registered) {
 		// A registration may change while an outer wrapper is awaiting.
 		let fn = ctx[CALL_HANDLER];
-		for (let depth = 0; fn && depth < 10; depth++) {
-			if (fn === wrapper) return path;
+		for (let depth = 0, nth = 1; fn && depth < 10; depth++) {
+			if (fn === wrapper) return fn.__isRateLimited ? _nthName(path, nth) : path;
+			if (_routeLimit(fn)) nth++;
 			fn = fn.__wrappedFn;
 		}
 	}
