@@ -176,6 +176,18 @@ export function _devtoolsVolatileSent(path, args) {
 }
 
 /**
+ * Set one key of a captured copy. An inherited name is defined, because
+ * `copy['__proto__'] = value` would replace the prototype of the copy.
+ * @param {Record<string, any>} copy
+ * @param {string} key
+ * @param {any} value
+ */
+function _devtoolsPut(copy, key, value) {
+	if (key in copy) Object.defineProperty(copy, key, { value, enumerable: true, configurable: true, writable: true });
+	else copy[key] = value;
+}
+
+/**
  * Walk a value, replacing matched keys with `'[REDACTED]'`. Caps recursion
  * depth at 5 and array length at 50 so dev-only capture doesn't pin large
  * payload graphs in memory. Tracks visited objects to handle cycles.
@@ -212,9 +224,6 @@ function _devtoolsRedact(value, redactKeys, depth, seen, dropStack) {
 		return out;
 	}
 	const out = /** @type {Record<string, any>} */ ({});
-	// Defined, not assigned: `out['__proto__'] = v` would replace the prototype of the copy.
-	/** @param {string} k @param {any} v */
-	const put = (k, v) => { Object.defineProperty(out, k, { value: v, enumerable: true, configurable: true, writable: true }); };
 	for (const k of Object.keys(value)) {
 		// Within an ERROR result, drop `stack` at EVERY depth, not just the top.
 		// An error chain (`err.cause.stack`) or a back-reference (`err.self === err`)
@@ -223,15 +232,15 @@ function _devtoolsRedact(value, redactKeys, depth, seen, dropStack) {
 		// field called `stack` is left alone.
 		if (dropStack && k === 'stack') continue;
 		if (redactKeys.has(k.toLowerCase())) {
-			put(k, '[REDACTED]');
+			_devtoolsPut(out, k, '[REDACTED]');
 		} else {
 			// Guarded: ANY own key may be a throwing accessor (a cross-realm error, a
 			// source-map hook, a locked-down realm). This walk runs inside the settle
 			// path, BEFORE the RPC's own `reject`, so an escaping throw would leave
 			// the caller's promise permanently unsettled - a hang, not a lost log line.
 			let v;
-			try { v = value[k]; } catch { put(k, '[unreadable]'); continue; }
-			put(k, _devtoolsRedact(v, redactKeys, depth + 1, seen, dropStack));
+			try { v = value[k]; } catch { _devtoolsPut(out, k, '[unreadable]'); continue; }
+			_devtoolsPut(out, k, _devtoolsRedact(v, redactKeys, depth + 1, seen, dropStack));
 		}
 	}
 	return out;
@@ -361,7 +370,9 @@ function _devtoolsResult(result, ok, payloadsCleared) {
 		catch { return '[unreadable]'; }
 		for (const k of enumerableKeys) {
 			if (k === 'stack') continue;
-			try { extras[k] = /** @type {any} */ (result)[k]; } catch { extras[k] = '[unreadable]'; }
+			let v = /** @type {any} */ ('[unreadable]');
+			try { v = /** @type {any} */ (result)[k]; } catch {}
+			_devtoolsPut(extras, k, v);
 		}
 		return {
 			name: _safeRead(result, 'name'),

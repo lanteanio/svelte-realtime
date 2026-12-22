@@ -201,6 +201,16 @@ describe('devtools redaction on the RPC/volatile paths', () => {
 		expect(JSON.stringify(__devtools.pending.get('dt-proto-throw').args[0])).toBe('{"__proto__":"[unreadable]"}');
 	});
 
+	it('keeps an own __proto__ field of a rejected error', () => {
+		expect(__devtools, GATE).toBeTruthy();
+		const error = Object.assign(new Error('refused'), { code: 'VALIDATION' });
+		Object.defineProperty(error, '__proto__', { value: { admin: true }, enumerable: true });
+		_devtoolsStart('auth/login', 'dt-proto-error', []);
+		_devtoolsEnd('dt-proto-error', false, error);
+		expect(JSON.stringify(__devtools.history.filter(Boolean).at(-1).result))
+			.toBe('{"name":"Error","code":"VALIDATION","message":"refused","__proto__":{"admin":true}}');
+	});
+
 	// message/stack are own but NON-enumerable on an Error, so a generic
 	// Object.keys walk drops them - and a failed call in the history ring with no
 	// reason attached is useless for the thing devtools exists to do.
