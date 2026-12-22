@@ -107,6 +107,7 @@ import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTrans
 import { CALL_PATH, ON_CALL_REFUSED } from './server/registration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
+import { _createFlagCell, _storeFlag } from './server/flag-value.js';
 import { startWatcherSources, stopWatcherSources, refreshWatcherSources } from './server/watcher-sources.js';
 import { _publishTransformedAndRedacted, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
@@ -3890,12 +3891,12 @@ const _flagWatchers = new Map();
  * runs first) seeds it. Inbound sets always overwrite the seed.
  * @param {string} topic
  * @param {any} [initialValue]
- * @returns {{ value: any }}
+ * @returns {import('./server/flag-value.js').FlagCell}
  */
 function _flagCell(topic, initialValue) {
 	let cell = _flagCells.get(topic);
 	if (!cell) {
-		cell = { value: initialValue };
+		cell = _createFlagCell(initialValue);
 		_flagCells.set(topic, cell);
 	} else if (cell.value === undefined && initialValue !== undefined) {
 		// Adopt the declared initial value when the cell was created without
@@ -3923,7 +3924,7 @@ function _installFlagWatcher(topic) {
 	const cell = _flagCell(topic);
 	const watcher = {
 		sources: [topic],
-		fn: function flagWatcher(event, data) { if (event === 'set') cell.value = data; },
+		fn: function flagWatcher(event, data) { if (event === 'set') _storeFlag(cell, data); },
 		debounce: 0,
 		timer: null,
 		// The cell only needs the newest value: a burst of sets coalesces into

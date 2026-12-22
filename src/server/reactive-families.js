@@ -11,6 +11,7 @@ import { _setResponseFence } from './response-fence.js';
 import { _declareReplayTopic, _noteReplayStream } from './replay-routing.js';
 import { UNSEQUENCED } from './publish-helpers.js';
 import { _assertMergeStrategy, _assertStreamLoaderTransport, _markLayer } from './stream-declaration.js';
+import { _latestFlag, _publishFlag, _refreshFlag } from './flag-value.js';
 import { _validateLaneLimit, _validateLaneTimeout, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
 import { _validateScope, _sharedTopic, _assertLogicalSharedTopic, _SHARED_TOPIC_NS } from './tenant.js';
 import { LiveError } from './live-error.js';
@@ -60,11 +61,10 @@ let _derivedIdCounter = 0;
  * from boot. The watcher is installed when the registry module loads (the
  * same moment `live.effect` watchers become active), so it does not wait for
  * the flag module's first local import or subscribe: an inbound `set` relayed
- * from any replica updates the cached value within a tick, and the synchronous
- * `.get()` reflects the cluster-latest value on any running instance. For a
- * strict read on a replica that booted AFTER the last `set` and has not yet
- * received any inbound `set` (the watcher only catches post-boot sets), use the
- * asynchronous `getLatest()`, which reads the shared buffer directly.
+ * from any replica updates the cached value within a tick. A `set` that did not
+ * arrive, or that is older than this server, is read from the shared buffer in
+ * the background, at most every 10 seconds and only while `.get()` is called.
+ * The asynchronous `getLatest()` reads the buffer directly.
  *
  * The `.set(value)` method publishes through the framework-owned platform
  * (the same path as the top-level `publish()` helper), so the new value
@@ -161,14 +161,17 @@ export const _flagRegister = function flag(topic, initialValue, options) {
 		_declareReplayTopic(wireTopic, true);
 		/** @type {any} */ (stream).__implicitReplay = true;
 	}
+	cell.follows = cell.due = Boolean(streamOpts.replay);
 	/**
-	 * Read the flag's current value on the server (synchronous). On a running
-	 * replica this stays fresh from boot within a tick of any inbound `set` via
-	 * the per-topic watcher installed eagerly at registry load (see
-	 * `__registerFlag`). For a strict read on a replica that booted after the
-	 * last `set` and has not yet received any inbound `set`, use `getLatest()`.
+	 * Read the flag's current value on the server (synchronous). The watcher
+	 * brings every `set` that reaches this server. A call at least 10 seconds
+	 * after the last read of the shared buffer also starts one in the
+	 * background, so a missed `set` shows in a later call.
 	 */
-	/** @type {any} */ (stream).get = function get() { return cell.value; };
+	/** @type {any} */ (stream).get = function get() {
+		if (cell.due) _refreshFlag(cell, wireTopic, getPlatform());
+		return cell.value;
+	};
 	/**
 	 * Read the cluster-latest flag value (asynchronous). Reads the shared
 	 * replay buffer when one is wired and non-empty; otherwise falls back to
@@ -184,21 +187,17 @@ export const _flagRegister = function flag(topic, initialValue, options) {
 		const replay = platform && /** @type {any} */ (platform).replay;
 		if (replay && typeof replay.since === 'function') {
 			try {
-				const buffered = await replay.since(wireTopic, 0);
-				if (Array.isArray(buffered) && buffered.length > 0) {
-					const last = buffered[buffered.length - 1];
-					if (last && 'data' in last) return last.data;
-				}
+				const last = await _latestFlag(replay, wireTopic);
+				if (last) return last.data;
 			} catch {}
 		}
 		return cell.value;
 	};
 	/** Publish a new flag value to every subscriber. */
 	/** @type {any} */ (stream).set = function set(value) {
-		cell.value = value;
-		return isShared
+		return _publishFlag(cell, wireTopic, value, () => isShared
 			? _publishSharedTopic(topic, 'set', value, UNSEQUENCED)
-			: publish(topic, 'set', value, UNSEQUENCED);
+			: publish(topic, 'set', value, UNSEQUENCED));
 	};
 	// Ensure the per-topic refresh watcher is installed. This is idempotent
 	// with the eager `__registerFlag` install the registry module emits, and

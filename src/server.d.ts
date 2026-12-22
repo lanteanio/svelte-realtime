@@ -3754,14 +3754,12 @@ export namespace live {
 	 * path as the top-level `publish()` helper), so the new value reaches
 	 * every local subscriber and relays across the cluster when a bus is
 	 * wired. Call it from any server context after the platform has been
-	 * captured. `.get()` reads the current value on the server synchronously;
-	 * an internal watcher - installed when the registry module loads, the same
-	 * lifecycle that activates `live.effect` watchers - keeps it fresh from boot
-	 * within a tick of any inbound `set` on a running replica, without waiting
-	 * for the flag module's first local import. `getLatest()` reads the
-	 * cluster-latest value asynchronously from the shared buffer for the strict
-	 * read on a replica that booted after the last `set` and has not yet
-	 * received any inbound `set`.
+	 * captured. `.get()` reads the current value on the server synchronously.
+	 * An internal watcher, installed when the registry module loads, takes in
+	 * every `set` that arrives. One that did not arrive is read from the shared
+	 * buffer in the background, at most every 10 seconds and only while `.get()`
+	 * is called. `getLatest()` reads the shared buffer directly: use it for the
+	 * first read after a start and wherever an old answer matters.
 	 *
 	 * @param topic - Topic carrying the flag value
 	 * @param initialValue - Value served to subscribers before the first `.set`

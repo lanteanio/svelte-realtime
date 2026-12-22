@@ -59,12 +59,18 @@ Flags are cluster-consistent by default. A single-entry shared replay buffer is 
 
 Already-subscribed clients stay in sync wherever they connected, because `.set()` relays the update across the cluster. Pass a custom `replay` object (for example `{ replay: { size: 5 } }`) to size the buffer, or `{ replay: false }` to opt out - a single-process app loses nothing by opting out, since the locally cached value is authoritative in one process.
 
-On every running replica an internal watcher keeps the cached value behind `.get()` fresh from boot.
+`.get()` answers at once from memory. On every running replica an internal watcher takes in each `set` as it arrives.
 
 The registry installs the watcher before anything subscribes to the flag. With a [sharded Redis bus](redis.md), `realtime({ bus })` follows the flag topic during startup. A relayed `set` updates the value returned by `.get()` even on a worker with no connected clients.
 
-A replica that started after the last `set` has not received it yet. To read the right value there at once, use the asynchronous `getLatest()`, which reads the shared buffer directly:
+### How far `.get()` can be behind
+
+A `set` can fail to arrive: Redis was away for a moment, the replica started later, or two replicas set the flag at the same time. So `.get()` also compares its value with the shared buffer. A call that comes 10 seconds or more after the last read starts a new one in the background and returns the value at hand. A later call returns the corrected value. If the read fails, the value stays and the next read follows after the same interval. If it gets no answer, the next one can start after 30 seconds. Only `set` events count; other events on the topic do not change the value.
+
+Code that calls `.get()` often is therefore right again about 10 seconds after Redis is back. Code that asks rarely, such as a job every five minutes or the first call after a start, can get an old answer once. Use the asynchronous `getLatest()` there and wherever a wrong answer matters. It reads the shared buffer directly:
 
 ```js
 const on = await maintenance.getLatest();
 ```
+
+This needs a buffer that all replicas share, such as `redis/replay` or `postgres/replay` from `svelte-adapter-uws-extensions`. The in-memory replay plugin knows only the values that were set in its own process, so `.get()` does not read it. The same goes for a flag with `{ replay: false }`. A `set` that the shared buffer did not store is not kept: `.get()` returns to the stored value, like a page that loads again.

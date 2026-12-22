@@ -265,6 +265,13 @@ function _noteUnknownOwners() {
 	for (const factory of factories) _noteUnresolved(factory);
 }
 
+
+/** Whether other processes write to this buffer too. @param {any} replay */
+export function _isSharedReplay(replay) {
+	_observeReplayBuffer(replay);
+	return _sharedBuffer;
+}
+
 /** @type {Set<Function>} */
 const _unresolvedFactories = new Set();
 /** @type {Set<string>} */
@@ -628,6 +635,21 @@ function _writeReplay(platform, replay, topic, event, data, options) {
 	return _observeReplayOutcome(result);
 }
 
+/** @type {{ topic: string, seen: (write: Promise<any>) => void } | null} */
+let _writeWatch = null;
+
+/**
+ * Publish and hand over the write to a shared buffer that this starts, if any.
+ * @template T
+ * @param {string} topic wire topic @param {() => T} publish @param {(write: Promise<any>) => void} seen
+ * @returns {T}
+ */
+export function _captureReplayWrite(topic, publish, seen) {
+	const outer = _writeWatch;
+	_writeWatch = { topic, seen };
+	try { return publish(); } finally { _writeWatch = outer; }
+}
+
 function _dispatchReplay(platform, replay, topic, event, data, options) {
 	const frame = _replayFrame(topic);
 	let result;
@@ -642,6 +664,7 @@ function _dispatchReplay(platform, replay, topic, event, data, options) {
 	// The ordinary API acknowledges synchronous routing. Async failures have
 	// already been reported to the operational sink by the replay observer.
 	if (result instanceof Promise) {
+		if (_writeWatch !== null && _writeWatch.topic === topic) _writeWatch.seen(result);
 		if (frame !== null) frame.detach();
 		const write = _beginWrite();
 		const settled = () => {
