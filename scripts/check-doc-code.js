@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Classify and check examples in the quick start and the shipped guides.
-import { documentationFiles } from './documentation-files.js';
+// Classify and check examples in the quick start, the shipped guides and the type docs.
+import { documentationFiles, typeDocFiles } from './documentation-files.js';
 import { isScriptEntry } from './script-entry.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { builtinModules } from 'node:module';
@@ -139,6 +139,26 @@ export function inventoryMarkdown(source, document = 'README.md') {
 			content: normalized(token.content),
 			marker
 		});
+	}
+	return blocks;
+}
+
+/**
+ * The fenced examples in the doc comments of a declaration file, with their
+ * lines in that file.
+ *
+ * @param {string} source
+ * @param {string} document
+ */
+export function inventoryTypeDocs(source, document) {
+	const text = normalized(source);
+	const blocks = [];
+	for (const comment of text.matchAll(/\/\*\*[\s\S]*?\*\//g)) {
+		const before = text.slice(0, comment.index).split('\n').length - 1;
+		const body = comment[0].slice(3, -2).split('\n').map(line => line.replace(/^\s*\* ?/, '')).join('\n');
+		for (const block of inventoryMarkdown(body, document)) {
+			blocks.push({ ...block, line: before + block.line, section: 'Type docs' });
+		}
 	}
 	return blocks;
 }
@@ -336,7 +356,13 @@ function declarationTarget(pkg, specifier) {
 	return exported?.types || null;
 }
 
+const declarationExportsCache = new Map();
 function declarationExports(source) {
+	if (!declarationExportsCache.has(source)) declarationExportsCache.set(source, readDeclarationExports(source));
+	return declarationExportsCache.get(source);
+}
+
+function readDeclarationExports(source) {
 	const file = ts.createSourceFile('package-entry.d.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 	const names = new Set();
 	let hasDefault = false;
@@ -557,52 +583,13 @@ export function typeCheckProblem(block, { ambientNames = [], tutorial = false } 
 			ambientNames.map((name) => 'declare const ' + name + ': any;').join('\n') + '\n'
 		);
 	}
-	const options = {
-		strict: true,
-		noEmit: true,
-		skipLibCheck: true,
-		target: ts.ScriptTarget.ES2022,
-		module: ts.ModuleKind.ESNext,
-		moduleResolution: ts.ModuleResolutionKind.Bundler,
-		esModuleInterop: true,
-		types: [
-			...(existsSync(join(rootDirectory, 'node_modules', '@types', 'node')) ? ['node'] : []),
-			...(existsSync(join(rootDirectory, 'node_modules', 'svelte', 'package.json')) ? ['svelte'] : [])
-		],
-		lib: ['lib.es2023.d.ts', 'lib.dom.d.ts']
-	};
+	const options = checkerOptions(rootDirectory);
 	const host = ts.createCompilerHost(options, true);
-	const realFileExists = host.fileExists.bind(host);
-	const realReadFile = host.readFile.bind(host);
-	host.fileExists = (path) => virtualFiles.has(normalizePath(path)) || realFileExists(path);
-	host.readFile = (path) => virtualFiles.get(normalizePath(path)) ?? realReadFile(path);
-	const realGetSourceFile = host.getSourceFile.bind(host);
-	host.getSourceFile = (path, languageVersionOrOptions, onError, shouldCreate) => {
-		const virtual = virtualFiles.get(normalizePath(path));
-		if (virtual !== undefined) {
-			return ts.createSourceFile(path, virtual, languageVersionOrOptions, true, ts.ScriptKind.TS);
-		}
-		return realGetSourceFile(path, languageVersionOrOptions, onError, shouldCreate);
-	};
+	overlayFiles(host, path => virtualFiles.get(normalizePath(path)));
 	let shimCounter = 0;
 	host.resolveModuleNameLiterals = (literals, containingFile, redirected, compilerOptions) => literals.map((literal) => {
 		const specifier = literal.text;
-		if (isPackageSpecifier(specifier, pkg.name)) {
-			const target = declarationTarget(pkg, specifier);
-			if (target !== null) {
-				const declarationPath = join(rootDirectory, target.replace(/^\.\//, ''));
-				if (existsSync(declarationPath)) {
-					return {
-						resolvedModule: {
-							resolvedFileName: declarationPath,
-							extension: ts.Extension.Dts,
-							isExternalLibraryImport: false
-						}
-					};
-				}
-			}
-			return { resolvedModule: undefined };
-		}
+		if (isPackageSpecifier(specifier, pkg.name)) return resolvePackageTypes(specifier, rootDirectory);
 		const resolved = ts.resolveModuleName(specifier, containingFile, compilerOptions, host, undefined, redirected);
 		if (resolved.resolvedModule) return { resolvedModule: resolved.resolvedModule };
 		if (tutorial) {
@@ -637,6 +624,44 @@ export function typeCheckProblem(block, { ambientNames = [], tutorial = false } 
 	return 'TS' + first.code + position + ': ' + diagnosticText(first);
 }
 
+function checkerOptions(rootDirectory) {
+	return {
+		strict: true,
+		noEmit: true,
+		skipLibCheck: true,
+		target: ts.ScriptTarget.ES2022,
+		module: ts.ModuleKind.ESNext,
+		moduleResolution: ts.ModuleResolutionKind.Bundler,
+		esModuleInterop: true,
+		types: [
+			...(existsSync(join(rootDirectory, 'node_modules', '@types', 'node')) ? ['node'] : []),
+			...(existsSync(join(rootDirectory, 'node_modules', 'svelte', 'package.json')) ? ['svelte'] : [])
+		],
+		lib: ['lib.es2023.d.ts', 'lib.dom.d.ts']
+	};
+}
+
+/** Let the compiler read the files that exist only here. */
+function overlayFiles(host, contentOf) {
+	const { fileExists, readFile, getSourceFile } = host;
+	host.fileExists = (path) => contentOf(path) !== undefined || fileExists.call(host, path);
+	host.readFile = (path) => contentOf(path) ?? readFile.call(host, path);
+	host.getSourceFile = (path, languageVersionOrOptions, onError, shouldCreate) => {
+		const content = contentOf(path);
+		return content !== undefined
+			? ts.createSourceFile(path, content, languageVersionOrOptions, true)
+			: getSourceFile.call(host, path, languageVersionOrOptions, onError, shouldCreate);
+	};
+}
+
+/** The declaration file behind a specifier of this package. */
+function resolvePackageTypes(specifier, rootDirectory) {
+	const target = declarationTarget(packageMeta(rootDirectory), specifier);
+	const path = target === null ? null : join(rootDirectory, target.replace(/^\.\//, ''));
+	if (path === null || !existsSync(path)) return { resolvedModule: undefined };
+	return { resolvedModule: { resolvedFileName: path, extension: ts.Extension.Dts, isExternalLibraryImport: false } };
+}
+
 function normalizePath(path) {
 	return path.replace(/\\/g, '/').toLowerCase();
 }
@@ -667,6 +692,79 @@ function tutorialShim(blockContent, specifier) {
 // ---------------------------------------------------------------------------
 // Classification.
 // ---------------------------------------------------------------------------
+
+// What a JavaScript example cannot annotate: parameters without a type
+// (7006, 7031) and values of type unknown (18046, and 2339 on the {} that ?.
+// makes of unknown).
+const UNTYPED_IN_JS = new Set([7006, 7031, 18046]);
+// Names (2304, 2552, 2582, 18004) and modules (2307) that the app around a
+// type-doc example provides.
+const FROM_THE_APP = new Set([2304, 2307, 2552, 2582, 18004]);
+
+/**
+ * Type-check the js and ts examples of the type docs, each as a module of its
+ * own in one program. A hover does not repeat imports, so a name that the entry
+ * of the example exports counts as imported. TypeScript gives other unknown
+ * names the type any, as an app's own helpers.
+ */
+function typeDocProblems(blocks, rootDirectory) {
+	const directory = join(rootDirectory, '.doc-code-virtual');
+	const files = new Map();
+	for (const [index, block] of blocks.entries()) {
+		const path = join(directory, 'type-doc-' + index + (block.language === 'ts' ? '.ts' : '.js'));
+		const entry = entryOf(block.document, rootDirectory);
+		const analysis = analyzeModule(block);
+		const names = entry ? analysis.free.filter(name => entry.names.has(name)) : [];
+		const prefix = names.length ? 'import { ' + names.join(', ') + " } from '" + entry.specifier + "'; " : '';
+		files.set(normalizePath(path), { path, block, prefix, content: prefix + block.content });
+	}
+	const options = { ...checkerOptions(rootDirectory), allowJs: true, checkJs: true, moduleDetection: ts.ModuleDetectionKind.Force };
+	const host = ts.createCompilerHost(options, true);
+	overlayFiles(host, path => files.get(normalizePath(path))?.content);
+	host.resolveModuleNameLiterals = (literals, containingFile, redirected, compilerOptions) => literals.map((literal) =>
+		isPackageSpecifier(literal.text, packageMeta(rootDirectory).name)
+			? resolvePackageTypes(literal.text, rootDirectory)
+			: { resolvedModule: ts.resolveModuleName(literal.text, containingFile, compilerOptions, host, undefined, redirected).resolvedModule });
+	const program = ts.createProgram({ rootNames: [...files.values()].map(file => file.path), options, host });
+	const problems = [];
+	for (const { path, block, prefix } of files.values()) {
+		const file = program.getSourceFile(path);
+		for (const item of [...program.getSyntacticDiagnostics(file), ...program.getSemanticDiagnostics(file)]) {
+			if (item.category !== ts.DiagnosticCategory.Error) continue;
+			const text = diagnosticText(item);
+			if (FROM_THE_APP.has(item.code) && !text.includes("'" + packageMeta(rootDirectory).name)) continue;
+			if (block.language === 'js' && (UNTYPED_IN_JS.has(item.code) ||
+				(item.code === 2339 && text.endsWith("does not exist on type '{}'.")))) continue;
+			const where = file.getLineAndCharacterOfPosition(item.start);
+			const column = where.character + 1 - (where.line === 0 ? prefix.length : 0);
+			problems.push(block.document + ':' + (block.line + 1 + where.line) + ': typescript failed: TS' + item.code +
+				' (column ' + column + '): ' + text);
+		}
+	}
+	return problems;
+}
+
+/** The package entry whose types are in this file. */
+function entryOf(document, rootDirectory) {
+	const pkg = packageMeta(rootDirectory);
+	const key = Object.keys(pkg.exports || {}).filter(name => name !== '.').find(name => pkg.exports[name]?.types === './' + document);
+	if (!key) return null;
+	const { names } = declarationExports(readFileSync(join(rootDirectory, document), 'utf8'));
+	return { specifier: pkg.name + key.slice(1), names };
+}
+
+/** `export default live(...)`: $live exposes named exports only. */
+function defaultLiveExport(block) {
+	const program = acorn.parse(block.language === 'ts' ? transpileTs(block.content) : block.content,
+		{ ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true, locations: true });
+	const isLive = (node) => {
+		if (node?.type === 'CallExpression') return isLive(node.callee) || node.arguments.some(isLive);
+		if (node?.type === 'MemberExpression') return isLive(node.object);
+		return node?.type === 'Identifier' && node.name === 'live';
+	};
+	const statement = program.body.find(node => node.type === 'ExportDefaultDeclaration' && node.declaration.type === 'CallExpression' && isLive(node.declaration));
+	return statement ? statement.loc.start.line : null;
+}
 
 /**
  * Classify one inventoried block. Returns { record } on success or
@@ -708,7 +806,7 @@ export function classifyBlock(block, rootDirectory = root) {
 		return {
 			errors: [
 				where + ': ' + compiler + ' failed: ' + problem +
-				' (a deliberate excerpt needs <!-- doc-code: fragment reason="..." --> on the line above the fence)'
+				(block.typeDocs ? '' : ' (a deliberate excerpt needs <!-- doc-code: fragment reason="..." --> on the line above the fence)')
 			]
 		};
 	}
@@ -740,6 +838,13 @@ export function classifyBlock(block, rootDirectory = root) {
 	const analysis = analyzeModule(block);
 	if (analysis.problem) {
 		return { errors: [where + ': ' + compiler + ' failed: ' + analysis.problem] };
+	}
+	const defaultExport = defaultLiveExport(block);
+	if (defaultExport !== null) {
+		return { errors: [block.document + ':' + (block.line + defaultExport) + ': $live exposes named exports only; use export const <name> = live(...)'] };
+	}
+	if (block.typeDocs) {
+		return { record: { classification: 'syntax', channel: compiler, reason: 'not runnable: type docs' } };
 	}
 	const declaredAmbient = marker?.directive === 'ambient' ? marker.attributes.names.split(/\s*,\s*|\s+/) : [];
 	const missingImports = analysis.free.filter(name => packageExportNames(rootDirectory).has(name) && !declaredAmbient.includes(name));
@@ -820,12 +925,59 @@ export function checkExamples(source, rootDirectory = root, document = 'README.m
 	return { blocks, errors };
 }
 
+/** Classify the examples in the doc comments of a declaration file. */
+export function classifyTypeDocs(source, rootDirectory = root, document = 'src/server.d.ts') {
+	const blocks = [];
+	const errors = [];
+	for (const block of inventoryTypeDocs(source, document)) {
+		const outcome = block.marker
+			? { errors: [document + ':' + block.line + ': type docs take no doc-code marker; complete the example or split it'] }
+			: classifyBlock({ ...block, typeDocs: true }, rootDirectory);
+		if (outcome.errors) errors.push(...outcome.errors);
+		else blocks.push({ ...block, ...outcome.record });
+	}
+	return { blocks, errors };
+}
+
+/** Check the type docs in [document, source] pairs with one TypeScript program. */
+export function checkTypeDocs(documents, rootDirectory = root) {
+	const blocks = [];
+	const errors = [];
+	for (const [document, source] of documents) {
+		const result = classifyTypeDocs(source, rootDirectory, document);
+		blocks.push(...result.blocks);
+		errors.push(...result.errors);
+	}
+	for (const block of blocks.filter(({ language }) => language === 'svelte')) {
+		const where = block.document + ':' + block.line + ': ';
+		for (const problem of packageImportProblems(block, rootDirectory)) errors.push(where + problem);
+		for (const problem of memberSurfaceProblems(block, rootDirectory)) errors.push(where + problem);
+	}
+	errors.push(...typeDocProblems(blocks.filter(({ language }) => language === 'js' || language === 'ts'), rootDirectory));
+	return { blocks, errors };
+}
+
+function readTypeDocs(rootDirectory) {
+	return typeDocFiles(rootDirectory).map(document => [document, readFileSync(join(rootDirectory, document), 'utf8')]);
+}
+
 export function collectExamples(rootDirectory, inspect = classifyMarkdown) {
 	const blocks = [];
 	const errors = [];
 	for (const document of documentationFiles(rootDirectory)) {
 		const source = readFileSync(join(rootDirectory, document), 'utf8');
 		const result = inspect(source, rootDirectory, document);
+		blocks.push(...result.blocks);
+		errors.push(...result.errors);
+	}
+	if (inspect === classifyMarkdown) {
+		for (const [document, source] of readTypeDocs(rootDirectory)) {
+			const result = classifyTypeDocs(source, rootDirectory, document);
+			blocks.push(...result.blocks);
+			errors.push(...result.errors);
+		}
+	} else {
+		const result = checkTypeDocs(readTypeDocs(rootDirectory), rootDirectory);
 		blocks.push(...result.blocks);
 		errors.push(...result.errors);
 	}
@@ -844,7 +996,7 @@ function main() {
 	for (const { classification } of blocks) {
 		classifications[classification] = (classifications[classification] || 0) + 1;
 	}
-	console.log('check-doc-code: ' + blocks.length + ' documentation fences classified: ' +
+	console.log('check-doc-code: ' + blocks.length + ' documentation examples classified: ' +
 		Object.entries(classifications).map(([name, count]) => name + '=' + count).join(', '));
 }
 

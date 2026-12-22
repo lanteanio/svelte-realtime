@@ -12,17 +12,20 @@ import { live } from 'svelte-realtime/server';
 export const createOrder = live.idempotent(
   { keyFrom: (ctx, input) => `order:${ctx.user.id}:${input.clientOrderId}`, ttlSeconds: 48 * 3600 },
   live.validated(OrderSchema, async (ctx, input) => {
-    return db.orders.insert({ userId: ctx.user.id, ...input });
+    return db.orders.insert({ ...input, userId: ctx.user.id });
   })
 );
 ```
 
 ```js
-// Client: envelope-supplied key (uuid per intent)
+// Client: envelope-supplied key. Make it once per order and keep it with the
+// draft, outside the click handler. A second click or a retry has to send the
+// same key, otherwise the order is created again.
 import { createOrder } from '$live/orders';
 
-const intentId = crypto.randomUUID();
-const order = await createOrder.with({ idempotencyKey: intentId })(payload);
+const draft = { key: crypto.randomUUID(), order: { sku: 'A-1', quantity: 1 } };
+
+export const submit = () => createOrder.with({ idempotencyKey: draft.key })(draft.order);
 ```
 
 ## Choose and reuse a key

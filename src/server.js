@@ -4732,8 +4732,8 @@ function _assertGateRoute(fn) {
  * @example
  * ```js
  * export const updateOrg = live.scoped(
- *   live.access.org({ from: (ctx, input) => input.orgId }),
- *   live.validated(schema, async (ctx, input) => updateOrg(input))
+ *   live.access.org({ from: (ctx, input) => input?.orgId }),
+ *   live.validated(OrgSchema, async (ctx, { orgId, ...patch }) => db.orgs.update(orgId, patch))
  * );
  * ```
  */

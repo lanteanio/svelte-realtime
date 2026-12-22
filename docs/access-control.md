@@ -148,8 +148,8 @@ Wrap an RPC handler with a per-call access predicate that throws `UNAUTHENTICATE
 <!-- doc-code: ambient names="live" -->
 ```js
 export const editOrgSettings = live.scoped(
-  live.access.org(),
-  live.validated(SettingsSchema, async (ctx, orgId, patch) => {
+  live.access.org({ from: (ctx, input) => input?.orgId }),
+  live.validated(SettingsSchema, async (ctx, { orgId, ...patch }) => {
     return db.orgs.update(orgId, patch);
   })
 );

@@ -538,7 +538,7 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 *
 	 * @example
 	 * ```js
-	 * export default live(async (ctx, input) => {
+	 * export const buildReport = live(async (ctx, input) => {
 	 *   if (ctx.shed('background')) throw new LiveError('OVERLOADED', 'try again later');
 	 *   return await heavyWork(input);
 	 * });
@@ -566,7 +566,7 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 *
 	 * @example
 	 * ```js
-	 * export default live(async (ctx, input) => {
+	 * export const createOrder = live(async (ctx, input) => {
 	 *   log.info({ connectionId: ctx.connectionId, requestId: ctx.requestId }, 'order received');
 	 *   const order = await db.orders.create(input);
 	 *   return order;
@@ -601,7 +601,7 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 *
 	 * @example
 	 * ```js
-	 * export default live((ctx) => ({ at: ctx.now() }));
+	 * export const serverTime = live((ctx) => ({ at: ctx.now() }));
 	 * ```
 	 */
 	now: () => number;
@@ -615,7 +615,7 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 *
 	 * @example
 	 * ```js
-	 * export default live((ctx) => ({ id: ctx.random.uuid() }));
+	 * export const newId = live((ctx) => ({ id: ctx.random.uuid() }));
 	 * ```
 	 */
 	random: {
@@ -649,7 +649,7 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 *
 	 * @example
 	 * ```js
-	 * export default live((ctx) => ({ stamp: ctx.hlc() }));
+	 * export const stampEvent = live((ctx) => ({ stamp: ctx.hlc() }));
 	 * ```
 	 */
 	hlc: () => { wall: number; logical: number; nodeId: string };
@@ -684,16 +684,22 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 *
 	 * @example
 	 * ```js
-	 * actions: {
-	 *   async shoot(ctx, gameId, targetId, firedAt) {
-	 *     const result = await ctx.compensate(firedAt, (state, meta) => {
-	 *       const target = state.players[targetId];
-	 *       return { hit: hitscan(state.players[ctx.user.id], target), rewoundMs: meta.age };
-	 *     });
-	 *     if (result.hit) ctx.publish('hit', { by: ctx.user.id, target: targetId });
-	 *     return result;
+	 * export const match = live.room({
+	 *   topic: (ctx, gameId) => 'match:' + gameId,
+	 *   topicArgs: 1,
+	 *   init: async (ctx, gameId) => games.players(gameId),
+	 *   history: { capture: (gameId) => ({ players: games.positions(gameId) }) },
+	 *   actions: {
+	 *     async shoot(ctx, gameId, targetId, firedAt) {
+	 *       const result = await ctx.compensate(firedAt, (state, meta) => {
+	 *         const target = state.players[targetId];
+	 *         return { hit: hitscan(state.players[ctx.user.id], target), rewoundMs: meta.age };
+	 *       });
+	 *       if (result.hit) ctx.publish('hit', { by: ctx.user.id, target: targetId });
+	 *       return result;
+	 *     }
 	 *   }
-	 * }
+	 * });
 	 * ```
 	 */
 	compensate: <R>(
@@ -1434,8 +1440,10 @@ export interface HandleRpcOptions {
  */
 export interface CreateMessageOptions {
 	/**
-	 * Transform the platform before passing to `handleRpc`.
-	 * Use for wrapping with Redis pub/sub bus.
+	 * Transform the platform before passing to `handleRpc`, for example to give
+	 * handlers another member on `ctx.platform`. Not for a Redis bus: that belongs
+	 * in `realtime({ bus })`, which relays every publish once and starts the
+	 * subscriber. With a bus, development warns once about any callback here.
 	 * Also runs on binary smooth commands when this hook is configured in
 	 * `realtime({ message: createMessage(options) })` and its `open` hook is
 	 * exported. If the transform throws, that frame is refused without running any handler
@@ -1443,7 +1451,10 @@ export interface CreateMessageOptions {
 	 *
 	 * @example
 	 * ```js
-	 * createMessage({ platform: (p) => bus.wrap(p) })
+	 * createMessage({
+	 *   // Handlers called through this hook read it as ctx.platform.audit.
+	 *   platform: (platform) => Object.assign(Object.create(platform), { audit })
+	 * })
 	 * ```
 	 */
 	platform?(platform: Platform): Platform;
@@ -1778,13 +1789,18 @@ export type AggregateLeader = () => boolean;
  *
  * @example
  * ```js
- * import { combineCounts } from 'svelte-realtime/server';
+ * import { live, combineCounts } from 'svelte-realtime/server';
  *
- * counts: {
- *   init: () => ({}),
- *   reduce: (acc, event, data) => ({ ...acc, [data.id]: (acc[data.id] ?? 0) + 1 }),
- *   combine: combineCounts
- * }
+ * export const views = live.aggregate('page-views', {
+ *   counts: {
+ *     init: () => ({}),
+ *     reduce: (acc, event, data) => ({ ...acc, [data.id]: (acc[data.id] ?? 0) + 1 }),
+ *     combine: combineCounts
+ *   }
+ * }, {
+ *   topic: 'view-counts',
+ *   windows: { last10min: { type: 'sliding', durationMs: 600_000, slideMs: 30_000 } }
+ * });
  * ```
  */
 export const combineSum: (...buckets: number[]) => number;
@@ -2612,8 +2628,13 @@ export namespace live {
 	 * export const moveCursor = live.volatile(async (ctx, boardId, pos) => {
 	 *   cursor.update(ctx.ws, `board:${boardId}`, pos, ctx.platform);
 	 * });
+	 * ```
 	 *
-	 * // Client:
+	 * @example
+	 * ```js
+	 * // Client
+	 * import { moveCursor } from '$live/cursors';
+	 *
 	 * moveCursor.fireAndForget('board-1', { x: 100, y: 200 });
 	 * ```
 	 */
@@ -2949,7 +2970,9 @@ export namespace live {
 	 *     keyFrom: (ctx, input) => `order:${ctx.user.id}:${input.clientOrderId}`,
 	 *     ttlSeconds: 24 * 3600
 	 *   },
-	 *   live.validated(OrderSchema, async (ctx, input) => createOrder(ctx, input))
+	 *   live.validated(OrderSchema, async (ctx, input) => {
+	 *     return db.orders.insert({ ...input, userId: ctx.user.id });
+	 *   })
 	 * );
 	 * ```
 	 *
@@ -2963,9 +2986,17 @@ export namespace live {
 	 *   { store },
 	 *   async (ctx, input) => stripe.charge(input)
 	 * );
+	 * ```
 	 *
-	 * // Client
-	 * await charge.with({ idempotencyKey: crypto.randomUUID() })(payload);
+	 * @example
+	 * ```js
+	 * // Client: make the key once per payment, not per call. A second click or a
+	 * // retry has to send the same key, otherwise the card is charged again.
+	 * import { charge } from '$live/payments';
+	 *
+	 * const payment = { key: crypto.randomUUID(), input: { amount: 4200 } };
+	 *
+	 * export const pay = () => charge.with({ idempotencyKey: payment.key })(payment.input);
 	 * ```
 	 */
 	function idempotent<T extends RegularHandler>(
@@ -3076,7 +3107,7 @@ export namespace live {
 	 * // Static key (single global section)
 	 * export const rebuildSearchIndex = live.lock(
 	 *   'search-index-rebuild',
-	 *   async (ctx) => { ... }
+	 *   async (ctx) => searchIndex.rebuild()
 	 * );
 	 * ```
 	 *
@@ -3638,7 +3669,10 @@ export namespace live {
 	 * // src/live/flags.js
 	 * // realtime-allow-public: every client may read the flag
 	 * export const maintenance = live.flag('flag:maintenance', false);
+	 * ```
 	 *
+	 * @example
+	 * ```js
 	 * // src/live/admin.js, since a guard in flags.js would also stop clients from reading the flag
 	 * import { maintenance } from './flags.js';
 	 *
@@ -3669,6 +3703,7 @@ export namespace live {
 	 * // Single-state aggregate (no windows)
 	 * export const orderStats = live.aggregate('orders', {
 	 *   count: { init: () => 0, reduce: (acc, event) => event === 'created' ? acc + 1 : acc },
+	 *   total: { init: () => 0, reduce: (acc, event, data) => event === 'created' ? acc + data.amount : acc },
 	 *   avgValue: { compute: (state) => state.count > 0 ? state.total / state.count : 0 }
 	 * }, { topic: 'order-stats' });
 	 * ```
@@ -3703,8 +3738,11 @@ export namespace live {
 	 *     lifetime:  { type: 'lifetime' }
 	 *   }
 	 * });
+	 * ```
 	 *
-	 * // Client-side: subscribe to whichever windows you care about
+	 * @example
+	 * ```js
+	 * // Client: subscribe to the windows you need
 	 * import { trending } from '$live/topk';
 	 * const rows = $derived(trending.last10min.current?.top ?? []);
 	 * ```
@@ -3933,11 +3971,18 @@ export namespace live {
 	 * export const board = live.room({
 	 *   topic: (ctx, boardId) => 'board:' + boardId,
 	 *   topicArgs: 1,
-	 *   init: async (ctx, boardId) => db.boards.get(boardId),
+	 *   init: async (ctx, boardId) => db.cards.forBoard(boardId),
 	 *   presence: (ctx) => ({ name: ctx.user.name }),
 	 *   cursors: true,
+	 *   guard: async (ctx, boardId) => {
+	 *     if (!await db.members.has(boardId, ctx.user?.id)) throw new LiveError('FORBIDDEN');
+	 *   },
 	 *   actions: {
-	 *     addCard: async (ctx, boardId, title) => { ... }
+	 *     addCard: async (ctx, boardId, title) => {
+	 *       const card = await db.cards.insert({ boardId, title });
+	 *       ctx.publish('created', card);
+	 *       return card;
+	 *     }
 	 *   }
 	 * });
 	 * ```
@@ -4388,8 +4433,8 @@ export namespace live {
 	 * @example
 	 * ```js
 	 * export const updateOrg = live.scoped(
-	 *   live.access.org({ from: (ctx, input) => input.orgId }),
-	 *   live.validated(schema, async (ctx, input) => updateOrg(input))
+	 *   live.access.org({ from: (ctx, input) => input?.orgId }),
+	 *   live.validated(OrgSchema, async (ctx, { orgId, ...patch }) => db.orgs.update(orgId, patch))
 	 * );
 	 * ```
 	 */
@@ -5818,12 +5863,18 @@ export namespace pipe {
  * ```js
  * // Declarative
  * export const _guard = guard({ authenticated: true });
+ * ```
  *
+ * @example
+ * ```js
  * // Imperative
  * export const _guard = guard((ctx) => {
  *   if (ctx.user?.role !== 'admin') throw new Error('admins only'); // anonymous -> UNAUTHENTICATED, signed in -> FORBIDDEN
  * });
+ * ```
  *
+ * @example
+ * ```js
  * // Composed
  * export const _guard = guard(
  *   { authenticated: true },
@@ -5957,14 +6008,23 @@ export function message(
  *
  * @example
  * ```js
- * import { createMessage, realtime } from 'svelte-realtime/server';
- * export const { init, open, close, unsubscribe, shutdown } = realtime();
- * export const message = createMessage({
- *   platform: (p) => bus.wrap(p),
- *   async beforeExecute(ws, rpcPath) {
- *     const { allowed } = await limiter.consume(ws);
- *     if (!allowed) throw new LiveError('RATE_LIMITED', 'Too many requests');
- *   }
+ * // src/hooks.ws.js
+ * import { createMessage, LiveError, realtime } from 'svelte-realtime/server';
+ * import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
+ * import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
+ * import { createRateLimit } from 'svelte-adapter-uws-extensions/redis/ratelimit';
+ *
+ * const redis = createRedisClient();
+ * const limiter = createRateLimit(redis, { points: 30, interval: 10_000 });
+ *
+ * export const { init, open, message, close, unsubscribe, shutdown } = realtime({
+ *   bus: createPubSubBus(redis),
+ *   message: createMessage({
+ *     async beforeExecute(ws) {
+ *       const { allowed } = await limiter.consume(ws);
+ *       if (!allowed) throw new LiveError('RATE_LIMITED', 'Too many requests');
+ *     }
+ *   })
  * });
  * ```
  */
@@ -6125,7 +6185,7 @@ export function setCronPlatform(platform: Platform): void;
  * const leader = createLeader(redis);
  * const bus = createPubSubBus(redis);
  *
- * export async function init({ platform }: { platform: Platform }) {
+ * export async function init({ platform }) {
  *     await bus.activate(platform);
  *     setCronPlatform(platform);
  *     configureCron({ leader: leader.isLeader, bus });
@@ -6919,8 +6979,9 @@ export type ServerErrorHandler = (
  *
  * @example
  * ```js
- * onError((path, error) => {
- *   sentry.captureException(error, { tags: { live: path } });
+ * onError((path, error, source) => {
+ *   // For an effect, a derived stream or an aggregate, path is only the kind.
+ *   sentry.captureException(error, { tags: { live: source?.path ?? path } });
  * });
  * ```
  */

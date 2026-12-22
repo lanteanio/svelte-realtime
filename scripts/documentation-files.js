@@ -9,3 +9,11 @@ export function documentationFiles(root) {
 		.sort();
 	return ['README.md', ...guides];
 }
+
+/** The declaration files whose doc comments an editor shows on hover. */
+export function typeDocFiles(root) {
+	return readdirSync(join(root, 'src'))
+		.filter(file => file.endsWith('.d.ts'))
+		.map(file => 'src/' + file)
+		.sort();
+}

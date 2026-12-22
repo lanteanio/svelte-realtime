@@ -1,5 +1,7 @@
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { checkExamples, classifyBlock, classifyMarkdown, inventoryMarkdown, syntaxProblem, typeCheckProblem } from '../scripts/check-doc-code.js';
+import { checkExamples, checkTypeDocs, classifyBlock, classifyMarkdown, collectExamples, inventoryMarkdown, syntaxProblem, typeCheckProblem } from '../scripts/check-doc-code.js';
+const root = fileURLToPath(new URL('..', import.meta.url));
 const block = (language, content) => inventoryMarkdown('```' + language + '\n' + content + '\n```')[0];
 
 describe('Documentation example verification', () => {
@@ -52,5 +54,74 @@ describe('Documentation example verification', () => {
 	it('keeps JavaScript that needs application bindings out of the Node runner', () => {
 		const { blocks } = classifyMarkdown('~~~js\nconsole.log(currentUser);\n~~~');
 		expect(blocks[0]).toMatchObject({ classification: 'syntax', reason: expect.stringContaining('currentUser') });
+	});
+});
+
+describe('Type-doc example verification', { timeout: 60000 }, () => {
+	const comment = (code, language = 'js') => ['/**', ' * Text.', ' *', ' * @example', ' * ```' + language,
+		...code.split('\n').map(line => ' * ' + line), ' * ```', ' */'].join('\n');
+	const check = (source, document = 'src/server.d.ts') => checkTypeDocs([[document, source]]);
+
+	it('covers the examples of every shipped declaration file and never runs them', () => {
+		const { blocks, errors } = collectExamples(root);
+		expect(errors).toEqual([]);
+		const typeDocs = blocks.filter(({ document }) => document.endsWith('.d.ts'));
+		expect(new Set(typeDocs.map(({ document }) => document))).toEqual(new Set([
+			'src/client-smooth.d.ts', 'src/client.d.ts', 'src/hooks.d.ts', 'src/server.d.ts',
+			'src/testing-client.d.ts', 'src/testing.d.ts', 'src/vite.d.ts'
+		]));
+		expect(new Set(typeDocs.map(({ language }) => language))).toEqual(new Set(['js', 'svelte']));
+		expect(typeDocs.some(({ classification }) => classification === 'runnable')).toBe(false);
+	});
+	it('takes package names as imported and other names and modules from the app', () => {
+		const { blocks, errors } = check(comment([
+			"import { db } from '$lib/server/db';",
+			'export const save = live(async (ctx, { title }) => {',
+			"  if (!title) throw new LiveError('VALIDATION', 'Title missing');",
+			'  return store.insert(await db.map({ title, extra }));',
+			'});'
+		].join('\n')));
+		expect(errors).toEqual([]);
+		expect(blocks).toMatchObject([{ document: 'src/server.d.ts', line: 5, language: 'js' }]);
+	});
+	it.each([
+		['a default export', 'export default live(async () => 1);', '6: $live exposes named exports only'],
+		['a wrapped default export', "\nexport default pipe(live.stream('rows', load), pipe.limit(1));", '7: $live exposes named exports only'],
+		['a handler that calls its own export', 'export const save = live.scoped(allowed, async (ctx, input) => save(input));', '6: typescript failed: TS7024'],
+		['TypeScript in a js block', 'export function init({ platform }: { platform: Platform }) {}', '5: acorn failed'],
+		['a member the package does not have', "live.missing('rows');", "6: typescript failed: TS2339 (column 6): Property 'missing'"],
+		['an export the package does not have', "import { missing } from 'svelte-realtime/server';", "6: typescript failed: TS2305 (column 10)"],
+		['a subpath the package does not have', "import { live } from 'svelte-realtime/missing';", "6: typescript failed: TS2307"],
+		['a wrong option type', "live.channel('rows', { max: '20' });", '6: typescript failed: TS2769'],
+		['a placeholder', 'live(async () => { ... });', '5: acorn failed']
+	])('reports %s with its line', (_, code, message) => {
+		const { errors } = check(comment(code));
+		expect(errors.join('\n')).toContain('src/server.d.ts:' + message);
+	});
+	it('reports every problem of a block and keeps blocks apart', () => {
+		const { errors } = check(comment('const a = live.one();\nconst b = live.two();') + '\n' + comment('const a = 1;\nlet b;'));
+		expect(errors).toHaveLength(2);
+		expect(errors[0]).toContain('src/server.d.ts:6:');
+		expect(errors[1]).toContain('src/server.d.ts:7:');
+	});
+	it('accepts what JavaScript cannot annotate, but not in TypeScript', () => {
+		const code = 'export const save = live(async (ctx, input) => add(input.title));\nfunction add(title) { return title; }';
+		expect(check(comment(code)).errors).toEqual([]);
+		expect(check(comment(code, 'ts')).errors.join()).toContain("'title' implicitly has an 'any' type");
+	});
+	it('resolves names against the entry of the file and checks svelte imports', () => {
+		expect(check(comment('health.subscribe(show);'), 'src/client.d.ts').errors).toEqual([]);
+		expect(check(comment("health.missing('x');"), 'src/client.d.ts').errors.join()).toContain('TS2339');
+		const svelte = "<script>\n  import { missing } from 'svelte-realtime/client';\n</script>\n<p>{missing}</p>";
+		expect(check(comment(svelte, 'svelte'), 'src/client.d.ts').errors.join()).toContain('no declared export missing');
+	});
+	it('takes no marker that would exempt an example', () => {
+		const source = comment('live(').replace(' * ```js', ' * <!-- doc-code: fragment reason="Excerpt." -->\n * ```js');
+		expect(check(source).errors.join()).toContain('type docs take no doc-code marker');
+	});
+	it('refuses a default live export in the guides too', () => {
+		const guide = "~~~js\nimport { live } from 'svelte-realtime/server';\nexport default live(async () => 1);\n~~~";
+		expect(checkExamples(guide).errors.join()).toContain('README.md:3: $live exposes named exports only');
+		expect(checkExamples('~~~js\nexport default { live: true };\n~~~').errors).toEqual([]);
 	});
 });

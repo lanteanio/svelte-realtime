@@ -403,6 +403,10 @@ followed by the guide path. The default branch lacks the 0.6 guides.
 `npm run check:examples` reads the
 code blocks, checks JavaScript, TypeScript, Svelte, JSON and YAML, and verifies
 package imports and member names. Check shell commands, SQL and output manually.
+It also checks the examples in the type docs (`src/*.d.ts`) with TypeScript. There
+a name that the entry exports counts as imported, and any other unknown name or
+module as part of the app. Type docs take no markers: complete the example or
+split it into two.
 
 `npm run test:examples` reads the README and guides from a fresh npm tarball and runs each
 standalone Node example against the packed public exports. The test reuses the

@@ -55,7 +55,7 @@ export const message = createMessage({
   onError(path, error, ctx) {
     sentry.captureException(error, {
       tags: { rpc: path },
-      user: { id: ctx.user?.id }
+      user: { id: ctx?.user?.id }
     });
   }
 });
@@ -70,8 +70,8 @@ effects, derived recomputations, aggregates and
 ```js
 import { onError } from 'svelte-realtime/server';
 
-onError((path, error) => {
-  sentry.captureException(error, { tags: { live: path } });
+onError((path, error, source) => {
+  sentry.captureException(error, { tags: { live: source?.path ?? path } });
 });
 ```
 
