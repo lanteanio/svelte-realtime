@@ -1031,7 +1031,13 @@ export interface StreamOptions<
 	 * Return `false` (or a `Promise` resolving to `false`) to deny the
 	 * subscription with an "Access denied" error. The framework awaits the
 	 * return before inspecting it, so async predicates that consult a DB
-	 * or session store are safe. For per-event filtering, use `pipe.filter()`.
+	 * or session store are safe.
+	 *
+	 * After that every subscriber of a topic receives every event on it. Give rows
+	 * that not everybody may see a topic of their own, per user or group, such as
+	 * `(ctx) => 'tasks:' + ctx.user.id`, or check each delivery with
+	 * `realtime({ authorizeDelivery })`. `pipe.filter()` filters the first load
+	 * only, and `transform` gives every subscriber the same result.
 	 *
 	 * Receives the stream's call arguments after `ctx` - for a dynamic topic
 	 * like `live.stream('doc:current', ...)` subscribed as `doc(docId)`, the
@@ -1042,7 +1048,8 @@ export interface StreamOptions<
 
 	/**
 	 * Subscribe-time access predicate (alias for `filter`). Sync or async.
-	 * Receives the stream's call arguments after `ctx`, same as `filter`.
+	 * Receives the stream's call arguments after `ctx`, same as `filter`, and
+	 * like it decides only who may subscribe, not who gets which event.
 	 * Use `live.access` helpers to build predicates.
 	 */
 	access?(ctx: LiveContext, ...args: any[]): boolean | Promise<boolean>;
@@ -4330,8 +4337,13 @@ export namespace live {
 	const shared: SharedHandle;
 
 	/**
-	 * Declarative access control helpers for subscribe-time gating.
-	 * For per-event filtering, use `pipe.filter()`.
+	 * Declarative access control helpers for subscribe-time gating. A check
+	 * runs once, when a client subscribes.
+	 * After that every subscriber of a topic receives every event on it. Give rows
+	 * that not everybody may see a topic of their own, per user or group, such as
+	 * `(ctx) => 'tasks:' + ctx.user.id`, or check each delivery with
+	 * `realtime({ authorizeDelivery })`. `pipe.filter()` filters the first load
+	 * only, and `transform` gives every subscriber the same result.
 	 */
 	const access: {
 		/**

@@ -37,4 +37,6 @@ A matching version can still return `unchanged` when no replay check is required
 | `pipe.limit(n)` | Slices to N items | Initial data & fixed `live.derived` |
 | `pipe.join(field, resolver, as)` | Enriches each item | Initial data & fixed `live.derived` |
 
+**`pipe.filter()` is no access control.** It filters the first load only. A row that is added or changed later goes to every subscriber of the topic. If each user may see only their own rows, give each user a topic, as the example above does with `` `notifications:${ctx.user.id}` ``, and publish each row to the topic of its owner. See [access control](access-control.md).
+
 Piped functions preserve all stream metadata. The client receives already-transformed data.

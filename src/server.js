@@ -3068,7 +3068,11 @@ export function _resetMiddleware() {
  * Declarative access control helpers for subscribe-time gating.
  * These return predicates compatible with `live.stream({ access: ... })`.
  * Access predicates receive only `ctx` and are checked once at subscription time.
- * For per-event filtering, use `pipe.filter()`.
+ * After that every subscriber of a topic receives every event on it. Give rows
+ * that not everybody may see a topic of their own, per user or group, such as
+ * `(ctx) => 'tasks:' + ctx.user.id`, or check each delivery with
+ * `realtime({ authorizeDelivery })`. `pipe.filter()` filters the first load
+ * only, and `transform` gives every subscriber the same result.
  */
 /** Dev-warn dedup: one-shot when `owner()` denies a session that the
  * authenticated guard would have accepted through a different id alias. */

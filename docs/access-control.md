@@ -2,7 +2,12 @@
 
 Use the `filter` / `access` option on `live.stream()` to control who can subscribe. The predicate receives `ctx` and is checked once at subscription time. If it returns `false`, the subscription is denied and no data is sent: with `FORBIDDEN` for a signed-in caller, with `UNAUTHENTICATED` for a visitor [without an ID](#require-a-signed-in-user).
 
-For per-event projection or filtering on a live stream, use the `transform` option on `live.stream({ transform })`.
+After that every subscriber of a topic receives every event on it. If not everybody may see every row, choose one of these:
+
+- Give the rows a topic of their own, per user or group, such as `(ctx) => 'tasks:' + ctx.user.id`.
+- Check each message for each recipient with [delivery authorization](delivery-authorization.md).
+
+The `transform` option of `live.stream()` does not decide who gets a row. It does not know the subscriber and gives everybody the same result.
 
 ```js
 import { live } from 'svelte-realtime/server';
