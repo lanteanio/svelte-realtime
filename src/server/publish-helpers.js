@@ -1,6 +1,6 @@
 // @ts-check
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { setTimer, clearTimer, monotonicNow, microtask } from '../shared/runtime.js';
+import { setTimer, clearTimer, monotonicNow, microtask, wallEpoch } from '../shared/runtime.js';
 import { _MAX_TIMER_DELAY_MS } from '../shared/function-timeout.js';
 import { isProxy } from 'node:util/types';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
@@ -10,7 +10,7 @@ import { _assertPublishNames, _publishRefusal, _reportDeferredPublish } from './
 import { _reactiveHops, _runAtHop, _runAwaited } from './reactive-hops.js';
 import { _isAwaited, _workRound } from './work-lane.js';
 import { _IS_DEV } from './env.js';
-import { state, registry, _topicRedact, _declaredRedact, _declaredStreamTopic, _silentTopicWatch, _declaredCoalesce, _declaredCoalescePattern, _topicTransform, _declaredTransform, _declaredTransformPatterns, _otherTransformOwners, _transformMatches } from './state.js';
+import { state, registry, _topicRedact, _declaredRedact, _declaredStreamTopic, _silentTopicWatch, _declaredCoalesce, _declaredCoalescePattern, _topicTransform, _declaredTransform, _declaredTransformPatterns, _otherTransformOwners, _transformMatches, _topicStaleWatch } from './state.js';
 import { _stripAnyTenantTopic, _isSharedTopic, _SHARED_TOPIC_NS, _TENANT_TOPIC_NS } from './tenant.js';
 import { _observeSilentTopicPublish } from './dev-warnings.js';
 import { _isPromised } from './plain-value.js';
@@ -21,17 +21,22 @@ import { _hasRedactingOwners, _ownerCovers, _ownerRedaction } from './topic-owne
 /** Framework frames do not use an adapter worker's local sequence counter. */
 export const UNSEQUENCED = Object.freeze({ seq: false });
 
+/** Whether a watchdog waits for events on some topic. */
+export const _watchesSilence = () => _topicStaleWatch.size > 0 || _silentTopicWatch.size > 0;
+
 /**
- * Mark a topic as live for the silent-topic dev watchdog. The watchdog asks
- * "does this topic receive events", not "did a user handler call
- * ctx.publish", so every framework publish path that bypasses the ctx helper
- * (an aggregate window output, a derived recompute, a stale or invalidation
- * reload, a throttle trailing edge, an out-of-band publish(), a replay-routed
- * write) reports here. One Map.size check; free while nothing is armed, and
- * the registry is only ever armed in dev.
+ * Mark a topic as live for its `staleAfterMs` watchdog and for the silent-topic
+ * warning of development. Both ask "does this topic receive events", not "did a
+ * handler here call ctx.publish", so every event that passes this server
+ * reports here, wherever it was published. Two Map.size checks while nothing
+ * is armed.
  * @param {string} topic
  */
 export function _noteTopicPublish(topic) {
+	if (_topicStaleWatch.size > 0) {
+		const watch = _topicStaleWatch.get(topic);
+		if (watch) watch.lastEventAt = wallEpoch();
+	}
 	if (_silentTopicWatch.size > 0) _observeSilentTopicPublish(topic);
 }
 

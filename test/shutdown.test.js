@@ -1147,6 +1147,43 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 		}
 	});
 
+	it.each([['between two loads', 500], ['while a load runs', 1000]])('goes on watching silent topics after a dev reload %s', async (_name, stopAfter) => {
+		vi.useFakeTimers();
+		try {
+			const [previous, current] = [mockPlatform(), mockPlatform()];
+			vi.stubGlobal('__uws_dev_platform', previous);
+			const hooks = realtime();
+			hooks.init({ platform: previous });
+			let loads = 0;
+			const running = Promise.withResolvers();
+			__register('shutdown-test/stale', live.stream('stale-dev', async () => {
+				if (++loads === 1) return {};
+				if (loads === 2) await running.promise;
+				throw new Error('database away');
+			}, { staleAfterMs: 1000, onError() {} }));
+			const ws = mockWs({ id: 'u1' });
+			handleRpc(ws, toArrayBuffer({ rpc: 'shutdown-test/stale', id: 's1', args: [], stream: true }), previous);
+			await vi.advanceTimersByTimeAsync(stopAfter);
+			const before = loads;
+			expect(before).toBe(stopAfter / 500);
+
+			const stopped = hooks.shutdown({ platform: previous });
+			await vi.advanceTimersByTimeAsync(2000);
+			running.resolve();
+			await vi.advanceTimersByTimeAsync(500);
+			await stopped;
+			expect(loads).toBe(before);
+
+			vi.stubGlobal('__uws_dev_platform', current);
+			hooks.init({ platform: current });
+			await vi.advanceTimersByTimeAsync(3000);
+			expect(loads).toBe(before + 3);
+			hooks.close(ws, { platform: current });
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('stops the durable alarm recovery poll during dev shutdown and resumes it on the replacement platform', async () => {
 		vi.useFakeTimers({ now: new Date('2025-01-01T00:00:00Z') });
 		try {

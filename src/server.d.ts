@@ -149,8 +149,8 @@ export interface CronContext extends Pick<LiveContext,
 	 *
 	 * Publishes unsequenced (`{ seq: false }`), applies tenant scoping,
 	 * `transform` then `piiRedact`, and notifies the dev silent-topic
-	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`,
-	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
+	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`
+	 * and `invalidateOn`. Do not feed a `replay: true`
 	 * stream through `publishThrottled`. The data is not copied: a value held
 	 * for the trailing edge is read when the timer runs.
 	 */
@@ -163,8 +163,8 @@ export interface CronContext extends Pick<LiveContext,
 	 *
 	 * Publishes unsequenced (`{ seq: false }`), applies tenant scoping,
 	 * `transform` then `piiRedact`, and notifies the dev silent-topic
-	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`,
-	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
+	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`
+	 * and `invalidateOn`. Do not feed a `replay: true`
 	 * stream through `publishDebounced`. The data is not copied: it is read
 	 * when the timer runs.
 	 */
@@ -408,8 +408,8 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 *
 	 * Publishes unsequenced (`{ seq: false }`), applies tenant scoping,
 	 * `transform` then `piiRedact`, and notifies the dev silent-topic
-	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`,
-	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
+	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`
+	 * and `invalidateOn`. Do not feed a `replay: true`
 	 * stream through `publishThrottled`. The data is not copied: a value held
 	 * for the trailing edge is read when the timer runs.
 	 */
@@ -422,8 +422,8 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 *
 	 * Publishes unsequenced (`{ seq: false }`), applies tenant scoping,
 	 * `transform` then `piiRedact`, and notifies the dev silent-topic
-	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`,
-	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
+	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`
+	 * and `invalidateOn`. Do not feed a `replay: true`
 	 * stream through `publishDebounced`. The data is not copied: it is read
 	 * when the timer runs.
 	 */
@@ -1351,8 +1351,8 @@ export interface StreamOptions<
 	volatile?: boolean;
 
 	/**
-	 * Per-topic staleness watchdog. If the topic is silent (no
-	 * `ctx.publish` to it) for `staleAfterMs`, the realtime layer
+	 * Per-topic staleness watchdog. If no event arrives on the topic
+	 * for `staleAfterMs`, the realtime layer
 	 * re-runs this stream's loader and broadcasts the result as a
 	 * `refreshed` event. The client merges `refreshed` as a full-state
 	 * replacement across every merge strategy.
@@ -1370,8 +1370,8 @@ export interface StreamOptions<
 	 * `staleAfterMs` with per-subscriber `pipe` transforms such as
 	 * `pipe.filter` (refused with `VALIDATION` at declaration).
 	 *
-	 * Every publish to the topic resets the watchdog - a publish is
-	 * proof the topic is live. A dev-only static heuristic warns when the
+	 * Every event on the topic restarts the window, also one from another
+	 * server or from a database trigger. A dev-only static heuristic warns when the
 	 * loader's own source reads `ctx.user`, `ctx.ws`, or `getIdentityKey(ctx)`
 	 * on a shared topic (indirect helper calls are not traced). On reload,
 	 * `onError` fires for non-auth loader throws or when every bound
@@ -7343,7 +7343,7 @@ export function getPlatform(): Platform | null;
  * other cluster instances when a bus is wired. An accepted publication also
  * triggers matching local `invalidateOn` loaders, including when the published
  * topic has no subscribers. Throws before the platform has been captured.
- * Uses the supplied wire topic and leaves `staleAfterMs` timers alone.
+ * Uses the supplied wire topic.
  */
 export function publish(topic: string, event: string, data?: unknown, options?: unknown): void;
 

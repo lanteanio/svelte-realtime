@@ -47,6 +47,39 @@ it('uses the active stream declarations even before a local subscription', async
 	}
 });
 
+it.skipIf(!connectionString).each(['all', 'advisory'])('does not reload a stream while PostgreSQL notifies its topic (%s)', async mode => {
+	const channel = 'stale_' + randomUUID().replaceAll('-', '');
+	const topic = 'orders:' + channel;
+	let loads = 0, received = 0;
+	__register('stale/' + channel, live.public(live.stream(topic, async () => { loads++; return []; }, { staleAfterMs: 1500 })));
+	const pg = createPgClient({ connectionString, autoShutdown: false });
+	const bridge = createNotifyBridge(pg, {
+		channel, platformContract: TEST_PLATFORM_CONTRACT,
+		...(mode === 'advisory' ? { multiListener: 'advisory', lockId: randomInt(1, 2 ** 31), gapTopics: [] } : {})
+	});
+	const server = await createTestServer({ handler: realtime() });
+	const socket = new WebSocket(server.wsUrl);
+	try {
+		socket.onmessage = ({ data }) => { if (JSON.parse(data).event === 'changed') received++; };
+		await once(socket, 'open');
+		await bridge.activate(server.platform);
+		socket.send(JSON.stringify({ rpc: 'stale/' + channel, id: 'load', stream: true }));
+		await expect.poll(() => loads).toBe(1);
+		for (let i = 1; i <= 30; i++) {
+			await pg.query('SELECT pg_notify($1, $2)', [channel, JSON.stringify({ topic, event: 'changed', data: row })]);
+			await new Promise(resolve => setTimeout(resolve, 150));
+		}
+		await expect.poll(() => received).toBe(30);
+		expect(loads).toBe(1);
+		await expect.poll(() => loads, { timeout: 5000 }).toBe(2);
+	} finally {
+		socket.close();
+		await bridge.deactivate();
+		await pg.end();
+		await server.close();
+	}
+}, 30000);
+
 for (const mode of ['all', 'advisory', 'pubsub', 'sharded', 'standalone']) {
 	const relay = mode === 'pubsub' || mode === 'sharded';
 	const standalone = mode === 'standalone';

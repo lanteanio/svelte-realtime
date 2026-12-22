@@ -5,6 +5,7 @@ import { expect, it } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
+import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
 import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pubsub';
 import { __register, __registerDerived, __registerEffect, _prepareHmr, live, realtime, setBus } from '../src/server.js';
 import { receive, stop, clear } from './helpers/replica-process.mjs';
@@ -47,6 +48,39 @@ it.skipIf(!process.env.REDIS_URL).each(['pubsub', 'sharded'])(
 		}
 	}, 45000
 );
+
+it.skipIf(!process.env.REDIS_URL)('does not reload a stream while another server publishes to its topic', async () => {
+	const name = 'watchers_' + randomBytes(10).toString('hex');
+	const publisher = fork(replica, [name, 'pubsub', 'leader'], { execArgv: [] });
+	const redis = createRedisClient({ url: process.env.REDIS_URL, keyPrefix: name + ':', autoShutdown: false });
+	const bus = createPubSubBus(redis, { platformContract: TEST_PLATFORM_CONTRACT });
+	let loads = 0, received = 0, server, socket;
+	__register('stale/orders', live.public(live.stream(name + ':orders', async () => { loads++; return []; }, { staleAfterMs: 1500 })));
+	try {
+		expect(await receive(publisher)).toBe('ready');
+		server = await createTestServer({ handler: realtime({ bus }) });
+		socket = new WebSocket(server.wsUrl);
+		socket.onmessage = ({ data }) => { if (JSON.parse(data).event === 'created') received++; };
+		await once(socket, 'open');
+		socket.send(JSON.stringify({ rpc: 'stale/orders', id: 'load', stream: true }));
+		await expect.poll(() => loads).toBe(1);
+		for (let i = 1; i <= 30; i++) {
+			await call(publisher, 'publish', i);
+			await new Promise(resolve => setTimeout(resolve, 150));
+		}
+		await expect.poll(() => received).toBe(30);
+		expect(loads).toBe(1);
+		await expect.poll(() => loads, { timeout: 5000 }).toBe(2);
+	} finally {
+		socket?.close();
+		await stop(publisher);
+		await server?.close();
+		await bus.deactivate();
+		await redis.quit();
+		setBus(null);
+		await clear(name);
+	}
+}, 45000);
 
 it.skipIf(!process.env.REDIS_URL)('shares and releases sharded watcher subscriptions independently of socket references', async () => {
 	const prefix = 'watch_' + randomBytes(10).toString('hex') + ':';

@@ -58,7 +58,7 @@ Like `ctx.publish`, both methods apply tenant scope and honor `replay`,
 `ctx.publishThrottled` and `ctx.publishDebounced` both take
 `(topic, event, data, ms)`. They apply tenant scope, then `transform` and
 `piiRedact`, and send without sequence numbers (`{ seq: false }`).
-They bypass `replay`, `coalesceBy`, `invalidateOn` and `staleAfterMs`,
+They bypass `replay`, `coalesceBy` and `invalidateOn`,
 so avoid these two helpers for streams with `replay: true`.
 
 For stable runtime IDs, exact emitted prefixes, causes, and recovery guidance, see the generated [runtime error reference](errors.md).

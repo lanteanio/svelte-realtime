@@ -162,6 +162,7 @@ _installLifecycle(_stopBackgroundWork, platform => {
 	_resumeCronScheduler(platform);
 	_restartForgetTimers();
 	_resumeAlarms();
+	for (const [topic, entry] of _topicStaleWatch) _armStaleWatch(topic, entry, entry.staleAfterMs);
 	for (const entry of aggregateRegistry.values()) restartSnapshots(entry);
 }, _invalidateRpcLanes, _shutdownRoomInstances, () => { _reportEarlyLost(); _dropGenerationWaits(); }, _saveDocsOnShutdown, _finishWork, _flushDeferredPublishes);
 export { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest };
@@ -1321,9 +1322,11 @@ function _registerStaleWatch(topic, fn, ctx, args, platform) {
 			staleAfterMs: staleMs,
 			bindings: new Map(),
 			reloading: false,
-			timerId: setTimer(() => _staleReload(topic), staleMs)
+			lastEventAt: wallEpoch(),
+			timerId: null
 		};
 		_topicStaleWatch.set(topic, entry);
+		_armStaleWatch(topic, entry, staleMs);
 	}
 	_addReloadBinding(entry.bindings, ctx, args, platform, fn);
 }
@@ -1341,16 +1344,13 @@ function _unregisterStaleWatch(topic) {
 }
 
 /**
- * Reset the watchdog timer for a topic. Called from the publish helper on
- * every publish to that topic - a publish proves the topic is live, so
- * the staleness clock restarts.
- * @param {string} topic
+ * Set the one timer of a watchdog. An event only notes its time, and the timer
+ * runs on for the rest of the window when it fires (see `_staleReload`).
+ * @param {string} topic @param {any} entry @param {number} ms
  */
-function _resetStaleTimer(topic) {
-	const entry = _topicStaleWatch.get(topic);
-	if (!entry) return;
+function _armStaleWatch(topic, entry, ms) {
 	clearTimer(entry.timerId);
-	entry.timerId = setTimer(() => _staleReload(topic), entry.staleAfterMs);
+	entry.timerId = setTimer(() => _staleReload(topic), ms);
 }
 
 /**
@@ -1369,7 +1369,10 @@ async function _staleReload(topic) {
 	if (_isShuttingDown()) return;
 	const entry = _topicStaleWatch.get(topic);
 	if (!entry) return;
-	if (entry.reloading) return;
+	// The wall clock, because the fake timers of a test move it too. When it was
+	// set back or forward by more than the window, the wait ends.
+	const leftMs = entry.staleAfterMs - Math.abs(wallEpoch() - entry.lastEventAt);
+	if (leftMs > 0) return _armStaleWatch(topic, entry, leftMs);
 	entry.reloading = true;
 	/** @type {any} */
 	let run = null;
@@ -1389,7 +1392,7 @@ async function _staleReload(topic) {
 		const stillThere = _topicStaleWatch.get(topic);
 		if (stillThere === entry) {
 			if (entry.bindings.size === 0) _unregisterStaleWatch(topic);
-			else stillThere.timerId = setTimer(() => _staleReload(topic), entry.staleAfterMs);
+			else _armStaleWatch(topic, entry, entry.staleAfterMs);
 		}
 	}
 }
@@ -1415,7 +1418,6 @@ function _stopBackgroundWork() {
 }
 
 installCtx({
-	resetStaleTimer: _resetStaleTimer,
 	invalidationReload: _invalidationReload
 });
 
@@ -6752,8 +6754,8 @@ export function getPlatform() {
  * `live.derived`, `live.aggregate`), and relays to other cluster
  * instances when a bus is wired. An accepted publication also triggers
  * matching local `invalidateOn` loaders, even if the source has no subscribers.
- * The exported helper uses the supplied wire topic and does not reset
- * `staleAfterMs` timers. Use `ctx.publish` for handler-scoped publication.
+ * The exported helper uses the supplied wire topic. Use `ctx.publish` for
+ * handler-scoped publication.
  *
  * Throws when the platform has not yet been captured (called before
  * the adapter's `init({ platform })` hook fires, or in a process where

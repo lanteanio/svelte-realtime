@@ -6,7 +6,7 @@ import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { now as runtimeNow, wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
 import { isPage } from '../shared/merge.js';
 import { SOURCE_GAP_EVENT, isPlainObject, isValidSourceGapPayload } from '../shared/source-gap.js';
-import { state, _derivedBySource, _effectBySource, _webhookOutBySource, _aggregateBySource, _aggregateByTopic, _watchedTopics, _dynamicDerivedByFn, _silentTopicWatch, _lazyWatchers, effectRegistry, webhookOutRegistry, aggregateRegistry, derivedRegistry, _topicWsCounts } from './state.js';
+import { state, _derivedBySource, _effectBySource, _webhookOutBySource, _aggregateBySource, _aggregateByTopic, _watchedTopics, _dynamicDerivedByFn, _lazyWatchers, effectRegistry, webhookOutRegistry, aggregateRegistry, derivedRegistry, _topicWsCounts } from './state.js';
 import { WATCHERS, _earlyReceivers, _erasedUntil, _eraseEarly, _keepEarly, _keepUntilGeneration, _reportLostEvents, _stopGenerationWait, _takeEarly } from './early-events.js';
 import { _loadForEvents } from './lazy.js';
 import { _getBus, _registerBusRelaySync, COALESCED_RELAY_AVAILABLE } from './bus.js';
@@ -20,7 +20,7 @@ import { _createLane, _laneSubmit, _workRound, _isAwaited, _needsFrame, _unframe
 import { _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
 import { LiveError } from './live-error.js';
 import { _resolveTenant, _resolveSurfaceTopic, _isTenancyEnabled } from './tenant.js';
-import { _pageOf, _projectAndRedactOrDrop, _projectEvent, REDACT_DROP, _platformPublish, _platformTopics, _noteTopicPublish, _projecting, _projectingBatch, _projectingList, _projectNotify, _noteDelivered, UNSEQUENCED } from './publish-helpers.js';
+import { _pageOf, _projectAndRedactOrDrop, _projectEvent, REDACT_DROP, _platformPublish, _platformTopics, _noteTopicPublish, _projecting, _projectingBatch, _projectingList, _projectNotify, _noteDelivered, UNSEQUENCED, _watchesSilence } from './publish-helpers.js';
 import { _maybeReplayPublish } from './replay-routing.js';
 import { _gateAggregate, _cohortAdd } from './differential-privacy.js';
 import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advanceAggregateGeneration, _advanceLocalAggregateGeneration, _captureAggregateCoordinator, _missingAggregateGenerationStore } from './aggregate-generation.js';
@@ -1506,7 +1506,7 @@ function _wrapPlatformPublish(platform) {
 	// Received batches use the same per-viewer checks and observers, but must
 	// stay on the adapter's inbound path to avoid publishing them again.
 	function deliverBatch(batch, opts, resolve, deliver, callsPublish) {
-		if (_silentTopicWatch.size > 0 && Array.isArray(batch)) {
+		if (_watchesSilence() && Array.isArray(batch)) {
 			for (const item of batch) if (item && typeof item.topic === 'string') _noteTopicPublish(item.topic);
 		}
 		let rest = batch;
@@ -1554,7 +1554,7 @@ function _wrapPlatformPublish(platform) {
 		if (_enumGates.size !== 0) return _publishBatchEntries(messages, options, resolve
 			? (topic, event, data, opts) => derivedPublishLocal(topic, event, data, opts, resolve)
 			: derivedPublishLocal);
-		if (_silentTopicWatch.size > 0) {
+		if (_watchesSilence()) {
 			for (const m of messages) if (m && typeof m.topic === 'string') _noteTopicPublish(m.topic);
 		}
 		let results;

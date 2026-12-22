@@ -8,9 +8,9 @@ import { LiveError } from './live-error.js';
 import { CALL_BORN, _wrapperCount, CALL_HANDLER, CALL_ONE_WAY, CALL_PATH } from './registration.js';
 import { _canRelayCoalesced, _getBus } from './bus.js';
 import { _IS_DEV } from './env.js';
-import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _watchedTopics, _lazyWatchers, _topicCoalesce, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
+import { _ctxHelpersCache, _topicVolatile, _topicInvalidationWatch, _watchedTopics, _lazyWatchers, _topicCoalesce, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish } from './replay-routing.js';
-import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _transformRow, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED, _hasRedactors, _sendProjected, _sendProjectedBatch, _sendProjectedBatched, _projectEvent, _isPageEvent, _pageOf } from './publish-helpers.js';
+import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _transformRow, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED, _hasRedactors, _sendProjected, _sendProjectedBatch, _sendProjectedBatched, _projectEvent, _isPageEvent, _pageOf, _noteTopicPublish, _watchesSilence } from './publish-helpers.js';
 import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendRemaining } from './publish-guard.js';
 import { _reactiveHops, _runAtHop, _wireCopy, mayBeWatched } from './reactive-hops.js';
 import { _validUserIdReason } from './validate.js';
@@ -20,7 +20,7 @@ import { _lockSignalAccessor } from './lock-signal.js';
 import { _REG_PRECHARGED } from './rate-limit.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { _compensateUnavailable } from './history-compensation.js';
-import { _observeSilentTopicPublish, _activatePublishRateWarning } from './dev-warnings.js';
+import { _activatePublishRateWarning } from './dev-warnings.js';
 import { hasPlatformCapability, _notifyCoalesced } from './platform-contract.js';
 import { _plainValue } from './plain-value.js';
 import { _resolveTenant, _tenantTopic, _makeTenantScope, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _isTenancyEnabled, _validTenantId, _sharedTopic, _assertPublishSharedTopic, _assertNotSharedPrefix, _publishShared } from './tenant.js';
@@ -348,10 +348,8 @@ function _getScopedHelpers(helpers, tenantId) {
 // subsystems live in server.js (wired to the subscribe / unsubscribe / close
 // paths), so the ctx publish helper reaches them through this seam. The
 // silent-topic + publish-rate-warning helpers come directly from dev-warnings.js.
-let _resetStaleTimer;
 let _invalidationReload;
 export function installCtx(seams) {
-	_resetStaleTimer = seams.resetStaleTimer;
 	_invalidationReload = seams.invalidationReload;
 }
 
@@ -715,8 +713,7 @@ export function _getCtxHelpers(platform) {
 			if ((options && options.volatile) || (_topicVolatile.size > 0 && _topicVolatile.has(topic))) {
 				finalOptions = { ...(options || {}), seq: false };
 			}
-			if (_topicStaleWatch.size > 0) _resetStaleTimer(topic);
-			if (_silentTopicWatch.size > 0) _observeSilentTopicPublish(topic);
+			_noteTopicPublish(topic);
 			let c;
 			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (_hasNativeRelay || _getBus() ? _resolveCoalesce(topic) : null));
 			const t = _hasTransforms() ? _resolveTransform(topic) : null;
@@ -738,8 +735,7 @@ export function _getCtxHelpers(platform) {
 			if ((options && options.volatile) || (_topicVolatile.size > 0 && _topicVolatile.has(topic))) {
 				finalOptions = { ...(options || {}), seq: false };
 			}
-			if (_topicStaleWatch.size > 0) _resetStaleTimer(topic);
-			if (_silentTopicWatch.size > 0) _observeSilentTopicPublish(topic);
+			_noteTopicPublish(topic);
 			let c;
 			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (_hasNativeRelay || _getBus() ? _resolveCoalesce(topic) : null));
 			const t = _hasTransforms() ? _resolveTransform(topic, logical) : null;
@@ -777,13 +773,12 @@ export function _getCtxHelpers(platform) {
 			const hasFeatures = _hasReplayRouting()
 				|| _hasTransforms()
 				|| _topicVolatile.size > 0
-				|| _topicStaleWatch.size > 0
 				|| _topicInvalidationWatch.size > 0
 				|| _topicCoalesce.size > 0
 				|| _declaredCoalesce.size > 0
 				|| _declaredCoalescePattern.size > 0
 				|| _hasRedactors()
-				|| _silentTopicWatch.size > 0;
+				|| _watchesSilence();
 			// Single-pass atomic snapshot & validation: read raw[i] and every entry
 			// field ONCE into fresh plain objects before anything publishes or
 			// flushes pending publishes. Defeats getter/Proxy/array-mutation TOCTOU and
@@ -857,8 +852,7 @@ export function _getCtxHelpers(platform) {
 			const hasNativeWire = useWireBatch && _hasBatched;
 			const hasNativeList = !hasNativeWire && _hasBatch;
 			const hasNative = hasNativeWire || hasNativeList;
-			const hasStale = _topicStaleWatch.size > 0;
-			const hasSilent = _silentTopicWatch.size > 0;
+			const isWatched = _watchesSilence();
 			const hasInval = _topicInvalidationWatch.size > 0;
 			const hasVol = _topicVolatile.size > 0;
 			const hasCoalesce = _topicCoalesce.size > 0 || _declaredCoalesce.size > 0 || _declaredCoalescePattern.size > 0;
@@ -919,8 +913,7 @@ export function _getCtxHelpers(platform) {
 					wireData = redacted;
 				}
 				if (page !== null) wireData = _pageOf(page, wireData);
-				if (hasStale) _resetStaleTimer(wireTopic);
-				if (hasSilent) _observeSilentTopicPublish(wireTopic);
+				if (isWatched) _noteTopicPublish(wireTopic);
 				const jittered = !!(entryOptions && entryOptions.jitterMs > 0);
 				if (c) {
 					flushPlain();

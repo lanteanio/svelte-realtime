@@ -60,7 +60,7 @@ Existing `(ctx, topic) => ...` handlers ignore the extra argument.
 
 ## Staleness watchdog and per-stream `onError`
 
-Set `staleAfterMs` when a source might go quiet, for example after a CDC disconnect, a stalled poll or a cache eviction. Each `ctx.publish` resets the topic's timer.
+Set `staleAfterMs` when a source might go quiet, for example after a CDC disconnect, a stalled poll or a cache eviction. Every event on the topic restarts the window. It does not matter whether it comes from a handler, `publish()`, another server on the bus or a [database trigger](postgres-notify.md).
 
 If the timer expires, the loader runs again and broadcasts a `refreshed` event. All client merge strategies replace the entire state with the result.
 <!-- doc-code: ambient names="live" -->
@@ -77,7 +77,7 @@ export const auditFeed = live.stream(
 );
 ```
 
-Watchdog state is per-topic. Multiple subscribers share one timer; the timer arms on the first subscribe and clears when the last subscriber leaves.
+Watchdog state is per-topic. Multiple subscribers share one timer; the timer arms on the first subscribe and clears when the last subscriber leaves. With `CLUSTER_WORKERS` and no bus, a worker does not notice events that another worker publishes.
 
 The reload runs once under one current subscriber's `ctx` and `args` (skipping subscribers refused with `UNAUTHENTICATED` or `FORBIDDEN` to try the next binding; `onError` fires only on non-auth errors or if every binding is refused) and broadcasts `refreshed` to every subscriber of the topic.
 
