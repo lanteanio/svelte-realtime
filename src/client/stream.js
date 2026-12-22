@@ -1684,8 +1684,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let _gapTimer = null;
 	/** @type {boolean} A gap or a replacement of the displayed rows requires a full snapshot. */
 	let _resnapshotOwed = false;
-	// Remaining targeted lobby retries. Ordinary relay gaps have no retries.
-	let _lobbyRetries = 0;
+	// Remaining retries of a snapshot that a lobby or hydrate() asked for.
+	// Ordinary relay gaps have no retries.
+	let _snapshotRetries = 0;
 	let _overflowRetries = 0;
 	/** @type {ReturnType<typeof setTimeout> | null} */
 	let _overflowRetryTimer = null;
@@ -3488,7 +3489,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_dropResumeCursors();
 		_resnapshotOwed = true;
 		const targeted = envelope.event === 'gap' && envelope.data?.jitterMs > 0;
-		if (targeted && !_lobbyRetries) _lobbyRetries = 3;
+		if (targeted && !_snapshotRetries) _snapshotRetries = 3;
 		if (_gapTimer !== null) return;
 		// If a recovery was already scheduled, wait for both delays. Whichever
 		// timer finishes last sends that one retry, using the same budget.
@@ -3541,7 +3542,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 	function _stopGapListener() {
 		_stopResume();
-		_lobbyRetries = 0;
+		_snapshotRetries = 0;
 		if (_gapUnsub) { _gapUnsub(); _gapUnsub = null; }
 		_gapTopic = null;
 		if (_gapTimer !== null) { clearTimer(_gapTimer); _gapTimer = null; }
@@ -3752,7 +3753,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (_hiddenAt !== null) _hiddenAt = now();
 		_reconnectAttempts = 0;
 		_overflowRetries = 0;
-		_lobbyRetries = 0;
+		_snapshotRetries = 0;
 		_clearError();
 		if (fetching || _closedForGoodNow()) return;
 		// A late answer from a lost socket may refresh the data only.
@@ -3807,7 +3808,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 		/** @type {any} */
 		// The first subscribe after a gap marker asks for a full snapshot.
-		const lobbyRecovery = _resnapshotOwed && _lobbyRetries > 0;
+		const retrySnapshot = _resnapshotOwed && _snapshotRetries > 0;
 		if (_resnapshotOwed) {
 			_resnapshotOwed = false;
 			_dropResumeCursors();
@@ -4167,9 +4168,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// socket that stays open.
 				if (_retryResume(err)) return;
 				_stopResume();
-				if (lobbyRecovery && err?.code === 'UNAVAILABLE' && _lobbyRetries > 0 && subCount > 0 &&
+				const retryable = _hydratingPage ? err?.code !== 'FORBIDDEN' && err?.code !== 'UNAUTHENTICATED' : err?.code === 'UNAVAILABLE';
+				if (retrySnapshot && retryable && _snapshotRetries > 0 && subCount > 0 &&
 					clientState.socketUp && !_closedForGoodNow() && _gapTimer === null) {
-					const delay = 1000 * (1 << (3 - _lobbyRetries--));
+					const delay = 1000 * (1 << (3 - _snapshotRetries--));
 					_onGapMarker({ event: 'gap', j: 1000 }, delay);
 					return;
 				}
@@ -5251,20 +5253,22 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					: _optimisticQueue.length ? _serverValue : currentValue;
 				_replaceManualSnapshot();
 				const rows = _prepareRows(initialData);
-				// A gap can clear the cursors before its replacement loader answers.
+				// A gap clears the cursors before its replacement loader answers or fails.
 				const hasBaseline = initialLoaded || _lastSeq !== null || _lastVersion !== undefined
 					|| _hasMore || _cursor != null || _loadingMore !== null
-					|| ((fetching || _resnapshotOwed) && currentValue !== undefined);
+					|| ((fetching || _resnapshotOwed || topicUnsub) && currentValue !== undefined);
 				if (_inGracePeriod || (!_channel && hasBaseline && !sameData(baseline, rows))) {
 					// Page data carries no replay position. A full load in flight
 					// already covers the change, but a pending resume cannot.
 					_hydratingPage = true;
 					const fullLoad = fetching && _ticket?.request.seq === undefined && _ticket?.request.version === undefined;
-					if ((!subCount && !_pendingCleanup) || fullLoad || _phase === 'failed' || _closedForGoodNow()) {
+					if ((!subCount && !_pendingCleanup) || fullLoad || (_phase === 'failed' && !topicUnsub) || _closedForGoodNow()) {
 						_dropResumeCursors();
 					} else {
 						// Coalesce the reload with any gap and let same-turn
 						// optimistic edits settle before the subscribe goes out.
+						// The stream was live, so one refusal must not end it.
+						_snapshotRetries = 3;
 						_onGapMarker({});
 						_trackInFlight(true);
 						_setPhase('attaching');

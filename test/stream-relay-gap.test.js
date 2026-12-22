@@ -883,6 +883,40 @@ describe('relay gap markers', () => {
 		if (mode !== 'release') off();
 	});
 
+	it.each(['recover', 'exhaust', 'forbidden'])('keeps a stream live whose page data differs while the server refuses the snapshot (%s)', async mode => {
+		const { ws, off, store, value } = await loadedStream();
+		runtime.setRuntimeEnv({ rng: { float: () => 0.5 } });
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		const requests = () => subscribes(ws, 'items/list');
+		const refuse = () => answer(ws, requests().at(-1), { ok: false, code: mode === 'forbidden' ? 'FORBIDDEN' : 'RATE_LIMITED', error: 'busy' });
+		store.hydrate([{ id: 2 }]);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(requests()).toHaveLength(2);
+		refuse();
+		for (const wait of { recover: [1500], exhaust: [1500, 2500, 4500], forbidden: [] }[mode]) {
+			expect(store.status.current).toBe('connected');
+			const before = requests().length;
+			await vi.advanceTimersByTimeAsync(wait);
+			expect(requests()).toHaveLength(before + 1);
+			if (mode === 'exhaust') refuse();
+		}
+		if (mode !== 'recover') {
+			const before = requests().length;
+			await vi.advanceTimersByTimeAsync(15000);
+			expect(requests()).toHaveLength(before);
+			expect(store.status.current).toBe('error');
+			store.hydrate([{ id: 3 }]);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(requests()).toHaveLength(before + 1);
+		}
+		answer(ws, requests().at(-1), { ok: true, data: [{ id: 8 }], topic: 'items', seq: 10 });
+		ws.receive({ topic: 'items', event: 'created', data: { id: 9 }, seq: 11 });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(value()).toEqual([{ id: 8 }, { id: 9 }]);
+		expect(store.status.current).toBe('connected');
+		off();
+	});
+
 	it('a released stream does not re-snapshot, and a marker seen earlier is not replayed to it', async () => {
 		const { ws, off } = await loadedStream();
 		// Another listener keeps the adapter's store for the marker topic, and

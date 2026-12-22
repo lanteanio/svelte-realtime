@@ -30,7 +30,7 @@ The hydrated store still subscribes for live updates on first render. It keeps t
 
 `$derived` hydrates the store again when SvelteKit reruns `load`. You can read either `msgs.current` or `$msgs` in the template. The page rows appear immediately, with pending `mutate()` changes applied on top.
 
-The page can be older than a live update. If its data differs from the attached stream's server data, the client asks for a full snapshot on the open socket. Several calls in the same turn share one request. Matching data and channels without a loader need no extra request.
+The page can be older than a live update. If its data differs from the attached stream's server data, the client asks for a full snapshot on the open socket. Several calls in the same turn share one request. If the server is too busy or the loader throws, the client asks up to three more times before the stream shows the error. Matching data and channels without a loader need no extra request.
 
 Page data has no replay or pagination cursor. Hydrating a released stream during `resumeGraceMs` makes the next subscription load in full, even with `replay: true`. For a [paginated stream](pagination.md), pass the first page's `.data` to `hydrate()`. If the rows change, `loadMore()` waits for the new first-page cursor and loads page two. A request that was waiting on the previous list is made again for the new one.
 
