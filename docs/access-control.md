@@ -124,7 +124,19 @@ import { guard } from 'svelte-realtime/server';
 export const _guard = guard({ authenticated: true }, (ctx) => ctx.user.role === 'admin');
 ```
 
-A plain `Error` thrown from a guard reaches the client as `UNAUTHENTICATED` for an anonymous caller and as `FORBIDDEN` for a signed-in one. The original error stays on `.cause` for your server logs. Throw `LiveError(code, message)` to choose the code and message the client sees.
+A refusal reaches the client as `UNAUTHENTICATED` for an anonymous caller and as `FORBIDDEN` for a signed-in one. The same goes for a plain `Error` thrown from a guard, which stays on `.cause` for your server logs. Throw `LiveError(code, message)` to choose the code and message the client sees.
+
+### What refuses
+
+| Check | Refuses when it | Admits when it |
+| --- | --- | --- |
+| Module `_guard`, each function of `guard(a, b)`, `guard` of a room, multiplayer or smooth room | throws, or returns `false`, `null`, `0`, `''`, `NaN` or an `Error` | returns `undefined` or anything else |
+| `access` and `filter` of a stream, `live.scoped` | throws, or returns any falsy value, `undefined` included | returns any truthy value |
+| `guard` of a [document](shared-documents.md) | throws, or returns no `read` right, `undefined` included | returns `true` or `{ read: true }` |
+
+A guard that returns nothing admits, so that one that only throws or only fills `ctx` works. A lookup that gives `undefined` for "not a member" therefore admits as well: write `return row != null`, or throw.
+
+In development, one log line per guard says when its return value refused a caller, and one when it admitted with a value other than `true`. A guard whose last expression happens to be falsy, such as `(ctx) => ctx.user.banned && deny()`, needs braces around its body.
 
 `live.room({ guard })` works the same way. A room guard runs **before** the subscription, so a refused visitor never appears in the room list or the presence roster.
 

@@ -190,7 +190,7 @@ All options below are optional. Larger `interpolationMs` survives more dropped f
 | `noEcho` | `true` | Omits the commanding socket from its own entity broadcast. |
 | `queueCap` | `1024` | Max queued commands or injections per entity before dropping oldest. |
 | `maxCommandsPerTick` | off | Optional per-entity command drain limit per tick. |
-| `guard` | none | Access guard evaluated before joining or commanding. |
+| `guard` | none | Access guard evaluated before joining or commanding. Refuses by throwing or by returning `false` ([what refuses](access-control.md#what-refuses)). |
 | `onMissing` | none | Coasting callback when no client command arrives for a tick. |
 | `snapshot` | `false` | Enables debounced warm-handoff snapshots on cluster coordinators. |
 | `snapshotDebounceMs` | `1000` | Debounce window in milliseconds between warm-handoff snapshots. |

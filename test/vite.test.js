@@ -437,6 +437,19 @@ export const messages = live.stream('messages', async (ctx) => []);
 		expect(code).toContain('__registerGuard("chat"');
 	});
 
+	it('asks every module with callable exports for its guard in a build, and no other', () => {
+		setup({
+			'open.js': "import { live } from 'svelte-realtime/server';\nexport const call = live(() => {});\n",
+			'room.js': "import { live } from 'svelte-realtime/server';\nexport const board = live.room({ topic: 'board', init: () => [] });\n",
+			'jobs.js': "import { live } from 'svelte-realtime/server';\nexport const tick = live.cron('* * * * *', 'tick', () => 1);\n",
+			'helper.js': 'export const pageSize = 20;\n'
+		});
+		const code = createPlugin().load('\0live:__registry', { ssr: true });
+		expect([...code.matchAll(/__registerGuard\("(\w+)"/g)].map(match => match[1])).toEqual(['open', 'room']);
+		expect(code).not.toContain('helper.js');
+		expect(code.indexOf('__registerGuard("open"')).toBeLessThan(code.indexOf('__register("open/call"'));
+	});
+
 	it.each(['public.js', 'nested/public.ts'])('registers public RPC exports on both graphs in %s', (filename) => {
 		setup({ [filename]: `
 import { live, guard } from 'svelte-realtime/server';
@@ -582,6 +595,41 @@ export const send = live(async (ctx, msg) => {});
 			expect(warns.some(w => w.includes('but no _guard'))).toBe(false);
 		});
 
+		it.each([
+			["import { adminOnly } from './guards.js'; export const _guard = adminOnly;"],
+			["export { adminOnly as _guard } from './guards.js';"],
+			['const _guard = guard(() => {}); export { _guard };'],
+			['export const _guard: (ctx: any) => void = guard(() => {});'],
+			["export const _guard = requireRole('admin');"],
+			['export const _guard = () => {};'],
+			['export function _guard() {}'],
+			['export async function _guard() {}'],
+			['export let _guard = guard(() => {});'],
+			['export const limit = live(() => {}), _guard = guard(() => {});'],
+			['class Row { @field name = 1 } export const _guard = guard(() => {});'],
+			['export const _guard = guard(() => {}); const later = module { };']
+		])('does not warn about a guard written as %s', (source) => {
+			setup({ 'gated.ts': `import { live, guard } from 'svelte-realtime/server';\n${source}\nexport const send = live(async () => {});\n` });
+			const warns = captureWarns(() => createPlugin().load('\0live:gated', { ssr: false }));
+			expect(warns.filter(w => w.includes('but no _guard'))).toEqual([]);
+		});
+
+		it.each([
+			['const _guard = guard(() => {});'],
+			['export type _guard = string;'],
+			["export type { Admin as _guard } from './guards.js';"],
+			["export { type Admin as _guard } from './guards.js';"],
+			['export declare const _guard: () => void;'],
+			["export const title = 'export const _guard = guard(() => {})';"],
+			['class Row { @field name = 1 } const _guard = guard(() => {});'],
+			['class Row { accessor name = 1 } const _guard = guard(() => {});'],
+			['const later = module { }; const _guard = guard(() => {});']
+		])('warns when the module only mentions a guard, as in %s', (source) => {
+			setup({ 'open.ts': `import { live, guard } from 'svelte-realtime/server';\n${source}\nexport const send = live(async () => {});\n` });
+			const warns = captureWarns(() => createPlugin().load('\0live:open', { ssr: false }));
+			expect(warns.filter(w => w.includes('but no _guard'))).toHaveLength(1);
+		});
+
 		it('does not warn when the module uses live.public()', () => {
 			setup({
 				'public.js': `
@@ -652,6 +700,7 @@ export const send = live(async () => {});
 			const w = warns.find(w => w.includes('but no _guard'));
 			expect(w).toBeDefined();
 			expect(w).toContain('_guard = guard(');
+			expect(w).toContain('Everybody who can connect, signed in or not, may call its functions.');
 			expect(w).toContain('live.public(');
 			expect(w).toContain('realtime-allow-public');
 			expect(w).toContain('https://svti.me/guard');

@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { live } from '../server.js';
-import { _acceptsIngressRpcBinding, _executeIngressRpc, _runGuard } from './dispatch.js';
+import { _acceptsIngressRpcBinding, _executeIngressRpc, _runDocGuard } from './dispatch.js';
 import { registry, state, _closedWs as _crdtClosedWs } from './state.js';
 import { _validPathRe } from './validate.js';
 import { monotonicNow, wallEpoch, randomBytes as runtimeRandomBytes, setTimer, clearTimer } from '../shared/runtime.js';
@@ -1340,7 +1340,7 @@ export function _crdtRegister(kind, config) {
 			rt = await _loadCrdtRuntime();
 			await loadYjs();
 			if (guard) {
-				access = rt.normalizeCrdtAccess(await _runGuard(guard, ctx, roomArgs));
+				access = rt.normalizeCrdtAccess(await _runDocGuard(guard, ctx, roomArgs));
 			} else {
 				if (!warnedNoGuard && process.env.NODE_ENV === 'production') {
 					warnedNoGuard = true;
@@ -1511,7 +1511,7 @@ export function _crdtRegister(kind, config) {
 			// Resolve current read access at the final document admission boundary.
 			if (guard) {
 				try {
-					access = rt.normalizeCrdtAccess(await _runGuard(guard, ctx, roomArgs));
+					access = rt.normalizeCrdtAccess(await _runDocGuard(guard, ctx, roomArgs));
 					if (!access.read) {
 						const authed = _getAuthenticatedId(ctx) !== null;
 						throw new LiveError(authed ? 'FORBIDDEN' : 'UNAUTHENTICATED', authed ? 'document read denied' : 'Authentication required');

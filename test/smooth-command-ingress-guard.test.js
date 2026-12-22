@@ -114,7 +114,7 @@ describe('binary smooth command ingress security and diagnostics', () => {
 			order.push(value);
 			return { dx: value };
 		} } };
-		const emptyGuard = Object.assign(async () => null, { __lazy: true });
+		const emptyGuard = Object.assign(async () => undefined, { __lazy: true });
 		const { send, applied } = await joined({ wire }, api.message, emptyGuard);
 		send(1, 5);
 		send(2, -1);

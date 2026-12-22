@@ -491,7 +491,7 @@ export const _roomRegister = function room(config) {
 	// module guards (cause kept server-side) instead of a distinguishable
 	// INTERNAL_ERROR; an app-thrown LiveError keeps its own code and message.
 	const runRoomGuard = guardFn
-		? (ctx, args) => _runGuard((c) => guardFn(c, ...args), ctx)
+		? (ctx, args) => _runGuard(guardFn, ctx, args)
 		: null;
 
 	if (_hasNestedStream(initFn)) throw _nestedStreamError('live.room()');

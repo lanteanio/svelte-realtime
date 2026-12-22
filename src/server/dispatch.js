@@ -796,8 +796,9 @@ function _deprecationSignal(ws, path, fn) {
  *   function and harder to forget.
  *
  * Function-style middleware composes: `guard({ authenticated: true }, customCheck)`
- * runs the auth check first, then `customCheck(ctx)`. If any throws, the
- * chain stops. Bare-error throws are auto-classified to LiveError
+ * runs the auth check first, then `customCheck(ctx)`. If any refuses, the
+ * chain stops. A function refuses when it throws or returns a falsy value
+ * other than undefined. Bare-error throws are auto-classified to LiveError
  * (UNAUTHENTICATED if no authenticated identity, FORBIDDEN otherwise) at the
  * call site.
  *
@@ -827,9 +828,7 @@ export function guard(...parts) {
 		return fns[0];
 	}
 	const composite = async (ctx) => {
-		for (const fn of fns) {
-			await fn(ctx);
-		}
+		for (const fn of fns) _admit(fn, ctx, await fn(ctx));
 	};
 	/** @type {any} */ (composite).__isGuard = true;
 	return composite;
@@ -841,8 +840,71 @@ async function _guardAuthenticated(ctx) {
 	}
 }
 
+/** The error a caller sees when a guard refuses without choosing one. @param {any} ctx */
+function _guardDenial(ctx) {
+	const code = ctx && _getAuthenticatedId(ctx) !== null ? 'FORBIDDEN' : 'UNAUTHENTICATED';
+	return new LiveError(code, code === 'UNAUTHENTICATED' ? 'Authentication required' : 'Access denied');
+}
+
+/** @param {unknown} err @param {any} ctx */
+function _guardFailure(err, ctx) {
+	if (err instanceof LiveError) return err;
+	const wrapped = _guardDenial(ctx);
+	/** @type {any} */ (wrapped).cause = err;
+	return wrapped;
+}
+
+// Guards whose return value was explained once in development.
+const _explainedAdmissions = new WeakSet();
+const _explainedRefusals = new WeakSet();
+
+/** @param {Function} guardFn @param {any} ctx @param {unknown} result @param {boolean} admitted */
+function _explainGuardResult(guardFn, ctx, result, admitted) {
+	const seen = admitted ? _explainedAdmissions : _explainedRefusals;
+	if (seen.has(guardFn)) return;
+	seen.add(guardFn);
+	const attributes = {
+		guard: guardFn.name || 'anonymous',
+		path: ctx?.[CALL_PATH],
+		returned: result === null ? 'null' : typeof result,
+		help: 'https://svti.me/guard'
+	};
+	if (admitted) console.warn(formatDiagnostic({
+		source: 'svelte-realtime',
+		component: 'server.rpc',
+		event: 'rpc.guard.value-admitted',
+		severity: 'warn',
+		message: 'A guard admitted the caller by returning a value that is neither true nor undefined.',
+		attributes
+	}));
+	else console.warn(formatDiagnostic({
+		source: 'svelte-realtime',
+		component: 'server.rpc',
+		event: 'rpc.guard.value-refused',
+		severity: 'warn',
+		message: 'A guard refused the caller by returning a falsy value.',
+		attributes
+	}));
+}
+
 /**
- * Run a per-module guard with auto-classification of non-LiveError throws.
+ * Judge what a guard returned. `undefined` admits, because a guard that only
+ * throws returns nothing. Any other falsy value refuses, so a predicate works
+ * as a guard, and a returned Error counts as thrown.
+ * @param {Function} guardFn
+ * @param {any} ctx
+ * @param {unknown} result
+ */
+function _admit(guardFn, ctx, result) {
+	if (result === undefined || result === true) return;
+	if (result instanceof Error) throw result;
+	if (_IS_DEV) _explainGuardResult(guardFn, ctx, result, !!result);
+	if (!result) throw _guardDenial(ctx);
+}
+
+/**
+ * Run a guard of a module, room or smooth topic with auto-classification of
+ * non-LiveError throws. See `_admit` for what a returned value means.
  *
  * - LiveError thrown by the guard -> propagated as-is (caller-controlled
  *   code AND message reach the client).
@@ -862,18 +924,29 @@ async function _guardAuthenticated(ctx) {
  * @param {Function} guardFn
  * @param {any} ctx
  * @param {any[]} [args] Topic arguments for a room guard.
- * @returns {Promise<any>} What the guard returned.
+ * @returns {Promise<void>}
  */
 export async function _runGuard(guardFn, ctx, args) {
 	try {
-		return args ? await guardFn(ctx, ...args) : await guardFn(ctx);
+		_admit(guardFn, ctx, args ? await guardFn(ctx, ...args) : await guardFn(ctx));
 	} catch (err) {
-		if (err instanceof LiveError) throw err;
-		const code = ctx && _getAuthenticatedId(ctx) !== null ? 'FORBIDDEN' : 'UNAUTHENTICATED';
-		const msg = code === 'UNAUTHENTICATED' ? 'Authentication required' : 'Access denied';
-		const wrapped = new LiveError(code, msg);
-		/** @type {any} */ (wrapped).cause = err;
-		throw wrapped;
+		throw _guardFailure(err, ctx);
+	}
+}
+
+/**
+ * Run the guard of a document, whose return value is its answer
+ * (`{ read, write, comment }`), with the same classification of throws.
+ * @param {Function} guardFn
+ * @param {any} ctx
+ * @param {any[]} args
+ * @returns {Promise<any>} What the guard returned.
+ */
+export async function _runDocGuard(guardFn, ctx, args) {
+	try {
+		return await guardFn(ctx, ...args);
+	} catch (err) {
+		throw _guardFailure(err, ctx);
 	}
 }
 

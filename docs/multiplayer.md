@@ -1,6 +1,6 @@
 # Multiplayer
 
-`live.multiplayer()` adds live cursors and presence to a room in one declaration. It shares the data stream, presence auto-join, scoped actions and lag compensation (`history` and `ctx.compensate()`) with `live.room()`.
+`live.multiplayer()` adds live cursors and presence to a room in one declaration. It shares the data stream, presence auto-join, scoped actions and lag compensation (`history` and `ctx.compensate()`) with `live.room()`. Its `guard` protects every stream, action and cursor report of the room, and refuses by throwing or by returning `false` ([what refuses](access-control.md#what-refuses)).
 
 On the client, use `room(...)` to join and display the roster or `watch(...)` to observe it. The generated export also provides the underlying streams, a connection `status` store, `identify(key)` and the cursor methods `move` and `reportViewport`.
 

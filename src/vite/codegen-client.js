@@ -3,7 +3,8 @@ import { _readCached } from './source-cache.js';
 import { _isDynamicExport } from './extract-types.js';
 import { _liveSource, _extractFunctionTimeout, _extractStreamOptions, _extractChannelOptions, _extractAggregateWindows, _extractRoomInfo, _extractMultiplayerInfo } from './extract-options.js';
 import { _warnUnsafeExports } from './scanner.js';
-import { RPC_EXPORT_PATTERNS, STREAM_EXPORT_RE, GUARD_EXPORT_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, PUBLIC_COMMENT_RE } from './patterns.js';
+import { _exportsName } from './hooks-exports.js';
+import { RPC_EXPORT_PATTERNS, STREAM_EXPORT_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, PUBLIC_COMMENT_RE } from './patterns.js';
 
 // Cursor methods stay callable without a cursor stream. Keep the RPC helpers
 // and their return shapes without sending or applying optimistic changes.
@@ -35,8 +36,6 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 	const imports = new Set();
 	/** @type {Set<string>} */
 	const exportedNames = new Set();
-	/** @type {boolean} */
-	let hasGuard = false;
 	/** Count of live.room / live.multiplayer exports gated by their own guard (without a lobby list). */
 	let selfGuardedRooms = 0;
 
@@ -111,12 +110,6 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 				lines.push(`export const ${name} = __stream(${safeModulePath(name)}, ${JSON.stringify(channelOpts)});`);
 			}
 		}
-	}
-
-	// Detect guard
-	GUARD_EXPORT_RE.lastIndex = 0;
-	if (GUARD_EXPORT_RE.exec(scan) !== null) {
-		hasGuard = true;
 	}
 
 	// Detect live.binary() exports
@@ -562,6 +555,9 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 	// Warn about exports with non-path-safe names
 	_warnUnsafeExports(scan, `${dir}/${modulePath}`, exportedNames);
 
+	const hasGuard = _exportsName(_readCached(filePath), filePath, '_guard')
+		?? /\bexport\s+(?:async\s+)?(?:const|let|var|function|class)\s+_guard\b|\bexport\s*\{[^}]*\b_guard\b/.test(scan);
+
 	if (exportedNames.size === 0 && !hasGuard && !hasDefault) {
 		// Only warn "no live exports" if the file truly has none --
 		// don't emit this when exports exist but were skipped due to invalid names
@@ -575,15 +571,15 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 	}
 
 	// Build-time nudge: a module with live() exports but no `_guard`
-	// is opting into the framework's default-allow posture (every
-	// authenticated WS can invoke any registered handler). That is the
+	// is opting into the framework's default-allow posture (everybody who
+	// can connect may call any registered handler). That is the
 	// correct default for "Hello, world" but is a foot-gun for apps that
 	// forget to add an auth gate.
 	//
 	// Suppression:
 	//   - export at least one `live.public(...)` (per-export intent, recommended)
 	//   - add `// realtime-allow-public` anywhere in the source (module-wide opt-out)
-	//   - export `_guard = guard(...)` (the framework auth gate)
+	//   - export a `_guard`, declared in the file or imported (the framework auth gate)
 	//   - every callable export is a `live.room` or `live.multiplayer` with its own
 	//     `guard` and no lobby list (`meta` or `enumerable: true`)
 	//
@@ -593,8 +589,8 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 	if (exportedNames.size > 0 && !hasGuard && !hasPublicExport && !hasPublicComment && !allExportsSelfGuarded) {
 		console.warn(
 			`[svelte-realtime] ${dir}/${modulePath} has live() / live.stream() exports but no _guard. ` +
-			`Every authenticated WS can invoke any handler in this module. ` +
-			`Add 'export const _guard = guard(...)' to gate access, ` +
+			`Everybody who can connect, signed in or not, may call its functions. ` +
+			`Export a _guard to protect them, for example 'export const _guard = guard({ authenticated: true })', ` +
 			`mark individual handlers as 'live.public(...)' to declare them intentionally open, ` +
 			`or add '// realtime-allow-public' to the file to suppress this warning.\n` +
 			`  See: https://svti.me/guard`

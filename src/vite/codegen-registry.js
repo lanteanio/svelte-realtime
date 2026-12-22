@@ -7,7 +7,7 @@ import { _canonicalLiveFile, _respellUnder } from './paths.js';
 import { _runtimeExports } from './hooks-exports.js';
 import { _readStringLiteral, _skipStringContent, _findMatchingBrace, _extractTemplatePattern, _parseArrowReturnTemplate, _warnUnsafeExports, _locate, _findInCode } from './scanner.js';
 import { _extractAggregateWindows, _extractFlagDecl, _extractStreamScope, _liveSource } from './extract-options.js';
-import { RPC_EXPORT_PATTERNS, SETUP_CALL_RE, LIVE_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, SCOPED_EXPORT_RE, DEPRECATE_EXPORT_RE } from './patterns.js';
+import { RPC_EXPORT_PATTERNS, SETUP_CALL_RE, LIVE_EXPORT_RE, STREAM_EXPORT_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, SCOPED_EXPORT_RE, DEPRECATE_EXPORT_RE } from './patterns.js';
 
 /**
  * Parse the body of a defineTopics({...}) call, returning an array of
@@ -414,6 +414,8 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 			register('__registerSetup', rel, `__L(() => import(${_importPath}).then(() => null)), ${middleware}`);
 		}
 
+		const firstLine = lines.length;
+
 		// Register live() exports
 		/** @type {Set<string>} */
 		const registered = new Set();
@@ -463,12 +465,6 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 				seenTopics.add(seenKey);
 				_maybeWarnUnregistered(topic, rel, 'live.stream');
 			}
-		}
-
-		// Register guard
-		GUARD_EXPORT_RE.lastIndex = 0;
-		if (GUARD_EXPORT_RE.exec(scan) !== null || development) {
-			register('__registerGuard', rel, _lazy('_guard'));
 		}
 
 		// Register live.binary() exports
@@ -700,13 +696,24 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		// Warn about exports with non-path-safe names (pass registered to avoid
 		// double-warning for names already handled above)
 		_warnUnsafeExports(scan, `${dir}/${rel}`, registered);
+		// Whether the module has a guard is known when it is loaded, however the
+		// export is written. The guard goes first, so no handler is registered
+		// without it. A build leaves out modules nobody can call.
+		if (development || lines.slice(firstLine).some(line => /^__register(?:RoomActions)?\(/.test(line))) {
+			hooks.add('__registerGuard');
+			const load = eager ? `() => __G(${eager})` : `() => import(${_importPath}).then(__G)`;
+			lines.splice(firstLine, 0, `__registerGuard(${JSON.stringify(rel)}, __L(${load}));`);
+		}
 		if (development) lines.push('}');
 	}
 
 	const header = [];
 	if (hooks.size) {
 		header.push(`import { ${[...hooks].join(', ')} } from 'svelte-realtime/server';`);
-		header.push('const __L = fn => (fn.__lazy = true, fn);\n');
+		header.push('const __L = fn => (fn.__lazy = true, fn);');
+		// null for an export that is no function, undefined for no export.
+		if (hooks.has('__registerGuard')) header.push("const __G = module => '_guard' in module ? (typeof module._guard === 'function' ? module._guard : null) : undefined;");
+		header.push('');
 	}
 	if (!development) return [...header, ...imports, ...lines].join('\n') + '\n';
 

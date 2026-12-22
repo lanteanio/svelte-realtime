@@ -4570,8 +4570,8 @@ export interface RoomConfig {
 	cursors?: boolean | { throttle?: number };
 	/** Room-scoped RPC actions. */
 	actions?: Record<string, (ctx: RoomActionContext, ...args: any[]) => any>;
-	/** Guard function run before data access and actions. */
-	guard?: (ctx: LiveContext, ...args: any[]) => void | Promise<void>;
+	/** Run before data access and actions. Throwing or returning a falsy value other than `undefined` refuses. */
+	guard?: (ctx: LiveContext, ...args: any[]) => void | boolean | Promise<void | boolean>;
 	/** Called when a user joins the room. */
 	onJoin?: (ctx: LiveContext, ...args: any[]) => void | Promise<void>;
 	/** Called when a user leaves the room. */
@@ -4774,8 +4774,8 @@ export interface MultiplayerConfig {
 	cursors?: boolean | { throttle?: number };
 	/** Room-scoped RPC actions on the data stream. */
 	actions?: Record<string, (ctx: RoomActionContext, ...args: any[]) => any>;
-	/** Guard run before data access and actions. */
-	guard?: (ctx: LiveContext, ...args: any[]) => void | Promise<void>;
+	/** Run before data access and actions. Throwing or returning a falsy value other than `undefined` refuses. */
+	guard?: (ctx: LiveContext, ...args: any[]) => void | boolean | Promise<void | boolean>;
 	/** Called when a user joins. */
 	onJoin?: (ctx: LiveContext, ...args: any[]) => void | Promise<void>;
 	/** Called when a user leaves. */
@@ -4946,8 +4946,8 @@ export interface SmoothConfig {
 	) => any;
 	/** Starting state for a new entity: a value, or `(key) => state`. */
 	initial: any | ((key: string) => any);
-	/** Guard run before sync and commands. Throw to deny, same shape as room guards. */
-	guard?: (ctx: LiveContext, ...args: any[]) => any;
+	/** Run before sync and commands. Throwing or returning a falsy value other than `undefined` refuses, as in a room. */
+	guard?: (ctx: LiveContext, ...args: any[]) => void | boolean | Promise<void | boolean>;
 	/**
 	 * Per-tick continuation for entities with no queued commands - the hook
 	 * for genuinely simulated entities that keep moving between inputs.
@@ -5948,8 +5948,12 @@ export namespace pipe {
  *   Cheaper to write than the equivalent function and harder to forget.
  *
  * Function-style middleware composes: `guard({ authenticated: true }, customCheck)`
- * runs the auth check first, then `customCheck(ctx)`. If any throws,
+ * runs the auth check first, then `customCheck(ctx)`. If any refuses,
  * the chain stops.
+ *
+ * A function refuses when it throws or returns `false`, `null`, `0`, `''` or
+ * `NaN`. Everything else admits, `undefined` included, so a lookup that gives
+ * `undefined` for "not found" needs `return row != null`.
  *
  * Bare `Error`s thrown from a guard are auto-classified to a typed
  * `LiveError`: `UNAUTHENTICATED` when the connection has no authenticated
@@ -5972,6 +5976,12 @@ export namespace pipe {
  *
  * @example
  * ```js
+ * // Predicate
+ * export const _guard = guard({ authenticated: true }, (ctx) => ctx.user.role === 'admin');
+ * ```
+ *
+ * @example
+ * ```js
  * // Composed
  * export const _guard = guard(
  *   { authenticated: true },
@@ -5980,8 +5990,8 @@ export namespace pipe {
  * ```
  */
 export function guard(
-	...parts: Array<((ctx: LiveContext) => void | Promise<void>) | { authenticated?: boolean }>
-): (ctx: LiveContext) => void | Promise<void>;
+	...parts: Array<((ctx: LiveContext) => void | boolean | Promise<void | boolean>) | { authenticated?: boolean }>
+): (ctx: LiveContext) => void | boolean | Promise<void | boolean>;
 
 /**
  * Typed error that propagates `code` and `message` to the client.
@@ -6994,9 +7004,10 @@ export function __register(path: string, fn: Function, modulePath?: string): voi
 
 /**
  * Register a module guard. Called by the Vite-generated registry module.
+ * A value that is not a function refuses every call to the module.
  * @internal
  */
-export function __registerGuard(modulePath: string, fn: Function): void;
+export function __registerGuard(modulePath: string, fn: unknown): void;
 
 /**
  * Register a cron job. Called by the Vite-generated registry module.

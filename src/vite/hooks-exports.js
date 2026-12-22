@@ -26,13 +26,37 @@ function parseModule(source, filename) {
 	try {
 		return parse(source, {
 			sourceType: 'module',
-			plugins: filename.endsWith('.ts') ? ['typescript'] : [],
+			plugins: ['decorators-legacy', 'decoratorAutoAccessors', ...(filename.endsWith('.ts') ? /** @type {const} */ (['typescript']) : [])],
 			attachComment: false
 		}).program.body;
 	} catch {
 		// Vite reports syntax errors. Avoid a false missing-handler warning.
 		return null;
 	}
+}
+
+/**
+ * Whether a module exports a value under `name`, in whatever form the export
+ * is written. A star export does not count, because its names are unknown here.
+ * null when the source needs another parser, for syntax only Vite knows.
+ * @param {string} source @param {string} filename @param {string} name
+ */
+export function _exportsName(source, filename, name) {
+	if (!source.includes(name)) return false;
+	const body = parseModule(source, filename);
+	return body && body.some(statement => {
+		if (statement.type !== 'ExportNamedDeclaration' || statement.exportKind === 'type') return false;
+		const declaration = /** @type {any} */ (statement.declaration);
+		const names = new Set();
+		if (declaration?.type === 'VariableDeclaration') {
+			for (const { id } of declaration.declarations) collectBindings(id, names);
+		} else if (declaration) collectBindings(declaration.id, names);
+		return names.has(name) || statement.specifiers.some(specifier => {
+			if (specifier.type === 'ExportSpecifier' && specifier.exportKind === 'type') return false;
+			const { exported } = specifier;
+			return (exported.type === 'StringLiteral' ? exported.value : exported.name) === name;
+		});
+	});
 }
 
 /** @param {any} node @returns {string | undefined} */

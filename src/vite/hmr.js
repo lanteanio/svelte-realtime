@@ -172,10 +172,12 @@ export async function _loadRegistryDirect(server, liveDir, dir) {
 			const mod = await _loadServerModule(server, filePath);
 			const rel = relative(liveDir, filePath).replace(/\\/g, '/').replace(/\.[jt]s$/, '');
 
+			// Before the handlers, so none of them is open if a later one fails.
+			if ('_guard' in mod) __registerGuard(rel, mod._guard);
+
 			for (const [name, fn] of Object.entries(mod)) {
-				if (name === '_guard' && /** @type {any} */ (fn)?.__isGuard) {
-					__registerGuard(rel, fn);
-				} else if (/** @type {any} */ (fn)?.__isMultiplayer) {
+				if (name === '_guard') continue;
+				if (/** @type {any} */ (fn)?.__isMultiplayer) {
 					// A multiplayer export reuses the room sub-streams; register
 					// them, the cursor and presence-field send handlers, the
 					// reactions stream, and its scoped actions the same way a room

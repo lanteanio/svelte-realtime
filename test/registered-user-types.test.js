@@ -60,7 +60,7 @@ live.stream(ctx => ctx.user.id, ctx => check(ctx), {
 live.upload(ctx => { const user: User = ctx.user; return user; });
 live.middleware(async (ctx, next) => { check(ctx); return next(); });
 guard(ctx => { check(ctx); });
-live.smooth({ topic: ctx => { check(ctx); return ctx.user.id; }, guard: ctx => check(ctx), initial: {}, apply: state => state });
+live.smooth({ topic: ctx => { check(ctx); return ctx.user.id; }, guard: ctx => check(ctx) === 'reader', initial: {}, apply: state => state });
 for (const define of [live.doc, live.map, live.array]) define({ topic: ctx => { check(ctx); return ctx.user.id; }, guard: ctx => check(ctx) === 'reader' });
 live.room({ topic: ctx => { check(ctx); return ctx.user.id; }, init: async ctx => check(ctx), guard: ctx => { check(ctx); }, presence: ctx => check(ctx), actions: { read: ctx => check(ctx) } });
 live.multiplayer({ topic: ctx => { check(ctx); return ctx.user.id; }, guard: ctx => { check(ctx); }, presence: ctx => check(ctx) });

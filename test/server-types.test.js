@@ -429,6 +429,28 @@ live.idempotent({ ttlSeconds: '60' }, async (_ctx) => 1);
 	});
 }, 30000);
 
+it('accepts guards that answer with a boolean', () => {
+	const file = resolve(import.meta.dirname, 'guard-consumer.ts').replaceAll('\\', '/');
+	const source = `
+import { guard, live, LiveError } from '../src/server.js';
+export const _guard = guard({ authenticated: true }, (ctx) => ctx.user.role === 'admin', async (ctx) => ctx.user.active === true);
+export const throwing = guard((ctx) => { if (!ctx.user) throw new LiveError('FORBIDDEN'); });
+const member = async (ctx: any, id: string) => id === ctx.user.board;
+live.room({ topic: (ctx, id: string) => id, init: () => [], guard: member });
+live.room({ topic: (ctx, id: string) => id, init: () => [], guard: live.access.owner() });
+live.multiplayer({ topic: (ctx, id: string) => id, init: () => [], guard: member });
+live.smooth({ topic: 'w', initial: {}, apply: (state: any) => state, guard: member });
+// @ts-expect-error a guard answers with a boolean or nothing
+guard(() => 'admin');
+// @ts-expect-error a guard answers with a boolean or nothing
+live.smooth({ topic: 'w', initial: {}, apply: (state: any) => state, guard: () => ({ read: true }) });
+`;
+	checkConsumer(file, source, {
+		module: ts.ModuleKind.ESNext,
+		moduleResolution: ts.ModuleResolutionKind.Bundler
+	});
+}, 30000);
+
 it('validates raw RPC arguments and gives the handler the parsed Standard Schema output', () => {
 	const file = resolve(import.meta.dirname, 'validated-consumer.mts').replaceAll('\\', '/');
 	const source = `

@@ -745,6 +745,24 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None needed. The late `next()` is refused so the handler cannot run twice or after the answer.',
 		nextAction: 'Fix the middleware at the logged path so it calls `next()` once, before deciding the answer, and does not defer it.'
 	}),
+	'rpc.guard.not-a-function': Object.freeze({
+		cause: 'The live module named by the `module` attribute exports a `_guard` that is not a function: an options object, a promise, or `undefined` from a misspelled name of `import * as guards`.',
+		consequence: 'Every call, subscribe, upload and `.load()` of the module is refused with UNAUTHENTICATED or FORBIDDEN. Other modules are not affected.',
+		automaticRecovery: 'None. The module stays closed until it exports a function.',
+		nextAction: 'Export a function, for example `export const _guard = guard({ authenticated: true })`, or remove the export if everybody may call the module.'
+	}),
+	'rpc.guard.value-refused': Object.freeze({
+		cause: 'The guard named by the `guard` attribute returned `false`, `null`, `0`, an empty string or `NaN`. Emitted only in development, once per guard.',
+		consequence: 'The caller is refused with UNAUTHENTICATED or FORBIDDEN, as if the guard had thrown.',
+		automaticRecovery: 'None needed when the guard is a check. Every call runs the guard again.',
+		nextAction: 'Nothing to do if the refusal is intended. If the guard only fills `ctx` or throws, put braces around its body so it returns nothing.'
+	}),
+	'rpc.guard.value-admitted': Object.freeze({
+		cause: 'The guard named by the `guard` attribute returned a truthy value other than `true`. The `returned` attribute gives its type. Emitted only in development, once per guard.',
+		consequence: 'The caller is admitted.',
+		automaticRecovery: 'None needed. Every call runs the guard again.',
+		nextAction: 'Check that the value means "allowed": a truthy string or object such as `{ read: false }` admits. Return a boolean, or put braces around the body of a guard that only fills `ctx`.'
+	}),
 	'rpc.path.not-found': Object.freeze({
 		cause: 'A text, batch, binary or upload call names a path with no registered live function. Emitted only in development.',
 		consequence: 'The call is refused with NOT_FOUND, or with FORBIDDEN or UNAUTHENTICATED under `maskNotFound`. Metrics record it under a bounded unknown label.',

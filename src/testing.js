@@ -895,8 +895,8 @@ export function createTestEnv(options) {
 		for (const [name, value] of Object.entries(moduleExports)) {
 			const declared = _declaredExport(value);
 			const fn = exported.has(declared) ? value : declared;
-			if (name === '_guard' && fn?.__isGuard) {
-				__registerGuard(moduleName, fn);
+			if (name === '_guard') {
+				__registerGuard(moduleName, value);
 			} else if (fn?.__isRoom) {
 				// Room export: register data stream + presence + cursors + actions
 				const path = moduleName + '/' + name;

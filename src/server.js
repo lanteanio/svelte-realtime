@@ -25,7 +25,7 @@ import { LiveError } from './server/live-error.js';
 import { _assertPlainOption, _isPromised } from './server/plain-value.js';
 import { LIVE_ERROR_BRAND, hasErrorBrand } from './shared/error-brand.js';
 import { reportDeploymentFault } from './server/deployment-error.js';
-import { emitOperationalEvent } from './shared/diagnostic.js';
+import { emitOperationalEvent, formatDiagnostic } from './shared/diagnostic.js';
 import { emitRuntimeFailure, reportObserverFailure } from './server/runtime-failure.js';
 import { _subscribeTracked } from './server/membership.js';
 import { _outsideLocks } from './server/lock-signal.js';
@@ -1810,11 +1810,13 @@ async function _resolveRegistryEntry(path, bypassHmrBarrier = false) {
 /**
  * Register a guard for a module.
  * Called by the Vite-generated registry module.
- * Accepts either a guard function directly or a lazy loader (tagged with __lazy).
+ * Accepts either the module's `_guard` or a lazy loader (tagged with __lazy)
+ * that gives it, or undefined when the module exports none.
  * @param {string} modulePath
- * @param {Function} fn
+ * @param {any} fn
  */
 export function __registerGuard(modulePath, fn) {
+	if (typeof fn !== 'function') fn = _unusableGuard(modulePath);
 	state.registrationRevision++;
 	if (/** @type {any} */ (fn).__lazy) _keepLoaded(guards.get(modulePath), fn);
 	guards.set(modulePath, fn);
@@ -1824,6 +1826,24 @@ export function __registerGuard(modulePath, fn) {
 // a later failed development import can fall back with that module's handler.
 // Callers still receive null and run no extra guard on the loaded path.
 const _noModuleGuard = () => {};
+
+/**
+ * A module that exports a `_guard` nobody can call asked for protection and
+ * would have none, so its stand-in refuses every caller.
+ * @param {string} modulePath
+ * @returns {Function}
+ */
+function _unusableGuard(modulePath) {
+	console.error(formatDiagnostic({
+		source: 'svelte-realtime',
+		component: 'server.rpc',
+		event: 'rpc.guard.not-a-function',
+		severity: 'error',
+		message: 'A live module exports a _guard that is not a function. Every call to the module is refused until it exports a function, for example guard((ctx) => { ... }).',
+		attributes: { module: modulePath, help: 'https://svti.me/guard' }
+	}));
+	return () => { throw new Error('The _guard of ' + modulePath + ' is not a function'); };
+}
 
 /**
  * Resolve a lazy guard entry.
@@ -1836,16 +1856,17 @@ async function _resolveGuard(modulePath) {
 	if (!/** @type {any} */ (entry).__lazy) return entry;
 	const registrationRevision = state.registrationRevision;
 	const { fn, fallback } = await _loadLazy(entry);
-	// Another call can resolve this same lazy guard while we await it. Only
-	// a changed registration invalidates the binding held by this call.
-	if (guards.get(modulePath) !== entry && state.registrationRevision !== registrationRevision) throw new LiveError('UNAVAILABLE', 'Live handlers changed; retry the request');
-	if (fallback) return fn === _noModuleGuard ? null : fn;
-	if (!fn) {
-		guards.set(modulePath, _noModuleGuard);
-		return null;
+	const current = guards.get(modulePath);
+	if (current !== entry) {
+		// Another call can resolve this same lazy guard while we await it. Only
+		// a changed registration invalidates the binding held by this call.
+		if (state.registrationRevision !== registrationRevision) throw new LiveError('UNAVAILABLE', 'Live handlers changed; retry the request');
+		return current === _noModuleGuard ? null : /** @type {Function} */ (current);
 	}
-	guards.set(modulePath, fn);
-	return fn;
+	if (fallback) return fn === _noModuleGuard ? null : fn;
+	const guard = fn === undefined ? _noModuleGuard : typeof fn === 'function' ? fn : _unusableGuard(modulePath);
+	guards.set(modulePath, guard);
+	return guard === _noModuleGuard ? null : guard;
 }
 
 // A scoped loader consumes admission under its own function identity.
