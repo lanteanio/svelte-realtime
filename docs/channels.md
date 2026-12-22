@@ -1,21 +1,28 @@
 # Channels
 
-Ephemeral pub/sub topics with no database initialization. Clients subscribe and receive live events immediately.
+A channel delivers events from the moment you subscribe. It has no initial value and the server keeps nothing. Each subscriber of this one keeps the last 20 notices it received.
 
 ```js
-// src/live/typing.js
+// src/live/notices.js
+// realtime-allow-public
 import { live } from 'svelte-realtime/server';
 
-export const typing = live.channel('typing:lobby', { merge: 'presence' });
+export const notices = live.channel('notices:lobby', { merge: 'latest', max: 20 });
+
+export const announce = live((ctx, text) => {
+  ctx.publish('notices:lobby', 'notice', { text: String(text).slice(0, 200) });
+});
 ```
 
 ```svelte
 <script>
-  import { typing } from '$live/typing';
+  import { notices, announce } from '$live/notices';
 </script>
 
-{#each typing.current as user (user.key)}
-  <span>{user.data.name} is typing...</span>
+<button onclick={() => announce('Maintenance at noon')}>Announce</button>
+
+{#each notices.current ?? [] as notice}
+  <p>{notice.text}</p>
 {/each}
 ```
 
@@ -28,7 +35,9 @@ export const cursors = live.channel(
 );
 ```
 
-For high-frequency streams where a missed frame is acceptable (typing indicators, telemetry pings, raw cursor positions you don't need replayed on reconnect), set `volatile: true` on the stream:
+An entry of a `presence` channel stays until your app publishes `leave` for its key, an entry of a `cursor` channel until `remove`. Closing the tab publishes neither, and a subscriber that misses the event keeps the entry, also across a reconnect. To show who is here, use [room presence](rooms.md). To show who is typing, use the [typing field](multiplayer.md#typing) of a room. Both clear themselves when a visitor disconnects.
+
+For high-frequency streams where a missed frame is acceptable (telemetry pings, raw cursor positions you don't need replayed on reconnect), set `volatile: true` on the stream:
 <!-- doc-code: ambient names="live" -->
 ```js
 export const cursors = live.stream(

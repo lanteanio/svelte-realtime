@@ -1,6 +1,6 @@
 # Volatile RPC (fire-and-forget)
 
-Use `live.volatile(fn)` on the server and `.fireAndForget(...args)` on the client for frequent one-way calls. Examples include cursor moves, drag updates, typing indicators, telemetry and heartbeats.
+Use `live.volatile(fn)` on the server and `.fireAndForget(...args)` on the client for frequent one-way calls. Examples include cursor moves, drag updates, telemetry and heartbeats. Send a change that has to arrive, such as the end of typing, as a normal call.
 
 The frame has no `id`. The server still runs middleware, guards, rate limits and validation. It sends no reply.
 

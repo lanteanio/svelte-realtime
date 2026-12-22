@@ -208,8 +208,7 @@ export interface RpcClientHelpers<
 	 * the wire.
 	 *
 	 * Pair with `live.volatile(fn)` server-side. Use for high-frequency
-	 * one-way RPCs - cursor moves, drag updates, typing indicators,
-	 * telemetry beacons, heartbeats.
+	 * one-way RPCs - cursor moves, drag updates, telemetry beacons, heartbeats.
 	 *
 	 * Safety:
 	 * - Offline: silent no-op (no offline queue).

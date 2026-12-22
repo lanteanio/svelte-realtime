@@ -1267,8 +1267,8 @@ export interface StreamOptions<
 	 * 1 MB), so volatile is mostly an intent declaration. The realtime side
 	 * uses it to disable per-event seq stamping for this topic, which means
 	 * a reconnect carrying `lastSeenSeq` won't try to backfill the gaps. That
-	 * is correct for typing indicators, cursor positions, telemetry pings,
-	 * and other streams where a missed frame is simply gone.
+	 * is correct for cursor positions, telemetry pings and other streams where
+	 * a missed frame is simply gone.
 	 *
 	 * Cannot combine with `coalesceBy` (latest-value-wins requires a queue;
 	 * volatile drops on backpressure - the two are different intents).
@@ -2447,13 +2447,15 @@ export namespace live {
 	/**
 	 * Create an ephemeral pub/sub channel with no database initialization.
 	 * Channels have no initFn - clients subscribe and receive live events immediately.
+	 * A `presence` or `cursor` entry stays until the app publishes `leave` or `remove`
+	 * for it, also when its tab was closed. Use a room for presence and typing.
 	 *
 	 * @param topic - Static topic string
 	 * @param options - Merge strategy and options
 	 *
 	 * @example
 	 * ```js
-	 * export const typing = live.channel('typing:lobby', { merge: 'presence' });
+	 * export const notices = live.channel('notices:lobby', { merge: 'latest', max: 20 });
 	 * ```
 	 */
 	function channel(
@@ -2592,8 +2594,7 @@ export namespace live {
 	 * returns void synchronously.
 	 *
 	 * Use for high-frequency one-way RPCs where the caller has no reply
-	 * to await: cursor moves, drag updates, typing indicators, telemetry
-	 * beacons, heartbeats.
+	 * to await: cursor moves, drag updates, telemetry beacons, heartbeats.
 	 *
 	 * Errors on a volatile call still run through the handler's error
 	 * path (metrics, server logs) but are not transmitted - per the
