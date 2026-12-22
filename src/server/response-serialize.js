@@ -215,7 +215,9 @@ export function _reportUnserializableResponse(component, path, requestId, err, e
 	if (onError) {
 		try { onError(path, err, ctx); } catch {}
 	}
-	const reason = diagnosticErrorMessage(err);
+	// The lines after the first name the properties of a cycle, and a record
+	// keyed by user has its data there.
+	const reason = diagnosticErrorMessage(err).split('\n', 1)[0];
 	let location = null;
 	if (_IS_DEV) {
 		try {
