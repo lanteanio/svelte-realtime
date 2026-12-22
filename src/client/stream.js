@@ -1841,7 +1841,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (changed) cursorControl?.set(++cursorVersion);
 	}
 
-	/** @type {string | null} Id of the loadMore request in flight */
+	/** @type {{ generation: number } | null} The loadMore request in flight and the list it was asked for */
 	let _loadingMore = null;
 	let _hydratingPage = false;
 	let _pageGeneration = 0;
@@ -5049,7 +5049,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 */
 		async loadMore(...extraArgs) {
 			if (_hydratingPage && subCount > 0) await _waitForAttach();
-			if (_loadingMore || !_hasMore || _cursor == null) return false;
+			if (_loadingMore?.generation === _pageGeneration || !_hasMore || _cursor == null) return false;
 			if (clientState.terminated) {
 				throw new RpcError('CONNECTION_CLOSED', 'Connection permanently closed');
 			}
@@ -5059,8 +5059,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			/** @returns {Promise<boolean>} */
 			const request = () => new Promise((resolve, reject) => {
 				const id = _nextId();
-				_loadingMore = id;
-				const generation = _pageGeneration;
+				const mine = _loadingMore = { generation: _pageGeneration };
 				// The server subscribes the socket again for a page (the request
 				// takes the stream path), so the page holds the stream's topic
 				// until it is answered: a release in between stays off the wire.
@@ -5073,7 +5072,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				const timeout = _streamTimeout();
 				const timer = setTimer(() => {
 					_orphanSubscribe(id, ticket, heldTopic, false, timeout);
-					if (_loadingMore === id) _loadingMore = null;
+					if (_loadingMore === mine) _loadingMore = null;
 					if (now() - _startTime > Math.max(90000, timeout * 3)) {
 						reject(new RpcError('DISCONNECTED', 'Connection interrupted (device sleep)'));
 						return;
@@ -5085,12 +5084,15 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// Its refusal is as stale as a successful answer for the old page.
 				function currentPage() {
 					_drainReceivedFrames();
-					if (_loadingMore !== id) { resolve(false); return false; }
-					_loadingMore = null;
-					if (generation === _pageGeneration) return true;
-					if (!_hasMore || _cursor == null) resolve(false);
-					else if (retries++ < 3) resolve(request());
-					else reject(new RpcError('OVERLOADED', `Stream '${path}' changed repeatedly during loadMore`));
+					if (_loadingMore !== mine) { resolve(false); return false; }
+					if (mine.generation === _pageGeneration) { _loadingMore = null; return true; }
+					// The snapshot with the new cursor can still be on its way.
+					const attached = subCount > 0 && _phase === 'attaching' ? _waitForAttach() : Promise.resolve();
+					resolve(attached.then(() => {
+						if (_loadingMore !== mine || !_hasMore || _cursor == null) return false;
+						if (retries++ === 3) throw new RpcError('OVERLOADED', `Stream '${path}' changed repeatedly during loadMore`);
+						return request();
+					}));
 					return false;
 				}
 
@@ -5178,7 +5180,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						if (err && err.code === 'DISCONNECTED') _orphanSubscribe(id, ticket, heldTopic, true, _streamTimeout());
 						else if (heldTopic) _sendManagedRelease(heldTopic);
 						if (err?.code !== 'DISCONNECTED' && err?.code !== 'CONNECTION_CLOSED' && !currentPage()) return;
-						if (_loadingMore === id) _loadingMore = null;
+						if (_loadingMore === mine) _loadingMore = null;
 						reject(err instanceof RpcError ? err : new RpcError('LOAD_MORE_ERROR', err?.message || 'Load more failed'));
 					},
 					timer,
@@ -5256,7 +5258,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (_inGracePeriod || (!_channel && hasBaseline && !sameData(baseline, rows))) {
 					// Page data carries no replay position. A full load in flight
 					// already covers the change, but a pending resume cannot.
-					_loadingMore = null;
 					_hydratingPage = true;
 					const fullLoad = fetching && _ticket?.request.seq === undefined && _ticket?.request.version === undefined;
 					if ((!subCount && !_pendingCleanup) || fullLoad || _phase === 'failed' || _closedForGoodNow()) {

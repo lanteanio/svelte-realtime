@@ -3,7 +3,7 @@ import { createTestServer } from 'svelte-adapter-uws/testing';
 import { connect } from 'svelte-adapter-uws/client';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
 import { live, LiveError, publish, realtime, __register, _prepareHmr, _resetLifecycle } from '../src/server.js';
-import { __stream, simulateOffline, resumeOnline } from '../src/client.js';
+import { __stream, configure, simulateOffline, resumeOnline } from '../src/client.js';
 
 let server, conn, stream;
 const stops = [];
@@ -161,24 +161,50 @@ it.each(['snapshot first', 'page first', 'replay'])('keeps every row when a page
 	await poll(() => stream.current).toEqual(rows(1, 2));
 });
 
-it('ignores a page outstanding when the app hydrates a different list', async () => {
-	const gate = Promise.withResolvers();
-	const started = Promise.withResolvers();
-	let first = rows(1, 2);
-	await open('hydrate', async ({ cursor }) => {
-		if (cursor === null) return { data: first, hasMore: true, cursor: first.at(-1).id };
-		started.resolve();
-		await gate.promise;
-		return { data: rows(3, 4), hasMore: true, cursor: 4 };
+it.each(['hydrate', 'gap', 'reconnect'])('asks for page two again when the old page answers before the new list (%s)', async trigger => {
+	const topic = 'overtaken-' + trigger;
+	const rpc = listen('__rpc');
+	const page = Promise.withResolvers();
+	const snapshot = Promise.withResolvers();
+	const requests = [];
+	let socket;
+	await open(topic, async ({ cursor, ws }) => {
+		socket = ws;
+		const count = requests.push(cursor);
+		if (count === 2) await page.promise;
+		if (count === 3) await snapshot.promise;
+		const start = cursor ?? (count > 1 ? 10 : 0);
+		return { data: rows(start + 1, start + 2), hasMore: start % 10 < 4, cursor: start + 2 };
 	});
-	const pending = stream.loadMore();
+	let pending;
 	try {
-		await started.promise;
-		first = rows(11, 12);
-		stream.hydrate(first);
-	} finally { gate.resolve(); }
-	expect(await pending).toBe(false);
-	expect(stream.current).toEqual(rows(11, 12));
+		if (trigger === 'reconnect') {
+			// The outage outlasts the cursor, so the queued page answers for a list that is given up.
+			configure({ resumeMaxCursorAgeMs: 1 });
+			simulateOffline();
+			await new Promise(resolve => setTimeout(resolve, 10));
+			pending = stream.loadMore();
+			resumeOnline();
+		} else {
+			pending = stream.loadMore();
+			await poll(() => requests.length).toBe(2);
+			if (trigger === 'gap') server.platform.send(socket, '__replay:' + topic, 'gap', {});
+			else stream.hydrate(rows(11));
+		}
+		await poll(() => requests.length).toBe(3);
+		const answers = rpc.length;
+		page.resolve();
+		await poll(() => rpc.length).toBeGreaterThan(answers);
+		snapshot.resolve();
+		expect(await pending).toBe(true);
+	} finally {
+		configure({ resumeMaxCursorAgeMs: 60_000 });
+		page.resolve();
+		snapshot.resolve();
+	}
+	expect(requests).toEqual([null, 2, null, 12]);
+	expect(stream.current).toEqual(rows(11, 12, 13, 14));
+	expect([stream.hasMore, stream.cursor]).toEqual([true, 14]);
 });
 
 it.each([[true, false], [false, false], [true, true], [false, true]])('follows the new cursor (hasMore %s, old page refused %s)', async (hasMore, refused) => {

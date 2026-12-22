@@ -42,4 +42,4 @@ When `prepend: true` is set, older pages loaded by `loadMore()` attach at the ta
 
 A reload triggered by [`invalidateOn` or `staleAfterMs`](stream-lifecycle.md) replaces all loaded pages with page 1, including its `hasMore` and `cursor`. As on first load, `transform` runs on each row and `piiRedact` receives the resulting list. The next `loadMore()` fetches page 2.
 
-If a reload or full reconnect snapshot replaces the list while `loadMore()` is waiting, the client discards the old answer and retries with the new cursor. It resolves with `false` if there is no next page. If the list changes again on each of three retries, the call rejects with `OVERLOADED`.
+If a reload, a full reconnect snapshot or [`hydrate()`](ssr-hydration.md) replaces the list while `loadMore()` is waiting, the client discards the old answer and asks again with the new cursor. It resolves with `false` if there is no next page. If the list changes again on each of three retries, the call rejects with `OVERLOADED`.
