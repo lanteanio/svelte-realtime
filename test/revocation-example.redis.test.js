@@ -46,8 +46,14 @@ it.skipIf(!process.env.REDIS_URL)('closes every tab of a user on two servers wit
 		for (const tab of [here, there]) {
 			await expect.poll(() => tab.revoked, { timeout: 10000 }).toMatchObject({ code: 4403, reason: 'user_banned' });
 		}
-		const late = await open(1, 'ann');
-		await expect.poll(() => late.revoked, { timeout: 10000 }).toMatchObject({ code: 4403 });
+		// The server ends a later connection too. The tab may not hear of it: the
+		// adapter can lose the close frame when `upgrade` waited for something.
+		await open(1, 'ann');
+		await expect.poll(async () => {
+			const list = receive(workers[1]);
+			workers[1].send({ action: 'closed' });
+			return list;
+		}, { timeout: 10000 }).toEqual([['ann', 4403], ['ann', 4403]]);
 		expect([other.status, other.revoked, numbered.status, numbered.revoked]).toEqual(['open', null, 'open', null]);
 
 		const second = receive(workers[0]);

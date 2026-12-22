@@ -61,7 +61,7 @@ export function workerNumber(workerData) {
 }
 ```
 
-Set `websocket: { primaryInit: './src/lib/server/cluster.js' }` in the adapter options and call `workerNumber(workerData)` in the `init` hook, which receives `workerData`. Without `CLUSTER_WORKERS` the number is 0.
+Set `websocket: { primaryInit: './src/lib/server/cluster.js' }` in the adapter options and call `workerNumber(workerData)` in the `init` hook, which receives `workerData`. Without `CLUSTER_WORKERS` the number is 0. With Vite 8, `svelte-adapter-uws` 0.6.0-next.99 needs `esbuild` as a development dependency to bundle this file. Later versions do not.
 
 ### Restarts and shutdown
 
