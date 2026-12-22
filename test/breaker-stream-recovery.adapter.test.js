@@ -28,8 +28,8 @@ async function until(check, what, timeoutMs = 5000) {
 }
 
 /**
- * Scale degraded/fallback retry timers (1.5s..29.9s, excluding 10s RPC timeout
- * and 30s silent-topic warnings) down to fast wall-clock ms while recording
+ * Scale degraded/fallback retry timers (1.5s..29.9s, excluding the RPC timeouts of
+ * 10s and 30s and the 30s silent-topic warning) down to fast wall-clock ms while recording
  * every requested delay so tests verify the exact backoff bounds without
  * waiting tens of seconds or prematurely firing RPC timeouts.
  */
@@ -39,7 +39,7 @@ function installAcceleratedTimers(runtimeMod = { setRuntimeEnv }) {
 	runtimeMod.setRuntimeEnv({
 		timers: {
 			set(cb, ms, ...args) {
-				const isRetryDelay = ms >= 1500 && ms <= 30000 && ms !== 10000;
+				const isRetryDelay = ms >= 1500 && ms < 30000 && ms !== 10000;
 				if (isRetryDelay) scheduledDelays.push(ms);
 				const scaled = isRetryDelay ? Math.min(40, Math.max(15, Math.round(ms / 100))) : ms;
 				return setTimeout(cb, scaled, ...args);
