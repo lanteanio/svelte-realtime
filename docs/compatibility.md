@@ -12,7 +12,7 @@ For uWS, choose one of the installs below. Pin the three packages together and c
 
 npm checks peer ranges, so even one install command can resolve a combination outside this table. Published Realtime `0.6.0-next.93` requires `svelte-adapter-uws@^0.6.0-next.97`, `svelte` and `@sveltejs/kit` as peers. npm 7 and later install missing required peers by default. Only `vite` is optional in that release.
 
-Starting with the next release, all three become optional peers. An app upgrading from `next.93` should list its adapter, Svelte and SvelteKit explicitly. npm will no longer install them on Realtime's behalf. The uWS peer range moves to `^0.6.0-next.99`, which accepts later prereleases of 0.6.0 and compatible stable releases.
+In releases after `0.6.0-next.93` all three are optional peers. An app upgrading from `next.93` should list its adapter, Svelte and SvelteKit explicitly, because npm does not install them on Realtime's behalf. The uWS peer range is `^0.6.0-next.99`, which accepts later prereleases of 0.6.0 and compatible stable releases.
 
 Realtime has no extensions peer. Extensions declares its own adapter range. For example, npm also accepts extensions `0.6.0-next.65` with the versions in the last row because its adapter range starts at `0.6.0-next.97`.
 
