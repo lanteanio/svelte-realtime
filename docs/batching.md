@@ -89,7 +89,7 @@ export const transferFunds = live(async (ctx, from, to, amount) => {
 });
 ```
 
-Outside the collector, `ctx.publish` can send before your handler finishes. A single worker groups eligible publishes until the next microtask. With multiple workers, calls reach the adapter immediately so the caller can catch a refusal.
+Outside the collector, `ctx.publish` can send before your handler finishes. A single worker groups eligible publishes until the next microtask. Events leave in the order of the calls, and events of different connections never share a batch. With multiple workers, calls reach the adapter immediately so the caller can catch a refusal.
 
 Client-side `batch(fn)` groups RPC calls in one frame. Once sent, each call settles independently.
 

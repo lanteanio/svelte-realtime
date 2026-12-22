@@ -1,6 +1,6 @@
 // @ts-check
 import { workerData } from 'node:worker_threads';
-import { AsyncLocalStorage } from 'node:async_hooks';
+import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
 import { isProxy } from 'node:util/types';
 import { now as runtimeNow, microtask, setImmediateTimer } from '../shared/runtime.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
@@ -8,7 +8,7 @@ import { LiveError } from './live-error.js';
 import { CALL_HANDLER, CALL_ONE_WAY, CALL_PATH } from './registration.js';
 import { _canRelayCoalesced, _getBus } from './bus.js';
 import { _IS_DEV } from './env.js';
-import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _topicCoalesce, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
+import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _watchedTopics, _topicCoalesce, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish, _hasReplayRedactors } from './replay-routing.js';
 import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
 import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendRemaining } from './publish-guard.js';
@@ -485,6 +485,14 @@ function _snapshotBatchLevelOptions(options) {
 	return opts;
 }
 
+/**
+ * Consecutive publishes of one sender, sent as one adapter batch. The adapter
+ * admits or refuses a batch as a whole and runs its commit hooks and watchers
+ * inside the call, so a run holds the events of one sender only. `scope` is the
+ * async context of its publish, null while nobody could tell the difference.
+ * @typedef {{ sender: any, batch: any[], scope: AsyncResource | null, next: PublishRun | null }} PublishRun
+ */
+
 /** Dev-warn dedup: one-time "ctx.throttle is deprecated" warning. */
 let _throttleDeprecatedWarned = false;
 /** Dev-warn dedup: one-time "ctx.debounce is deprecated" warning. */
@@ -502,11 +510,12 @@ export function _getCtxHelpers(platform) {
 	if (!helpers) {
 		platform = target;
 		if (_IS_DEV) _activatePublishRateWarning(platform);
-		// The platform is shared. Only calls from the same socket may share
-		// an egress decision and the async context of the scheduled flush.
-		// A socket stays in the map only until its current batch drains.
-		/** @type {Map<any, any[]>} */
-		const pending = new Map();
+		// Publishes that wait for their microtask, in call order across every
+		// socket that shares this platform.
+		/** @type {PublishRun | null} */
+		let pending = null;
+		/** @type {PublishRun | null} */
+		let newest = null;
 		const _hasBatched = hasPlatformCapability(platform, 'publishBatched');
 		const _hasBatch = hasPlatformCapability(platform, 'batch');
 		const _hasSendCoalesced = hasPlatformCapability(platform, 'sendCoalesced');
@@ -514,12 +523,31 @@ export function _getCtxHelpers(platform) {
 		const _sendBatched = (entries) => { /** @type {any} */ (platform).publishBatched(entries); };
 		// The calls that queued these events have returned, so nothing may
 		// throw out of here.
-		const _flushBatch = (sender, batch = pending.get(sender)) => {
-			// A synchronous flush can be followed by a new batch in the same
-			// turn. Its earlier microtask must not drain the replacement.
-			if (!batch || pending.get(sender) !== batch) return;
-			pending.delete(sender);
+		const _sendRun = (batch) => {
 			try { _sendBatched(batch); } catch (err) { _sendRemaining(batch, err, _sendBatched); }
+		};
+		const _drainRun = (run) => {
+			// An immediate send took this run along.
+			if (run !== pending) return;
+			// A commit hook that sends at once takes along what it queued itself,
+			// not the later runs: this one may still have events to send.
+			const rest = run.next;
+			const last = newest;
+			pending = newest = null;
+			_sendRun(run.batch);
+			if (rest === null) return;
+			/** @type {PublishRun} */ (last).next = pending;
+			if (pending === null) newest = last;
+			pending = rest;
+		};
+		// An immediate send keeps its place: everything queued before it goes first.
+		const _flushBatch = () => {
+			let run = pending;
+			pending = newest = null;
+			for (; run !== null; run = run.next) {
+				if (run.scope === null) _sendRun(run.batch);
+				else run.scope.runInAsyncScope(_sendRun, undefined, run.batch);
+			}
 		};
 		const _deliverPlain = (sender, topic, event, data, finalOptions, jittered, logical) => {
 			if (jittered && _wouldReplayPublish(platform, topic, logical)) finalOptions = { ...finalOptions, seq: false };
@@ -532,18 +560,26 @@ export function _getCtxHelpers(platform) {
 			// it may refuse. Keep its decision inside the caller's error boundary,
 			// including through a bus wrapper.
 			if (multiWorker || (opts != null && !_canDeferOptions(opts))) {
-				if (pending.size) _flushBatch(sender);
+				if (pending !== null) _flushBatch();
 				try { _sendBatched([{ topic, event, data, options: opts }]); }
 				catch (err) { throw _publishRefusal(err, topic, event, data); }
 				return true;
 			}
 			if (opts && opts.onCommit) opts.onCommit = _containCommit(opts.onCommit, topic);
-			let batch = pending.get(sender);
-			if (!batch) {
-				pending.set(sender, batch = []);
-				microtask(() => _flushBatch(sender, batch));
+			let run = newest;
+			if (run === null || run.sender !== sender) {
+				/** @type {PublishRun} */
+				const next = { sender, batch: [], scope: null, next: null };
+				if (run === null) pending = next; else run.next = next;
+				run = newest = next;
+				microtask(() => _drainRun(next));
 			}
-			batch.push({ topic, event, data, options: opts });
+			// Only a commit hook, a watcher or a bus sees the async context an
+			// event leaves in. Capturing it costs as much as the whole publish.
+			if (run.scope === null && ((opts && opts.onCommit) || _watchedTopics.has(topic) || _getBus())) {
+				run.scope = new AsyncResource('SvelteRealtimePublish');
+			}
+			run.batch.push({ topic, event, data, options: opts });
 			return true;
 		};
 		const _plainPublish = (sender, topic, event, data, finalOptions, firstChar) => {
@@ -627,7 +663,7 @@ export function _getCtxHelpers(platform) {
 				return _afterPublish(topic, event, _deliverPlain(sender, topic, event, wireData, finalOptions, _jittered, logical));
 			}
 			// coalesceBy topic: per-ws sendCoalesced replacement.
-			if (pending.size) _flushBatch(sender);
+			if (pending !== null) _flushBatch();
 			const shouldRelay = finalOptions?.relay !== false;
 			const canRelay = shouldRelay && _canRelayCoalesced(platform, _hasNativeRelay);
 			const hasLocal = (c.ws.size ?? c.ws.length) > 0;
@@ -711,11 +747,11 @@ export function _getCtxHelpers(platform) {
 				throw err;
 			}
 		};
-		const _dispatchBatch = (messages, tenantId, surface, useWireBatch, batchOptions, sender) => {
+		const _dispatchBatch = (messages, tenantId, surface, useWireBatch, batchOptions) => {
 			const raw = _requireBatchArray(messages, surface);
 			const len = raw.length;
 			if (len === 0) {
-				if (pending.size) _flushBatch(sender);
+				if (pending !== null) _flushBatch();
 				if (useWireBatch && _hasBatched) return /** @type {any} */ (platform).publishBatched([], batchOptions);
 				if (_hasBatch) return _callNativeBatch([]);
 				return;
@@ -735,7 +771,7 @@ export function _getCtxHelpers(platform) {
 				|| _silentTopicWatch.size > 0;
 			// Single-pass atomic snapshot & validation: read raw[i] and every entry
 			// field ONCE into fresh plain objects before anything publishes or
-			// flushes the sender's batch. Defeats getter/Proxy/array-mutation TOCTOU and
+			// flushes pending publishes. Defeats getter/Proxy/array-mutation TOCTOU and
 			// rejects non-object entries, non-string topics, forbidden prefixes,
 			// and out-of-range jitterMs atomically.
 			const entries = new Array(len);
@@ -794,12 +830,12 @@ export function _getCtxHelpers(platform) {
 			}
 			// Flush any prior microtask-queued ctx.publish calls only after the
 			// entire batch passes validation so a rejected batch has zero side effects.
-			if (pending.size) _flushBatch(sender);
+			if (pending !== null) _flushBatch();
 			if (!hasFeatures && !needsSlow) {
 				if ((useWireBatch && _hasBatched) || _hasBatch) return _sendNativeBatch(entries, useWireBatch, batchOptions);
 				for (let i = 0; i < len; i++) {
 					const e = entries[i];
-					_deliverPlain(sender, e.topic, e.event, e.data, e.options, false);
+					_deliverPlain(entries, e.topic, e.event, e.data, e.options, false);
 				}
 				return;
 			}
@@ -817,7 +853,7 @@ export function _getCtxHelpers(platform) {
 			/** @type {any[] | null} */
 			let plainRun = null;
 			const flushPlain = () => {
-				if (pending.size) _flushBatch(sender);
+				if (pending !== null) _flushBatch();
 				if (!plainRun || plainRun.length === 0) return undefined;
 				const run = plainRun;
 				plainRun = null;
@@ -894,14 +930,14 @@ export function _getCtxHelpers(platform) {
 				}
 				if (jittered) {
 					flushPlain();
-					_deliverPlain(sender, wireTopic, event, wireData, entryOptions, true, logicals !== null ? logicals[i] : undefined);
+					_deliverPlain(entries, wireTopic, event, wireData, entryOptions, true, logicals !== null ? logicals[i] : undefined);
 					if (hasInval) _afterPublish(wireTopic, event, undefined);
 					continue;
 				}
 				if (hasReplay) {
 					const logical = logicals !== null ? logicals[i] : undefined;
 					let routed = false;
-					const hasPending = (plainRun !== null && plainRun.length > 0) || pending.has(sender);
+					const hasPending = (plainRun !== null && plainRun.length > 0) || pending !== null;
 					if (hasPending) {
 						if (_wouldReplayPublish(platform, wireTopic, logical)) {
 							flushPlain();
@@ -933,33 +969,31 @@ export function _getCtxHelpers(platform) {
 					if (entryOptions !== e.options) e.options = entryOptions;
 					plainRun.push(e);
 				} else {
-					_deliverPlain(sender, wireTopic, event, wireData, entryOptions, false);
+					_deliverPlain(entries, wireTopic, event, wireData, entryOptions, false);
 					if (hasInval) _afterPublish(wireTopic, event, undefined);
 				}
 			}
 			return flushPlain();
 		};
-		// Bind only the publishing entry points. A detached method must still
-		// select its socket's queue, including after an await or inside a batch.
-		const bindPublisher = (ctx, ws) => {
+		// Name the sender on the entry points that queue. A detached method must
+		// still name it, including after an await or inside a batch.
+		const bindSender = (ctx, sender) => {
 			const scoped = ctx.publish;
-			const tenantId = ctx.tenantId;
-			const wire = (topic, event, data, options, logical) => publishScoped(topic, event, data, options, logical, ws);
-			ctx.publish = (topic, event, data, options) => scoped(topic, event, data, options, ws);
-			ctx._publishWire = (topic, event, data, options) => helpers.publishWire(topic, event, data, options, ws);
-			ctx.batch = messages => _dispatchBatch(messages, tenantId, 'ctx.batch', false, undefined, ws);
-			ctx.publishBatched = (messages, options) => _dispatchBatch(messages, tenantId, 'ctx.publishBatched', true, options, ws);
+			const shared = ctx.shared;
+			const wire = (topic, event, data, options, logical) => publishScoped(topic, event, data, options, logical, sender);
+			ctx.publish = (topic, event, data, options) => scoped(topic, event, data, options, sender);
+			ctx._publishWire = (topic, event, data, options) => helpers.publishWire(topic, event, data, options, sender);
 			ctx.tenant = id => _makeTenantScope(wire, id);
 			ctx.shared = Object.freeze({
 				publish: (topic, event, data, options) => _publishShared(wire, topic, event, data, options, 'ctx.shared.publish'),
-				batch: messages => _dispatchBatch(messages, _SHARED_BATCH, 'ctx.shared.batch', false, undefined, ws),
-				publishBatched: (messages, options) => _dispatchBatch(messages, _SHARED_BATCH, 'ctx.shared.publishBatched', true, options, ws),
-				publishThrottled: ctx.shared.publishThrottled,
-				publishDebounced: ctx.shared.publishDebounced
+				batch: shared.batch,
+				publishBatched: shared.publishBatched,
+				publishThrottled: shared.publishThrottled,
+				publishDebounced: shared.publishDebounced
 			});
 		};
 		helpers = {
-			bindPublisher: _hasBatched ? bindPublisher : null,
+			bindSender: _hasBatched ? bindSender : null,
 			publish,
 			publishScoped,
 			publishWire: (topic, event, data, options, sender) => typeof topic === 'string' && topic.startsWith(_SHARED_TOPIC_NS)
@@ -1623,7 +1657,7 @@ export function _buildCtx(user, ws, platform, helpers, cursor, idempotencyKey, o
 	// collector shadows THIS invocation's ctx.publish - per-call by
 	// construction, so concurrent handlers never interfere); a value swap on
 	// an existing slot, so the hidden class is unchanged.
-	if (ws && helpers.bindPublisher) helpers.bindPublisher(ctx, ws);
+	if (helpers.bindSender) helpers.bindSender(ctx, ws ?? ctx);
 	ctx.batch = _makeBatch(ctx, ctx.batch);
 	return ctx;
 }

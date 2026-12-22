@@ -23,10 +23,9 @@ describe('per-tenant publish wrappers on the shared helper bag', () => {
 			return _buildCtx(user, null, base, _getCtxHelpers(base), null);
 		};
 		const first = visit('match-0');
-		expect(visit('match-0').publish).toBe(first.publish);
+		expect(visit('match-0').publishBatched).toBe(first.publishBatched);
 		for (let i = 1; i <= 5000; i++) visit('match-' + i);
 		const again = visit('match-0');
-		expect(again.publish).not.toBe(first.publish);
 		expect(again.publishBatched).not.toBe(first.publishBatched);
 		again.publish('score', 'set', 1);
 		first.publish('score', 'set', 2);

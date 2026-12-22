@@ -4,7 +4,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
-import { live, realtime, __register, _resetLifecycle } from '../src/server.js';
+import { live, realtime, __register, __registerEffect, _resetLifecycle } from '../src/server.js';
+import { _buildPersistedCtx, _getCtxHelpers } from '../src/server/ctx.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
 
 let server;
@@ -139,7 +140,7 @@ describe('publishes of connections that resume in the same tick', () => {
 
 	it.each([
 		['publish', 'list'], ['_publishWire', 'batched'], ['tenant', 'sharedList'], ['shared', 'sharedBatch']
-	])('keeps detached %s events out of another socket\'s %s flush', async (surface, flush) => {
+	])('sends detached %s events before another socket\'s %s, each in its own scope', async (surface, flush) => {
 		const enter = barrier(2);
 		const scope = new AsyncLocalStorage();
 		const seen = [];
@@ -174,8 +175,99 @@ describe('publishes of connections that resume in the same tick', () => {
 		const b = await connect({ id: 'bob', org: 'globex' });
 		const replies = await Promise.all([a.rpc('iso/mixed'), b.rpc('iso/mixed')]);
 		expect(replies.map(r => r.data)).toEqual(['alice', 'bob']);
-		expect(immediate).toEqual([[3, second]]);
-		expect(seen).toEqual([[3, second], [1, first], [2, first]]);
+		expect(immediate).toEqual([[1, first], [2, first], [3, second]]);
+		expect(seen).toEqual(immediate);
+	});
+
+	it('runs an effect in the scope of the publisher when another socket sends first', async () => {
+		const enter = barrier(2);
+		const scope = new AsyncLocalStorage();
+		const seen = [];
+		__register('iso/order', live(async (ctx) => {
+			await enter();
+			if (ctx.user.id === 'alice') ctx.publish('orders', 'created', { by: 'alice' });
+			else ctx.batch([{ topic: 'other', event: 'created', data: 1 }]);
+			return true;
+		}));
+		__registerEffect('iso/effect', live.effect(['orders'], (_event, data) => { seen.push([data.by, scope.getStore()]); }));
+		const hooks = realtime();
+		server = await createTestServer({ handler: {
+			...hooks,
+			upgrade: () => users.shift() ?? {},
+			message: (ws, ctx) => scope.run(ws.getUserData().id, () => hooks.message(ws, ctx))
+		} });
+		const alice = await connect({ id: 'alice' });
+		const bob = await connect({ id: 'bob' });
+		const first = alice.rpc('iso/order');
+		await sleep(20);
+		await Promise.all([first, bob.rpc('iso/order')]);
+		await until(() => seen.length === 1, 'the effect');
+		expect(seen).toEqual([['alice', 'alice']]);
+	});
+
+	it('delivers events on one topic in the order of the calls', async () => {
+		const enter = barrier(3);
+		let count = 0;
+		__register('iso/counter', live.stream('counter', async () => 0, { merge: 'set' }));
+		__register('iso/add', live(async (ctx) => {
+			await enter();
+			ctx.publish('counter', 'set', ++count);
+			return ctx.user.id;
+		}));
+		server = await createTestServer({ handler: { ...realtime(), upgrade: () => users.shift() ?? {} } });
+		const viewer = await connect({ id: 'viewer' });
+		const alice = await connect({ id: 'alice' });
+		const bob = await connect({ id: 'bob' });
+		await viewer.rpc('iso/counter', [], { stream: true });
+		const calls = [];
+		for (const client of [alice, bob, alice]) { calls.push(client.rpc('iso/add')); await sleep(20); }
+		expect((await Promise.all(calls)).map(r => r.data)).toEqual(['alice', 'bob', 'alice']);
+		const values = () => viewer.frames.filter(f => f.topic === 'counter' && f.event === 'set').map(f => f.data);
+		await until(() => values().length === 3, 'three values');
+		expect(values()).toEqual([1, 2, 3]);
+	});
+
+	it('keeps the order when a commit hook sends at once', async () => {
+		const enter = barrier(2);
+		__register('iso/notes', live.stream('notes', async () => [], { merge: 'crud', key: 'id' }));
+		__register('iso/note', live(async (ctx, ids) => {
+			await enter();
+			ids.forEach((id, i) => ctx.publish('notes', 'created', { id }, i === 0 ? {
+				onCommit() { ctx.batch([{ topic: 'notes', event: 'created', data: { id: id + '-hook' } }]); }
+			} : undefined));
+			return true;
+		}));
+		server = await createTestServer({ handler: { ...realtime(), upgrade: () => users.shift() ?? {} } });
+		const viewer = await connect({ id: 'viewer' });
+		const alice = await connect({ id: 'alice' });
+		const bob = await connect({ id: 'bob' });
+		await viewer.rpc('iso/notes', [], { stream: true });
+		const first = alice.rpc('iso/note', [['a1', 'a2']]);
+		await sleep(20);
+		await Promise.all([first, bob.rpc('iso/note', [['b1', 'b2']])]);
+		const ids = () => viewer.frames.filter(f => f.topic === 'notes' && f.event === 'created').map(f => f.data.id);
+		await until(() => ids().length === 6, 'six notes');
+		expect(ids().filter(id => !id.endsWith('-hook'))).toEqual(['a1', 'a2', 'b1', 'b2']);
+	});
+
+	it('delivers the event of a tenant without a socket while another one is over its egress ceiling', async () => {
+		__register('iso/feed', live.stream('feed', async () => [], { merge: 'crud', key: 'id' }));
+		server = await createTestServer({
+			egress: { windowMs: 60_000, tenant: { messages: 4 } },
+			handler: {
+				...realtime({ tenant: (user) => user.org }),
+				upgrade: () => users.shift() ?? {},
+				egressTenantOf: (topic) => (topic.startsWith('@t/') ? topic.slice(3, topic.indexOf('/', 3)) : null)
+			}
+		});
+		const bob = await connect({ id: 'bob', org: 'globex' });
+		await bob.rpc('iso/feed', [], { stream: true });
+		// The contexts a room alarm runs in.
+		const [acme, globex] = ['acme', 'globex'].map((org) => _buildPersistedCtx(server.platform, _getCtxHelpers(server.platform), org));
+		for (let i = 0; i < 4; i++) { acme.publish('feed', 'created', { id: i }); await sleep(1); }
+		acme.publish('feed', 'created', { id: 'over' });
+		globex.publish('feed', 'created', { id: 'alarm' });
+		await until(() => bob.frames.some((f) => f.data?.id === 'alarm'), 'the alarm event');
 	});
 
 	it('runs each onCommit hook in the AsyncLocalStorage scope of the handler that published', async () => {
