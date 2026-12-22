@@ -161,3 +161,36 @@ it('keeps the breaker closed when a client ends its upload and the driver report
 		breaker.destroy();
 	}
 });
+
+it('leaves a recovering breaker waiting when an upload ends and its handler returns', async () => {
+	const breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 10 });
+	let started, returned;
+	__register('files/probe', live.breaker({ breaker }, live.upload(async ctx => {
+		started?.();
+		try { return await sum(ctx); }
+		catch { setTimeout(returned, 0); }
+	})));
+	const send = __upload('files/probe');
+	const abandon = async end => {
+		const running = new Promise(resolve => { started = resolve; });
+		const done = new Promise(resolve => { returned = resolve; });
+		const upload = send(new ReadableStream({ start: controller => controller.enqueue(new Uint8Array(15e5)) }));
+		const outcome = upload.catch(error => error.code);
+		await running;
+		end(upload);
+		await done;
+		expect(breaker.state).toBe('probing');
+		return outcome;
+	};
+	try {
+		breaker.failure(new Error('storage unavailable'));
+		await expect.poll(() => breaker.state).toBe('probing');
+		await expect(abandon(upload => upload.cancel())).resolves.toBe('CANCELLED');
+		await expect(send(new Uint8Array(10).fill(1))).resolves.toBe(10);
+		expect(breaker.state).toBe('healthy');
+		breaker.failure(new Error('storage unavailable'));
+		await expect.poll(() => breaker.state).toBe('probing');
+		// Last in this file: the shared connection does not reopen.
+		await expect(abandon(() => connection.close())).resolves.toBe('CONNECTION_CLOSED');
+	} finally { breaker.destroy(); }
+});

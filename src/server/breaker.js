@@ -337,7 +337,8 @@ export const _breakerRegister = function breaker(options, fn) {
 		try {
 			const result = await (args.length === 0 ? target(ctx) : target(ctx, ...args));
 			if (attempt && !attempt.settle()) return result;
-			if (cb.success) cb.success();
+			// A handler that gave up on an ended upload returns without a verdict too.
+			if (cb.success && !(_uploadEnded(ctx) && _releaseNeutral(cb, release, admittedHealthy))) cb.success();
 			return result;
 		} catch (err) {
 			if (attempt && !attempt.settle(err)) throw err;
