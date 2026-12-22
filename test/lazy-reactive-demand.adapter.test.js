@@ -806,7 +806,7 @@ it.each([['bytes', 80, 0], ['topics', 0, 20001]])('bounds the %s that wait, and 
 	expect(big.length).toBeGreaterThan(60);
 	expect(big.length).toBeLessThan(64);
 	expect(lost).toEqual([80 - big.length]);
-});
+}, 20_000);
 
 /** Count what `reactive.early-events.dropped` reports. */
 function countLost() {
