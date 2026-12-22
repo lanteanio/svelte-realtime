@@ -70,7 +70,8 @@ function _registeredPath(ctx, wrapper, registered) {
 /** The text of a wrapper's handler, also of a proxy or a function with a `toString` of its own. @param {any} wrapper @returns {string} */
 const _sourceOf = wrapper => Function.prototype.toString.call(wrapper.__wrappedFn);
 
-/** @type {Map<string, Map<number, string>>} Budget names by handler source and size of the window. */
+const _OWN_BUDGETS = 100;
+/** @type {Map<string, Map<number, { name: string, own: number }>>} Shared budgets by handler source and size of the window. */
 const _sources = new Map();
 
 /**
@@ -81,7 +82,10 @@ const _sources = new Map();
  * others made around the same handler text, whatever route made them, because
  * a guard can make one for every route it protects. Windows of about the same
  * length count together, since one can be computed for each call. Others stay
- * apart: a short window would end the count of a long one.
+ * apart: a short window would end the count of a long one. Past a hundred
+ * around one handler text, wrappers are made while the server runs, such as one
+ * for each connection. They count together too, or connecting again would renew
+ * a budget and fill the table that all callers share.
  * @param {any} ctx
  * @param {Function} wrapper
  * @param {string | undefined} registered
@@ -92,14 +96,13 @@ export function _budgetPath(ctx, wrapper, registered, own, windowMs) {
 	const path = _registeredPath(ctx, wrapper, registered);
 	if (path) return path;
 	if (own.name) return own.name;
-	if (_isLasting(ctx, own)) return own.name = '/' + ++_budgets;
 	const source = _sourceOf(wrapper);
 	let sizes = _sources.get(source);
 	if (!sizes) _sources.set(source, sizes = new Map());
 	const size = Math.floor(Math.log2(windowMs));
-	let name = sizes.get(size);
-	if (!name) sizes.set(size, name = '/' + ++_budgets);
-	return own.name = name;
+	let shared = sizes.get(size);
+	if (!shared) sizes.set(size, shared = { name: '/' + ++_budgets, own: 0 });
+	return own.name = _isLasting(ctx, own) && shared.own++ < _OWN_BUDGETS ? '/' + ++_budgets : shared.name;
 }
 
 /**

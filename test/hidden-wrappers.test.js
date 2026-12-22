@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { close, live, guard, realtime, LiveError, __register, __registerCron, _clearCron, _resetIdempotencyStore, _resetRateLimits, _tickCron, setCronPlatform, unsubscribe } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
+import { _rateLimits } from '../src/server/state.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../src/shared/runtime.js';
 
 /** @type {any} */ let env;
@@ -198,6 +199,22 @@ it('counts limiters that calls create together', async () => {
 	env.register('path', { own: limit(1, () => 'own'), other: live(audited(limit(1, () => 'other', 60000, 'path/own'))) });
 	expect([await client.call('path/own'), await client.call('path/other')]).toEqual(['own', 'other']);
 	for (const name of ['', 'a b', 7]) expect(() => limit(1, () => 1, 1000, name)).toThrow(/name must be/);
+});
+
+it('does not give a caller a budget for each connection', async () => {
+	// What an open() hook does that makes a limiter and keeps it.
+	const connect = id => env.connect({ id, limiter: live.rateLimit({ points: 1, window: 60000 }, () => 'counted') });
+	env.register('conn', { hit: live(ctx => ctx.user.limiter(ctx)) });
+	let accepted = 0;
+	for (let i = 0; i < 300; i++) {
+		const client = connect('eve');
+		if (await answer(client.call('conn/hit')) === 'counted') accepted++;
+		client.disconnect();
+	}
+	expect(accepted).toBe(101);
+	expect(_rateLimits.size).toBe(101);
+	expect(await connect('bob').call('conn/hit')).toBe('counted');
+	expect(await answer(connect('bob').call('conn/hit'))).toBe('RATE_LIMITED');
 });
 
 it.each([
