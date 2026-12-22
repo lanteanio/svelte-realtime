@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { live, guard, LiveError, __directCall, _clearCron, _tickCron, setCronPlatform } from '../src/server.js';
+import { live, guard, LiveError, __directCall, _clearCron, _tickCron, _resetRateLimits, setCronPlatform } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 import { _generateRegistry } from '../src/vite/codegen-registry.js';
 
@@ -421,6 +421,7 @@ it('keeps the marks that dispatch reads out of the shared lookup', async () => {
 			upload: live.upload(size)
 		});
 		const client = env.connect({ id: 'user' });
+		live.rateLimits({ default: limit });
 		Object.setPrototypeOf(view, new Proxy(lookup, {
 			get(target, key, receiver) {
 				if (typeof key === 'string' && key.startsWith('__')) slow.push(key);
@@ -435,6 +436,7 @@ it('keeps the marks that dispatch reads out of the shared lookup', async () => {
 		expect(slow, 'add these to the marks _exportPrototype() answers itself').toEqual([]);
 	} finally {
 		Object.setPrototypeOf(view, lookup);
+		_resetRateLimits();
 		env.cleanup();
 	}
 });

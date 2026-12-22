@@ -1826,7 +1826,7 @@ function _exportPrototype(parent) {
 		}
 	}));
 	// Dispatch reads these on every call. Answer them before the proxy.
-	for (const key of ['__lazy', '__isStream', '__deprecated', '__maxBinarySize']) {
+	for (const key of ['__lazy', '__isStream', '__deprecated', '__maxBinarySize', '__isRateLimited']) {
 		Object.defineProperty(view, key, { value: undefined, writable: true });
 	}
 	if (parent !== null) _exportPrototypes.set(parent, view);
