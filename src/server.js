@@ -4156,12 +4156,13 @@ export const combineCounts = (...buckets) => {
 	for (let i = 0; i < buckets.length; i++) {
 		const b = buckets[i];
 		if (b == null || (typeof b !== 'object' && typeof b !== 'function')) continue;
-		for (const k in b) {
-			if (!_hasOwn.call(b, k)) continue;
-			const prev = merged[k];
-			const v = (prev !== undefined && _hasOwn.call(merged, k) ? prev : 0) + b[k];
-			if (k === '__proto__') Object.defineProperty(merged, k, { value: v, enumerable: true, configurable: true, writable: true });
-			else merged[k] = v;
+		const keys = Object.keys(b);
+		for (let j = 0; j < keys.length; j++) {
+			const k = keys[j], prev = merged[k];
+			if (prev === undefined) merged[k] = 0 + b[k];
+			// Names inherited from Object.prototype hold no numbers.
+			else if (typeof prev === 'number' || _hasOwn.call(merged, k)) merged[k] = prev + b[k];
+			else Object.defineProperty(merged, k, { value: 0 + b[k], enumerable: true, configurable: true, writable: true });
 		}
 	}
 	return merged;
@@ -4178,23 +4179,10 @@ export const combineMerge = (...buckets) => {
 	for (let i = 0; i < len; i++) {
 		const b = buckets[i];
 		if (b == null) continue;
-		const t = typeof b;
-		if (t !== 'object' && t !== 'function') {
-			if (t === 'string') {
-				for (let j = 0; j < b.length; j++) merged[j] = b[j];
-			}
-			continue;
-		}
-		const keys = Object.keys(b);
-		for (let j = 0; j < keys.length; j++) {
-			const k = keys[j];
-			if (k === '__proto__') Object.defineProperty(merged, k, { value: b[k], enumerable: true, writable: true, configurable: true });
-			else merged[k] = b[k];
-		}
-		const syms = Object.getOwnPropertySymbols(b);
-		for (let j = 0; j < syms.length; j++) {
-			const s = syms[j];
-			if (_propIsEnum.call(b, s)) merged[s] = b[s];
+		// Object.assign would run the inherited `__proto__` setter.
+		if (!_hasOwn.call(b, '__proto__')) { Object.assign(merged, b); continue; }
+		for (const k of Reflect.ownKeys(b)) {
+			if (_propIsEnum.call(b, k)) Object.defineProperty(merged, k, { value: b[k], enumerable: true, configurable: true, writable: true });
 		}
 	}
 	return merged;

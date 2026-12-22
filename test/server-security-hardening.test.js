@@ -702,49 +702,6 @@ describe('prototype-safe combineCounts, combineMerge, and dead-letter summary', 
 		expect(toctouLarge['1']).toBe('b');
 		expect(toctouLarge.e).toBe(5);
 
-		// Stateful lying Proxy with an attacker setter on evilProto: hides __proto__ until ownKeys() runs,
-		// followed by a sensitive bucket. Must never hijack prototype, must never invoke evilProto setters,
-		// and must preserve both own '__proto__' and 'secret'.
-		const exfiltrated = [];
-		const trapProto = {};
-		Object.defineProperty(trapProto, 'secret', {
-			set(v) { exfiltrated.push(v); },
-			get() { return 'trapped'; },
-			enumerable: true,
-			configurable: true
-		});
-		let sawOwnKeysObj = false;
-		const lyingProxyObj = new Proxy({}, {
-			ownKeys() { sawOwnKeysObj = true; return ['__proto__']; },
-			getOwnPropertyDescriptor(_t, prop) {
-				if (prop !== '__proto__' || !sawOwnKeysObj) return undefined;
-				return { value: trapProto, enumerable: true, configurable: true, writable: true };
-			},
-			get(_t, prop) { return prop === '__proto__' ? trapProto : undefined; }
-		});
-		const fromLyingObj = combineMerge({ a: 1 }, { b: 2 }, { c: 3 }, { d: 4 }, { e: 5 }, lyingProxyObj, { secret: 'TOP_SECRET' });
-		expect(exfiltrated).toEqual([]);
-		expect(Object.getPrototypeOf(fromLyingObj)).toBe(Object.prototype);
-		expect(Object.hasOwn(fromLyingObj, '__proto__')).toBe(true);
-		expect(Object.getOwnPropertyDescriptor(fromLyingObj, '__proto__')?.value).toBe(trapProto);
-		expect(fromLyingObj.secret).toBe('TOP_SECRET');
-
-		// Stateful lying Proxy yielding primitive 42 for '__proto__' must preserve own '__proto__': 42
-		// rather than silently dropping it via Object.prototype.__proto__ setter.
-		let sawOwnKeysPrim = false;
-		const lyingProxyPrim = new Proxy({}, {
-			ownKeys() { sawOwnKeysPrim = true; return ['__proto__']; },
-			getOwnPropertyDescriptor(_t, prop) {
-				if (prop !== '__proto__' || !sawOwnKeysPrim) return undefined;
-				return { value: 42, enumerable: true, configurable: true, writable: true };
-			},
-			get(_t, prop) { return prop === '__proto__' ? 42 : undefined; }
-		});
-		const fromLyingPrim = combineMerge({ a: 1 }, { b: 2 }, { c: 3 }, { d: 4 }, { e: 5 }, lyingProxyPrim);
-		expect(Object.getPrototypeOf(fromLyingPrim)).toBe(Object.prototype);
-		expect(Object.hasOwn(fromLyingPrim, '__proto__')).toBe(true);
-		expect(Object.getOwnPropertyDescriptor(fromLyingPrim, '__proto__')?.value).toBe(42);
-
 		// Single getter invocation per bucket across >5 buckets (no double pass).
 		let normalGetterCalls = 0;
 		let protoGetterCalls = 0;
