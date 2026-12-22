@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, uti
 import { join, resolve } from 'node:path';
 import ts from 'typescript';
 import * as realtime from '../src/vite.js';
+import { inventoryMarkdown } from '../scripts/check-doc-code.js';
 import { npmCli } from '../scripts/check-lockfiles.js';
 import { execFileSync, PROCESS_TEST_TIMEOUT } from './process-fixtures.js';
 
@@ -1508,3 +1509,66 @@ breakerOuter.with;
 	realtime.generateTypes({ root });
 	expect(diagnostics(root)).toEqual([]);
 }, 60000);
+
+describe('inline live() parameters without a type', { timeout: 60000 }, () => {
+	const modes = {
+		'strict TypeScript': ['ts', { strict: true }],
+		'strict TypeScript with implicit any': ['ts', { strict: true, noImplicitAny: false }],
+		'TypeScript without strict': ['ts', { strict: false }],
+		'strict JavaScript': ['js', { strict: true, allowJs: true, checkJs: true }],
+		'JavaScript without strict': ['js', { strict: false, allowJs: true, checkJs: true }]
+	};
+	const always = Object.keys(modes);
+	const strict = always.filter(mode => mode.startsWith('strict'));
+	const noImplicitAny = ['strict TypeScript', 'strict JavaScript'];
+	const notLooseJs = always.filter(mode => mode !== 'JavaScript without strict');
+	/** Handler source, and the modes in which the upgrade guide says that it fails. */
+	const forms = [
+		['(...args) => args[1]', noImplicitAny],
+		['(...[ctx, id]) => id', noImplicitAny],
+		['(ctx, ...ids) => ids[0]', always],
+		['(ctx, ...ids) => ids[0].name', always],
+		['(ctx, ...[a, b]) => [a, b]', always],
+		['(ctx, ...ids) => ids.length', []],
+		['(ctx, { page, size } = {}) => [page, size]', always],
+		['(ctx, { page = 1, size } = {}) => [page, size]', always],
+		['(ctx, { page = 1, size = 20 } = {}) => [page, size]', []],
+		['(ctx, opts = {}) => opts.page', notLooseJs],
+		['(ctx, opts = { page: 1 }) => opts.size', notLooseJs],
+		['(ctx, opts = { page: 1 }) => opts.page', []],
+		['(ctx, ids = []) => ids[0].name', strict],
+		['(ctx, ids = []) => ids.length', ['strict JavaScript']],
+		['(ctx, filter = null) => filter.name', strict],
+		['(ctx, filter = null) => filter', []],
+		['(ctx, limit = 5) => limit', []]
+	];
+	/** The names of the files that do not compile. */
+	function failing(root, extension, options, files) {
+		const paths = Object.entries(files).map(([name, content]) => source(root, name + '.' + extension, content));
+		const program = ts.createProgram(paths, { noEmit: true, skipLibCheck: true, types: [], target: ts.ScriptTarget.ES2022,
+			module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, ...options });
+		return [...new Set(ts.getPreEmitDiagnostics(program).map(({ file }) => file.fileName.replace(/^.*\/|\.\w+$/g, '')))];
+	}
+	const guide = inventoryMarkdown(readFileSync(new URL('../docs/0.6-upgrade.md', import.meta.url), 'utf8'))
+		.filter(({ section }) => section.endsWith('Inline RPC parameters without a type'));
+
+	it.each(always)('fails and passes as the upgrade guide says in %s', mode => {
+		const [extension, options] = modes[mode];
+		const files = Object.fromEntries(forms.map(([handler], index) =>
+			['form' + index, "import { live } from 'svelte-realtime/server';\nexport const handler = live(" + handler + ');\n']));
+		const fixes = guide.filter(({ language }) => language === extension);
+		expect(fixes).toHaveLength(1);
+		files.fixes = fixes[0].content;
+		const failed = failing(fixture(), extension, options, files);
+		expect(failed.map(name => forms[name.slice(4)]?.[0] ?? name).sort())
+			.toEqual(forms.filter(([, modes]) => modes.includes(mode)).map(([handler]) => handler).sort());
+	});
+
+	it('gives the client no arguments for a rest parameter without a type', () => {
+		const root = fixture();
+		source(root, 'calls.ts', "import { live } from 'svelte-realtime/server';\nexport const untyped = live((ctx, ...ids) => ids.length);\nexport const typed = live((ctx, ...ids: any[]) => ids.length);\n");
+		writeFileSync(join(root, 'consumer.ts'), "import { typed, untyped } from '$live/calls';\ntyped(1, 2);\nuntyped();\nuntyped(1);\n");
+		realtime.generateTypes({ root });
+		expect(diagnostics(root, 'src/live', { types: [] })).toMatchObject([{ code: 2554, line: 4 }]);
+	});
+});
