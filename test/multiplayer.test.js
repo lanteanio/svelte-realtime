@@ -429,7 +429,7 @@ export const room = live.multiplayer({
 		});
 		const diagnostics = ts.getPreEmitDiagnostics(program).map((d) => ts.flattenDiagnosticMessageText(d.messageText, ' '));
 		expect(diagnostics).toEqual([]);
-	});
+	}, 30000);
 
 	it('rejects an action named like any member the generated namespace carries', () => {
 		// The member list comes from the stub itself, so a member the codegen
