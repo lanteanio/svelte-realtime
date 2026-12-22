@@ -31,3 +31,59 @@ Initialization waits for that promise. Calling `live.configureRevocation({ trans
 The result is `{ closed, relayed, reason }`. Only local closes count toward `closed`. A successful transport publish sets `relayed` to `true` even if a peer never receives the command. If the publish fails, the call rejects after the local closes.
 
 Delivery is not durable. Each worker remembers the last 4,096 command IDs and can no longer detect a replay once it evicts an ID.
+
+## Several servers
+
+A server that is reconnecting when the command is published keeps its connections open. If every tab has to close, use `createRevocation` from `svelte-adapter-uws-extensions/redis/revocation`. It stores each command in Redis until every worker has processed it.
+
+| | `live.revoke` | `createRevocation` |
+| --- | --- | --- |
+| Targets | User, session or tenant | One identity per connection, taken from the user data |
+| Stay connected | `excludeSessionId` | `keep`, a socket on this worker |
+| Workers of one server | Built in | Through Redis |
+| Other servers | Through your transport, once and without a retry | Through Redis, also after a lost connection |
+| Connection that opens just after the command | Check the credentials at open | Refused for `windowMs` |
+
+```js
+// src/lib/server/revocations.js
+import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
+import { createRevocation } from 'svelte-adapter-uws-extensions/redis/revocation';
+
+export const revocations = createRevocation(createRedisClient(), {
+  key: (user) => user.userId,
+  workerId: process.env.REVOCATION_WORKER_ID, // unique and the same after a restart
+  secret: Buffer.from(process.env.REVOCATION_KEY, 'base64') // the same 32 or more random bytes everywhere
+});
+```
+
+```js
+// src/hooks.ws.js
+import { realtime } from 'svelte-realtime/server';
+import { revocations } from '#lib/server/revocations.js';
+
+const hooks = realtime();
+export const { message, unsubscribe } = hooks;
+
+export async function init(ctx) {
+  await hooks.init(ctx);
+  await revocations.ready();
+}
+
+export function open(ws, ctx) {
+  if (revocations.hooks.open(ws)) return hooks.open(ws, ctx);
+}
+
+export async function close(ws, ctx) {
+  await hooks.close(ws, ctx);
+  revocations.hooks.close(ws, ctx);
+}
+
+export async function shutdown(ctx) {
+  await hooks.shutdown(ctx);
+  await revocations.destroy();
+}
+```
+
+Then call `await revocations.revoke(userId, { reason: 'user_banned' })`. If user IDs are unique only within a tenant, put the tenant into `key` too.
+
+The two do not know of each other, and both close with 4403. An app may use both, for example `live.revoke` to sign out one session and `createRevocation` for a ban. See [Redis identity revocation](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/docs/redis-revocation.md) for all options. `svelte-adapter-uws/plugins/revocation` exports a function of the same name that reaches only its own worker.

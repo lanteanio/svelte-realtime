@@ -43,22 +43,44 @@ elsewhere.
 Without the option, nothing changes: subscription admission and native
 delivery behave as before.
 
-<!-- doc-code: ambient names="db" -->
 ```js
 // src/hooks.ws.js
 import { realtime } from 'svelte-realtime/server';
+// A Set of session IDs and a Map of event ID to a Set of user IDs, in memory.
+import { revokedSessions, scannersOf } from '#lib/server/access.js';
 
 export const { open, close, message, unsubscribe, init, shutdown } = realtime({
-  async authorizeDelivery(ctx, delivery) {
+  authorizeDelivery(ctx, delivery) {
     // Read current state; never trust what was true at subscribe time.
-    const session = await db.sessions.find(ctx.user?.sessionId);
-    if (!session || session.revoked) return false;
+    if (!ctx.user?.sessionId || revokedSessions.has(ctx.user.sessionId)) return false;
     if (delivery.kind === 'request') return false;
     if (delivery.rpc === 'checkin/scans') {
       const [eventId] = delivery.args;
-      return db.scanners.isAssigned(ctx.user.id, eventId);
+      return scannersOf.get(eventId)?.has(ctx.user.id) === true;
     }
     return delivery.topic === 'announcements';
+  }
+});
+```
+
+Answer from memory and without `await`. The policy runs for every message to
+every recipient: one publish to 1,000 subscribers is 1,000 calls. Load the
+access state before the server accepts connections, and apply every change to it
+on each worker.
+
+A policy may also return a promise. This is the expensive way: here each message
+costs one query per recipient, and [later messages to that connection
+wait](#answers-and-closes) until it is answered.
+
+<!-- doc-code: ambient names="db" -->
+```js
+import { realtime } from 'svelte-realtime/server';
+
+const hooks = realtime({
+  async authorizeDelivery(ctx, delivery) {
+    if (delivery.rpc !== 'checkin/scans') return false;
+    const [eventId] = delivery.args;
+    return db.scanners.isAssigned(ctx.user.id, eventId);
   }
 });
 ```
@@ -160,6 +182,10 @@ and the policy; publish and send through the platform instead.
 
 This is per-delivery authorization, not a notification that access changed:
 an idle connection that lost access is closed on its next refused delivery.
-With a policy installed, a publish walks every local connection instead of
-using the native topic fan-out, so enable it only where access can change
-while a subscription is open.
+With a policy installed, a publish admits each subscriber of the topic in
+JavaScript instead of using the native topic fan-out, so enable it only where
+access can change while a subscription is open. `svelte-adapter-uws` versions
+later than 0.6.0-next.99 visit only the subscribers of the topic. They look
+through all connections of the worker only when some joined past the adapter,
+for example with a raw `ws.subscribe`. Version 0.6.0-next.99 looks through all
+connections on every publish.

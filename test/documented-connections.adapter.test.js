@@ -218,6 +218,36 @@ it('tells clients about an open breaker with the hooks file of the Redis guide',
 	await expect.poll(() => health.value, { timeout: 5000 }).toBe('healthy');
 });
 
+it('stops deliveries as soon as the state in memory changes with the policy of the guide', async () => {
+	const revokedSessions = new Set();
+	const scannersOf = new Map([['e1', new Set(['ann', 'ben'])]]);
+	const hooks = await runExample(findExample('docs/delivery-authorization.md', 'revokedSessions.has('), {
+		...modules, '#lib/server/access.js': { revokedSessions, scannersOf }
+	});
+	__register('checkin/scans', live.public(live.stream((ctx, eventId) => 'scans:' + eventId, async () => [], { merge: 'crud', key: 'id' })));
+	const server = await serve({ ...hooks, upgrade: ({ url }) => {
+		const id = new URL(url, 'http://localhost').searchParams.get('user');
+		return { id, sessionId: 's-' + id };
+	} });
+	const open = async (user) => {
+		const tab = await openTab(server, user);
+		const scans = tab.watch(tab.__stream('checkin/scans', { merge: 'crud', key: 'id' }, true)('e1'));
+		await expect.poll(() => scans.value).toEqual([]);
+		return () => scans.value.map(({ id }) => id);
+	};
+	const ann = await open('ann');
+	const ben = await open('ben');
+	publish('scans:e1', 'created', { id: 1 });
+	await expect.poll(() => [ann(), ben()]).toEqual([[1], [1]]);
+	scannersOf.get('e1').delete('ben');
+	publish('scans:e1', 'created', { id: 2 });
+	await expect.poll(ann).toEqual([1, 2]);
+	revokedSessions.add('s-ann');
+	publish('scans:e1', 'created', { id: 3 });
+	await pause(200);
+	expect([ann(), ben()]).toEqual([[1, 2], [1]]);
+});
+
 it('shows the documentation of configure on hover', () => {
 	const path = fileURLToPath(new URL('../src/client.d.ts', import.meta.url));
 	const service = ts.createLanguageService({

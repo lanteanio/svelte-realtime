@@ -92,6 +92,10 @@ subscription slot. Ordinary cross-instance delivery works without it. The
 breaker opens after five failed Redis commands in a row by default. An instance
 that only receives sends no commands, so its clients see no notice.
 
+## Close connections on every server
+
+The bus does not carry `live.revoke`. See [revocation on several servers](revoke.md#several-servers).
+
 ## Watch topics on a sharded bus
 
 With `redis/sharded-pubsub`, `realtime({ bus })` loads watcher declarations at

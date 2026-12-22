@@ -1,6 +1,6 @@
 # Right to erasure (`live.forget`)
 
-Call `live.forget(userId, opts)` from trusted server code after checking authorization. Revoke access first to prevent new activity. Realtime erases framework state and purges the durable stores you configure.
+Call `live.forget(userId, opts)` from trusted server code after checking authorization. [Revoke access first](revoke.md) to prevent new activity, [on every server](revoke.md#several-servers) if you run more than one. Realtime erases framework state and purges the durable stores you configure.
 
 - Supply `tenantId` if you use a tenant resolver, a `configureForget` store or a webhook dead-letter store. Use `tenantId: null` for untenanted state.
 - On a cluster, [start a durable erasure consumer on each worker](erasure-jobs.md#cluster-erasure) before serving requests. A call waits for all workers and includes `job` and `workers` alongside the counts.
