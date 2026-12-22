@@ -53,6 +53,8 @@ Inspect `failure.current` for details. WebSocket failures include `{ kind, class
 
 The extensions package's pub/sub bus circuit breaker can publish `degraded` and `recovered` events on `__realtime`. The WebSocket may stay open throughout the outage.
 
+The client needs no setup. The server has to [give the bus a `breaker` and call `bus.hooks.open(ws, ctx)`](redis.md#tell-clients-about-a-redis-outage) in its `open` hook. Without both, no notice arrives.
+
 - On `degraded`, `degradation.current.active` becomes `true` even without mitigation. Check `mitigation.streams` and `mitigation.rpcs` for affected operations.
 - On `recovered`, the outage ends and mitigation clears. Clear your retry deadline and apply any `recovery.clearCache` and `recovery.refetch` hints.
 

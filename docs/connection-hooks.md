@@ -5,27 +5,33 @@ Use `configure()` on the client to react to WebSocket connection state changes.
 ```svelte
 <!-- src/routes/+layout.svelte -->
 <script>
+  import { invalidateAll } from '$app/navigation';
   import { configure } from 'svelte-realtime/client';
 
+  let dropped = false;
+
   configure({
-    onConnect() {
-      // Reconnected after a drop
-      invalidateAll();
-    },
     onDisconnect() {
+      dropped = true;
       showBanner('Connection lost, reconnecting...');
+    },
+    onConnect() {
+      if (!dropped) return; // the first connection
+      dropped = false;
+      hideBanner();
+      invalidateAll();
     }
   });
 </script>
 ```
 
-Call `configure()` once at app startup. The hooks fire on state transitions only (not on the initial connection).
+Call `configure()` once at app startup. `onConnect` fires when the connection opens: the first time when `configure()` ran before the socket opened, and after every reconnect. In a hidden tab the first `onConnect` waits until the tab becomes visible. A reconnect while the tab is hidden fires `onConnect` at once and sends queued offline calls in the background. Hiding or showing the tab over the same socket fires nothing.
 
 | Option | Description |
 |---|---|
 | `url` | Full WebSocket URL for cross-origin or native app usage (e.g. `'wss://api.example.com/ws'`) |
 | `auth` | Set `true` or a custom path to run an HTTP preflight before each upgrade. Cookies from `authenticate` then reach clients behind Cloudflare Tunnel or other proxies that drop `Set-Cookie` on 101 responses. |
-| `onConnect()` | Called when the WebSocket connection opens after a reconnect |
+| `onConnect()` | Called when the WebSocket connection opens: the first connection (once the tab is visible) and every reconnect |
 | `onDisconnect()` | Called when the WebSocket connection closes |
 | `timeout` | App-wide RPC timeout in ms (default `30000`). Function declarations override it; per-call `.with({ timeout })` takes precedence over both. |
 | `rpc.maxPending` | Calls that may await a response at once (default `256`, `0` disables); one more rejects at once with `OVERLOADED`, `scope: 'client'`, unsent. See [RPC admission](rpc-admission.md). |

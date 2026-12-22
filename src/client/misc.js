@@ -1127,6 +1127,11 @@ function _ensurePushDispatcher() {
  * multiplexes by event name so apps install one handler per event without
  * overwriting each other.
  *
+ * A push to `{ userId }` or `{ sessionId }` goes only to the newest connection,
+ * so register the handler where every tab runs it, for example in the root
+ * `+layout.svelte`. A newest tab that never called `onPush` drops the request:
+ * `live.push` rejects with `TIMEOUT` and `live.notify` is lost.
+ *
  * @param {string} event
  * @param {(data: any) => any | Promise<any>} handler
  * @returns {() => void} Unsubscribe function.
@@ -1135,9 +1140,10 @@ function _ensurePushDispatcher() {
  * ```js
  * import { onPush } from 'svelte-realtime/client';
  *
- * onPush('confirm-delete', async ({ itemId }) => {
+ * // In the root +layout.svelte
+ * $effect(() => onPush('confirm-delete', ({ itemId }) => {
  *   return { confirmed: confirm('Delete item ' + itemId + '?') };
- * });
+ * }));
  * ```
  */
 export function onPush(event, handler) {

@@ -1,60 +1,18 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, it, vi } from 'vitest';
-import { createTestServer } from 'svelte-adapter-uws/testing';
+import { afterEach, expect, it } from 'vitest';
 import * as serverExports from '../src/server.js';
 import { _generateClientStubs } from '../src/vite/codegen-client.js';
 import { findExample, runExample } from './helpers/doc-example.js';
+import { cleanups, openTab, start, stopAll } from './helpers/example-app.js';
 
-const { __register, __registerAggregate, __registerEffect, live, onError, publish, realtime, _prepareHmr, _resetLifecycle } = serverExports;
+const { __register, __registerAggregate, __registerEffect, live, onError, publish } = serverExports;
 const modules = { 'svelte-realtime/server': serverExports };
-const cleanups = [];
-afterEach(async () => {
-	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-	_prepareHmr();
-	_resetLifecycle();
-});
+afterEach(stopAll);
 
 const schema = (validate) => ({ '~standard': { version: 1, vendor: 'test', validate: (value) => ({ value: validate(value) }) } });
 const example = (text) => findExample('src/server.d.ts', text);
-
-/** A server on which `?user=` and `?org=` of the socket URL sign the connection in. */
-async function start(options) {
-	const hooks = realtime({
-		...options,
-		upgrade({ url }) {
-			const query = new URL(url, 'http://localhost').searchParams;
-			return { id: query.get('user') ?? undefined, organization_id: query.get('org') ?? undefined, name: query.get('user') };
-		}
-	});
-	const server = await createTestServer({
-		handler: {
-			...hooks,
-			open(ws, ctx) {
-				hooks.open(ws, ctx);
-				serverExports.enableSignals(ws);
-			}
-		}
-	});
-	cleanups.push(() => server.close());
-	return server;
-}
-
-/** A tab of its own: a fresh adapter client and a fresh realtime client. */
-async function openTab(server, user, org = 'o1') {
-	vi.resetModules();
-	const { connect } = await import('svelte-adapter-uws/client');
-	const client = await import('../src/client.js');
-	const connection = connect({ url: `${server.wsUrl}?user=${user}&org=${org}` });
-	cleanups.push(() => connection.close());
-	const watch = (store) => {
-		const seen = { value: undefined };
-		cleanups.push(store.subscribe((value) => { seen.value = value; }));
-		return seen;
-	};
-	return { ...client, watch };
-}
 
 it.each([
 	['heavyWork(input)', 'buildReport'],

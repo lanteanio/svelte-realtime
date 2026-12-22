@@ -38,15 +38,20 @@ if (reply.confirmed) await actuallyDelete(42);
 ```
 
 ```svelte
-<!-- Client: register handlers per event -->
+<!-- src/routes/+layout.svelte: register handlers per event -->
 <script>
   import { onPush } from 'svelte-realtime/client';
+  let { children } = $props();
 
-  onPush('confirm-delete', async ({ itemId }) => {
+  $effect(() => onPush('confirm-delete', ({ itemId }) => {
     return { confirmed: confirm(`Delete item ${itemId}?`) };
-  });
+  }));
 </script>
+
+{@render children()}
 ```
+
+**Register every handler in every tab**, for example in the root layout. A push to a `userId` or `sessionId` goes only to the newest connection. If that tab never called `onPush`, it drops the request without a reply: `live.push` rejects with `TIMEOUT` and `live.notify` is lost, even if an older tab has the handler. A tab with handlers for other events only answers at once with an error that names the missing event. To reach every open tab, publish to a per-user topic.
 
 The default identifier reads `ws.getUserData()?.user_id ?? ws.getUserData()?.userId`. Override for custom userData shapes:
 
@@ -61,7 +66,7 @@ Rejects with a typed `LiveError` so callers can discriminate via `err.code` inst
 | ------------- | --------------------------------------------------------------------------------------------- |
 | `VALIDATION`  | Bad target / event / options / `timeoutMs` (caught at the call site, before any wire I/O).   |
 | `NOT_FOUND`   | No connection registered for the userId (and no `remoteRegistry` is configured).             |
-| `TIMEOUT`     | Recipient did not reply within `timeoutMs` (default 5000ms).                                  |
+| `TIMEOUT`     | Recipient did not reply within `timeoutMs` (default 5000ms), or its newest tab has no `onPush` handler at all. |
 
 ```js
 import { live, LiveError } from 'svelte-realtime/server';
@@ -73,7 +78,7 @@ try {
   if (err instanceof LiveError) {
     switch (err.code) {
       case 'NOT_FOUND': /* user has no active connection */ break;
-      case 'TIMEOUT':   /* recipient saw the prompt but didn't respond */ break;
+      case 'TIMEOUT':   /* no answer in time, or the newest tab has no onPush handler */ break;
       case 'VALIDATION': /* bad arguments - programmer error, surface in dev only */ break;
     }
   }

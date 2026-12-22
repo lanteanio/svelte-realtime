@@ -63,10 +63,36 @@ still receives the wrapped data. With older buses that omit this method,
 observers receive whatever the bus passes to the platform, including any
 wrapper it uses for explicit commit callbacks.
 
-Health notifications are opt-in. To enroll a socket in the broadcast bus's
-system channel, keep the Realtime `open(ws, ctx)` call and also call
-`bus.hooks.open(ws, ctx)`. This uses a subscription slot. Ordinary
-cross-instance delivery works without this extra subscription.
+## Tell clients about a Redis outage
+
+The client's [`health` and `degradation` stores](connection-state.md) follow
+notices from the bus. They are opt-in and need two things on the server: a bus
+with a `breaker`, and a call to `bus.hooks.open(ws, ctx)` next to the Realtime
+`open`. Without both, `health` stays `'healthy'` during an outage.
+
+```js
+// src/hooks.ws.js
+import { realtime } from 'svelte-realtime/server';
+import { createCircuitBreaker } from 'svelte-adapter-uws-extensions/breaker';
+import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
+import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
+
+const bus = createPubSubBus(createRedisClient(), { breaker: createCircuitBreaker() });
+const hooks = realtime({ bus });
+export const { init, message, close, unsubscribe, shutdown } = hooks;
+
+export function open(ws, ctx) {
+  hooks.open(ws, ctx);
+  bus.hooks.open(ws, ctx);
+}
+```
+
+The extra call subscribes the socket to the bus's system channel, which uses a
+subscription slot. Ordinary cross-instance delivery works without it. The
+breaker opens after five failed Redis commands in a row by default. An instance
+that only receives sends no commands, so its clients see no notice.
+
+## Watch topics on a sharded bus
 
 With `redis/sharded-pubsub`, `realtime({ bus })` loads watcher declarations at
 startup and follows the sources of flags, effects, derived streams and

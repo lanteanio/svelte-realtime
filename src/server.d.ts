@@ -1488,9 +1488,10 @@ export interface CreateMessageOptions {
 	 * uses the adapter-forwarded value directly - one parse total), and
 	 * hands the parsed value to this callback.
 	 *
-	 * Dispatch by `msg.type` inside the callback. Plugin-layer hooks
-	 * (`cursor.hooks.message`, future presence/typing) consume the parsed
-	 * value so user wiring doesn't re-parse on every frame.
+	 * Hand every frame to the `hooks.message` of each cursor and presence
+	 * instance you created with `createCursor` and `createPresence`, from the
+	 * adapter's plugins or the Redis extensions. Each ignores what is not its
+	 * own. Pass the value as `data` and as `msg`: together all of them read it.
 	 *
 	 * Frames that don't look like a JSON object (first byte not `{`),
 	 * fail to parse, or sit at nesting depth greater than `maxJsonDepth`,
@@ -1503,8 +1504,9 @@ export interface CreateMessageOptions {
 	 * ```js
 	 * createMessage({
 	 *   onJsonMessage(ws, msg, platform) {
-	 *     if (msg.type === 'cursor') cursor.hooks.message(ws, { data: msg, platform });
-	 *     else if (msg.type === 'presence-snapshot') presence.hooks.message(ws, { data: msg, platform });
+	 *     const ctx = { data: msg, msg, platform };
+	 *     cursors.hooks.message(ws, ctx);
+	 *     presence.hooks.message(ws, ctx);
 	 *   }
 	 * })
 	 * ```
@@ -7459,9 +7461,9 @@ export interface RealtimeConfig {
 	 * (which runs the guard / access filter / tenant scoping, then subscribes
 	 * the socket). This closes the bypass where a client subscribes directly to
 	 * a topic it was never granted - a private room, another tenant's channel -
-	 * and receives its fan-out. realtime's own client never sends such raw
-	 * frames (it attaches server-managed topics without a wire subscribe), so
-	 * pure-realtime apps see no behavior change. Startup (`init`) fails closed
+	 * and receives its fan-out. realtime's streams never send such raw
+	 * frames (they attach server-managed topics without a wire subscribe). The
+	 * client export that does is `onDerived`. Startup (`init`) fails closed
 	 * when the adapter cannot confirm strict support, and `open`, `subscribe`,
 	 * `subscribeBatch`, `message`, `createMessage` and `handleRpc` close an
 	 * unarmed connection with code 1011. Set `false` only for a hybrid app

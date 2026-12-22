@@ -417,9 +417,9 @@ export const state = {
 	 * runs the guard / access filter / tenant scoping and then
 	 * `platform.subscribe`). This closes the bypass where a client subscribes
 	 * directly to a topic it was never granted - a private room, another
-	 * tenant's channel - and receives its fan-out. realtime's own client never
-	 * sends such raw frames (it attaches server-managed topics without a wire
-	 * subscribe), so pure-realtime apps see no behavior change. Set
+	 * tenant's channel - and receives its fan-out. realtime's streams
+	 * never send such raw frames (they attach server-managed topics without a
+	 * wire subscribe). The client export that does is `onDerived`. Set
 	 * `realtime({ authorizeWireSubscribe: false })` only for a hybrid app that
 	 * deliberately uses raw client-initiated adapter subscriptions and gates
 	 * them another way. @type {boolean}

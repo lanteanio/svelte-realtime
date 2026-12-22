@@ -705,19 +705,6 @@ export function __upload<T = any>(path: string, defaults?: { timeout?: number })
 ) => UploadHandle<T>;
 
 /**
- * Configure client-side connection hooks.
- *
- * @example
- * ```js
- * import { configure } from 'svelte-realtime/client';
- *
- * configure({
- *   onConnect() { console.log('Connected'); },
- *   onDisconnect() { console.log('Disconnected'); }
- * });
- * ```
- */
-/**
  * An entry in the offline mutation queue.
  */
 export interface OfflineEntry {
@@ -732,6 +719,19 @@ export interface OfflineEntry {
 	readonly idempotencyKey?: string;
 }
 
+/**
+ * Configure client-side connection hooks.
+ *
+ * @example
+ * ```js
+ * import { configure } from 'svelte-realtime/client';
+ *
+ * configure({
+ *   onConnect() { console.log('Connected'); },
+ *   onDisconnect() { console.log('Disconnected'); }
+ * });
+ * ```
+ */
 export function configure(config: {
 	/** Upload framing and backpressure, in bytes. */
 	upload?: {
@@ -769,7 +769,7 @@ export function configure(config: {
 	 * @example configure({ auth: true })
 	 */
 	auth?: boolean | string;
-	/** Called when the WebSocket connection opens (not on initial connect, only reconnects). */
+	/** Called when the WebSocket connection opens: the first open after `configure()`, once a hidden tab is visible, and every reconnect, also while hidden. Showing or hiding the tab is not a reconnect. */
 	onConnect?(): void;
 	/** Called when the WebSocket connection closes. */
 	onDisconnect?(): void;
@@ -1046,17 +1046,26 @@ export function onSignal(callback: (event: string, data: any) => void): () => vo
  * multiplexes by event name so apps install one handler per event without
  * overwriting each other.
  *
+ * A push to `{ userId }` or `{ sessionId }` goes only to the newest connection,
+ * so register the handler where every tab runs it, for example in the root
+ * `+layout.svelte`. A newest tab that never called `onPush` drops the request:
+ * `live.push` rejects with `TIMEOUT` and `live.notify` is lost.
+ *
  * @returns Unsubscribe function.
  *
  * @example
  * ```svelte
+ * <!-- src/routes/+layout.svelte -->
  * <script>
  *   import { onPush } from 'svelte-realtime/client';
+ *   let { children } = $props();
  *
- *   onPush('confirm-delete', async ({ itemId }) => {
+ *   $effect(() => onPush('confirm-delete', ({ itemId }) => {
  *     return { confirmed: confirm(`Delete item ${itemId}?`) };
- *   });
+ *   }));
  * </script>
+ *
+ * {@render children()}
  * ```
  */
 export function onPush<TData = any, TReply = any>(
@@ -1173,15 +1182,32 @@ export const __devtools: {
  * The adapter's `onDerived`, with its topic stores on the connection this client
  * is bound to, so after a close for good it opens no new connection.
  *
+ * With `realtime()` it receives only topics the server has already subscribed
+ * this connection to: while a stream on that topic is open, or after server code
+ * called `platform.subscribe(ws, topic)`. Any other topic is denied with
+ * `FORBIDDEN` and the store stays `null`. With a tenant resolver that includes
+ * the name of an open stream, because its topic has a tenant prefix.
+ *
+ * To follow a changing room, use a dynamic stream. It subscribes on the server,
+ * runs the stream's access check and loads the current rows.
+ *
  * @param topicFn - Function that computes the topic from the store value
  * @param store - Readable store whose value drives the topic
  *
  * @example
  * ```svelte
  * <script>
- *   import { onDerived } from 'svelte-realtime/client';
- *   const messages = onDerived((id) => `room:${id}`, roomId);
+ *   import { roomMessages } from '$live/rooms';
+ *   let { roomId } = $props();
+ *   const messages = $derived(roomMessages(roomId));
  * </script>
+ * ```
+ *
+ * @example
+ * ```js
+ * // The last raw event of a topic that a stream on this page already holds.
+ * // roomId is a Svelte store.
+ * const lastEvent = onDerived((id) => `chat:${id}`, roomId);
  * ```
  */
 export function onDerived<T = unknown>(
@@ -1349,13 +1375,12 @@ export function hueForKey(key: string): number;
  * <script>
  *   import { quiescent } from 'svelte-realtime/client';
  *   import { auditFeed, presence, reactions } from '$live/dashboard';
- *   const a = auditFeed.subscribe(/ * ... * /);
  * </script>
  *
  * {#if !quiescent.current}
  *   <Spinner />
  * {/if}
- * <Dashboard />
+ * <Dashboard audit={auditFeed.current} online={presence.current} reactions={reactions.current} />
  * ```
  *
  * @example
@@ -1364,8 +1389,13 @@ export function hueForKey(key: string): number;
  * import { quiescent, status } from 'svelte-realtime/client';
  *
  * let prev = true;
+ * let up = false;
  * let sawDisconnect = false;
- * status.subscribe((s) => { if (s !== 'open') sawDisconnect = true; });
+ * status.subscribe((s) => {
+ *   // 'suspended' is a hidden tab whose connection is still open.
+ *   if (s === 'open' || s === 'suspended') up = true;
+ *   else if (up) sawDisconnect = true;
+ * });
  * quiescent.subscribe((q) => {
  *   if (q && !prev && sawDisconnect) {
  *     sawDisconnect = false;
@@ -1386,8 +1416,12 @@ export const quiescent: CurrentReadable<boolean>;
  * Used to render a "real-time updates paused - reconnecting" banner
  * when the upstream pub/sub bus's circuit breaker trips. The
  * extensions package's `createPubSubBus` publishes these events on
- * the default `__realtime` channel; this store surfaces them on the
- * client without wiring the topic by hand.
+ * the default `__realtime` channel.
+ *
+ * The client needs no wiring. The server has to give the bus a `breaker` and
+ * call `bus.hooks.open(ws, ctx)` next to the realtime `open`, otherwise no
+ * event arrives. See
+ * https://github.com/lanteanio/svelte-realtime/blob/dev/docs/redis.md#tell-clients-about-a-redis-outage
  *
  * Subscription is lazy: the realtime client only subscribes to
  * `__realtime` once a consumer first subscribes to this store. Apps
@@ -1442,6 +1476,11 @@ export interface DegradationRecovery extends DegradationNotice {
  * `recovery` carries the recovered-event hint. Sourced from the same `__realtime`
  * system events; when the degraded event was pushed with a jitter window, this store
  * updates after this client's local de-herd delay. Additive - `health` stays a string.
+ *
+ * The client needs no wiring. The server has to give the bus a `breaker` and
+ * call `bus.hooks.open(ws, ctx)` next to the realtime `open`, otherwise no
+ * event arrives. See
+ * https://github.com/lanteanio/svelte-realtime/blob/dev/docs/redis.md#tell-clients-about-a-redis-outage
  *
  * @example
  * ```svelte

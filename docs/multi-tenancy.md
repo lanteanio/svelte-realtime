@@ -179,6 +179,8 @@ Exporting the hooks from `realtime()` or a room's `.hooks` enables these
 checks by default. They protect room guards and other per-topic rules
 as well as tenant boundaries. Realtime's client attaches server-resolved
 stream topics without raw subscribe frames, so the checks add no wire traffic.
+The client export that does send them is `onDerived`: it receives only a topic
+the connection already holds.
 
 ## Arm strict mode before accepting connections
 

@@ -10,7 +10,7 @@ Import from `svelte-realtime/client`.
 | `configure(config)` | Connection hooks, offline queue, upload frame size, `volatileBackpressureBytes` |
 | `combine(...stores, fn)` | Multi-store composition |
 | `onSignal(userId, callback)` | Listen for point-to-point signals |
-| `onDerived` | Reactive derived topic subscription (the adapter's, on the bound connection) |
+| `onDerived` | Last raw event of a topic computed from a store (the adapter's, on the bound connection). It receives only topics the server has already subscribed this connection to, for example through an open stream. Any other topic is denied with `FORBIDDEN`. For a changing room use a [dynamic stream](dynamic-topics.md). |
 | `simulateOffline()` / `resumeOnline()` | Pause the connection as a dropped network would, and reconnect it ([Simulating offline](offline-queue.md#simulating-offline)) |
 
 **Stream store methods** (on `$live/` stream imports):

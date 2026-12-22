@@ -366,14 +366,18 @@ export const message = createMessage({
 ```js
 // After
 import { createMessage } from 'svelte-realtime/server';
-import { cursor } from '#lib/server/redis.js';
+import { cursors, presence } from '#lib/server/redis.js'; // createCursor(), createPresence()
 
 export const message = createMessage({
   onJsonMessage(ws, msg, platform) {
-    if (msg.type === 'cursor') cursor.hooks.message(ws, { data: msg, platform });
+    const ctx = { data: msg, msg, platform };
+    cursors.hooks.message(ws, ctx);
+    presence.hooks.message(ws, ctx);
   }
 });
 ```
+
+Hand every frame to both. Each ignores what is not its own. The clients also send `cursor-snapshot`, `cursor-viewport`, `presence-snapshot` and `presence-update` frames, and a reconnecting page is missing cursors and members without them.
 
 Two-tier lookup: (1) fast path uses the `msg` field forwarded by `svelte-adapter-uws@^0.5.3` (one parse total); (2) fallback parses locally for frames the adapter didn't fast-path (older adapter, > 8 KiB frame, or non-`{"ty` prefix). Frames that aren't JSON, can't parse, parse to a non-object, or exceed the depth cap (`maxJsonDepth`, default 64) fall through to `onUnhandled` with the original raw bytes. The adapter's `maxPayloadLength` (default 1 MB) is the structural size ceiling.
 
