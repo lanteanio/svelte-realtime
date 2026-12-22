@@ -37,7 +37,7 @@ export const avatar = live.scoped(live.access.owner(), live.upload(async (ctx, n
 }));
 ```
 
-The server chooses where the file goes, and the name from the browser is only a label. A path built from that name could contain `../` or hit another user's file.
+The server chooses where the file goes, and the name from the browser is only a label. A path built from that name could contain `../` or hit another user's file. The same goes for `ctx.user.id` if your login fills it with a name or an email address: use an ID that your server assigned.
 
 The handler signature is `(ctx, ...args)` like a regular RPC. `ctx` carries the usual fields plus these upload fields:
 
@@ -73,15 +73,18 @@ With `live.idempotent`, derive a key from the upload arguments using `keyFrom`. 
 
 <!-- doc-code: ambient names="live, z, storageBreaker, storage" -->
 ```js
-export const avatar = live.validated(
-  z.object({ name: z.string().min(1) }),
-  live.breaker(
-    { breaker: storageBreaker },
-    live.upload(async (ctx, meta) => {
-      const key = crypto.randomUUID();
-      await storage.put(key, ctx.stream, { signal: ctx.abortSignal });
-      return { key, name: meta.name };
-    })
+export const avatar = live.scoped(
+  live.access.owner(),
+  live.validated(
+    z.object({ name: z.string().min(1) }),
+    live.breaker(
+      { breaker: storageBreaker },
+      live.upload(async (ctx, meta) => {
+        const key = crypto.randomUUID();
+        await storage.put(key, ctx.stream, { signal: ctx.abortSignal });
+        return { key, name: meta.name };
+      })
+    )
   )
 );
 ```
