@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
-import { live, configureForget, startForgetCluster, pushHooks, _resetPushRegistry, realtime } from '../src/server.js';
+import { live, configureForget, startForgetCluster, onShutdown, pushHooks, _resetPushRegistry, realtime } from '../src/server.js';
+import { _resetLifecycle } from '../src/server/lifecycle.js';
+import { mockContractPlatform } from './helpers/mock-platform.js';
+import { setOperationalEventSink } from '../src/shared/diagnostic.js';
+import 'svelte-adapter-uws/vite';
 import { _setForgetClusterActive } from '../src/server/aggregate-generation.js';
 import { _revocationByUserId } from '../src/server/revoke.js';
 import { state } from '../src/server/state.js';
@@ -14,6 +18,9 @@ afterEach(async () => {
 	state.webhookDeadLetter = null;
 	realtime({ aggregateGenerationStore: null });
 	_resetPushRegistry();
+	_resetLifecycle();
+	vi.useRealTimers();
+	vi.unstubAllGlobals();
 });
 
 function register() {
@@ -158,4 +165,145 @@ it('refuses a local-only roster and a response missing a participant', async () 
 	await open(store);
 	store.get.mockImplementation(async id => ({ id, origin: 'local', workers: { local: { status: 'completed' } } }));
 	await expect(live.forget('target')).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+});
+
+/** A store that knows who holds the slot, as the shipped ones do. */
+function owned() {
+	const store = fixture();
+	let holder = null;
+	store.owner = vi.fn(async () => holder);
+	store.join = vi.fn(async (_worker, incarnation, replace) => {
+		if (holder && holder !== replace) throw new Error('still held by ' + holder);
+		holder = incarnation;
+		return true;
+	});
+	store.leave = vi.fn(async (_worker, incarnation) => {
+		if (holder !== incarnation) return false;
+		holder = null;
+		return true;
+	});
+	return store;
+}
+
+it.each(['shutdown', 'dispose'])('gives the slot back in %s before the first handler of the app runs', async (step) => {
+	const store = owned();
+	const seen = [];
+	onShutdown(async () => { seen.push(await store.owner()); await client.close(); });
+	const hooks = realtime();
+	await open(store);
+	expect(await store.owner()).toBe(client.incarnation);
+	const platform = mockContractPlatform();
+	if (step === 'dispose') {
+		await hooks.shutdown({ platform, deferDispose: true });
+		expect(await store.owner()).toBe(client.incarnation);
+	}
+	await hooks[step]({ platform });
+	expect(seen).toEqual([null]);
+	expect(store.leave).toHaveBeenCalledTimes(1);
+	await open(store);
+});
+
+it('stops within its limit when the store does not answer, and says that the slot is still held', async () => {
+	const store = owned();
+	store.leave = vi.fn(() => new Promise(() => {}));
+	const records = [];
+	const restore = setOperationalEventSink(record => records.push(record));
+	try {
+		const later = vi.fn();
+		onShutdown(() => client.close());
+		onShutdown(later);
+		const hooks = realtime();
+		await open(store);
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance', 'Date'] });
+		const stopped = hooks.shutdown({ platform: mockContractPlatform() });
+		await vi.advanceTimersByTimeAsync(4999);
+		expect(later).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		await stopped;
+		expect(later).toHaveBeenCalledTimes(1);
+		expect(records.filter(({ event }) => event === 'forget-cluster.slot-kept')).toMatchObject([
+			{ severity: 'warn', attributes: { slot: 'local' } }
+		]);
+	} finally {
+		restore();
+		client = undefined;
+	}
+});
+
+it('names the open job and its step when a start is refused, and gives the slot back first', async () => {
+	const store = owned();
+	const purgeUser = vi.fn().mockRejectedValue(new Error('private'));
+	configureForget({ store: { purgeUser } });
+	await open(store);
+	const { job } = await live.forget('target', { tenantId: null }).catch(error => error);
+	await client.close();
+	const refused = await open(store).catch(error => error);
+	expect(refused).toMatchObject({ code: 'FORGET_INCOMPLETE', job });
+	expect(refused.message).toBe(`Cluster erasure: job ${job} is still open on worker slot local. Not done: durable. Fix the store behind it, the job runs again at the next start or drain.`);
+	expect(await store.owner()).toBeNull();
+
+	const { promise, resolve } = Promise.withResolvers();
+	purgeUser.mockReturnValue(promise);
+	const stalled = open(store, { timeoutMs: 50 }).catch(error => error);
+	setTimeout(resolve, 200, 1);
+	expect((await stalled).message).toContain(`job ${job} is still open on worker slot local. Not done: durable.`);
+	expect(await store.owner()).toBeNull();
+	await open(store);
+	expect((await client.status(job)).workers.local.status).toBe('completed');
+});
+
+it('does not ask for startForgetCluster when the store is what fails', async () => {
+	const store = owned();
+	store.pending = () => new Promise(() => {});
+	vi.useFakeTimers();
+	const waiting = open(store).catch(error => error);
+	await vi.advanceTimersByTimeAsync(6000);
+	expect((await waiting).message).toBe('Cluster erasure: the store gave no valid answer in time. Check the connection to it.');
+});
+
+it('takes null as no replacement', async () => {
+	const store = owned();
+	await open(store, { replace: await store.owner() });
+	expect(store.join.mock.calls[0][2]).toBeUndefined();
+	const crashed = client.incarnation;
+	await expect(startForgetCluster({ worker: 'local', store, replace: 'x' })).rejects.toThrow('Already running');
+	await client.close();
+	await store.join('local', crashed);
+	await expect(open(store)).rejects.toThrow('still held by ' + crashed);
+	await open(store, { replace: await store.owner() });
+	expect(await store.owner()).toBe(client.incarnation);
+});
+
+it('hands the slot over when the hooks run again in development, whichever side comes first', async () => {
+	const store = owned();
+	const context = globalThis[Symbol.for('svelte-adapter-uws.dev-lifecycle-context')];
+	const instance = () => {
+		const owner = context.createOwner();
+		const platform = mockContractPlatform();
+		platform.processId = 'erasure-dev';
+		Object.defineProperty(platform, context.ownerSymbol, { get: () => owner });
+		vi.stubGlobal('__uws_dev_platform', platform);
+		const run = (work) => context.run(owner, work);
+		return { platform, run, hooks: run(() => realtime()) };
+	};
+	const begin = async ({ platform, run, hooks }) => run(async () => {
+		await hooks.init({ platform });
+		await open(store);
+		return client.incarnation;
+	});
+	const first = instance();
+	await begin(first);
+	await expect(first.run(() => startForgetCluster({ worker: 'local', store }))).rejects.toThrow('Already running');
+
+	const second = instance();
+	const running = await begin(second);
+	expect(await store.owner()).toBe(running);
+	await first.hooks.shutdown({ platform: first.platform });
+	expect(await store.owner()).toBe(running);
+
+	await second.hooks.shutdown({ platform: second.platform });
+	expect(await store.owner()).toBeNull();
+	const third = instance();
+	expect(await begin(third)).toBe(await store.owner());
+	await third.hooks.shutdown({ platform: third.platform });
 });

@@ -6455,7 +6455,7 @@ export interface ForgetClusterStore {
 	/** Current owner UUID, or null for a vacant worker slot. */
 	owner?(worker: string): Promise<string | null>;
 	/** Claim a vacant slot or explicitly replace its known previous incarnation. */
-	join(worker: string, incarnation: string, replace?: string): Promise<boolean>;
+	join(worker: string, incarnation: string, replace?: string | null): Promise<boolean>;
 	/** Release only a matching incarnation. */
 	leave(worker: string, incarnation: string): Promise<boolean>;
 	/** Atomically persist a unique intent and enqueue it for every worker. */
@@ -6481,7 +6481,10 @@ export interface ForgetCluster {
 	drain(): Promise<void>;
 	/** Look up a coordinated job, including any workers that still owe a confirmation. */
 	status(id: string): Promise<ForgetClusterStatus | null>;
-	/** Stop polling and release the slot after any active pass settles. */
+	/**
+	 * Stop polling and release the slot after any active pass settles. The
+	 * `shutdown` hook of `realtime()` does this before your `onShutdown` handlers run.
+	 */
 	close(): Promise<void>;
 }
 
@@ -6493,8 +6496,8 @@ export interface ForgetCluster {
 export function startForgetCluster(options: {
 	store: ForgetClusterStore;
 	worker: string;
-	/** UUID of the stopped process that previously held this slot. */
-	replace?: string;
+	/** UUID of the stopped process that previously held this slot, as `store.owner(worker)` gives it. `null` for a free slot. */
+	replace?: string | null;
 	/** Interval between inbox polls in milliseconds. Defaults to 250. */
 	pollIntervalMs?: number;
 	/** Wait limit for startup, drain, status and coordinated erasure in milliseconds. Defaults to 10000. */

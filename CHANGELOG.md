@@ -16,7 +16,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - **Added: durable cluster erasure.** On a detected cluster, plain `live.forget` now waits for every configured worker and reports each outcome.
   - **Affects:** Applications using a bus, leader, cluster coordinator or multiple adapter workers.
-  - **Action:** Await `startForgetCluster` on each worker before accepting traffic.
+  - **Action:** Await `startForgetCluster` on each worker before accepting traffic, and export the `shutdown` hook of `realtime()`, which gives the worker's slot back on a normal stop.
   - **Requires:** A fixed roster and a durable store such as `createRedisForgetClusterStore`.
   - **Compatibility:** Single-worker calls and explicit `scope: 'worker'` remain supported. Unconfirmed cluster calls reject with `FORGET_INCOMPLETE`.
   - **Detail:** [Cluster erasure](docs/erasure-jobs.md#cluster-erasure).

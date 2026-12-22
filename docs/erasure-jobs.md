@@ -5,18 +5,82 @@
 Use a fixed roster of 2 to 128 stable worker names. Include every process that can hold user state, including replicas with no detectable cluster signal. Configure the same declarations, tenant rules, shared stores and [aggregate generations](aggregate-generations.md) on each one. The worker name comes from your supervisor. Start each consumer after configuration and before serving traffic.
 
 ```js
-import { createRedisForgetClusterStore, live, startForgetCluster } from 'svelte-realtime/server';
+// src/lib/server/erasure.js
+import { createRedisForgetClusterStore, startForgetCluster } from 'svelte-realtime/server';
+import { redis } from '#lib/server/redis.js';
 
 const store = createRedisForgetClusterStore(redis, {
   namespace: 'accounts_prod',
   workers: ['east_1', 'east_2']
 });
-const cluster = await startForgetCluster({ store, worker: process.env.WORKER_SLOT });
 
-// In a trusted handler, after stopping the user's access and writes.
+export const startErasure = () => startForgetCluster({ store, worker: process.env.WORKER_SLOT });
+```
+
+```js
+// src/hooks.ws.js
+import { realtime } from 'svelte-realtime/server';
+import { startErasure } from '#lib/server/erasure.js';
+
+const hooks = realtime();
+export const { open, close, message, unsubscribe, shutdown } = hooks;
+
+export async function init(ctx) {
+  await hooks.init(ctx);
+  await startErasure();
+}
+```
+
+Then, in a trusted handler and after stopping the user's access and writes:
+
+<!-- doc-code: ambient names="live, userId, tenantId" -->
+```js
 const result = await live.forget(userId, { tenantId });
 console.log(result.job, result.workers);
 ```
+
+Export the `shutdown` hook of `realtime()`. On a normal stop it gives the slot back, before your own `onShutdown` handlers run, so the next start gets it. Start the successor of a slot only when the old process is gone. If the store does not answer within 5 seconds, the stop goes on and the slot stays held.
+
+### After a crash
+
+A crashed process keeps its slot, because nobody else can know whether it is gone. The next start is refused and names the slot and its holder. Take the slot over like this:
+
+<!-- doc-code: ambient names="store" -->
+```js
+import { startForgetCluster } from 'svelte-realtime/server';
+
+const worker = process.env.WORKER_SLOT;
+await startForgetCluster({ store, worker, replace: await store.owner(worker) });
+```
+
+You may start like this every time, but only if your supervisor guarantees that the old process of the slot is gone and never starts two for one slot. If two running processes have the same slot, the later one takes it, and an erasure is then confirmed although the earlier one still holds the user's data.
+
+### Worker threads
+
+With `CLUSTER_WORKERS` all threads read the same `WORKER_SLOT`, and each needs a slot of its own. Name one slot per thread and let each thread claim one:
+
+```js
+// src/lib/server/cluster.js, set as websocket.primaryInit in the adapter options
+export default function primaryInit() {
+  const workers = ['east_1', 'east_2', 'east_3', 'east_4'];
+  return { workers, taken: new SharedArrayBuffer(4 * workers.length) };
+}
+```
+
+```js
+// src/lib/server/thread-slot.js
+/** The roster and the slot of this thread. Call it once in `init({ workerData })`. */
+export function claimSlot({ workers, taken }) {
+  const states = new Int32Array(taken);
+  const index = states.findIndex((_, i) => Atomics.compareExchange(states, i, 0, 1) === 0);
+  if (index < 0) throw new Error('No free erasure slot');
+  return { workers, worker: workers[index] };
+}
+```
+
+Create the store with these `workers` and start with this `worker`. A thread that crashed keeps its slot, so restart the whole process and take the slots over as above. Without `CLUSTER_WORKERS`, `workerData` is `null`.
+
+### Storage and receipts
 
 The Redis client must support the ioredis `eval` convention. Use private, access-controlled storage with durable writes, no eviction and backups managed under your retention policy. Configure persistence and failover to preserve acknowledged writes. The keys share one Redis Cluster hash slot. A pending intent contains the raw identity, tenant, JSON cascade, shared step names and optional generation token. Keep this namespace separate from application data and client-accessible topics. Never send its contents over the bus. The final confirmation removes that payload. Completed receipts expire after `receiptTtlSeconds` (default 86400). A permanent set retains one opaque UUID per request for deduplication. Budget for its growth. Admission stops at `maxPending` unfinished requests (default 1000).
 
@@ -26,7 +90,7 @@ Success includes `job`, combined counts and a `workers` object keyed by slot. Ea
 
 Check `await cluster.status(error.job)` before starting another job. A lost write reply can hide a committed intent. A null result means no receipt is available, including after expiry. It proves neither success nor cancellation. Investigate storage failures and restore unavailable workers. Background completion does not invoke an earlier caller's hook. Save the final receipts in your own audit system. Use a fresh job only for a new erasure.
 
-Stop serving and drain writers before `await cluster.close()`. A crashed worker's slot stays reserved. After the supervisor confirms the old process has stopped, obtain its incarnation with `await store.owner(slot)` and pass that UUID as `replace` to the new worker. Never replace a live or merely disconnected process. Startup rejects if catch-up cannot complete. Correct the cause before allowing traffic. Changing the roster requires quiescing the deployment, completing open work, retiring old processes and using a fresh namespace.
+To leave without stopping the process, stop serving and drain writers before `await cluster.close()`. Never replace a live or merely disconnected process. Startup rejects if catch-up cannot complete, names the open job and gives the slot back. Correct the cause before allowing traffic. Changing the roster requires quiescing the deployment, completing open work, retiring old processes and using a fresh namespace.
 
 Keep writes fenced until all confirmations arrive. Erase application data, including durable document and aggregate snapshots, before restoring state. Receipts cover the configured workers and framework surfaces. They cannot detect an omitted replica or prevent application code from restoring stale data. Supply a custom `ForgetClusterStore` only if it preserves the same durable admission, immutable roster, ownership checks, ordered pending reads, deduplication and receipt guarantees.
 

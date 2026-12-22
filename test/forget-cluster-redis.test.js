@@ -109,7 +109,8 @@ describe.skipIf(!url)('durable Redis cluster erasure', () => {
 		expect([a, b]).toContain(holder);
 		await second.join('alpha', holder);
 		const replacement = randomUUID();
-		await expect(first.join('alpha', replacement, randomUUID())).rejects.toThrow(/owned/);
+		await expect(first.join('alpha', replacement, randomUUID())).rejects.toThrow(
+			`worker slot alpha is still held by ${holder}. If that process has stopped for certain, start with replace: await store.owner('alpha'). Every running process needs a slot of its own.`);
 		await first.join('alpha', replacement, holder);
 		expect(await second.leave('alpha', holder)).toBe(false);
 		expect(await first.owner('alpha')).toBe(replacement);
@@ -126,6 +127,7 @@ describe.skipIf(!url)('durable Redis cluster erasure', () => {
 		]) await expect(call()).rejects.toThrow(/roster/);
 		expect(await first.leave('alpha', replacement)).toBe(true);
 		expect(await second.owner('alpha')).toBeNull();
+		expect(await second.join('alpha', b, await second.owner('alpha'))).toBe(true);
 	});
 
 	it('keeps failed and offline work until the final acknowledgment, then expires only the receipt', async () => {

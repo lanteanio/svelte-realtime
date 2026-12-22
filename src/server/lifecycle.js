@@ -41,7 +41,7 @@ const _DRAIN_POLL_MS = 25;
 
 let _shuttingDown = false;
 let _inFlight = 0;
-/** @type {Array<{ handler: (ctx: { platform: any, drain: ShutdownDrainResult }) => any, drainMs: number | undefined, generation: number, owner: { id: number } | null, serverId: string | undefined, cancelled: boolean }>} */
+/** @type {Array<{ handler: (ctx: { platform: any, drain: ShutdownDrainResult }) => any, drainMs: number | undefined, generation: number, owner: { id: number } | null, serverId: string | undefined, cancelled: boolean, first: boolean }>} */
 let _handlers = [];
 const _devLifecycleContext = Symbol.for('svelte-adapter-uws.dev-lifecycle-context');
 /**
@@ -442,13 +442,33 @@ export function onShutdown(handler, options) {
 			throw new Error('[svelte-realtime] onShutdown: drainMs must be a non-negative finite number');
 		}
 	}
+	return _register(handler, drainMs, false);
+}
+
+/**
+ * Release something of the framework before the handlers of the app run. They
+ * often close the connection it needs.
+ * @param {() => Promise<void>} handler
+ */
+export function _onRelease(handler) {
+	return _register(handler, undefined, true);
+}
+
+/** Tells one evaluation of the dev hooks from the next. Always 0 in production. */
+export function _currentEvaluation() {
+	if (!_IS_DEV) return 0;
+	return globalThis[_devLifecycleContext]?.currentOwner(globalThis.__uws_dev_platform) ?? _lifecycleGeneration;
+}
+
+/** @param {(ctx: any) => any} handler @param {number | undefined} drainMs @param {boolean} first */
+function _register(handler, drainMs, first) {
 	// The adapter evaluates the next module before retiring its predecessor.
 	// The async scope identifies it even before realtime(), or with shared hooks.
 	const vite = _IS_DEV ? globalThis.__uws_dev_platform : null;
 	const owner = _IS_DEV ? globalThis[_devLifecycleContext]?.currentOwner(vite) ?? null : null;
 	const entry = {
 		handler, drainMs, generation: _IS_DEV ? _lifecycleGeneration : 0, owner,
-		serverId: owner ? vite?.processId : undefined, cancelled: false
+		serverId: owner ? vite?.processId : undefined, cancelled: false, first
 	};
 	_handlers.push(entry);
 	if (owner) _listDevCopy();
@@ -751,8 +771,8 @@ async function _runTeardown(ctx, drain, claimedHandlers) {
 }
 
 async function _runHandlers(ctx, drain, claimedHandlers) {
-	const toRun = claimedHandlers ?? _handlers.slice();
-	for (const entry of toRun) {
+	const toRun = claimedHandlers ?? _handlers;
+	for (const entry of [...toRun.filter(({ first }) => first), ...toRun.filter(({ first }) => !first)]) {
 		if (entry.cancelled) continue;
 		if (!claimedHandlers && !_handlers.includes(entry)) continue;
 		try {

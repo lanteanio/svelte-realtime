@@ -2,24 +2,30 @@ import { workerData } from 'node:worker_threads';
 import { randomUuid, setTimer, clearTimer, monotonicNow } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { _setForgetClusterActive, _issueAggregateErasure } from './aggregate-generation.js';
+import { _currentEvaluation, _onRelease } from './lifecycle.js';
+import { emitRuntimeFailure } from './runtime-failure.js';
 
 const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const dictionary = value => value !== null && typeof value === 'object' &&
 	[Object.prototype, null].includes(Object.getPrototypeOf(value));
 const duration = value => count(value) && value > 0 && value <= 2147483647;
+// How long a stop or a refused start waits for the slot to be given back. Short
+// enough to leave most of the adapter's 30 s for the rest of the shutdown.
+const RELEASE_MS = 5000;
 let current;
 // Pausing and rejoining with the same store does not destroy this worker's
 // memory. Keep the progress of unacknowledged holders with that memory.
 const byStore = new WeakMap();
 
-function incomplete(job, workers) {
-	const error = new LiveError('FORGET_INCOMPLETE', job
+function incomplete(job, workers, message) {
+	const error = new LiveError('FORGET_INCOMPLETE', message ?? (job
 		? 'live.forget: cluster confirmation incomplete. Check status(job) and restore missing workers before allowing writes.'
-		: 'live.forget: await startForgetCluster on every worker before serving requests. Use scope "worker" only for explicitly managed fan-out.');
+		: 'live.forget: await startForgetCluster on every worker before serving requests. Use scope "worker" only for explicitly managed fan-out.'));
 	if (job) Object.defineProperties(error, { job: { value: job }, workers: { value: workers } });
 	return error;
 }
+const unanswered = () => incomplete(undefined, undefined, 'Cluster erasure: the store gave no valid answer in time. Check the connection to it.');
 
 // Only transport lossless data. JSON.stringify alone silently changes values
 // and can invoke a user-supplied toJSON after document names were validated.
@@ -36,23 +42,23 @@ async function bounded(operation, ms) {
 	let timer;
 	try {
 		return await Promise.race([operation, new Promise((_, reject) => {
-			timer = setTimer(() => reject(incomplete()), ms);
+			timer = setTimer(() => reject(unanswered()), ms);
 		})]);
 	} finally { clearTimer(timer); }
 }
 
 function outcomes(result, id, slots) {
 	if (result?.id !== id || !slots.includes(result.origin) || !dictionary(result.workers) ||
-		Object.keys(result.workers).length !== slots.length) throw incomplete();
+		Object.keys(result.workers).length !== slots.length) throw unanswered();
 	return Object.fromEntries(slots.map(slot => {
-		if (!Object.hasOwn(result.workers, slot)) throw incomplete();
+		if (!Object.hasOwn(result.workers, slot)) throw unanswered();
 		const receipt = result.workers[slot];
-		if (!dictionary(receipt)) throw incomplete();
+		if (!dictionary(receipt)) throw unanswered();
 		if (receipt.status === 'pending') return [slot, { status: 'pending' }];
 		const { status, incarnation, rowsAffected, surfaces } = receipt;
 		if (!['completed', 'failed'].includes(status) || !uuid(incarnation) || !count(rowsAffected) ||
 			!dictionary(surfaces) ||
-			!Object.values(surfaces).every(count)) throw incomplete();
+			!Object.values(surfaces).every(count)) throw unanswered();
 		return [slot, { status, incarnation, rowsAffected, surfaces: { ...surfaces } }];
 	}));
 }
@@ -60,12 +66,15 @@ function outcomes(result, id, slots) {
 // There is no expiry on ownership. A supervisor must establish that an old
 // worker is dead before replacing it. An unreachable worker still owes work.
 export async function _startCluster({ store, worker, replace, pollIntervalMs = 250, timeoutMs = 10000 }, apply) {
+	const evaluation = _currentEvaluation();
+	// A dev reload can start the new hooks before the old ones were shut down.
+	if (current && current.evaluation !== evaluation) await current.release();
 	if (current) throw new Error('Already running a cluster erasure worker');
 	const slots = Array.from(store?.workers ?? []);
 	const minimum = Math.max(2, Number.isInteger(workerData?.totalWorkers) ? workerData.totalWorkers : 0);
 	if (!slots.includes(worker) || slots.length < minimum || slots.length > 128 ||
 		!slots.every(slot => typeof slot === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(slot)) ||
-		new Set(slots).size !== slots.length || (replace !== undefined && !uuid(replace)) ||
+		new Set(slots).size !== slots.length || (replace != null && !uuid(replace)) ||
 		!['join', 'leave', 'pending', 'begin', 'record', 'get'].every(name => typeof store[name] === 'function') ||
 		!duration(timeoutMs) || !duration(pollIntervalMs)) throw new TypeError('Invalid cluster erasure configuration');
 	const incarnation = randomUuid();
@@ -73,23 +82,23 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 	const byWorker = byStore.get(store);
 	if (!byWorker.has(worker)) byWorker.set(worker, new Map());
 	const progress = byWorker.get(worker);
-	let running, timer, closing, requested;
-	const member = { store, worker, incarnation, slots, pollIntervalMs, timeoutMs, drain, ready: false };
+	let running, timer, closing, requested, unregister, joined = false;
+	const member = { store, worker, incarnation, slots, pollIntervalMs, timeoutMs, drain, release, evaluation, ready: false };
 	_setForgetClusterActive(true);
 	current = member;
 
 	async function consume() {
 		// Read the whole bounded queue so a failing entry cannot starve later ones.
 		const pending = await store.pending(worker, incarnation, 2147483647);
-		if (!Array.isArray(pending)) throw incomplete();
+		if (!Array.isArray(pending)) throw unanswered();
 		const owed = new Set(pending.map(intent => intent.id));
 		// A lost record reply can leave a completed entry in memory.
 		for (const id of progress.keys()) if (!owed.has(id)) progress.delete(id);
-		let failed = false;
+		let failed;
 		for (const intent of pending) {
 			if (closing) throw incomplete();
 			const { id } = intent;
-			if (!uuid(id) || !slots.includes(intent.origin)) throw incomplete();
+			if (!uuid(id) || !slots.includes(intent.origin)) throw unanswered();
 			let state = progress.get(id);
 			if (!state) progress.set(id, state = { surfaces: {}, rowsAffected: 0 });
 			if (!state.done && !state.applying) {
@@ -101,14 +110,22 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 				// A later poll can handle other jobs without racing that step.
 				try { await bounded(state.applying, timeoutMs); } catch { /* still pending */ }
 			}
-			if (!state.done) failed = true;
+			if (!state.done) failed ??= id;
 			if (state.applying) continue;
 			const status = state.done ? 'completed' : 'failed';
 			const receipt = { status, rowsAffected: state.rowsAffected, surfaces: { ...state.surfaces } };
-			if (await store.record(worker, incarnation, id, receipt) !== true) throw incomplete();
+			if (await store.record(worker, incarnation, id, receipt) !== true) throw unanswered();
 			if (state.done) progress.delete(id);
 		}
-		if (failed) throw incomplete();
+		if (failed) throw unfinished(failed);
+	}
+
+	/** @param {string} id */
+	function unfinished(id) {
+		const { steps } = progress.get(id) ?? {};
+		return incomplete(id, undefined, `Cluster erasure: job ${id} is still open on worker slot ${worker}. ` + (steps?.size
+			? `Not done: ${[...steps].join(', ')}. Fix the store behind it, the job runs again at the next start or drain.`
+			: 'The stores or tenant rules of this worker differ from those of the worker that opened it.'));
 	}
 
 	function drain() {
@@ -131,6 +148,7 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 	function close() {
 		member.ready = false;
 		clearTimer(timer);
+		unregister?.();
 		return closing ??= (async () => {
 			try {
 				await running?.catch(() => {});
@@ -142,13 +160,30 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 			}
 		})();
 	}
+	/** Close, but wait only a limited time for a store that does not answer. */
+	async function release() {
+		close();
+		// A later close() of the app gets this result too and does not wait again.
+		closing = bounded(closing, RELEASE_MS);
+		try { await closing; }
+		catch (error) {
+			emitRuntimeFailure({
+				component: 'server.forget', event: 'forget-cluster.slot-kept', severity: 'warn',
+				message: 'An erasure worker slot could not be given back. Its next start needs replace.',
+				attributes: { slot: worker }
+			}, { error });
+		}
+		if (current === member) current = undefined;
+	}
 	try {
-		running = Promise.resolve(store.join(worker, incarnation, replace)).then(ok => {
-			if (ok !== true) throw incomplete();
+		running = Promise.resolve(store.join(worker, incarnation, replace ?? undefined)).then(ok => {
+			if (ok !== true) throw unanswered();
+			joined = true;
 			return consume();
 		}).finally(() => { running = undefined; });
 		await bounded(running, timeoutMs);
 		member.ready = true;
+		unregister = _onRelease(release);
 		schedule();
 		return Object.freeze({ worker, incarnation, close,
 			drain: () => bounded(drain(), timeoutMs),
@@ -159,8 +194,12 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 			}
 		});
 	} catch (error) {
-		void close().catch(() => {});
-		throw error;
+		const stalled = [...progress].find(([, state]) => state.applying)?.[0];
+		const reason = stalled ? unfinished(stalled) : error;
+		// The process often exits on this error. Give the slot back before that.
+		if (joined) await release();
+		else void close().catch(() => {});
+		throw reason;
 	}
 }
 

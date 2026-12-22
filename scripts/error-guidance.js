@@ -571,6 +571,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None for this call. The next direct call runs the function again from the start.',
 		nextAction: 'Fix the error reported in the `error` attribute for `path`. Make sure the fallback value renders sensibly. Use `onError` if you need the raw error.'
 	}),
+	'forget-cluster.slot-kept': Object.freeze({
+		cause: 'A server that takes part in cluster erasure stopped, or ended a refused start, and its erasure store did not take the slot back within 5 seconds. Often Redis or PostgreSQL was away, or an erasure step was still running. The slot is in the `slot` attribute.',
+		consequence: 'The slot stays held by the process that is stopping. A start without `replace` is refused with the name of the slot and its holder. Erasures wait for the slot.',
+		automaticRecovery: 'None. A slot never expires, because nobody else can know whether its process is gone.',
+		nextAction: 'Make sure that the old process is gone and the store answers. Then start with `replace: await store.owner(slot)`.'
+	}),
 	'forget.incomplete': Object.freeze({
 		cause: '`live.forget` attempted every erasure surface and at least one in-memory surface, named document or the durable store failed or did not answer within the optional `configureForget({ timeoutMs })`. The surfaces are listed in `failedSurfaces`.',
 		consequence: 'The user\'s data may still exist on the listed surfaces. The call rejects with FORGET_INCOMPLETE, or FORGET_STORE_FAILED when the durable store failed. `onForget` does not run.',

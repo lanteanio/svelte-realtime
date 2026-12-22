@@ -37,7 +37,7 @@ local field = 'holder:' .. worker
 local holder = redis.call('HGET', meta, field)
 if op == 'owner' then return {'owner', holder or '-'} end
 if op == 'join' then
-  if holder and holder ~= incarnation and holder ~= ARGV[6] then return fail('worker already owned') end
+  if holder and holder ~= incarnation and holder ~= ARGV[6] then return {'held', holder} end
   redis.call('HSET', meta, field, incarnation)
   return {'ok'}
 end
@@ -196,8 +196,11 @@ export function createRedisForgetClusterStore(redis, { namespace, workers, maxPe
 			return reply[1] === '-' ? null : reply[1];
 		},
 		async join(worker, incarnation, replace) {
-			check(replace === undefined || uuid(replace), 'invalid previous incarnation');
-			return write('join', worker, incarnation, '', replace ?? '');
+			check(replace == null || uuid(replace), 'invalid previous incarnation');
+			const reply = await call('join', worker, incarnation, '', replace ?? '');
+			check(reply[0] !== 'held', `worker slot ${worker} is still held by ${reply[1]}. If that process has stopped for certain, start with replace: await store.owner('${worker}'). Every running process needs a slot of its own.`);
+			check(reply.length === 1 && reply[0] === 'ok');
+			return true;
 		},
 		async leave(worker, incarnation) {
 			const reply = await call('leave', worker, incarnation, '');
