@@ -426,6 +426,10 @@ describe('live.doc sync', () => {
 			.toMatchObject({ ok: false, code: 'OVERLOADED' });
 		expect(chunkRt.calls.acquire).toEqual([expect.stringContaining(':r1'), expect.stringContaining(':r2'), expect.stringContaining(':r3')]);
 		expect(chunkRt.calls.release).toEqual([expect.stringContaining(':r3')]);
+
+		// Closing a mount gives its copy back.
+		await call(ws, platform, name + '/board/__doc/close', ['r1', 1]);
+		expect((await call(ws, platform, name + '/board/__doc/sync', ['r3', [], 3])).ok).toBe(true);
 	});
 
 	it('refuses an oversized state vector whose metadata alone cannot fit in a sync frame', async () => {
