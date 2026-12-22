@@ -627,6 +627,8 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 		? events.subscribe((ev) => {
 			if (!resyncEventsLive || disposed || ev === null || typeof ev !== 'object') return;
 			if (ev.event !== 'resync' || typeof ev.topic !== 'string') return;
+			// An older server passes the event for one user on to the whole room.
+			if (ev.data?.key !== undefined && ev.data.key !== channel?.self) return;
 			const targetTopic = channel?.topic || wireTopic;
 			if (targetTopic && ev.topic === targetTopic) triggerResync();
 		})

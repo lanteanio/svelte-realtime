@@ -1891,37 +1891,10 @@ function _smoothSendResyncTo(rec, ws, received = false, localEdge = false) {
 }
 
 function _smoothSendResync(rec, key, received) {
-	if (typeof key === 'string') {
-		const seen = new Set();
-		const active = rec.registry.get(key);
-		if (active !== undefined) {
-			seen.add(active);
-			_smoothSendResyncTo(rec, active, received);
-		}
-		const set = rec.standby?.get(key);
-		if (set) {
-			for (const ws of set) {
-				if (seen.has(ws)) continue;
-				seen.add(ws);
-				_smoothSendResyncTo(rec, ws, received);
-			}
-		}
-		return;
-	}
-	const seen = new Set();
-	for (const ws of rec.registry.values()) {
-		if (seen.has(ws)) continue;
-		seen.add(ws);
-		_smoothSendResyncTo(rec, ws, received);
-	}
-	if (rec.standby) {
-		for (const set of rec.standby.values()) {
-			for (const ws of set) {
-				if (seen.has(ws)) continue;
-				seen.add(ws);
-				_smoothSendResyncTo(rec, ws, received);
-			}
-		}
+	const active = rec.registry.get(key);
+	_smoothSendResyncTo(rec, active, received);
+	for (const ws of rec.standby?.get(key) ?? []) {
+		if (ws !== active) _smoothSendResyncTo(rec, ws, received);
 	}
 }
 
@@ -5786,7 +5759,7 @@ function _ensureSmoothCluster(smooth) {
 			if (seq <= rec.lastSeenSeq) return;
 			rec.lastSeenSeq = seq;
 			if (event === 'resync') {
-				if (!rec.owned) _smoothSendResync(rec, data?.key, accepted);
+				if (!rec.owned && typeof data?.key === 'string') _smoothSendResync(rec, data.key, accepted);
 				return;
 			}
 			if (event === '__displaced') {

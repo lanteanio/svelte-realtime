@@ -1137,8 +1137,14 @@ describe('SmoothEntity shoot', () => {
 		await Promise.resolve();
 		expect(ch.resync).not.toHaveBeenCalled();
 
+		// An older server passes the event for another user on
+		ch.self = 'ann';
+		emit({ topic: '__smooth:shape:arena', event: 'resync', data: { key: 'bob' } });
+		await Promise.resolve();
+		expect(ch.resync).not.toHaveBeenCalled();
+
 		// Matching topic in 'open' calls channel.resync()
-		emit({ topic: '__smooth:shape:arena', event: 'resync', data: {} });
+		emit({ topic: '__smooth:shape:arena', event: 'resync', data: { key: 'ann' } });
 		await Promise.resolve();
 		await Promise.resolve();
 		expect(ch.resync).toHaveBeenCalledTimes(1);
