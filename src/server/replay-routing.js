@@ -2,7 +2,7 @@
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { monotonicNow } from '../shared/runtime.js';
 import { _IS_DEV } from './env.js';
-import { UNSEQUENCED, _noteTopicPublish, _platformPublish, _resolveRedactor, _setReplayRedactorLookup } from './publish-helpers.js';
+import { UNSEQUENCED, _noteTopicPublish, _platformPublish, _resolveRedactor } from './publish-helpers.js';
 import { workerData } from 'node:worker_threads';
 import { _getBus } from './bus.js';
 import { _declaredStreamTopic, registry } from './state.js';
@@ -33,8 +33,6 @@ const _replayUnbufferedTopics = new Set();
 let _hasAnyReplay = false;
 /** True when non-`@` publishes may match a replay pattern, dynamic wire topic, or dev unbuffered warning. */
 let _hasPlainSlow = false;
-/** True when any pending or resolved replay pattern carries a cold-worker piiRedact redactor. */
-let _hasReplayRedactorPattern = false;
 
 /**
  * @typedef {object} TopicPattern
@@ -42,10 +40,12 @@ let _hasReplayRedactorPattern = false;
  * @property {string} prefix
  * @property {(topic: string) => boolean} verify
  * @property {(topic: string) => number} [literal] - characters of a matching name the factory supplies itself
+ * @property {boolean} [always] - other arguments make no name of another form, as far as calls can tell
  * @property {boolean} [inferred] - recognized from the name alone, see topic-inference.js
+ * @property {boolean} [apart] - the calls gave names with a value missing in them
+ * @property {boolean} [alike] - goes by the texts alone, so the factory may not make every name
  * @property {boolean} [ownerVerified]
  * @property {boolean} [family]
- * @property {{ redact: Function, onError: Function | null } | undefined} [redactor]
  */
 /** @typedef {TopicPattern | TopicPattern[] | null} Resolved */
 
@@ -263,23 +263,13 @@ function _reportUnresolved() {
  * @param {Function | string | symbol} key
  * @param {(onContext?: () => void) => Resolved} resolve
  * @param {Function} [factory]
- * @param {TopicPattern['redactor']} [redactor]
  */
-export function _registerReplayPattern(key, resolve, factory, redactor) {
-	const resolver = factory === undefined ? resolve : () => {
-		const patterns = /** @type {TopicPattern[]} */ (resolve(() => {
-			// A namespace declared for every publisher answers for its topics.
-			// The next subscriber outside of one reports the factory instead.
-			if (!hasReplayFamilies()) _noteUnresolved(factory);
-		}));
-		for (const pattern of patterns) if (!pattern.ownerVerified) pattern.redactor = redactor;
-		return patterns;
-	};
-	if (redactor !== undefined) {
-		/** @type {any} */ (resolver).__hasRedactor = true;
-		_hasReplayRedactorPattern = true;
-	}
-	_pendingReplayPatterns.set(key, resolver);
+export function _registerReplayPattern(key, resolve, factory) {
+	_pendingReplayPatterns.set(key, factory === undefined ? resolve : () => resolve(() => {
+		// A namespace declared for every publisher answers for its topics.
+		// The next subscriber outside of one reports the factory instead.
+		if (!hasReplayFamilies()) _noteUnresolved(factory);
+	}));
 	_hasPlainSlow = true;
 	_hasAnyReplay = true;
 }
@@ -411,20 +401,17 @@ function _matchesReplayPattern(logical) {
 // Answers for a namespace another policy already decides.
 const _FAMILY = Object.freeze({ pattern: '', prefix: '', verify: () => true });
 
-/** @param {string} logical @param {boolean} [forRedactor=false] @returns {TopicPattern | null} */
-function _replayPatternFor(logical, forRedactor = false) {
+/** @param {string} logical @returns {TopicPattern | null} */
+function _replayPatternFor(logical) {
 	if (_pendingReplayPatterns.size !== 0) _replayPatternList = _flushPatterns(_pendingReplayPatterns, _resolvedReplayPatterns);
 	const len = _replayPatternList.length;
 	if (len === 0 || typeof logical !== 'string') return null;
-	if (!forRedactor) {
-		const family = topicFamily(logical);
-		if (family) return family.replay ? _FAMILY : null;
-	}
+	const family = topicFamily(logical);
+	if (family) return family.replay ? _FAMILY : null;
 	/** @type {TopicPattern | null} */
 	let inferred = null;
 	for (let i = 0; i < len; i++) {
 		const own = _replayPatternList[i];
-		if (forRedactor && own.family) continue;
 		if (!logical.startsWith(own.prefix) || !own.verify(logical)) continue;
 		// Projection selectors check all current owners themselves. A stale
 		// pre-reload non-replay pattern cannot veto that current decision.
@@ -434,32 +421,6 @@ function _replayPatternFor(logical, forRedactor = false) {
 	}
 	return inferred === null || _declaredStreamTopic.has(logical) || _producedByOtherFactory(logical, inferred) ? null : inferred;
 }
-
-/** @internal Fast-path check for whether any replay pattern carries a redactor. */
-export function _hasReplayRedactors() {
-	return _hasReplayRedactorPattern;
-}
-
-/**
- * Redactor attached to a replay pattern matching `topic`, for cold-worker
- * publish paths where no eager regex redactor matched `topic`.
- *
- * @param {string} topic
- * @param {string} [logical]
- */
-export function _replayRedactorFor(topic, logical) {
-	if (!_hasReplayRedactorPattern) return undefined;
-	let resolved = logical;
-	if (resolved === undefined) {
-		if (typeof topic !== 'string') return undefined;
-		resolved = _logicalForWire(topic);
-		if (resolved !== topic && (resolved.startsWith(_SHARED_TOPIC_NS) || resolved.startsWith(_TENANT_TOPIC_NS))) return undefined;
-	}
-	if (_replayEligibleTopics.has(resolved) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic))) return undefined;
-	return _replayPatternFor(resolved, true)?.redactor;
-}
-
-_setReplayRedactorLookup(_replayRedactorFor, _hasReplayRedactors);
 
 /** @param {string} topic */
 function _logicalForWire(topic) {
@@ -753,18 +714,6 @@ export function _resetReplayRouting() {
 	_implicitReplayTopics.clear();
 	_hasPlainSlow = false;
 	_hasAnyReplay = false;
-	_hasReplayRedactorPattern = false;
-}
-
-/** @internal Clear replay-pattern redactors without resetting replay routing. Tests only. */
-export function _clearReplayRedactors() {
-	for (const pattern of _resolvedReplayPatterns.values()) {
-		if (pattern.redactor !== undefined) pattern.redactor = undefined;
-	}
-	for (const [k, resolver] of _pendingReplayPatterns) {
-		if (/** @type {any} */ (resolver).__hasRedactor) _pendingReplayPatterns.delete(k);
-	}
-	_recomputeReplayFlags();
 }
 
 function _recomputeReplayFlags() {
@@ -776,16 +725,6 @@ function _recomputeReplayFlags() {
 	for (const topic of _replayUnbufferedTopics) {
 		if (topic.charCodeAt(0) !== 64) { hasPlainUnbuffered = true; break; }
 	}
-	let hasRedactor = false;
-	for (const pattern of _replayPatternList) {
-		if (pattern.redactor !== undefined) { hasRedactor = true; break; }
-	}
-	if (!hasRedactor) {
-		for (const resolver of _pendingReplayPatterns.values()) {
-			if (/** @type {any} */ (resolver).__hasRedactor) { hasRedactor = true; break; }
-		}
-	}
-	_hasReplayRedactorPattern = hasRedactor;
 	_hasPlainSlow = _replayPatternList.length > 0 || _pendingReplayPatterns.size > 0 || hasPlainWire || hasPlainUnbuffered;
 	_hasAnyReplay = _replayEligibleTopics.size > 0 || _replayWireTopics.size > 0 || _replayPatternList.length > 0 || _pendingReplayPatterns.size > 0 || _replayUnbufferedTopics.size > 0;
 }

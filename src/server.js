@@ -53,7 +53,6 @@ import {
 	_otherTransformOwners,
 	_topicRedact,
 	_declaredRedact,
-	_declaredRedactPattern,
 	_declaredStreamTopic,
 	_topicVolatile,
 	_topicInvalidationWatch,
@@ -83,13 +82,14 @@ import { _installTenantSubscribeGate, _createSubscribeHooks, _forgetGuardedTopic
 import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers, _releaseCursorPublisherTopic } from './server/presence.js';
 import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConfig, _tenantConfigRegistry, _makeTenantScope, _tenantTopic, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _isTenancyEnabled, _validateScope, _isSharedTopic, _sharedTopic, _assertLogicalSharedTopic, _assertPublishSharedTopic, _assertNotSharedPrefix, _publishShared } from './server/tenant.js';
 import { _parseCron, _cronDateParts, _cronFieldMatch } from './server/cron.js';
-import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _applyTransform, _redactOrDrop, REDACT_DROP, _resolveTransform, _holdTransforms, _refreshProjectionCache, _resolveRedactor, _declareRedactPattern, _installRedactFamilies, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
+import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _applyTransform, _redactOrDrop, REDACT_DROP, _resolveTransform, _holdTransforms, _refreshProjectionCache, _resolveRedactor, _installRedactFamilies, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
 import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore, _dropGenerationWait, _dropGenerationWaits } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
 import { createTopicInference } from './server/topic-inference.js';
-import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _registerReplayPattern, _checkReplayFamilies, _installReplayFamilies, _registerFactoryOwner, _snapshotPendingReplayPatterns, _clearPendingReplayPatterns, _restorePendingReplayPatterns, _clearReplayRedactors } from './server/replay-routing.js';
+import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _registerReplayPattern, _checkReplayFamilies, _installReplayFamilies, _registerFactoryOwner, _snapshotPendingReplayPatterns, _clearPendingReplayPatterns, _restorePendingReplayPatterns } from './server/replay-routing.js';
 import { _configureTopicMetadata, topicFamily } from './server/topic-reservations.js';
+import { _createTopicOwner, _addTopicOwner, _removeTopicOwner, _clearTopicOwners, _retireTopicOwners, _finishTopicOwners, _restoreTopicOwners, _ownerCoverage } from './server/topic-owners.js';
 import { _recordRpcMetrics, _rpcClosedSockets, installMetrics } from './server/metrics.js';
 import { _shouldShed, _resetAdmission, installAdmission } from './server/admission.js';
 export { PRESSURE_REASONS } from './server/admission.js';
@@ -122,12 +122,12 @@ export function _beginHmrReload(timeoutMs) {
 	const finish = _beginReload(timeoutMs);
 	return () => {
 		finish();
-		if (!_isHmrReloading()) {
-			_holdTransforms(null);
-			refreshWatcherSources();
-			// The load for open views gives up when a reload takes too long.
-			if (_openDerived.size > 0) _loadForEvents();
-		}
+		if (_isHmrReloading()) return;
+		_holdTransforms(null);
+		_finishTopicOwners();
+		refreshWatcherSources();
+		// The load for open views gives up when a reload takes too long.
+		if (_openDerived.size > 0) _loadForEvents();
 	};
 }
 import { _MAX_TIMER_DELAY_MS, validateFunctionTimeout } from './shared/function-timeout.js';
@@ -834,15 +834,18 @@ export function _resetRedactRegistry() {
 	_topicRedact.clear();
 	_declaredRedact.clear();
 	_resetRedactReservations();
-	_declaredRedactPattern.clear();
+	_clearTopicOwners();
 	_declaredStreamTopic.clear();
 	_redactPatternWarned.clear();
 	_redactUncompilableWarned.clear();
-	_clearReplayRedactors();
+	_redactSkeletons.clear();
 }
 
 /** One-shot dedup for the same-pattern differing-redactor collision warning (keyed by pattern). */
 const _redactPatternWarned = new Set();
+
+/** Redactor last declared per topic skeleton, for that warning. @type {Map<string, Function>} */
+const _redactSkeletons = new Map();
 
 /** One-shot dedup for the "piiRedact factory has no cluster-transient coverage" warning (keyed by factory source). */
 const _redactUncompilableWarned = new Set();
@@ -2127,6 +2130,14 @@ function _markRoute(fn, options, where) {
  */
 const _RESERVED_TOPIC_NAMES = new Set(['__patterns', '__definedTopics']);
 
+/** The name in what a topic function returned for sample arguments. @param {any} raw @returns {any} */
+function _sampleName(raw) {
+	if (typeof raw === 'string') return raw;
+	// Not a name, and nobody else handles its failure on a sample.
+	if (raw instanceof Promise) raw.catch(() => {});
+	return _topicNames.get(raw);
+}
+
 /**
  * Derive a documentable pattern string from a topic entry. Strings are
  * returned unchanged. Functions are called with sentinel placeholders
@@ -2145,7 +2156,7 @@ function _deriveTopicPattern(value) {
 	for (let i = 0; i < arity; i++) args[i] = '{arg' + i + '}';
 	try {
 		const result = value(...args);
-		const pattern = typeof result === 'string' ? result : _topicNames.get(result);
+		const pattern = _sampleName(result);
 		return typeof pattern === 'string' ? pattern : '<dynamic>';
 	} catch {
 		return '<dynamic>';
@@ -2167,7 +2178,7 @@ function _deriveCoalesceTopicPattern(factory, providedArgs) {
 	}
 	try {
 		const raw = factory(...args);
-		const result = typeof raw === 'string' ? raw : _topicNames.get(raw);
+		const result = _sampleName(raw);
 		if (inspected || typeof result !== 'string') return '<dynamic>';
 		if (!providedArgs && factory.length > 1 && !/\{arg\d+\}/.test(result)) return '<dynamic>';
 		return result;
@@ -2184,7 +2195,7 @@ function _deriveCoalesceTopicPattern(factory, providedArgs) {
  */
 function _topicPatternOf(factory, scope = 'tenant') {
 	const pattern = _deriveCoalesceTopicPattern(factory);
-	const compiled = _compileRedactPattern(pattern);
+	const compiled = _compileTopicPattern(pattern);
 	if (!compiled) return null;
 	const baseVerify = _coalesceTopicVerifier(factory, pattern);
 	if (scope === 'shared') {
@@ -2248,7 +2259,7 @@ function _topicCaller(factory, onContext) {
 		read = false;
 		try {
 			const raw = factory(ctx, ...args);
-			const name = typeof raw === 'string' ? raw : _topicNames.get(raw);
+			const name = _sampleName(raw);
 			if (!read) return typeof name === 'string' ? name : undefined;
 		} catch {}
 		if (read) onContext();
@@ -2285,8 +2296,15 @@ function _topicPatternsOf(factory, scope, onContext) {
 			const args = Array.from({ length: arity }, (_, i) => sample(i + 1));
 			const expected = body.replace(/\{arg(\d+)\}/g, (_, i) => String(args[i - 1]));
 			return call(args) === expected && call([...args, 'k9x']) === expected && call([...args, true]) === expected;
+		}) && Array.from({ length: arity }, (_, count) => count).every(count => {
+			// Without its last arguments it may make a shorter name.
+			const args = Array.from({ length: count }, (_, i) => String(7 + i)), name = call(args);
+			return name === undefined || /undefined|null|NaN/.test(name) || name === body.replace(/\{arg(\d+)\}/g, (_, i) => args[i - 1] ?? '');
 		});
-		if (agrees) return patterns;
+		if (agrees) {
+			patterns[0].always = true;
+			return patterns;
+		}
 	} else {
 		const name = call(Array.from({ length: arity }, (_, i) => '{arg' + (i + 1) + '}'));
 		// Without a namespace of its own it could claim any topic.
@@ -2296,6 +2314,7 @@ function _topicPatternsOf(factory, scope, onContext) {
 		}
 	}
 	const infer = createTopicInference(call, arity);
+	let apart = false;
 	// Deterministic self-check: verify whether `createTopicInference` can recover
 	// arguments from outputs produced by representative primitive probes. Factories
 	// that transform inputs into rejected forms (e.g. lowercase-only -> uppercase)
@@ -2309,6 +2328,10 @@ function _topicPatternsOf(factory, scope, onContext) {
 			const outA = call(Array.from({ length: arity }, () => a));
 			if (contextual) return patterns;
 			if (typeof outA === 'string' && outA.length > 0) {
+				// A helper that takes a value out of an object finds none in a string.
+				if (/\bundefined\b|\[object /.test(outA)) apart = true;
+				// Or takes a default instead, and then another string changes nothing.
+				for (let i = 0; i < arity && !apart; i++) apart = call(Array.from({ length: arity }, (_, k) => k === i ? b : a)) === outA;
 				if (infer(outA) < 0) {
 					onContext?.();
 					return patterns;
@@ -2357,7 +2380,7 @@ function _topicPatternsOf(factory, scope, onContext) {
 	const size = (/** @type {string} */ topic) => topic.startsWith(_TENANT_TOPIC_NS) || topic.startsWith(_SHARED_TOPIC_NS) !== (prefix !== '')
 		? -1 : infer(topic.slice(prefix.length));
 	patterns.push({
-		pattern: _inferredPatternKey(factory), prefix, inferred: true,
+		pattern: _inferredPatternKey(factory), prefix, inferred: true, apart,
 		verify: (/** @type {string} */ topic) => size(topic) >= 0,
 		literal: (/** @type {string} */ topic) => topic.length - size(topic)
 	});
@@ -2475,51 +2498,29 @@ function _coalesceTopicVerifier(factory, pattern, wholeArgument = false) {
 	};
 }
 
-/** One topic segment for a dynamic-redact pattern placeholder: any run that does not cross the `/` or `:` separators. */
-const _REDACT_SEGMENT = '[^/:]+';
+/** One topic segment for a pattern placeholder: any run that does not cross the `/` or `:` separators. */
+const _TOPIC_SEGMENT = '[^/:]+';
 
 /**
  * Compile a derived topic pattern (`chat/{arg0}`, produced by
- * `_deriveTopicPattern` from a factory topic) into a matcher for the
- * dynamic-topic redactor registry. Each run of `{argN}` placeholders becomes a
+ * `_deriveTopicPattern` from a factory topic) into a matcher that replay,
+ * transforms and coalescing find published names with. Each run of `{argN}` placeholders becomes a
  * single segment matcher; the literal parts are escaped and the whole is anchored.
  *
- * Returns `null` (the stream gets no cluster-transient coverage - a documented
- * residual, never a leak into OTHER streams) when the matcher would be
- * dangerously broad:
+ * Returns `null` when the matcher would be dangerously broad:
  * - `<dynamic>` - the factory threw on placeholder args (e.g. it reads a ctx
  *   property); it cannot be derived to a literal skeleton.
  * - no `{argN}` placeholder - a constant-returning factory, not a real pattern.
  * - NO leading literal prefix (the pattern starts with a placeholder, e.g.
  *   `{arg1}:{arg2}` from `(ctx, id, kind) => id + ':' + kind`). Its regex would
- *   be `^.+<sep>.+$`, which matches nearly every topic and would redact - or,
- *   with a throwing custom redactor, drop the publishes of - UNRELATED streams
- *   app-wide. A leaked frame for the intended stream is far less harmful than
- *   corrupting every co-located stream, so a variable-first topic is skipped.
+ *   be `^.+<sep>.+$`, which takes the topics of nearly every other stream.
  *   Idiomatic dynamic topics carry a namespace prefix (`chat:`, `room/`), which
  *   both anchors the matcher to the stream's own topic space and gives the
  *   publish hot path a `startsWith` short-circuit.
  *
  * Each placeholder matches ONE topic SEGMENT (`[^/:]+`, excluding the `/` and
- * `:` separators), not `.+`. A greedy `.+` would cross separators and match a
- * NESTED co-located topic: `chat/{room}` -> `^chat/.+$` would swallow a
- * non-redact `chat/typing/5`; segment-bounding (`^chat/[^/:]+$`) excludes that
- * multi-segment neighbour. It does NOT, however, exclude a FLAT single-segment
- * neighbour: `chat/typing` still matches `^chat/[^/:]+$`. That collateral is
- * prevented not by the regex but by the resolver: `_matchRedactPattern` skips
- * any topic another stream/channel declared explicitly (the OWNERSHIP guard over
- * `_declaredStreamTopic`). Other matching topics use the factory's redaction
- * policy, including dropping data when its redactor throws. Unrelated factories
- * must use distinct topic shapes; singleton siblings declare a string topic.
- *
- * Residuals (documented, narrow): (a) if a resolved id itself contains `/` or
- * `:` (`chat/a/b`), the never-subscribed cluster-transient publish to it is not
- * matched - its OWN PII, not a neighbour's, and the subscribe-time exact entry
- * still covers it once subscribed; (b) an UNDECLARED ad-hoc publish to a topic
- * in the pattern's namespace under a fields redactor has that field omitted
- * (non-destructive - the message is still delivered); (c) separators other than
- * `/` and `:` (e.g. `-`) are not segment boundaries, so a `chat-{room}` factory
- * beside a `chat-typing-5` topic relies on explicit ownership, not the regex.
+ * `:` separators), not `.+`, so `chat/{room}` does not take a nested
+ * `chat/typing/5`.
  *
  * Adjacent placeholders collapse to one segment so the regex never contains a
  * quadratic `[^/:]+[^/:]+` (a long non-matching topic would otherwise burn CPU
@@ -2528,7 +2529,7 @@ const _REDACT_SEGMENT = '[^/:]+';
  * @param {string} pattern
  * @returns {{ regex: RegExp, prefix: string } | null}
  */
-function _compileRedactPattern(pattern) {
+function _compileTopicPattern(pattern) {
 	if (pattern === '<dynamic>') return null;
 	const firstPlaceholder = pattern.search(/\{arg\d+\}/);
 	if (firstPlaceholder === -1) return null;   // no placeholder -> not a dynamic pattern
@@ -2537,7 +2538,7 @@ function _compileRedactPattern(pattern) {
 	let body = '';
 	for (const tok of pattern.split(/(\{arg\d+\})/)) {
 		if (tok === '') continue;
-		if (/^\{arg\d+\}$/.test(tok)) { if (!body.endsWith(_REDACT_SEGMENT)) body += _REDACT_SEGMENT; }
+		if (/^\{arg\d+\}$/.test(tok)) { if (!body.endsWith(_TOPIC_SEGMENT)) body += _TOPIC_SEGMENT; }
 		else body += tok.replace(/[.+?^${}()|[\]\\*]/g, '\\$&');
 	}
 	return { regex: new RegExp('^' + body + '$'), prefix };
@@ -2629,6 +2630,7 @@ function _replaceStreamProjection(path, existing, fn) {
 		_declaredTransformPatterns.delete(entry);
 		_otherTransformOwners.delete(entry);
 	}
+	if (entry.owner) _removeTopicOwner(entry.owner);
 	_refreshProjectionCache();
 }
 
@@ -2652,7 +2654,7 @@ function _scopePattern(pattern, shared) {
 
 function _projectionPattern(topic) {
 	const shape = _deriveCoalesceTopicPattern(topic);
-	const compiled = _compileRedactPattern(shape);
+	const compiled = _compileTopicPattern(shape);
 	if (compiled) {
 		const single = shape.match(/\{arg\d+\}/g)?.length === 1;
 		return { pattern: shape, prefix: compiled.prefix, verify: _coalesceTopicVerifier(topic, shape, single), segment: compiled.regex };
@@ -2683,12 +2685,18 @@ function _registerStreamProjection(fn) {
 	} else {
 		_otherTransformOwners.add(entry);
 	}
+	if (entry.owner) _addTopicOwner(entry.owner);
 	if (entry.replayRegistration) entry.replayRegistration();
 	_refreshProjectionCache();
 }
 
-/** @param {any} fn @param {any} [projection] @param {any} [pattern] @param {any} [coalescing] @param {(() => void) | undefined} [replayRegistration] */
-function _installProjection(fn, projection, pattern, coalescing, replayRegistration) {
+/** @param {Function} factory @param {boolean} shared @param {{ redact: Function, onError: Function | null } | null} redaction */
+function _topicOwner(factory, shared, redaction) {
+	return _createTopicOwner(factory, shared, redaction, () => _topicPatternsOf(factory, 'tenant'));
+}
+
+/** @param {any} fn @param {any} [projection] @param {any} [pattern] @param {any} [coalescing] @param {(() => void) | undefined} [replayRegistration] @param {any} [owner] */
+function _installProjection(fn, projection, pattern, coalescing, replayRegistration, owner) {
 	const shared = fn.__streamScope === 'shared';
 	const topic = shared && typeof fn.__streamTopic === 'string' ? _sharedTopic(fn.__streamTopic) : fn.__streamTopic;
 	if (typeof topic === 'function' && projection && !pattern) {
@@ -2699,6 +2707,7 @@ function _installProjection(fn, projection, pattern, coalescing, replayRegistrat
 		: { topic, ...projection, ...pattern };
 	if (coalescing) fn.__streamProjection.coalescing = coalescing;
 	if (replayRegistration) fn.__streamProjection.replayRegistration = replayRegistration;
+	if (owner) fn.__streamProjection.owner = owner;
 	_registerStreamProjection(fn);
 }
 
@@ -2902,8 +2911,7 @@ live.stream = function stream(topic, initFn, options) {
 			}));
 		} else if (typeof topic === 'function') {
 			const patternKey = isShared ? _sharedPatternKey(topic) : topic;
-			const patternRedactor = _piiRedactor && { redact: _piiRedactor, onError: streamOnError || null };
-			replayRegistration = () => _registerReplayPattern(patternKey, onContext => _topicPatternsOf(topic, scope, onContext), topic, patternRedactor);
+			replayRegistration = () => _registerReplayPattern(patternKey, onContext => _topicPatternsOf(topic, scope, onContext), topic);
 		}
 	} else if (typeof topic === 'function') {
 		// A factory stream without replay owns its topic shape too, so a replay
@@ -2938,7 +2946,10 @@ live.stream = function stream(topic, initFn, options) {
 	if (transformTopic) {
 		pattern = _scopePattern({ prefix: '', verify: transformTopic, explicit: true }, isShared);
 	}
-	_installProjection(initFn, projection, pattern, coalescing, replayRegistration);
+	// A transformTopic selector names its topics itself, redaction included.
+	const owner = typeof topic === 'function' && !(transformTopic && _piiRedactor)
+		? _topicOwner(topic, isShared, _piiRedactor ? { redact: _piiRedactor, onError: streamOnError || null } : null) : undefined;
+	_installProjection(initFn, projection, pattern, coalescing, replayRegistration, owner);
 	if (_piiRedactor) {
 		/** @type {any} */ (initFn).__streamPiiRedact = _piiRedactor;
 		// Register the redactor at DECLARATION time for static topics so a
@@ -2951,30 +2962,14 @@ live.stream = function stream(topic, initFn, options) {
 		// topics this instance never subscribed to (the cluster-transient case).
 		if (metaTopic !== null) {
 			_declaredRedact.set(metaTopic, { redact: _piiRedactor, onError: streamOnError || null });
-		} else if (!transformTopic && typeof topic === 'function') {
-			// Dynamic (factory) topic: register the redactor keyed by the derived
-			// pattern so a publish to a resolved topic this instance never
-			// subscribed to still redacts send-side (before the wire, buffer, and
-			// cluster relay). The redactor is uniform per stream, so one pattern
-			// entry covers every resolved instance of this topic.
+		} else if (_IS_DEV && owner) {
+			// The redactor of a topic function is found through its owner entry.
+			// Two streams with the same names cannot both be served, so say it.
 			const _rawPattern = _deriveTopicPattern(topic);
-			const _compiled = _compileRedactPattern(_rawPattern);
-			if (_compiled) {
-				const _pattern = isShared ? _SHARED_TOPIC_NS + _rawPattern : _rawPattern;
-				const _prefix = isShared ? _SHARED_TOPIC_NS + _compiled.prefix : _compiled.prefix;
-				const _regex = isShared
-					? new RegExp('^@s/' + _compiled.regex.source.slice(1))
-					: _compiled.regex;
-				// Two distinct factory streams that derive the SAME pattern claim the
-				// same topic space; only one redactor can key the pattern, so the
-				// later wins and the other stream's redaction is silently lost. That
-				// is a leak, so warn once per pattern (dev). Composing the two is
-				// unsafe - double-hash would produce pseudonyms inconsistent with the
-				// subscribe-path single hash. Dedup by pattern so an HMR reload of one
-				// stream (which mints a fresh redactor closure for the same topic)
-				// warns at most once rather than on every reload.
-				const _prev = _declaredRedactPattern.get(_pattern);
-				if (_IS_DEV && _prev && _prev.redact !== _piiRedactor && !_redactPatternWarned.has(_pattern)) {
+			const _pattern = isShared ? _SHARED_TOPIC_NS + _rawPattern : _rawPattern;
+			if (/^[^]+\{arg\d+\}/.test(_rawPattern) && !_rawPattern.startsWith('{arg')) {
+				const _prev = _redactSkeletons.get(_pattern);
+				if (_prev && _prev !== _piiRedactor && !_redactPatternWarned.has(_pattern)) {
 					_redactPatternWarned.add(_pattern);
 					console.warn(
 						'[svelte-realtime] piiRedact factory topic pattern "' + _pattern + '" was declared more than ' +
@@ -2983,24 +2978,27 @@ live.stream = function stream(topic, initFn, options) {
 						'them distinct topic shapes. (A dev HMR reload of one stream also triggers this and is harmless.)'
 					);
 				}
-				_declareRedactPattern(_pattern, { regex: _regex, prefix: _prefix, redact: _piiRedactor, onError: streamOnError || null, shared: isShared });
-			} else if (_IS_DEV) {
-				// The derived skeleton could not be compiled to a safe matcher: a
-				// ctx-reading or destructuring factory ('<dynamic>'), a constant, or a
-				// variable-first topic with no leading literal. So this piiRedact factory
-				// gets NO cluster-transient coverage - an instance publishing to a
-				// resolved topic it never subscribed to relays the RAW frame to the peer
-				// holding the subscriber, which never re-redacts. Warn once per distinct factory (keyed by source, so an
-				// unchanged HMR reload does not re-warn) so the gap is visible.
-				const _key = factoryKey || String(topic);
-				if (!_redactUncompilableWarned.has(_key)) {
-					_redactUncompilableWarned.add(_key);
+				_redactSkeletons.set(_pattern, _piiRedactor);
+			}
+			// Warn once per factory source, so an HMR reload does not repeat it.
+			const _coverage = _ownerCoverage(owner), _key = factoryKey || String(topic);
+			if (_coverage !== 'texts' && !_redactUncompilableWarned.has(_key)) {
+				_redactUncompilableWarned.add(_key);
+				if (_coverage === 'calls') {
+					console.warn(
+						'[svelte-realtime] The names of a piiRedact stream cannot be read from its topic function: ' + String(topic).replace(/\s+/g, ' ').slice(0, 80) +
+						'. A name is redacted when the function makes it from its own parts. Any other name of this stream can be sent raw until a subscriber on the same ' +
+						'worker resolves it. Write the text its names start with in the topic function itself, or declare a topicMetadata family.'
+					);
+				} else {
 					const _firstPh = _rawPattern.search(/\{arg\d+\}/);
 					const _why = _rawPattern === '<dynamic>'
 						? 'its topic reads ctx or destructures its args, so it cannot be reduced to a literal skeleton'
 						: _firstPh === -1
 							? 'its topic resolves to a constant (declare it as a static string topic instead)'
-							: 'its topic starts with a variable, so it has no leading literal namespace to anchor the match';
+							: _firstPh === 0
+								? 'its topic starts with a variable, so it has no leading literal namespace to anchor the match'
+								: 'its topic reads something that is not set at declaration';
 					console.warn(
 						'[svelte-realtime] without a matching topicMetadata family, a piiRedact factory topic has NO cluster-transient redaction coverage - ' + _why +
 						' (derived skeleton: "' + _rawPattern + '"). In a cluster, an instance that publishes to a resolved ' +
@@ -3103,7 +3101,8 @@ live.channel = function channel(topic, options) {
 	const channelReplayRegistration = typeof topic === 'function'
 		? () => _registerFactoryOwner(isShared ? _sharedPatternKey(topic) : topic, () => _topicPatternsOf(topic, scope))
 		: undefined;
-	_installProjection(initFn, undefined, undefined, undefined, channelReplayRegistration);
+	_installProjection(initFn, undefined, undefined, undefined, channelReplayRegistration,
+		typeof topic === 'function' ? _topicOwner(topic, isShared, null) : undefined);
 	return initFn;
 };
 
@@ -6172,6 +6171,7 @@ export function _prepareHmr() {
 		declaredCoalesce: new Map(_declaredCoalesce),
 		declaredCoalescePattern: new Map(_declaredCoalescePattern),
 		declaredStreamTopic: new Set(_declaredStreamTopic),
+		topicOwners: _retireTopicOwners(_isHmrReloading()),
 		declaredTransform: new Map(_declaredTransform),
 		declaredTransformPatterns: new Set(_declaredTransformPatterns),
 		otherTransformOwners: new Set(_otherTransformOwners),
@@ -6309,6 +6309,7 @@ export function _restoreHmr(snap) {
 	for (const [key, value] of snap.declaredTransform || []) _declaredTransform.set(key, value);
 	for (const entry of snap.declaredTransformPatterns || []) _declaredTransformPatterns.add(entry);
 	for (const owner of snap.otherTransformOwners || []) _otherTransformOwners.add(owner);
+	_restoreTopicOwners(snap.topicOwners || []);
 	_refreshProjectionCache();
 	_restorePendingReplayPatterns(snap.pendingReplayPatterns);
 	for (const [key, value] of snap.crdtConfigs || []) _crdtCurrentConfigs.set(key, value);

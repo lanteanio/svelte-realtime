@@ -6,12 +6,13 @@ import { LiveError } from './live-error.js';
 import { _assertPublishNames, _publishRefusal, _reportDeferredPublish } from './publish-guard.js';
 import { _reactiveHops, _runAtHop } from './reactive-hops.js';
 import { _IS_DEV } from './env.js';
-import { registry, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredStreamTopic, _silentTopicWatch, _declaredCoalesce, _declaredCoalescePattern, _topicTransform, _declaredTransform, _declaredTransformPatterns, _otherTransformOwners, _transformMatches } from './state.js';
+import { registry, _topicRedact, _declaredRedact, _declaredStreamTopic, _silentTopicWatch, _declaredCoalesce, _declaredCoalescePattern, _topicTransform, _declaredTransform, _declaredTransformPatterns, _otherTransformOwners, _transformMatches } from './state.js';
 import { _stripAnyTenantTopic, _isSharedTopic, _SHARED_TOPIC_NS, _TENANT_TOPIC_NS } from './tenant.js';
 import { _observeSilentTopicPublish } from './dev-warnings.js';
 import { _isPromised } from './plain-value.js';
 import { createTopicReservations, topicFamily } from './topic-reservations.js';
 import { _report } from './reporter.js';
+import { _hasRedactingOwners, _ownerCovers, _ownerRedaction } from './topic-owners.js';
 
 /** Framework frames do not use an adapter worker's local sequence counter. */
 export const UNSEQUENCED = Object.freeze({ seq: false });
@@ -56,38 +57,30 @@ export function _platformPublish(platform, topic, event, data, options) {
 export const REDACT_DROP = Symbol('svti.redact.drop');
 
 const _redactReservations = createTopicReservations();
-const _REDACT_PATTERN_CACHE_LIMIT = 1000;
-/** @type {Map<string, { redact: Function, onError: Function | null }>} */
-const _redactPatternCache = new Map();
+/** Redactors of the topicMetadata families, by prefix. @type {Map<string, { redact: Function, onError: Function | null }>} */
+const _familyRedact = new Map();
 
-/**
- * Replace a declaration and discard derived matches. Active and exact
- * redactors have their own lifetime and take precedence over this cache.
- * @param {string} pattern
- * @param {{ regex: RegExp, prefix: string, redact: Function, onError: Function | null, shared?: boolean }} entry
- */
-export function _declareRedactPattern(pattern, entry) {
-	_declaredRedactPattern.set(pattern, entry);
-	_redactPatternCache.clear();
+/** Whether any publish on this instance can need a redactor. */
+export function _hasRedactors() {
+	return _topicRedact.size !== 0 || _declaredRedact.size !== 0 || _hasRedactingOwners() || _familyRedact.size !== 0;
 }
 
 /**
- * Reserve exact coverage only when the declaration-time fallback would not
- * apply the same policy after the last local subscriber leaves.
+ * Reserve exact coverage only when the declarations alone would not apply the
+ * same policy after the last local subscriber leaves.
  * @param {string} topic
  * @param {Function} redact
  * @param {Function | null} onError
  * @param {import('./topic-reservations.js').TopicCaller} caller
  */
 export function _reserveRedactTopic(topic, redact, onError, caller) {
-	if (_declaredRedactPattern.size !== 0) {
-		const isShared = _isSharedTopic(topic);
-		const logical = isShared ? topic : _stripAnyTenantTopic(topic);
-		const strippedValid = logical !== topic && !logical.startsWith(_SHARED_TOPIC_NS) && !logical.startsWith(_TENANT_TOPIC_NS);
-		if (!_declaredRedact.has(topic) && (!strippedValid || !_declaredRedact.has(logical))) {
-			const pattern = _matchRedactPattern(logical, isShared);
-			if (pattern?.redact === redact && pattern.onError === onError) return null;
-		}
+	const isShared = _isSharedTopic(topic);
+	const logical = isShared ? topic : _stripAnyTenantTopic(topic);
+	const strippedValid = logical !== topic && !logical.startsWith(_SHARED_TOPIC_NS) && !logical.startsWith(_TENANT_TOPIC_NS);
+	if (!_declaredRedact.has(topic) && (!strippedValid || !_declaredRedact.has(logical))) {
+		const family = topicFamily(logical);
+		if (family ? family.piiRedact === redact && (family.onError ?? null) === onError
+			: _isUnownedName(logical, isShared) && _ownerCovers(isShared ? logical.slice(_SHARED_TOPIC_NS.length) : logical, isShared, redact, onError)) return null;
 	}
 	const settle = _redactReservations.reserve(topic, caller);
 	if (settle === false) return false;
@@ -97,13 +90,10 @@ export function _reserveRedactTopic(topic, redact, onError, caller) {
 	};
 }
 
-/** Reset admitted exact-topic reservations. Tests only. @internal */
 /** @param {Map<string, import('./topic-reservations.js').TopicFamily>} families */
 export function _installRedactFamilies(families) {
 	for (const { prefix, piiRedact, onError } of families.values()) {
-		if (piiRedact) _declareRedactPattern('\0' + prefix, {
-			prefix, regex: new RegExp('^' + prefix), redact: piiRedact, onError: onError ?? null
-		});
+		if (piiRedact) _familyRedact.set(prefix, { redact: piiRedact, onError: onError ?? null });
 	}
 	_redactReservations.promoteIdle((name, family) => {
 		const old = _declaredRedact.get(name);
@@ -111,9 +101,10 @@ export function _installRedactFamilies(families) {
 	});
 }
 
+/** Reset admitted exact-topic reservations. Tests only. @internal */
 export function _resetRedactReservations() {
 	_redactReservations.clear();
-	_redactPatternCache.clear();
+	_familyRedact.clear();
 }
 
 /** Resolve declared coalescing even when the publishing replica has no members. */
@@ -254,22 +245,6 @@ export function _checkProjectionOwner(entry, logical) {
 	}
 }
 
-/** @type {((topic: string, logical?: string) => ({ redact: Function, onError: Function | null } | undefined)) | null} */
-let _replayRedactorLookup = null;
-/** @type {() => boolean} */
-let _hasReplayRedactorsFn = () => false;
-
-/**
- * Connect replay-pattern redactor lookup without creating a circular module
- * import between publish-helpers and replay-routing.
- * @param {(topic: string, logical?: string) => ({ redact: Function, onError: Function | null } | undefined)} lookup
- * @param {() => boolean} hasAny
- */
-export function _setReplayRedactorLookup(lookup, hasAny) {
-	_replayRedactorLookup = lookup;
-	_hasReplayRedactorsFn = hasAny;
-}
-
 const _isArray = Array.isArray;
 
 /**
@@ -323,7 +298,7 @@ export function _projectAndRedactOrDrop(topic, data, deferred = true, ownedOutpu
 			return REDACT_DROP;
 		}
 	}
-	return entry?.redact || _topicRedact.size || _declaredRedact.size || _declaredRedactPattern.size || _hasReplayRedactorsFn() ? _redactOrDrop(topic, data, entry, ownedOutput) : data;
+	return entry?.redact || _hasRedactors() ? _redactOrDrop(topic, data, entry, ownedOutput) : data;
 }
 
 const _conflictingRedactor = {
@@ -340,21 +315,20 @@ const _conflictingRedactor = {
  * redactor even with no current subscriber (the subscribe-time entry is
  * refcount-evicted; the declaration-time entry is keyed by the logical topic).
  *
- * Last, on a miss against both exact maps, scans the declaration-time DYNAMIC
- * pattern registry so a publish to a resolved factory topic this instance never
- * subscribed to still redacts (the cluster-transient case). The exact maps win
- * so a subscribed or static topic never pays the scan; the scan itself is over
- * the number of declared piiRedact factory streams (a handful), each gated by a
- * literal-prefix `startsWith` before the regex. Pattern matches enforce the
- * same fail-closed policy as exact topic matches.
+ * Last, on a miss against both exact maps, asks which stream the name belongs
+ * to, so a publish to a topic this instance never subscribed to still redacts
+ * (the cluster-transient case): the topicMetadata family of its namespace, or
+ * the stream with a topic function that makes such names (topic-owners.js). A
+ * topic declared as a string belongs to that stream or channel alone.
  *
  * @param {string} topic
  * @returns {{ redact: Function, onError: Function | null } | null}
  */
 export function _resolveRedactor(topic, ownedOutput = false) {
 	if (typeof topic !== 'string') return null;
-	let e = _topicRedact.get(topic) || _declaredRedact.get(topic);
+	let e = (_topicRedact.size !== 0 && _topicRedact.get(topic)) || (_declaredRedact.size !== 0 && _declaredRedact.get(topic));
 	if (e) return e;
+	if (topic.charCodeAt(0) !== 64) return _ownedRedactor(topic, false, ownedOutput);
 	const isShared = _isSharedTopic(topic);
 	const logical = isShared ? topic : _stripAnyTenantTopic(topic);
 	if (logical !== topic) {
@@ -362,59 +336,28 @@ export function _resolveRedactor(topic, ownedOutput = false) {
 		e = _topicRedact.get(logical) || _declaredRedact.get(logical);
 		if (e) return e;
 	}
-	if (_declaredRedactPattern.size > 0) {
-		const family = topicFamily(logical);
-		if (family?.piiRedact) return _declaredRedactPattern.get('\0' + family.prefix);
-		if (ownedOutput) return null;
-		const match = _matchRedactPattern(logical, isShared);
-		if (family && match) return _conflictingRedactor;
-		if (match) return match;
-	}
-	if (!ownedOutput && _replayRedactorLookup && _hasReplayRedactorsFn()) {
-		const match = _replayRedactorLookup(topic, logical);
-		if (match) {
-			const family = topicFamily(logical);
-			if (family && !family.piiRedact) return _conflictingRedactor;
-			return match;
-		}
-	}
-	return null;
+	return _ownedRedactor(logical, isShared, ownedOutput);
+}
+
+/** @param {string} logical @param {boolean} isShared @param {boolean} ownedOutput */
+function _ownedRedactor(logical, isShared, ownedOutput) {
+	const family = topicFamily(logical);
+	if (family?.piiRedact) return _familyRedact.get(family.prefix) ?? null;
+	if (ownedOutput || !_isUnownedName(logical, isShared)) return null;
+	const owner = _ownerRedaction(isShared ? logical.slice(_SHARED_TOPIC_NS.length) : logical, isShared);
+	return owner && family ? _conflictingRedactor : owner;
 }
 
 /**
- * Scan the dynamic-topic redactor patterns for the first whose compiled matcher
- * accepts `logical`. Each entry is scoped by `shared` and short-circuited by
- * its literal prefix before the regex runs. Returns the matching entry or null.
- *
- * OWNERSHIP guard: a topic another stream/channel declared explicitly (present
- * in `_declaredStreamTopic`) is never pattern-matched. A factory pattern
- * (`chat/{arg0}` -> `^chat/[^/:]+$`) would otherwise claim a co-located static
- * `chat/typing` and apply the wrong stream's redactor to it - stripping its
- * fields or, with a throwing redactor, dropping its publishes. The explicit
- * declaration wins: that topic keeps its own redaction contract (or none).
- *
+ * Whether only a topic function can own this name. A topic another stream or
+ * channel declared as a string keeps its own contract, also while a
+ * development reload declares it again.
  * @param {string} logical
  * @param {boolean} isShared
- * @returns {{ redact: Function, onError: Function | null } | null}
  */
-function _matchRedactPattern(logical, isShared) {
-	if (!isShared && (logical.startsWith(_SHARED_TOPIC_NS) || logical.startsWith(_TENANT_TOPIC_NS))) return null;
-	if (_declaredStreamTopic.has(logical)) return null;
-	const cached = _redactPatternCache.get(logical);
-	if (cached) return cached;
-	for (const entry of _declaredRedactPattern.values()) {
-		if (Boolean(entry.shared) !== isShared) continue;
-		if (entry.prefix && !logical.startsWith(entry.prefix)) continue;
-		if (entry.regex.test(logical)) {
-			if (_redactPatternCache.size === _REDACT_PATTERN_CACHE_LIMIT) {
-				const oldest = _redactPatternCache.keys().next().value;
-				if (oldest !== undefined) _redactPatternCache.delete(oldest);
-			}
-			_redactPatternCache.set(logical, entry);
-			return entry;
-		}
-	}
-	return null;
+function _isUnownedName(logical, isShared) {
+	return (isShared || logical.charCodeAt(0) !== 64 || (!logical.startsWith(_SHARED_TOPIC_NS) && !logical.startsWith(_TENANT_TOPIC_NS))) &&
+		(_declaredStreamTopic.size === 0 || !_declaredStreamTopic.has(logical)) && !heldTransforms?.declaredStreamTopic.has(logical);
 }
 
 /**

@@ -400,6 +400,7 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 		['a discriminated prefix', (_, kind, v) => (kind === 'vip' ? 'vip:' : 'std:') + slug(v), ['vip:a', 'std:b'], ['other:a', 'vip:7']],
 		['an optional prefix branch', (_, v, tag) => (tag === 'vip' ? 'vip:' : '') + 'ns:' + slug(v), ['ns:a', 'vip:ns:b'], ['other:ns:a']],
 		['an optional trailing argument without default', (_, v, tab) => tab ? 'ns:' + slug(v) + ':' + slug(tab) : 'ns:' + slug(v), ['ns:a', 'ns:a:open'], ['ns:7']],
+		['an unchecked optional trailing argument', (_, v, tab) => tab ? 'ns:' + v + ':' + tab : 'ns:' + v, ['ns:a', 'ns:a:open'], ['ns', 'other:a']],
 		['a prefix and a shape by argument type', (_, v) => typeof v === 'number' ? 'num:' + v + ':n' : 'str:' + slug(v), ['num:7:n', 'str:a'], ['num:a:n', 'str:7']],
 		['a type branch a template hides', (_, v) => typeof v === 'string' ? 'str:' + v : 'num:' + v, ['str:a', 'num:7'], ['num:a']],
 		['a default argument', (_, v, tab = 'all') => 'ns:' + slug(v) + ':' + tab, ['ns:a:all', 'ns:a:open'], ['ns:a']],

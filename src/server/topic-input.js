@@ -3,15 +3,19 @@ import { types } from 'node:util';
 
 const requireParser = createRequire(import.meta.url);
 const expressions = new WeakMap();
-const suffixes = new WeakSet();
+/** @type {WeakMap<Function, { factory: Function, suffix: string }>} */
+const suffixes = new WeakMap();
 
 // Only these library wrappers append a fixed suffix to an already checked
 // name. Do not lose the provenance of the base by checking the string again.
 export function topicSuffix(resolve, factory, suffix) {
 	const wrapper = (ctx, ...args) => resolve(factory, ctx, args) + suffix;
-	suffixes.add(wrapper);
+	suffixes.set(wrapper, { factory, suffix });
 	return wrapper;
 }
+
+/** What `topicSuffix` made this function from. @param {Function} factory */
+export function topicBase(factory) { return suffixes.get(factory); }
 
 // Inspect only the uncommon case where a result looks like a coercion.
 // Never evaluate application source, rerun a callback or invoke a getter.

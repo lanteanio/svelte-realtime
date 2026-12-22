@@ -67,24 +67,39 @@ Choose a mode for each field.
 
 ## Choose what each audience sees
 
-Redaction leaves your object unchanged. If the redactor throws, the server drops the publish or clears the initial data. This includes dynamic topics covered by a declaration-time pattern before any local subscription.
+Redaction leaves your object unchanged. If the redactor throws, the server drops the publish or clears the initial data. This also applies to topics nobody on this worker has subscribed to.
 
 Every subscriber to a covered topic sees the same redaction. This preserves native fan-out and keeps raw fields out of replay. That holds for a second stream on the same topic too: if only one of the streams declares `piiRedact`, the first load, `.load()`, `delta` answers, reloads and live events of the other one go through the same policy. A live file with `piiRedact` loads before the first call for this. Two cases are not covered: a topic function that reads `ctx`, until the redacting stream has had a subscriber on that server, and a file with the policy that fails to load. Declare `piiRedact` on both streams to be safe. To show admins a field that members cannot see, use separate streams with [access control](access-control.md) and their own policies. Use field rules for objects and the function form for scalars.
 
 ## Protect dynamic topics across workers
 
-The publishing worker redacts before sending to the wire or relay. It might have no local subscribers, so Realtime registers a pattern when you declare a factory. For example, `(ctx, roomId) => 'chat:' + roomId` gives `chat:{arg}`.
+The publishing worker redacts before sending to the wire or relay, also when it has no subscriber of that topic. It knows a stream by the literal texts in its topic function. After `(ctx, roomId) => 'chat:' + roomId`, every name that starts with `chat:` is redacted, including `chat:acme:general`, unless it [belongs to another stream](#avoid-overlapping-names). With `'chat:' + roomId + ':log'` the name also has to end with `:log`.
 
-Start with a literal namespace and keep each variable within one `/` or `:`-delimited segment. Two cases need special care.
+The function may check, convert or branch on its arguments, and it may read `ctx`:
 
-**Warning at declaration.** Reading `ctx` (for example `ctx.user.org + ':' + room`), starting with a variable (`id + ':' + kind`) or returning a constant yields no usable pattern. Development builds name the derived pattern. Use [tenant scoping](multi-tenancy.md) to keep a trusted tenant separate. A client-supplied tenant argument can be spoofed.
+<!-- doc-code: ambient names="live,uuid,loadChat,loadInbox" -->
+```js
+export const chat = live.stream((ctx, roomId) => 'chat:' + uuid(roomId), loadChat, { piiRedact: true });
+export const inbox = live.stream((ctx) => 'inbox:' + ctx.user.id, loadInbox, { piiRedact: true });
+```
 
-**No warning.** The pattern `chat:{roomId}` looks valid, but `acme:general` produces `chat:acme:general`, which spans two variable segments. The matcher misses it. A worker that never subscribed can relay raw data.
+**Write these texts in the topic function itself.** A helper that builds the whole name, such as `(ctx, id) => TOPICS.chat(id)`, hides them. Realtime then calls the function with placeholders, and covers every name in the same way if other arguments give names of the same form.
 
-Without a [shared namespace policy](delta-sync.md#shared-policies-for-high-cardinality-topics), these cases get exact-topic coverage only once a local subscriber resolves the topic. Earlier publishes lack redaction even on one worker.
+A helper that checks its arguments or chooses between names shows no form. Realtime passes it the parts of each published name, and redacts the names it makes from them. This misses IDs that contain `:` or `/`, IDs that the helper shortens or replaces, and names with more than 512 characters or 16 parts. A helper that takes an object or something from `ctx` is not covered at all. Development builds warn about these helpers at declaration.
+
+One new name can take about 130 calls of each such helper. Realtime keeps the answers for up to 30,000 names. Keep topic functions free of side effects; publishing inside one fails while Realtime asks it. Set a captured variable, as in `region + ':' + id`, before the first publish.
+
+**Warning at declaration.** A name that starts with a variable, such as `id + ':' + kind` or `ctx.user.org + ':' + room`, could be any topic. Development builds warn, because only names a local subscriber has resolved are redacted. Earlier publishes are raw, even on one worker. Put a literal namespace in front, or declare a [shared namespace policy](delta-sync.md#shared-policies-for-high-cardinality-topics). Use [tenant scoping](multi-tenancy.md) to keep a trusted tenant separate. A client-supplied tenant argument can be spoofed.
 
 ## Avoid overlapping names
 
-A compiled pattern reserves its matching topic space. An explicit string topic such as `live.channel('chat:typing')` takes precedence over a `chat:{roomId}` factory, including under tenant scoping. Exclude `typing` from the factory's room IDs.
+A redacting stream owns every name that has its texts. Another stream, channel or room keeps such a name in two cases:
 
-Declare singleton siblings as strings. Give other factories and ad-hoc publishes disjoint names unless they share the redactor. Projection errors cannot identify the intended stream, so redaction failures reject or drop the message.
+- It declares the name as a string. `live.channel('chat:typing')` stays unredacted beside `chat:{roomId}`. Exclude `typing` from the room IDs.
+- Its topic function has more text in that name, and the redacting function does not make it. `'chat:' + roomId + ':typing'` stays unredacted beside `'chat:' + roomId`. The name goes to the other stream even if a room ID ends with `:typing`, so refuse separators in the IDs when you use this.
+
+If the function takes a value out of `ctx` or an object, Realtime cannot see which names it makes. Every name with its texts and as many parts then counts as its own: `'chat:' + room.org + ':' + room.id` also takes `chat:5:typing`. Development builds warn when that happens.
+
+Everything else is redacted, including names you publish or give to `live.cron()` without declaring a stream or channel for them, and names that both streams could make. If two redacting streams can make the same name, the one with more text in it applies, then the one declared later. Development builds say once per stream when it redacts a name that its topic function does not make.
+
+A redactor that throws on another stream's rows rejects or drops the message. Give streams with different data distinct namespaces.

@@ -8,9 +8,9 @@ import { LiveError } from './live-error.js';
 import { CALL_BORN, _wrapperCount, CALL_HANDLER, CALL_ONE_WAY, CALL_PATH } from './registration.js';
 import { _canRelayCoalesced, _getBus } from './bus.js';
 import { _IS_DEV } from './env.js';
-import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _watchedTopics, _lazyWatchers, _topicCoalesce, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
-import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish, _hasReplayRedactors } from './replay-routing.js';
-import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _transformRow, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
+import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _watchedTopics, _lazyWatchers, _topicCoalesce, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
+import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish } from './replay-routing.js';
+import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _transformRow, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED, _hasRedactors } from './publish-helpers.js';
 import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendRemaining } from './publish-guard.js';
 import { _reactiveHops, _runAtHop } from './reactive-hops.js';
 import { _validUserIdReason } from './validate.js';
@@ -614,7 +614,7 @@ export function _getCtxHelpers(platform) {
 			if (!_jittered && _maybeReplayPublishScoped(platform, topic, event, data, logical, finalOptions)) return true;
 			return _deliverPlain(sender, topic, event, data, finalOptions, _jittered, logical);
 		};
-		const _publishComplex = (sender, topic, event, data, finalOptions, c, logical, t) => {
+		const _publishComplex = (sender, topic, event, data, finalOptions, c, logical, t, r) => {
 			// coalesceBy reads the ORIGINAL data (before transform) so the key
 			// extractor sees the un-projected fields it was written against.
 			let coalesceKey;
@@ -652,7 +652,6 @@ export function _getCtxHelpers(platform) {
 			// the replay buffer and the fan-out, so raw PII never rests in
 			// the replay store. Fail-closed on throw; null/undefined pass through
 			// unless a policy conflict must fail closed.
-			const r = t?.redact ? t : (_topicRedact.size || _declaredRedact.size || _declaredRedactPattern.size || _hasReplayRedactors()) ? _resolveRedactor(topic) : null;
 			if (r && (wireData != null || r.conflict)) {
 				try {
 					wireData = r.redact(wireData);
@@ -713,12 +712,13 @@ export function _getCtxHelpers(platform) {
 			let c;
 			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (_hasNativeRelay || _getBus() ? _resolveCoalesce(topic) : null));
 			const t = _hasTransforms() ? _resolveTransform(topic) : null;
-			if (noCoalesce && !t && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0 && !_hasReplayRedactors()) {
+			const r = t?.redact ? t : _hasRedactors() ? _resolveRedactor(topic) : null;
+			if (noCoalesce && !t && !r) {
 				const res = _plainPublish(sender, topic, event, data, finalOptions, first);
 				if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
 				return res;
 			}
-			return _publishComplex(sender, topic, event, data, finalOptions, c, undefined, t);
+			return _publishComplex(sender, topic, event, data, finalOptions, c, undefined, t, r);
 		};
 		// Framework-internal tenant-scoped variant: carries the already-known
 		// logical topic so replay routing avoids re-stripping `@t/<id>/`.
@@ -735,12 +735,13 @@ export function _getCtxHelpers(platform) {
 			let c;
 			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (_hasNativeRelay || _getBus() ? _resolveCoalesce(topic) : null));
 			const t = _hasTransforms() ? _resolveTransform(topic, logical) : null;
-			if (noCoalesce && !t && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0 && !_hasReplayRedactors()) {
+			const r = t?.redact ? t : _hasRedactors() ? _resolveRedactor(topic) : null;
+			if (noCoalesce && !t && !r) {
 				const res = _plainPublishScoped(sender, topic, event, data, finalOptions, logical);
 				if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
 				return res;
 			}
-			return _publishComplex(sender, topic, event, data, finalOptions, c, logical, t);
+			return _publishComplex(sender, topic, event, data, finalOptions, c, logical, t, r);
 		};
 		// Single bare platform.batch choke point for scripts/check-publish-routing.js.
 		const _callNativeBatch = (list) => platform.batch(list);
@@ -774,10 +775,7 @@ export function _getCtxHelpers(platform) {
 				|| _topicCoalesce.size > 0
 				|| _declaredCoalesce.size > 0
 				|| _declaredCoalescePattern.size > 0
-				|| _topicRedact.size > 0
-				|| _declaredRedact.size > 0
-				|| _declaredRedactPattern.size > 0
-				|| _hasReplayRedactors()
+				|| _hasRedactors()
 				|| _silentTopicWatch.size > 0;
 			// Single-pass atomic snapshot & validation: read raw[i] and every entry
 			// field ONCE into fresh plain objects before anything publishes or
@@ -858,7 +856,7 @@ export function _getCtxHelpers(platform) {
 			const hasVol = _topicVolatile.size > 0;
 			const hasCoalesce = _topicCoalesce.size > 0 || _declaredCoalesce.size > 0 || _declaredCoalescePattern.size > 0;
 			const hasTransform = _hasTransforms();
-			const hasRedact = _topicRedact.size > 0 || _declaredRedact.size > 0 || _declaredRedactPattern.size > 0 || _hasReplayRedactors();
+			const hasRedact = _hasRedactors();
 			const hasReplay = _hasReplayRouting();
 			/** @type {any[] | null} */
 			let plainRun = null;

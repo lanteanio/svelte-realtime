@@ -155,48 +155,10 @@ export const _topicRedact = new Map();
 export const _declaredRedact = new Map();
 
 /**
- * Declaration-scoped PII redaction registry for DYNAMIC (factory) topics,
- * keyed by the derived topic PATTERN. Mirrors `_declaredRedact` but matches a
- * resolved wire topic by pattern rather than by exact string, and is populated
- * at declaration time from the factory's derived pattern (`chat/{arg0}`) - never
- * refcount-evicted.
- *
- * This closes the cluster-transient dynamic-topic residual: an instance
- * publishing to a resolved dynamic topic it never locally subscribed to has no
- * exact `_topicRedact`/`_declaredRedact` entry, so a raw frame would reach the
- * buffer and relay across the cluster. The redactor is UNIFORM per stream, so
- * matching the resolved topic against the declaration pattern recovers it on the
- * publishing instance - redaction stays send-side, before the wire, needing no
- * cross-instance relay protocol. Only patterns with a leading literal PREFIX
- * register (a variable-first topic like `{arg0}:{arg1}` is skipped, since its
- * `^.+:.+$` matcher would redact unrelated streams app-wide), and each
- * placeholder matches ONE `/`- or `:`-delimited segment (`[^/:]+`).
- *
- * An explicitly declared static stream/channel topic takes precedence over a
- * factory pattern. Other matching topics enforce the factory redactor, including
- * fail-closed errors. Distinct dynamic streams need distinct topic shapes;
- * singleton siblings declare string topics to establish their ownership.
- *
- * @type {Map<string, { regex: RegExp, prefix: string, redact: Function, onError: Function | null, shared?: boolean }>}
- */
-export const _declaredRedactPattern = new Map();
-
-/**
- * Ownership index for the dynamic-topic redactor scan: the set of every STATIC
- * (string) topic any `live.stream` / `live.channel` declared, regardless of
- * whether it has piiRedact. `_matchRedactPattern` consults it so a factory
- * pattern (`chat/{arg0}` -> `^chat/[^/:]+$`) never claims a topic another stream
- * declared explicitly as a string - a co-located static `chat/typing` typing
- * indicator keeps its own redaction contract (or none) instead of being
- * field-stripped or fail-closed-dropped by the neighbouring factory's redactor.
- * Populated at declaration; cleared with the redact registry and on full reset,
- * so its lifecycle mirrors the stream registry it indexes.
- *
- * Only STRING topics are indexed: a topic factory is deliberately never invoked
- * at declaration (the framework calls it only at subscribe, with validated args),
- * so a co-located sibling written as a rare constant-returning factory
- * (`(ctx) => 'chat/typing'`) is subject to a matching factory redactor. Declare a
- * co-located singleton topic as a string to establish ownership.
+ * Every STATIC (string) topic a `live.stream` or `live.channel` declared,
+ * with or without piiRedact. A stream whose topic function also makes such a
+ * name does not redact it: a channel `chat/typing` beside `chat/{room}` keeps
+ * its own contract. Topics from functions are tracked in topic-owners.js.
  *
  * @type {Set<string>}
  */

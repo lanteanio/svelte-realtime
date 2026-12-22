@@ -6,7 +6,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createPiiRedactor, SENSITIVE_KEY_RE } from '../src/server/pii-redact.js';
 import { live, __register, handleRpc, close, publish, setBus, _activateDerived, _resetRedactRegistry, _resetTransformRegistry } from '../src/server.js';
 import { _buildCtx, _getCtxHelpers } from '../src/server/ctx.js';
-import { _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredStreamTopic, state } from '../src/server/state.js';
+import { _topicRedact, _declaredRedact, _declaredStreamTopic, state } from '../src/server/state.js';
 import { _registerReplayTopic, _resetReplayRouting, _maybeReplayPublish } from '../src/server/replay-routing.js';
 import { _redactOrDrop, _resolveRedactor, REDACT_DROP } from '../src/server/publish-helpers.js';
 import { mockWs } from './helpers/mock-ws.js';
@@ -501,9 +501,8 @@ describe('piiRedact - cluster-transient DYNAMIC topic (never-subscribed instance
 	it('registers a matchable pattern for a factory topic, not an exact entry', () => {
 		__register('pii/dyn-reg', live.stream((ctx, room) => 'room:' + room, async () => ({}), { merge: 'set', piiRedact: { fields: { ssn: 'omit' } } }));
 		// No exact entry for any resolved topic (nobody subscribed), but the
-		// derived pattern is registered so a publish resolves the redactor.
+		// stream owns the names its topic function makes.
 		expect(_declaredRedact.has('room:7')).toBe(false);
-		expect(_declaredRedactPattern.size).toBeGreaterThan(0);
 		expect(_resolveRedactor('room:7')).toBeTruthy();
 	});
 
@@ -518,7 +517,6 @@ describe('piiRedact - cluster-transient DYNAMIC topic (never-subscribed instance
 		__register('pii/passthrough', live.stream((ctx, x) => x, async () => ({}), { merge: 'set', piiRedact: true }));
 		// The derived pattern is {arg0} alone (no literal anchor); registering it
 		// would redact every topic, so it is intentionally not registered.
-		expect(_declaredRedactPattern.size).toBe(0);
 		expect(_resolveRedactor('anything-at-all')).toBeNull();
 	});
 
@@ -532,7 +530,6 @@ describe('piiRedact - cluster-transient DYNAMIC topic (never-subscribed instance
 			async () => ({}),
 			{ merge: 'set', piiRedact: (d) => ({ id: d.user.id }) }   // throws on any shape without `user`
 		));
-		expect(_declaredRedactPattern.size).toBe(0);
 		expect(_resolveRedactor('presence:main')).toBeNull();
 		// An unrelated, non-redact publish is untouched (not redacted, not dropped).
 		const platform = mockPlatform();
@@ -547,38 +544,30 @@ describe('piiRedact - cluster-transient DYNAMIC topic (never-subscribed instance
 		// (ctx, x) => x + ':chat' derives `{arg1}:chat` -> `^.+:chat$`, matching
 		// any co-located topic ending in :chat; treated like variable-first.
 		__register('pii/suffix', live.stream((ctx, x) => x + ':chat', async () => ({}), { merge: 'set', piiRedact: true }));
-		expect(_declaredRedactPattern.size).toBe(0);
 		expect(_resolveRedactor('room:chat')).toBeNull();
 	});
 
-	it('bounds a placeholder to one segment - does not over-match a nested co-located topic', () => {
-		// (ctx, room) => 'chat/' + room derives `chat/{arg1}` -> `^chat/[^/:]+$`,
-		// which matches the stream's own `chat/5` but NOT a nested non-redact
-		// sub-stream like `chat/typing/5` (a greedy `.+` would swallow it).
+	it('redacts names with further segments, which an argument can contain', () => {
 		__register('pii/nested', live.stream((ctx, room) => 'chat/' + room, async () => ({}), { merge: 'set', piiRedact: { fields: { ssn: 'omit' } } }));
 		expect(_resolveRedactor('chat/5')).toBeTruthy();
-		expect(_resolveRedactor('chat/typing/5')).toBeNull();
-		expect(_resolveRedactor('chat/rooms:9')).toBeNull();
+		expect(_resolveRedactor('chat/eu/5')).toBeTruthy();
+		expect(_resolveRedactor('chat/eu:5')).toBeTruthy();
 	});
 
-	it('collapses adjacent placeholders so the matcher is not quadratic', () => {
-		// (ctx, a, b) => 'foo' + a + b + 'bar' derives `foo{arg1}{arg2}bar`; the
-		// two adjacent placeholders must collapse to one segment, never `X+X+`.
-		__register('pii/adjacent', live.stream((ctx, a, b) => 'foo' + a + b + 'bar', async () => ({}), { merge: 'set', piiRedact: true }));
-		const entry = [..._declaredRedactPattern.values()][0];
-		expect(entry.regex.source).toBe('^foo[^/:]+bar$');
-		expect(entry.regex.source).not.toContain('[^/:]+[^/:]+');
-		expect(entry.regex.test('fooXYbar')).toBe(true);
+	it('leaves a nested sibling to the channel that names more of the topic', () => {
+		__register('pii/nested-sibling', live.stream((ctx, room) => 'chat/' + room, async () => ({}), { merge: 'set', piiRedact: { fields: { ssn: 'omit' } } }));
+		__register('pii/nested-typing', live.channel((ctx, room) => 'chat/typing/' + room));
+		__register('pii/nested-seen', live.channel((ctx, room) => 'chat/' + room + '/seen'));
+		expect(_resolveRedactor('chat/typing/5')).toBeNull();
+		expect(_resolveRedactor('chat/5/seen')).toBeNull();
+		expect(_resolveRedactor('chat/5')).toBeTruthy();
+		expect(_resolveRedactor('chat/5/other')).toBeTruthy();
 	});
 
 	it('keeps the full literal prefix when the topic contains a literal brace', () => {
-		// `a{b}/` + arg derives `a{b}/{arg1}`; the prefix must be the run up to the
-		// PLACEHOLDER (`a{b}/`), not up to the first literal `{`.
 		__register('pii/brace', live.stream((ctx, id) => 'a{b}/' + id, async () => ({}), { merge: 'set', piiRedact: true }));
-		const entry = [..._declaredRedactPattern.values()][0];
-		expect(entry.prefix).toBe('a{b}/');
 		expect(_resolveRedactor('a{b}/7')).toBeTruthy();
-		expect(_resolveRedactor('other/7')).toBeNull();
+		expect(_resolveRedactor('a{c}/7')).toBeNull();
 	});
 
 	it('warns when two streams derive the same pattern with different redactors', () => {
@@ -604,7 +593,6 @@ describe('piiRedact - cluster-transient DYNAMIC topic (never-subscribed instance
 			// coverage - that is reported once, because silence would hide a
 			// raw-PII-relay gap on a never-subscribed instance.
 			__register('pii/ctxread', live.stream((ctx, room) => ctx.user.org + ':' + room, async () => ({}), { merge: 'set', piiRedact: { fields: { ssn: 'omit' } } }));
-			expect(_declaredRedactPattern.size).toBe(0);
 			expect(warn).toHaveBeenCalledTimes(1);
 			const msg = warn.mock.calls[0][0];
 			expect(msg).toContain('NO cluster-transient redaction coverage');
@@ -637,9 +625,9 @@ describe('piiRedact - cluster-transient DYNAMIC topic (never-subscribed instance
 
 	it('clears the dynamic pattern registry on reset', () => {
 		__register('pii/dyn-reset', live.stream((ctx, room) => 'room:' + room, async () => ({}), { merge: 'set', piiRedact: true }));
-		expect(_declaredRedactPattern.size).toBeGreaterThan(0);
+		expect(_resolveRedactor('room:7')).toBeTruthy();
 		_resetRedactRegistry();
-		expect(_declaredRedactPattern.size).toBe(0);
+		expect(_resolveRedactor('room:7')).toBeNull();
 	});
 
 	it('redacts a live ctx.publish to a resolved dynamic topic NEVER subscribed on this instance', async () => {
