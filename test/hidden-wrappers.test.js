@@ -283,6 +283,48 @@ it('shares results under a name, whatever route or context runs the wrapper', as
 	for (const name of ['', 'a b', 'x'.repeat(129), 'caf\u00e9', 7]) expect(() => live.idempotent({ name }, () => 1)).toThrow(/name must be/);
 });
 
+// What a second place does with a wrapper that has already run in the first one.
+const seconds = {
+	'behind another function': wrapper => ({ a: live(audited(wrapper)), b: live(wrapper.bind(null)) }),
+	'as a helper of another handler': wrapper => ({ a: live(ctx => wrapper(ctx)), b: live(async ctx => wrapper(ctx)) }),
+	'through the export of the first route': wrapper => { const a = live(audited(wrapper)); return { a, b: live(ctx => a(ctx)) }; },
+	'with a context of its own': wrapper => ({ a: live(audited(wrapper)), b: live(ctx => wrapper({ user: ctx.user, tenantId: null })) }),
+	'after a context of its own': wrapper => ({ a: live(ctx => wrapper({ user: ctx.user, tenantId: null })), b: live(audited(wrapper)) }),
+	'in a guard': wrapper => ({ _guard: guard(async ctx => { await wrapper(ctx); }), a: live(() => 'secret'), b: live(() => 'secret') })
+};
+it.each(Object.keys(seconds).flatMap(place => [[place, 'the built-in store'], [place, 'a store of its own']]))('refuses a second route that runs a wrapper %s, with %s', async (place, kind) => {
+	const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+	const stored = new Map();
+	const store = kind === 'a store of its own' ? { async acquire(key) { return stored.has(key) ? { acquired: false, result: stored.get(key) } : { acquired: true, commit: async value => { stored.set(key, value); }, abort: async () => {} }; } } : undefined;
+	for (const name of [undefined, 'pay']) {
+		let paid = 0;
+		const config = { keyFrom: () => 'order-1', name, ...(store && { store }) };
+		const module = 'm' + String(name);
+		env.register(module, seconds[place](live.idempotent(config, () => { paid++; return 'secret'; })));
+		expect(await env.connect({ id: 'boss' }).call(module + '/a')).toBe('secret');
+		const second = await answer(env.connect({ id: 'eve' }).call(module + '/b'));
+		expect(second).toBe(name ? 'secret' : place === 'in a guard' ? 'FORBIDDEN' : 'INTERNAL_ERROR');
+		expect(await env.connect({ id: 'boss' }).call(module + '/a')).toBe('secret');
+		expect(paid).toBe(1);
+	}
+	const text = warn.mock.calls.map(call => String(call[0])).join('\n');
+	expect(text.match(/"reason":"several-routes"/g)).toHaveLength(1);
+	if (place === 'as a helper of another handler') expect(text).toContain("'mundefined/a' and 'mundefined/b' run the same wrapper. Set its name option");
+});
+
+it('lets another route take over a wrapper whose first route is gone', async () => {
+	vi.spyOn(console, 'warn').mockImplementation(() => {});
+	const wrapper = once(ctx => ctx.user.id), routes = () => ({ save: live(audited(wrapper)) });
+	env.register('old', routes());
+	expect(await env.connect({ id: 'alice' }).call('old/save')).toBe('alice');
+	env.cleanup();
+	env = createTestEnv();
+	env.register('new', routes());
+	expect(await env.connect({ id: 'bob' }).call('new/save')).toBe('bob');
+	env.register('other', routes());
+	expect(await answer(env.connect({ id: 'bob' }).call('other/save'))).toBe('INTERNAL_ERROR');
+});
+
 it('reports a wrapper that needs a name, once each', async () => {
 	const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 	const reasons = () => warn.mock.calls.map(([text]) => String(text)).filter(text => text.includes('idempotency.name.missing')).map(text => /"path":(.*?),"reason":"(.*?)"/.exec(text).slice(1).join(' '));
@@ -292,7 +334,7 @@ it('reports a wrapper that needs a name, once each', async () => {
 	env.register('shop', {
 		alone: live(audited(once(() => 'alone'))),
 		pick: live((ctx, who) => (who ? strict(ctx) : loose(ctx))),
-		first: live(ctx => both(ctx)), second: live(ctx => both(ctx)),
+		first: live(ctx => both(ctx)), second: live(ctx => both(ctx).catch(() => {})),
 		n1: live(ctx => named(ctx)), n2: live(ctx => named(ctx)),
 		each: live(ctx => once(() => 'each')(ctx)),
 		context: live(ctx => rebuilt({ user: ctx.user })), again: live(ctx => once(() => 'again')({ user: ctx.user })),
@@ -303,7 +345,7 @@ it('reports a wrapper that needs a name, once each', async () => {
 	const newest = once(() => 'newest');
 	env.register('last', { a: live(ctx => newest(ctx)), b: live(ctx => newest(ctx)) });
 	await client.call('last/a');
-	await client.call('last/b');
+	for (let i = 0; i < 2; i++) expect(await answer(client.call('last/b'))).toBe('INTERNAL_ERROR');
 	expect(reasons()).toEqual(['"last/b" several-routes']);
 	warn.mockClear();
 	// A reload brings a new wrapper for the same route.
@@ -334,10 +376,12 @@ it('remembers stored keys for the report only in development', async () => {
 		warn.mockClear();
 		const { live } = await import('../src/server.js');
 		const { CALL_BORN, CALL_PATH } = await import('../src/server/registration.js');
+		const { registry } = await import('../src/server/state.js');
 		const two = ['a', 'b'].map(name => live.idempotent({ keyFrom: () => 'same' }, () => name));
 		const ctx = route => ({ user: { id: 'alice' }, tenantId: null, [CALL_PATH]: route, [CALL_BORN]: Infinity });
 		for (const run of two) await run(ctx('p/one'));
-		await two[0](ctx('p/two'));
+		registry.set('p/one', () => {});
+		await two[0](ctx('p/two')).catch(() => {});
 		return warn.mock.calls.map(([text]) => /"reason":"(.*?)"/.exec(String(text))?.[1]).filter(Boolean);
 	};
 	try {

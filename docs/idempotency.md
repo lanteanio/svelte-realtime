@@ -61,7 +61,7 @@ running. Retry `IDEMPOTENCY_IN_PROGRESS` with the same key and payload.
 
 Each RPC path and tenant gets separate slots, and so does each cron job, alarm and unsubscribe hook. This also holds when the wrapper sits behind a function of your own, such as `live(audited(live.idempotent(...)))`.
 
-A wrapper that several routes call from their handlers keeps separate results for each of them. Give it a `name` when they should share, also when the wrapper is an RPC of its own:
+A wrapper that several routes call from their handlers needs a `name`, also when it is an RPC of its own. All of them then share its results:
 
 <!-- doc-code: ambient names="live, charge" -->
 ```js
@@ -72,7 +72,9 @@ export const checkout = live(async (ctx, orderId) => chargeOnce(ctx, orderId));
 export const retryPayment = live(async (ctx, orderId) => chargeOnce(ctx, orderId));
 ```
 
-Use a `name` as well when one route calls two different wrappers with equal keys, or when your code builds its own context object instead of passing `ctx` on. Realtime reports a wrapper that needs one as [`idempotency.name.missing`](errors.md#diagnostic-idempotency.name.missing). It cannot tell when a function creates the wrapper anew for each call, so create the wrapper once or name it.
+Without a `name` such a wrapper belongs to the route that ran it first. A call through another route fails before `charge` runs, with an error that names both. The same goes for a wrapper in a guard or a middleware of several routes, for one that a handler reaches by passing its `ctx` to another export, and for one that your code also runs outside of a route, with a context of its own. Each process only knows the routes it has served, so call all of them once in development.
+
+A wrapper that is created anew for each call is not refused. It keeps separate results for each route, so create it once or name it. Use a `name` as well when one route calls two different wrappers with equal keys. Realtime reports a wrapper that needs one as [`idempotency.name.missing`](errors.md#diagnostic-idempotency.name.missing).
 
 - Authenticated envelope keys also include caller identity. An envelope key containing ASCII control characters fails with `INVALID_REQUEST`.
 - Anonymous envelope keys share a segment separate from authenticated callers. Generate a random UUID per intent.

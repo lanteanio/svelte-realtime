@@ -2975,7 +2975,7 @@ export namespace live {
 			/**
 			 * Keep the results under this name instead of the RPC path (1 to 128 printable
 			 * ASCII characters without spaces). Wrappers with the same name share their
-			 * results. Set it on a wrapper that several of your own functions call.
+			 * results. Without one, a wrapper that your own functions call serves a single route.
 			 */
 			name?: string;
 			/** Idempotency store. Defaults to a bounded in-process map. */
@@ -2994,7 +2994,7 @@ export namespace live {
 			/**
 			 * Keep the results under this name instead of the RPC path (1 to 128 printable
 			 * ASCII characters without spaces). Wrappers with the same name share their
-			 * results. Set it on a wrapper that several of your own functions call.
+			 * results. Without one, a wrapper that your own functions call serves a single route.
 			 */
 			name?: string;
 			/** Idempotency store. Defaults to a bounded in-process map. */

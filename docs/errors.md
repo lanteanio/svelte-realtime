@@ -1316,10 +1316,10 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Severity: warn
 - Delivered to: operational event sink
 - Message patterns: <code>A live.idempotent() wrapper behind an application function needs the name option.</code>
-- Cause: A `live.idempotent()` wrapper runs behind an application function, so registration could not give it a route of its own, and its results may not be kept where the application expects them. `reason` is `several-routes` when more than one route runs the same wrapper, `several-wrappers` when two different ones used the same key in one route (reported in development only), and `no-route` when the wrapper got a context without a route, for example one the application built itself. Emitted once per wrapper. A wrapper that is created anew for each call and serves several routes is not reported. An exported wrapper counts as one of these until its own route is first called.
-- Consequence: With `several-routes` each route keeps its own results, so equal keys run the handler once per route. With `several-wrappers` and `no-route` the wrappers share their results: an equal key in the same store returns the result of the other one.
+- Cause: A `live.idempotent()` wrapper runs behind an application function, so registration could not give it a route of its own. `reason` is `several-routes` when a second route runs a wrapper that another one, or a call without a route, has run before, `several-wrappers` when two different ones used the same key in one route (reported in development only), and `no-route` when the wrapper got a context without a route, for example one the application built itself. Emitted once per wrapper. A wrapper that is created anew for each call is not reported for serving several routes. An exported wrapper counts as one of these until its own route is first called.
+- Consequence: With `several-routes` calls through the second route fail before the handler runs. With `several-wrappers` and `no-route` the wrappers share their results: an equal key in the same store returns the result of the other one.
 - Automatic recovery: None. Calls go on with the behavior described here.
-- Next action: Set `name` in the options of `live.idempotent()`. Wrappers with the same name share their results, wherever they run.
+- Next action: Set `name` in the options of `live.idempotent()`. Wrappers with the same name share their results, wherever they run. If routes must not share, create one wrapper for each.
 - Owning sources: [src/server/registration.js](../src/server/registration.js)
 
 <a id="diagnostic-invariant.violated"></a>

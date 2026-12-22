@@ -1,5 +1,5 @@
 // @ts-check
-import { state } from './state.js';
+import { cronRegistry, registry, state } from './state.js';
 import { LiveError } from './live-error.js';
 import { _IS_DEV } from './env.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
@@ -19,11 +19,11 @@ let _budgets = 0;
 
 export const _wrapperCount = () => _wrappers;
 
-/** @typedef {{ born: number, name: string, route: string, told: boolean }} WrapperState */
+/** @typedef {{ born: number, name: string, route: string | undefined, told: string }} WrapperState */
 
 /** What one wrapper object remembers about itself. @returns {WrapperState} */
 export function _wrapperState() {
-	return { born: ++_wrappers, name: '', route: '', told: false };
+	return { born: ++_wrappers, name: '', route: undefined, told: '' };
 }
 
 /**
@@ -106,6 +106,10 @@ export function _budgetPath(ctx, wrapper, registered, own, windowMs) {
  * without a registered path goes below the route that runs it. The slash keeps
  * it apart from a wrapper the same route does own, which can be around this one
  * and hold its slot while this one asks.
+ *
+ * A second route is refused. Nothing tells a helper, which must not act twice
+ * for one key, from a wrapper declared for two routes, whose results may not be
+ * for the same callers.
  * @param {any} ctx
  * @param {Function} wrapper
  * @param {string | undefined} registered
@@ -114,16 +118,28 @@ export function _budgetPath(ctx, wrapper, registered, own, windowMs) {
 export function _resultPath(ctx, wrapper, registered, own) {
 	const path = _registeredPath(ctx, wrapper, registered);
 	if (path) return path;
-	const route = ctx?.[CALL_PATH];
-	if (!route) {
-		if (!own.told) _reportNoRoute(wrapper, own);
-		return '';
+	const route = ctx?.[CALL_PATH] || '';
+	own.route ??= route;
+	if (own.route !== route) {
+		if (_isServed(own.route)) _refuseRoute(own, route);
+		own.route = route;
 	}
-	if (!own.told) {
-		if (own.route && own.route !== route) _reportNoName(route, own, 'several-routes');
-		else own.route = route;
-	}
-	return route + '/';
+	if (route) return route + '/';
+	if (!own.told) _reportNoRoute(wrapper, own);
+	return '';
+}
+
+/** A reload or another test environment can take a route away. @param {string} route */
+function _isServed(route) {
+	const path = route.split('//')[0];
+	return !path || registry.has(path) || cronRegistry.has(path);
+}
+
+/** @param {WrapperState} own @param {string} route */
+function _refuseRoute(own, route) {
+	if (own.told !== 'several-routes') _reportNoName(route, own, 'several-routes');
+	const [first, second] = [own.route, route].map(path => (path ? `'${path}'` : 'a call without a route'));
+	throw new Error(`[svelte-realtime] live.idempotent: ${first} and ${second} run the same wrapper. Set its name option to keep one set of results for both, or give each route a wrapper of its own.`);
 }
 
 /** @type {Set<string>} Handler sources reported without a route. */
@@ -131,7 +147,7 @@ const _noRoute = new Set();
 
 /** Once per handler text: such a context does not say whether a call made the wrapper. @param {any} wrapper @param {WrapperState} own */
 function _reportNoRoute(wrapper, own) {
-	own.told = true;
+	own.told = 'no-route';
 	const source = _sourceOf(wrapper);
 	if (_noRoute.has(source)) return;
 	_noRoute.add(source);
@@ -163,7 +179,7 @@ export function _checkResultOwner(ctx, key, own, store) {
 
 /** @param {string | undefined} route @param {WrapperState} own @param {string} reason */
 function _reportNoName(route, own, reason) {
-	own.told = true;
+	own.told = reason;
 	emitOperationalEvent({
 		source: 'svelte-realtime', component: 'server.rpc',
 		event: 'idempotency.name.missing', severity: 'warn', dataClass: 'operational',
