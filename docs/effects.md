@@ -18,7 +18,9 @@ export const orderNotifications = live.effect(['orders'], async (event, data, pl
 
 Export `init` from `realtime()` in your WebSocket hooks, so that effects also see
 events published before the first browser connects. The first such event loads
-the live modules. Up to 10,000 events and about 64 MB of data wait meanwhile,
+the live modules. On a cluster this can be an event from another server while
+your own `init` still runs, so don't use a database that `init` connects at the
+top level of a live module. Up to 10,000 events and about 64 MB of data wait meanwhile,
 and each effect, outbound webhook, aggregate and static derived stream receives
 those on its topics as soon as its own module has loaded. An aggregate with a [start value](aggregates.md#per-window-snapshots)
 skips them, because its loader reads what was written before. A module that has

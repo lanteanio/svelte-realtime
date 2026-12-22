@@ -5,7 +5,7 @@ import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { now as runtimeNow, wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
 import { SOURCE_GAP_EVENT, isPlainObject, isValidSourceGapPayload } from '../shared/source-gap.js';
 import { state, _derivedBySource, _effectBySource, _webhookOutBySource, _aggregateBySource, _aggregateByTopic, _watchedTopics, _dynamicDerivedByFn, _silentTopicWatch, _lazyWatchers, effectRegistry, webhookOutRegistry, aggregateRegistry, derivedRegistry } from './state.js';
-import { WATCHERS, _earlyReceivers, _keepEarly, _keepUntilGeneration, _reportLostEvents, _stopGenerationWait, _takeEarly } from './early-events.js';
+import { WATCHERS, _earlyReceivers, _erasedUntil, _eraseEarly, _keepEarly, _keepUntilGeneration, _reportLostEvents, _stopGenerationWait, _takeEarly } from './early-events.js';
 import { _loadForEvents } from './lazy.js';
 import { _getBus, _registerBusRelaySync, COALESCED_RELAY_AVAILABLE } from './bus.js';
 import { releaseWatcherSource, refreshWatcherSources } from './watcher-sources.js';
@@ -936,8 +936,24 @@ export function _deliverEarly(type, path) {
 	const sources = entry?.sources ?? (entry?.source ? [entry.source] : null);
 	if (!sources) return;
 	const events = _takeEarly(type + ':' + path, sources);
-	for (const { deliver } of type === 'derived' ? events.slice(-1) : events) {
+	let clears = type === 'aggregate' && events[0]?.order < _erasedUntil;
+	for (const { order, deliver } of type === 'derived' ? events.slice(-1) : events) {
+		if (clears) {
+			if (order >= _erasedUntil) {
+				_clearCohorts(entry);
+				clears = false;
+			} else if (entry.forget === 'reset') continue;
+		}
 		deliver({ [type]: [entry] });
+	}
+	if (clears) _clearCohorts(entry);
+}
+
+/** Forget who contributed to an aggregate. @param {any} entry */
+function _clearCohorts(entry) {
+	for (const holder of entry.windowStates ? entry.windowStates.values() : [entry]) {
+		holder.cohort?.clear();
+		if (holder.bucketCohorts) for (const cohort of holder.bucketCohorts) cohort.clear();
 	}
 }
 
@@ -2114,6 +2130,7 @@ function _purgeAggregateEntries(contributorId, platform, holders, selected) {
  * @returns {number | Promise<number>}
  */
 export function _purgeAggregateCohorts(contributorId, platform = state.cronPlatform || state.derivedPlatform, holders, erasure, wait = value => value) {
+	_eraseEarly();
 	const all = [...new Set([..._aggregateBySource.values()].flatMap(group => [...group]))];
 	const persisted = all.filter(entry => entry._persistedGeneration);
 	if (!persisted.length) return _purgeAggregateEntries(contributorId, platform, holders);

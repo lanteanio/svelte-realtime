@@ -887,6 +887,28 @@ it('keeps a short text without the long one it was cut from', () => {
 	expect(Number(held)).toBeLessThan(5_000_000);
 });
 
+it.each(['before', 'after'])('counts nobody in an aggregate who was erased while its module loaded (later events: %s)', async later => {
+	const topic = 'erased' + ++serial, load = Promise.withResolvers();
+	const names = { names: { init: () => [], reduce: (list, _event, data) => [...list, data.user] } };
+	const privacy = { k: 2, contributor: data => data.user };
+	const personal = live.aggregate(topic, names, { topic: topic + '-names', forget: 'reset' });
+	const amount = live.aggregate(topic, { n: { init: () => 0, reduce: n => n + 1 } }, { topic: topic + '-amount', forget: 'retain', privacy });
+	server = await createTestServer({ handler: realtime({ aggregateGenerationStore: null }) });
+	__registerAggregate('erased/names' + serial, lazy(() => load.promise.then(() => personal)));
+	__registerAggregate('erased/amount' + serial, lazy(() => load.promise.then(() => amount)));
+	const { platform } = server;
+	for (const user of ['anna', 'ben']) platform.publish(topic, 'x', { user });
+	await live.forget('anna', { tenantId: null });
+	if (later === 'before') platform.publish(topic, 'x', { user: 'carl' });
+	load.resolve();
+	await _resolveAllLazy();
+	if (later === 'after') platform.publish(topic, 'x', { user: 'carl' });
+	expect(await personal()).toEqual({ names: ['carl'] });
+	const entry = aggregateRegistry.get('erased/amount' + serial);
+	expect(entry.state).toEqual({ n: 3 });
+	expect([...entry.cohort]).toEqual(['carl']);
+});
+
 it('does not walk what a row points at', async () => {
 	const relayed = [], id = ++serial, load = Promise.withResolvers(), seen = [];
 	const bus = { activate() {}, deactivate() {}, wrap: platform => ({ publish(topic, event, data, options) {

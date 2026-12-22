@@ -85,7 +85,7 @@ Choose a `forget` policy for every aggregate.
 
 | Policy | Effect of `live.forget()` |
 | --- | --- |
-| `'reset'` for personal data | Discard all users' state and windows. Cancel pending debounced output and snapshot hydration. Publish a clean seed even below the contributor threshold. |
+| `'reset'` for personal data | Discard all users' state and windows. Cancel pending debounced output and snapshot hydration. Skip earlier events that wait for the live module to load. Publish a clean seed even below the contributor threshold. |
 | `'retain'` for non-personal statistics | Keep values, hydration and timers. Clear all contributor cohorts because a contributor ID may differ from the user ID. Thresholded output holds its last value until `k` contributors return. |
 
 With `'retain'`, you guarantee all state, snapshots and outputs are free of personal data. Realtime cannot verify that guarantee.

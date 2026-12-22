@@ -36,6 +36,11 @@ let _order = 0;
  * @type {Map<string, number>}
  */
 const _receivedUntil = new Map();
+/** The events with a lower `order` were published before the last erasure. */
+export let _erasedUntil = 0;
+
+/** An erasure of a user covers the events that wait, too. */
+export function _eraseEarly() { _erasedUntil = _order; }
 
 /** @typedef {{ events: EarlyEvent['deliver'][], bytes: number, dropped: number }} GenerationWait */
 /** The data that waits for reset generations, of all aggregates together. */
