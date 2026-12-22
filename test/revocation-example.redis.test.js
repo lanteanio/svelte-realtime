@@ -1,5 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { fork } from 'node:child_process';
+import { once } from 'node:events';
+import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
 import { findExample, runExample } from './helpers/doc-example.js';
@@ -18,6 +20,31 @@ async function openTab(url, user) {
 	status.subscribe((value) => { tab.status = value; });
 	revoked.subscribe((value) => { tab.revoked = value; });
 	return tab;
+}
+
+/**
+ * The close frame a new connection gets. Read from the socket: the WebSocket of
+ * Node reports it only once the server has ended the TCP connection as well.
+ */
+async function firstClose(url, user) {
+	const request = http.get(url.replace('ws:', 'http:') + '?user=' + user, { headers: {
+		connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': 13, 'sec-websocket-key': randomBytes(16).toString('base64')
+	} });
+	const [, socket, head] = await once(request, 'upgrade', { signal: AbortSignal.timeout(10000) });
+	const timeout = setTimeout(() => socket.destroy(new Error('No close frame')), 10000);
+	try {
+		let bytes = head;
+		const frame = () => bytes.indexOf(Buffer.from([0x88]));
+		if (frame() < 0) for await (const chunk of socket) {
+			bytes = Buffer.concat([bytes, chunk]);
+			if (frame() >= 0) break;
+		}
+		const body = bytes.subarray(frame() + 2, frame() + 2 + bytes[frame() + 1]);
+		return { code: body.readUInt16BE(0), reason: body.toString('utf8', 2) };
+	} finally {
+		clearTimeout(timeout);
+		socket.destroy();
+	}
 }
 
 it.skipIf(!process.env.REDIS_URL)('closes every tab of a user on two servers with the createRevocation example', async () => {
@@ -46,14 +73,7 @@ it.skipIf(!process.env.REDIS_URL)('closes every tab of a user on two servers wit
 		for (const tab of [here, there]) {
 			await expect.poll(() => tab.revoked, { timeout: 10000 }).toMatchObject({ code: 4403, reason: 'user_banned' });
 		}
-		// The server ends a later connection too. Ask the server: a close in `open`
-		// after an upgrade that waited reaches Node's WebSocket client much later.
-		await open(1, 'ann');
-		await expect.poll(async () => {
-			const list = receive(workers[1]);
-			workers[1].send({ action: 'closed' });
-			return list;
-		}, { timeout: 10000 }).toEqual([['ann', 4403], ['ann', 4403]]);
+		expect(await firstClose(urls[1], 'ann')).toEqual({ code: 4403, reason: 'user_banned' });
 		expect([other.status, other.revoked, numbered.status, numbered.revoked]).toEqual(['open', null, 'open', null]);
 
 		const second = receive(workers[0]);

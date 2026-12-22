@@ -6,7 +6,6 @@ import { findExample, runExample } from './doc-example.js';
 
 const [name] = process.argv.slice(2);
 let redis, revocations, destroyed = false;
-const closed = [];
 const lib = await runExample(findExample('docs/revoke.md', 'export function startRevocations'), {
 	// Only what separates this run from others on the same Redis is added.
 	'svelte-adapter-uws-extensions/redis': {
@@ -28,16 +27,10 @@ const hooks = await runExample(findExample('docs/revoke.md', 'registry.hooks.ope
 });
 const server = await createTestServer({ handler: {
 	...hooks,
-	close(ws, ctx) {
-		const { userId, id } = ws.getUserData();
-		closed.push([userId ?? id, ctx.code]);
-		return hooks.close(ws, ctx);
-	},
 	upgrade: (ctx) => hooks.upgrade({ ...ctx, cookies: { session: new URL(ctx.url, 'http://localhost').searchParams.get('user') } })
 } });
 
 process.on('message', async ({ action, userId }) => {
-	if (action === 'closed') return process.send(closed);
 	if (action === 'revoke') return process.send({ closed: await revocations.revoke(userId, { reason: 'user_banned' }) });
 	await server.close();
 	await redis.quit();
