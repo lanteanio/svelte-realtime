@@ -347,6 +347,32 @@ describe('live.doc structural refusals on real server and client', () => {
 		expect(carol.doc.getMap('root').get('postReconnect')).toBe(true);
 	}, 20000);
 
+	it('refuses what a mount sent on top of a refused edit instead of applying only its deletes', async () => {
+		const base = declare();
+		const { view: ann } = await mountDoc(base, 'doc');
+		const bob = await connectPeer(base);
+		const root = ann.map('root');
+		root.set('seed', 'v0');
+		await until(() => bob.doc.getMap('root').get('seed') === 'v0', 'bob to receive seed');
+
+		ann.transact(() => { for (let i = 0; i < 5000; i++) root.set('k' + i, i); });
+		// Both leave before the refusal can arrive.
+		root.set('seed', 'v1');
+		root.set('other', 1);
+		await until(() => ann.lastRefusal !== null && ann.synced, 'ann to reload accepted state');
+		expect(ann.lastRefusal.code).toBe('UPDATE_TOO_COMPLEX');
+		expect(root.toJSON()).toEqual({ seed: 'v0' });
+
+		root.set('after', 'ok');
+		await until(() => bob.doc.getMap('root').get('after') === 'ok', 'bob to receive the next edit');
+		const carol = await connectPeer(base);
+		for (const reader of [bob, carol]) {
+			expect(reader.doc.getMap('root').toJSON()).toEqual({ seed: 'v0', after: 'ok' });
+			expect(reader.doc.store.pendingStructs).toBeNull();
+			expect(reader.doc.store.pendingDs).toBeNull();
+		}
+	});
+
 	it('handles ROOT_TYPES_LIMIT_EXCEEDED on plain live.doc: surfaces lastRefusal, reloads accepted state, delivers next edit, and stays clean across reconnect', async () => {
 		const base = declare();
 		const { view: ann, synced } = await mountDoc(base, 'doc');

@@ -171,7 +171,7 @@ export const _crdtDecls = new Map();
  * `mounts` is the set of live mount ids (several client stores on one
  * connection can resolve to one document); the slot holds exactly one
  * authority reference and one subscription until the LAST mount closes.
- * @type {WeakMap<any, Map<string, { rec: any, name: string, generation: { refs: number }, mounts: Set<number>, resyncing?: Set<number> }>>}
+ * @type {WeakMap<any, Map<string, { rec: any, name: string, generation: { refs: number }, mounts: Set<number>, resyncing?: Set<number>, refused?: Map<number, LiveError> }>>}
  */
 const _crdtWsDocs = new WeakMap();
 /** @typedef {{ count: number, current: number, version: number, config: any }} CrdtSyncReservation */
@@ -691,6 +691,8 @@ function _notifyDocRefusal(ws, platform, rec, name, mountId, error, again = fals
 
 /** @param {any} ctx @param {any} rec @param {string} name @param {unknown} mountId @param {LiveError} error */
 function _refuseDocUpdate(ctx, rec, name, mountId, error) {
+	const held = _crdtWsDocs.get(ctx.ws)?.get(rec.key + '\u0000' + name);
+	if (held?.mounts.has(/** @type {number} */ (mountId))) (held.refused ??= new Map()).set(/** @type {number} */ (mountId), error);
 	_notifyDocRefusal(ctx.ws, ctx.platform, rec, name, mountId, error);
 	throw error;
 }
@@ -1276,7 +1278,8 @@ export function _crdtRegister(kind, config) {
 		const acc = rec.accessByWs.get(ctx.ws);
 		const access = acc ? acc.get(name) : undefined;
 		if (!acc || !access || rec.generations.get(name) !== access.generation) return;
-		const mounts = bytes instanceof Uint8Array || mountId !== undefined ? _crdtWsDocs.get(ctx.ws)?.get(declKey + '\u0000' + name)?.mounts : null;
+		const held = bytes instanceof Uint8Array || mountId !== undefined ? _crdtWsDocs.get(ctx.ws)?.get(declKey + '\u0000' + name) : null;
+		const mounts = held && held.mounts;
 		if (bytes instanceof Uint8Array && !mounts?.has(mountId)) return;
 		const current = _crdtCurrentConfigs.get(declKey);
 		if (!current) return;
@@ -1358,6 +1361,11 @@ export function _crdtRegister(kind, config) {
 		if (bytes.length > rec.maxUpdateBytes) {
 			_refuseDocUpdate(ctx, rec, name, mountId, _docRefusalError('UPDATE_TOO_LARGE', rec.maxUpdateBytes, bytes.length));
 		}
+		// A mount replaces its replica after a refusal. What it sent before it
+		// heard of that builds on the refused edit: its inserts could never be
+		// applied, but its deletes would.
+		const refused = held?.refused?.get(mountId);
+		if (refused) _refuseDocUpdate(ctx, rec, name, mountId, refused);
 		const admitted = rec.authority.admitUpdate(name, bytes, { source: 'client' });
 		if (!admitted.ok) {
 			const error = _docRefusalError(admitted.code, admitted.limit, admitted.actual);
@@ -1421,6 +1429,7 @@ export function _crdtRegister(kind, config) {
 			return;
 		}
 		held.mounts.delete(mountId);
+		held.refused?.delete(mountId);
 		// Other stores on this connection still mount the document: keep the
 		// subscription, the authorization, and the reference.
 		if (held.mounts.size > 0) return;
