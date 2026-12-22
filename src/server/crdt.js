@@ -192,6 +192,9 @@ const DOC_SYNC_MAX_PARTS = 16;
 /** Renewed for each further part. A client waits this long for one answer. */
 const DOC_SYNC_SNAPSHOT_TTL_MS = 30000;
 const MAX_CONNECTION_SYNC_SNAPSHOT_BYTES = 16 * 1024 * 1024;
+/** For all connections, so that clients which stop reading cannot fill the server's memory. */
+const MAX_SYNC_SNAPSHOT_BYTES = 256 * 1024 * 1024;
+let _syncSnapshotBytes = 0;
 
 /** @param {any} entry */
 function _renewSyncSnapshot(entry) {
@@ -204,6 +207,7 @@ function _renewSyncSnapshot(entry) {
 function _clearSyncSnapshot(entry) {
 	if (!entry || entry.cleared) return;
 	entry.cleared = true;
+	_syncSnapshotBytes -= entry.bytes.byteLength;
 	clearTimer(entry.timer);
 	const bySlot = _crdtSyncSnapshots.get(entry.ws);
 	if (bySlot && bySlot.get(entry.slotKey) === entry) {
@@ -1349,15 +1353,18 @@ export function _crdtRegister(kind, config) {
 							params: { limit: maxSyncBytes, actual: diffBytes.length }
 						});
 					}
-					let inFlightBytes = 0;
-					const existingSnapshots = _crdtSyncSnapshots.get(ctx.ws);
-					if (existingSnapshots) {
-						for (const [k, s] of existingSnapshots) {
-							if (k !== slotKey) inFlightBytes += s.bytes.byteLength;
-						}
+					// The copy this one replaces does not count.
+					let connectionBytes = diffBytes.byteLength;
+					let totalBytes = _syncSnapshotBytes + diffBytes.byteLength;
+					for (const [k, held] of _crdtSyncSnapshots.get(ctx.ws) ?? []) {
+						if (k === slotKey) totalBytes -= held.bytes.byteLength;
+						else connectionBytes += held.bytes.byteLength;
 					}
-					if (inFlightBytes + diffBytes.byteLength > MAX_CONNECTION_SYNC_SNAPSHOT_BYTES) {
+					if (connectionBytes > MAX_CONNECTION_SYNC_SNAPSHOT_BYTES) {
 						throw new LiveError('OVERLOADED', 'Too many document snapshots in flight on this connection');
+					}
+					if (totalBytes > MAX_SYNC_SNAPSHOT_BYTES) {
+						throw new LiveError('OVERLOADED', 'Too many document snapshots in flight on this server');
 					}
 				}
 			}
@@ -1433,6 +1440,7 @@ export function _crdtRegister(kind, config) {
 					let bySlot = _crdtSyncSnapshots.get(ctx.ws);
 					if (!bySlot) { bySlot = new Map(); _crdtSyncSnapshots.set(ctx.ws, bySlot); }
 					bySlot.set(slotKey, entry);
+					_syncSnapshotBytes += diffBytes.byteLength;
 					rec.syncSnapshots.add(entry);
 					return {
 						...baseReply,

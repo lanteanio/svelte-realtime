@@ -30,7 +30,7 @@ import { resolvePlatformContract } from '../src/server/platform-contract.js';
 import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
 import { enforceClusterPublishPolicy } from './helpers/cluster-publish-policy.js';
 import svelteRealtime from '../src/vite.js';
-import { _purgeCrdtDocs } from '../src/server/crdt.js';
+import { _drainCrdtOnClose, _purgeCrdtDocs } from '../src/server/crdt.js';
 import { REALTIME_ERROR_IDS, realtimeErrorDefinition } from '../src/error-registry.js';
 import * as Y from 'yjs';
 import { createCrdtAuthority, normalizeCrdtAccess } from 'svelte-adapter-uws/plugins/crdt/replica';
@@ -430,6 +430,29 @@ describe('live.doc sync', () => {
 		// Closing a mount gives its copy back.
 		await call(ws, platform, name + '/board/__doc/close', ['r1', 1]);
 		expect((await call(ws, platform, name + '/board/__doc/sync', ['r3', [], 3])).ok).toBe(true);
+	});
+
+	it('limits the copies of all connections together and takes new ones when a socket closes', async () => {
+		const large = new Uint8Array(7.5 * 1024 * 1024);
+		_resetCrdt();
+		const chunkRt = fakeRuntime();
+		chunkRt.authority.diff = () => large;
+		_setCrdtRuntime(chunkRt.mod);
+		const { name } = declareBoard();
+		const platform = wirePlatform();
+		const open = (ws, room, mount) => call(ws, platform, name + '/board/__doc/sync', [room, [], mount]);
+
+		// 256 MiB hold 34 copies of 7.5 MiB, two per connection.
+		const sockets = Array.from({ length: 18 }, (_, i) => mockWs({ id: 'u' + i }));
+		for (let i = 0; i < 34; i++) expect((await open(sockets[i >> 1], 'r' + (i % 2), i % 2)).ok).toBe(true);
+		expect(await open(sockets[17], 'r0', 0)).toMatchObject({ ok: false, code: 'OVERLOADED' });
+		// A repeated sync replaces its own copy.
+		expect((await open(sockets[0], 'r0', 0)).ok).toBe(true);
+		expect(await open(sockets[17], 'r0', 0)).toMatchObject({ ok: false, code: 'OVERLOADED' });
+		_drainCrdtOnClose(sockets[0]);
+		expect((await open(sockets[17], 'r0', 0)).ok).toBe(true);
+		expect((await open(sockets[17], 'r1', 1)).ok).toBe(true);
+		expect(await open(sockets[0], 'r0', 0)).toMatchObject({ ok: false, code: 'OVERLOADED' });
 	});
 
 	it('refuses an oversized state vector whose metadata alone cannot fit in a sync frame', async () => {
