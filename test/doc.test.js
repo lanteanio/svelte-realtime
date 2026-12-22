@@ -375,7 +375,7 @@ describe('live.doc sync', () => {
 	});
 
 	it('expires an unfinished chunked snapshot after its deadline and clears snapshots on close or erasure', async () => {
-		const big = new Uint8Array(600 * 1024);
+		const big = new Uint8Array(1100 * 1024);
 		for (let i = 0; i < big.length; i++) big[i] = i & 0xff;
 		_resetCrdt();
 		const chunkRt = fakeRuntime();
@@ -388,13 +388,17 @@ describe('live.doc sync', () => {
 
 		const first = await call(ws, platform, name + '/board/__doc/sync', ['r1', [], 1]);
 		expect(first.ok).toBe(true);
-		expect(first.data.sync).toMatchObject({ parts: 2, bytes: big.length });
+		expect(first.data.sync).toMatchObject({ parts: 3, bytes: big.length });
 		const token = first.data.sync.token;
 
-		// Advancing past the 15s deadline evicts the snapshot.
-		await vi.advanceTimersByTimeAsync(15001);
-		expect(await call(ws, platform, name + '/board/__doc/sync', ['r1', null, 1, { token, part: 1 }]))
-			.toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+		// A slow client that asks for the next part gets a new deadline, one that repeats a part does not.
+		const part = n => call(ws, platform, name + '/board/__doc/sync', ['r1', null, 1, { token, part: n }]);
+		await vi.advanceTimersByTimeAsync(29000);
+		expect((await part(1)).ok).toBe(true);
+		await vi.advanceTimersByTimeAsync(29000);
+		expect((await part(1)).ok).toBe(true);
+		await vi.advanceTimersByTimeAsync(1001);
+		expect(await part(2)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
 
 		// A fresh sync followed by erasure evicts the snapshot immediately.
 		const second = await call(ws, platform, name + '/board/__doc/sync', ['r1', [], 1]);

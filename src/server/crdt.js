@@ -179,7 +179,7 @@ const _crdtWsDocs = new WeakMap();
 let _crdtPendingSyncs = new WeakMap();
 /**
  * In-flight chunked sync snapshots per socket:
- * ws -> Map<`${wsKey}\0${mountId}`, { ws: any, slotKey: string, rec: any, name: string, generation: object, token: string, bytes: Uint8Array, firstPartSize: number, partSize: number, parts: number, timer: any }>
+ * ws -> Map<`${wsKey}\0${mountId}`, { ws: any, slotKey: string, rec: any, name: string, generation: object, token: string, bytes: Uint8Array, firstPartSize: number, partSize: number, parts: number, part: number, timer: any }>
  * @type {WeakMap<any, Map<string, any>>}
  */
 let _crdtSyncSnapshots = new WeakMap();
@@ -189,8 +189,16 @@ const DOC_SYNC_ENVELOPE_RESERVE = 4096;
 const DOC_SYNC_FRAME_LIMIT = DEFAULT_DOC_FRAME_BYTES - DOC_SYNC_ENVELOPE_RESERVE;
 const DOC_SYNC_MIN_PART_B64 = 5464;
 const DOC_SYNC_MAX_PARTS = 16;
-const DOC_SYNC_SNAPSHOT_TTL_MS = 15000;
+/** Renewed for each further part. A client waits this long for one answer. */
+const DOC_SYNC_SNAPSHOT_TTL_MS = 30000;
 const MAX_CONNECTION_SYNC_SNAPSHOT_BYTES = 16 * 1024 * 1024;
+
+/** @param {any} entry */
+function _renewSyncSnapshot(entry) {
+	clearTimer(entry.timer);
+	entry.timer = setTimer(() => _clearSyncSnapshot(entry), DOC_SYNC_SNAPSHOT_TTL_MS);
+	if (typeof entry.timer?.unref === 'function') entry.timer.unref();
+}
 
 /** @param {any} entry */
 function _clearSyncSnapshot(entry) {
@@ -1173,6 +1181,10 @@ export function _crdtRegister(kind, config) {
 			const slice = entry.bytes.subarray(start, end);
 			const parts = entry.parts;
 			if (partReq.part === parts - 1) _clearSyncSnapshot(entry);
+			else if (partReq.part > entry.part) {
+				entry.part = partReq.part;
+				_renewSyncSnapshot(entry);
+			}
 			return {
 				part: partReq.part,
 				parts,
@@ -1413,11 +1425,11 @@ export function _crdtRegister(kind, config) {
 						firstPartSize,
 						partSize: DOC_SYNC_PART_BYTES,
 						parts,
+						part: 0,
 						cleared: false,
 						timer: null
 					};
-					entry.timer = setTimer(() => _clearSyncSnapshot(entry), DOC_SYNC_SNAPSHOT_TTL_MS);
-					if (typeof entry.timer?.unref === 'function') entry.timer.unref();
+					_renewSyncSnapshot(entry);
 					let bySlot = _crdtSyncSnapshots.get(ctx.ws);
 					if (!bySlot) { bySlot = new Map(); _crdtSyncSnapshots.set(ctx.ws, bySlot); }
 					bySlot.set(slotKey, entry);
