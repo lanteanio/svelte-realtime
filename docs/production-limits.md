@@ -4,7 +4,7 @@
 
 ## maxPayloadLength (default: 1MB)
 
-Maximum size of a single WebSocket message. If an RPC request exceeds this, the adapter closes the connection (uWS behavior). Adjust `maxPayloadLength` in the adapter's websocket config if your app needs a different cap.
+Maximum size of a single WebSocket message. If an RPC request exceeds this, the adapter closes the connection (uWS behavior). That includes a [binary RPC](binary-rpc.md), which is one frame whatever its `maxSize` allows. Send larger files as [uploads](uploads.md), or adjust `maxPayloadLength` in the adapter's websocket config if your app needs a different cap.
 
 ## maxBackpressure (default: 1MB)
 

@@ -2529,7 +2529,12 @@ export namespace live {
 	function binary<T extends (ctx: LiveContext, buffer: ArrayBuffer, ...args: any[]) => any>(
 		fn: T,
 		options?: {
-			/** Largest payload in bytes. @default 10485760 */
+			/**
+			 * Largest payload in bytes. The call is one WebSocket frame, and one above the
+			 * adapter's `websocket.maxPayloadLength` (1 MiB by default) closes the connection
+			 * before this limit is checked. Use `live.upload` for larger files.
+			 * @default 10485760
+			 */
 			maxSize?: number;
 			/** The call's budget in milliseconds, on the client stub and as the server deadline; see {@link LiveOptions.timeout}. */
 			timeout?: number;

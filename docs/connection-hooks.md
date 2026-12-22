@@ -27,12 +27,13 @@ Call `configure()` once at app startup. The hooks fire on state transitions only
 | `auth` | Set `true` or a custom path to run an HTTP preflight before each upgrade. Cookies from `authenticate` then reach clients behind Cloudflare Tunnel or other proxies that drop `Set-Cookie` on 101 responses. |
 | `onConnect()` | Called when the WebSocket connection opens after a reconnect |
 | `onDisconnect()` | Called when the WebSocket connection closes |
-| `beforeReconnect()` | Called before each reconnection attempt (can be async) |
 | `timeout` | App-wide RPC timeout in ms (default `30000`). Function declarations override it; per-call `.with({ timeout })` takes precedence over both. |
 | `rpc.maxPending` | Calls that may await a response at once (default `256`, `0` disables); one more rejects at once with `OVERLOADED`, `scope: 'client'`, unsent. See [RPC admission](rpc-admission.md). |
 | `protocolVersion` | Baked non-negative integer advertised before queued work on every connection. Pair it with the server range policy below. |
 | `resumeGraceMs` | Stream resume-grace window in ms (default `60000`). See [Pause and resume without re-rehydrating](#pause-and-resume-without-re-rehydrating) below. Set to `0` to disable. |
 | `resumeMaxCursorAgeMs` | Trust a retained replay cursor for up to `60000` ms by default. Set `0` to reload fully on every reconnect. See [Pause and resume without re-rehydrating](#pause-and-resume-without-re-rehydrating). |
+
+For a fresh credential on every attempt, use `auth`, or let the adapter build each URL with [`connect({ resolveUrl })`](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/connection-url-provider.md).
 
 Connection hooks are observers. Thrown errors and rejected promises are reported through `reportError` (or `console.error` where unavailable); reconnect replay and other status subscribers continue.
 

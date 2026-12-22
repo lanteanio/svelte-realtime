@@ -21,14 +21,21 @@ const example = (text) => findExample('src/server.d.ts', text);
 
 /** A server on which `?user=` and `?org=` of the socket URL sign the connection in. */
 async function start(options) {
+	const hooks = realtime({
+		...options,
+		upgrade({ url }) {
+			const query = new URL(url, 'http://localhost').searchParams;
+			return { id: query.get('user') ?? undefined, organization_id: query.get('org') ?? undefined, name: query.get('user') };
+		}
+	});
 	const server = await createTestServer({
-		handler: realtime({
-			...options,
-			upgrade({ url }) {
-				const query = new URL(url, 'http://localhost').searchParams;
-				return { id: query.get('user') ?? undefined, organization_id: query.get('org') ?? undefined, name: query.get('user') };
+		handler: {
+			...hooks,
+			open(ws, ctx) {
+				hooks.open(ws, ctx);
+				serverExports.enableSignals(ws);
 			}
-		})
+		}
 	});
 	cleanups.push(() => server.close());
 	return server;
@@ -234,3 +241,89 @@ it('gives handlers the member of the platform example', async () => {
 	await expect.poll(() => notes.value).toEqual([{ id: 1 }]);
 	expect(entries).toEqual([1]);
 });
+
+it('answers a binary payload above maxSize and loses the connection only above the frame limit', async () => {
+	const stored = new Map();
+	const { uploadAvatar } = await runExample(findExample('docs/binary-rpc.md', 'maxSize'), modules,
+		{ storage: { put: async (key, buffer) => stored.set(key, buffer.byteLength) } });
+	__register('upload/uploadAvatar', uploadAvatar);
+	const tab = await openTab(await start(), 'u1');
+	const upload = (kilobytes) => tab.__binaryRpc('upload/uploadAvatar')(new ArrayBuffer(kilobytes * 1024), 'me.png');
+	const { url, name } = await upload(500);
+	expect(name).toBe('me.png');
+	expect(stored.get(url.slice(1))).toBe(500 * 1024);
+	await expect(upload(600)).rejects.toMatchObject({ code: 'PAYLOAD_TOO_LARGE' });
+	await expect(upload(2048)).rejects.toMatchObject({ code: 'DISCONNECTED' });
+	expect(stored.size).toBe(1);
+});
+
+it('shows a new row once to the sender and to others with the optimistic examples', async () => {
+	const rows = [];
+	const insert = live.public(live(async (ctx, row) => {
+		rows.push(row);
+		ctx.publish('rows', 'created', row);
+		return row;
+	}));
+	__register('chat/messages', live.public(live.stream('rows', async () => [...rows], { merge: 'crud', key: 'id' })));
+	__register('chat/insert', insert);
+	const server = await start();
+	const sender = await openTab(server, 'ann');
+	const other = await openTab(server, 'ben');
+	const messages = sender.__stream('chat/messages', { merge: 'crud', key: 'id' });
+	const most = {};
+	cleanups.push(messages.subscribe((value) => {
+		for (const { id } of value ?? []) most[id] = Math.max(most[id] ?? 0, value.filter((row) => row.id === id).length);
+	}));
+	const mine = sender.watch(messages);
+	const theirs = other.watch(other.__stream('chat/messages', { merge: 'crud', key: 'id' }));
+	await expect.poll(() => [mine.value, theirs.value]).toEqual([[], []]);
+	const chat = { sendMessage: sender.__rpc('chat/insert'), messages };
+	const todos = { todos: messages, createTodo: chat.sendMessage };
+	const guide = 'docs/optimistic-updates.md', types = 'src/client.d.ts';
+	for (const [document, text, app] of [
+		[guide, 'await sendMessage.createOptimistic('], [guide, 'await optimisticSend('], [guide, 'await messages.createOptimistic('],
+		[types, 'await optimisticSend('], [types, 'await messages.createOptimistic('], [types, 'createTodo(row)', todos]
+	]) await runExample(findExample(document, text), { '$live/chat': chat }, app ?? (document === guide ? chat : {}));
+	expect(rows).toHaveLength(9);
+	await expect.poll(() => [mine.value, theirs.value]).toEqual([rows, rows]);
+	expect(Object.values(most)).toEqual(Array(9).fill(1));
+});
+
+it('drops only a repeat of the same call in the skip examples', async () => {
+	const { nudge } = await runExample(example('ctx.skip('), {}, { live, LiveError: serverExports.LiveError });
+	__register('users/nudge', nudge);
+	const server = await start();
+	const ann = await openTab(server, 'ann');
+	const ben = await openTab(server, 'ben');
+	const received = [];
+	cleanups.push(ben.onSignal('ben', (event, data) => received.push([event, data])));
+	await ben.__rpc('users/nudge')('nobody');
+	await ann.__rpc('users/nudge')('ben');
+	await ann.__rpc('users/nudge')('ben');
+	await ann.__rpc('users/nudge')('cleo');
+	await (await openTab(server, 'dan')).__rpc('users/nudge')('ben');
+	await expect.poll(() => received).toEqual([['nudge', { from: 'ann' }], ['nudge', { from: 'dan' }]]);
+	const nested = (source) => source.split('\n').map((line) => line.trim()).filter(Boolean).join('\n');
+	const { content } = example('ctx.skip(');
+	expect(nested(findExample('MIGRATION.md', 'nudge:').content)).toBe(nested(content));
+});
+
+it('reloads a list of large rows after a notification and after a reconnect', async () => {
+	let socket;
+	const { orderChanges, listOrders } = await runExample(findExample('docs/postgres-notify.md', 'order-changes:${ctx.user.id}'), modules,
+		{ db: { orders: { forUser: async (userId) => [{ id: 1, userId }] } } });
+	__register('orders/orderChanges', orderChanges);
+	__register('orders/listOrders', live.scoped((ctx) => { socket = ctx.ws; return true; }, listOrders));
+	const server = await start();
+	const tab = await openTab(server, 'u1');
+	const changes = [];
+	cleanups.push(tab.__stream('orders/orderChanges', { merge: 'set' }).subscribe((value) => { if (value) changes.push(value); }));
+	await expect.poll(() => changes).toEqual([{ loadedAt: expect.any(Number) }]);
+	expect(await tab.__rpc('orders/listOrders')()).toEqual([{ id: 1, userId: 'u1' }]);
+	// What the bridge does with the trigger's payload.
+	server.platform.publish('order-changes:u1', 'set', { id: 7 });
+	server.platform.publish('order-changes:u2', 'set', { id: 8 });
+	await expect.poll(() => changes.slice(1)).toEqual([{ id: 7 }]);
+	socket.end(1012, 'restart');
+	await expect.poll(() => changes.slice(2), { timeout: 10000 }).toEqual([{ loadedAt: expect.any(Number) }]);
+}, 20000);

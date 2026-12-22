@@ -80,7 +80,68 @@ END;
 $$ LANGUAGE plpgsql;
 ```
 
+**Check the payload size before installing the trigger.** At PostgreSQL's default block size, a payload of 8000 bytes or more, including the JSON envelope, makes `pg_notify` raise an error. This aborts the transaction that fired the trigger, so the application's own `INSERT` or `UPDATE` fails. See the [bridge's limitations](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/docs/extensions/notify.md#limitations).
+
 For `DELETE` triggers on a per-user table, read `OLD.user_id` and publish `'deleted'` with `row_to_json(OLD)`.
+
+## Large rows
+
+For a table with long text or JSON columns, send only the ID and let the page load the rows again.
+
+```sql
+CREATE OR REPLACE FUNCTION notify_order_change() RETURNS trigger AS $$
+BEGIN
+  PERFORM pg_notify(
+    'table_changes',
+    json_build_object(
+      'topic', 'order-changes:' || NEW.user_id,
+      'event', 'set',
+      'data', json_build_object('id', NEW.id)
+    )::text
+  );
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+```
+
+```js
+// src/live/orders.js
+import { live } from 'svelte-realtime/server';
+
+// Says that an order changed. The value is new after a reconnect too.
+export const orderChanges = live.stream(
+  (ctx) => `order-changes:${ctx.user.id}`,
+  async (ctx) => ({ loadedAt: ctx.now() }),
+  { merge: 'set', access: live.access.owner() }
+);
+
+export const listOrders = live.scoped(live.access.owner(), async (ctx) => {
+  return db.orders.forUser(ctx.user.id);
+});
+```
+
+```svelte
+<script>
+  import { orderChanges, listOrders } from '$live/orders';
+
+  let orders = $state([]);
+
+  $effect(() => {
+    if (!orderChanges.current) return;
+    let outdated = false;
+    listOrders().then((rows) => {
+      if (!outdated) orders = rows;
+    });
+    return () => { outdated = true; };
+  });
+</script>
+
+{#each orders as order (order.id)}
+  <p>{order.title}</p>
+{/each}
+```
+
+Do not send an ID-only payload as `created` or `updated` to a `crud` stream. The store would merge a row without its other columns.
 
 ## Connection lifetime
 

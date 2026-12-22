@@ -7,7 +7,7 @@ Import from `svelte-realtime/server`.
 | `live(fn)` | Mark a function as RPC-callable |
 | `live.stream(topic, initFn, options?)` | Create a reactive stream |
 | `live.channel(topic, options?)` | Create an ephemeral pub/sub channel |
-| `live.binary(fn, options?)` | Mark a function as a binary RPC handler (`maxSize` limits payload, default 10MB) |
+| `live.binary(fn, options?)` | Mark a function as a binary RPC handler (`maxSize` limits payload, default 10MB; a frame above the adapter's `maxPayloadLength`, 1 MiB by default, [closes the connection](binary-rpc.md) first) |
 | `live.upload(fn, options?)` | Streaming upload handler (chunked, abortable async-iterable; `maxSize` 100MB, `maxConcurrentPerSession` 4, `maxBufferedChunks` 64) |
 | `live.validated(schema, fn)` | RPC with [Standard Schema](https://standardschema.dev/) input validation (Zod, ArkType, Valibot, etc.) |
 | `live.deprecate(fn, options?)` | Mark a live function deprecated; the client dev-warns once per path with the optional `message` / `since` / `use` / `removeBy` |
