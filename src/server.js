@@ -3662,6 +3662,7 @@ live.validated = function validated(schema, fn) {
 	Object.defineProperty(wrapper, '__isValidated', { value: true });
 	Object.defineProperty(wrapper, '__schema', { value: schema });
 	_markLayer(wrapper);
+	Object.defineProperty(wrapper, '__computeRewrap', { value: (/** @type {Function} */ inner) => validated(schema, inner) });
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
 	_copyUploadMeta(wrapper, fn);
 	return wrapper;
@@ -5080,7 +5081,8 @@ function _nestedStreamError(primitive = 'live.stream()') {
 
 /**
  * Static derived recomputation keeps computation wrappers and skips
- * subscription admission, which has already run for every recipient.
+ * subscription admission, which has already run for every recipient, and the
+ * wrappers that serve one caller, because it has none.
  *
  * @param {Function} fn
  * @param {Set<any>} [seen]
@@ -5089,7 +5091,7 @@ function _nestedStreamError(primitive = 'live.stream()') {
 function _unwrapStaticDerivedCompute(fn, seen = new Set()) {
 	let cur = /** @type {any} */ (fn);
 	while (typeof cur === 'function' && !seen.has(cur) && typeof cur.__wrappedFn === 'function' && _isOwnLayer(cur)) {
-		const rewrap = cur.__isDerivedWrapper ? null : cur.__breakerRewrap || cur.__pipeRewrap;
+		const rewrap = cur.__isDerivedWrapper ? null : cur.__breakerRewrap || cur.__pipeRewrap || cur.__computeRewrap;
 		if (typeof rewrap === 'function') {
 			seen.add(cur);
 			const inner = _unwrapStaticDerivedCompute(cur.__wrappedFn, seen);
@@ -5099,7 +5101,7 @@ function _unwrapStaticDerivedCompute(fn, seen = new Set()) {
 			outer.__breakerFallback = cur.__breakerFallback;
 			return outer;
 		}
-		if (cur.__isScoped === true || cur.__isGated === true || cur.__isDerivedWrapper === true) {
+		if (cur.__isScoped === true || cur.__isGated === true || cur.__isRateLimited === true || cur.__isIdempotent === true || cur.__isDerivedWrapper === true) {
 			seen.add(cur);
 			cur = cur.__wrappedFn;
 			continue;
@@ -5837,14 +5839,16 @@ live.breaker = function breaker(options, fn) {
 	_assertRpcWrapperTarget('live.breaker()', input);
 	const guarded = live.breaker(options, input.__wrappedFn);
 	const schema = input.__schema;
-	const wrapper = function validatedBreaker(ctx, ...args) {
+	const wrap = (/** @type {Function} */ target) => function validatedBreaker(/** @type {any} */ ctx, /** @type {any[]} */ ...args) {
 		try {
 			args[0] = _validatedInput(schema, args[0]);
 		} catch (error) {
 			return Promise.reject(error);
 		}
-		return guarded(ctx, ...args);
+		return target(ctx, ...args);
 	};
+	const wrapper = wrap(guarded);
+	Object.defineProperty(wrapper, '__computeRewrap', { value: wrap });
 	_copyStreamMeta(wrapper, fn);
 	_copyUploadMeta(wrapper, fn);
 	// Forward in-place route and volatile markers stamped directly on the

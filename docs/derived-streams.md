@@ -61,6 +61,26 @@ At most two unresolved calls can overlap per output. If both stall, the
 latest update waits until one settles. Set a deadline on the database or
 remote call itself so it can release its resources.
 
+The function of a stream with fixed sources gets a `ctx` when a viewer loads
+the stream, and none when a source changes. You can wrap it in
+[`live.lock`](concurrency.md) so that it does not run next to another holder of
+the same lock. Give the lock a key that does not read `ctx`:
+
+```js
+import { live } from 'svelte-realtime/server';
+
+export const board = live.derived(
+  ['scores'],
+  live.lock('board', async () => db.scores.top(10))
+);
+```
+
+`live.rateLimit` and `live.idempotent` around such a function apply to the
+loads of viewers. A recomputation has no caller and always runs. Do not put a
+function of your own around these two: it hides them, and the recomputation
+fails. A recomputation also has no tenant, so with [tenants](multi-tenancy.md)
+it does not wait for a viewer's load.
+
 ## A function of your own around the computation
 
 A derived stream with fixed sources recomputes once for all subscribers, so nobody's `ctx` is there. The computation, and any function you put around it or around the declaration, then runs without arguments. If that function reads `ctx.user`, the recomputation fails and the value stays as it was.

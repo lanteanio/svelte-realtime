@@ -1342,8 +1342,9 @@ const _liveLock = function lock(keyOrConfig, fn) {
 		if (refused) throw _lockFault();
 		// Tenant-scope the lock key so two tenants whose resolvers return the same
 		// string (e.g. 'leaderboard') hold INDEPENDENT locks - the framework owns
-		// the isolation, not app discipline. Null tenant -> unchanged.
-		const key = _tenantKey(ctx.tenantId, rawKey);
+		// the isolation, not app discipline. Null tenant -> unchanged. A derived
+		// stream with fixed sources recomputes without a context.
+		const key = _tenantKey(ctx?.tenantId, rawKey);
 		const lockInst = customLock || _getDefaultLock();
 		// Once the handler starts, a timeout from a nested operation belongs
 		// to that operation, not to this lock's acquisition.
@@ -1384,6 +1385,7 @@ const _liveLock = function lock(keyOrConfig, fn) {
 	/** @type {any} */ (wrapper).__isLive = true;
 	/** @type {any} */ (wrapper).__isLocked = true;
 	_markLayer(wrapper);
+	Object.defineProperty(wrapper, '__computeRewrap', { value: (/** @type {Function} */ inner) => lock(keyOrConfig, inner) });
 	/** @type {any} */ (wrapper).__lockConfig = { keyFrom, lock: customLock, maxWaitMs, maxWaitersPerKey, maxExecutionMs };
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
 	_copyUploadMeta(wrapper, fn);
