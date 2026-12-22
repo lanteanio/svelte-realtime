@@ -100,6 +100,15 @@ it('names the route in the stored key and leaves the keys of registered wrappers
 	expect(keys).toEqual(['rpc2::shop/save:k:same', 'rpc2::shop/wrapped:k:same', 'rpc2::shop/hidden/:k:same', 'rpc2::shop/save:k:same']);
 });
 
+it('keeps routes apart when their wrappers come from another copy of the library', async () => {
+	vi.resetModules();
+	const { live } = await import('../src/server.js');
+	const save = name => live(audited(live.idempotent({ keyFrom: () => 'same' }, () => name)));
+	env.register('shop', { order: save('order'), cancel: save('cancel'), direct: live.idempotent({ keyFrom: () => 'same' }, () => 'direct') });
+	const client = env.connect({ id: 'alice' });
+	for (let i = 0; i < 2; i++) for (const name of ['order', 'cancel', 'direct']) expect(await client.call('shop/' + name)).toBe(name);
+});
+
 it('covers binary calls, uploads and batches', async () => {
 	const drain = name => async ctx => { for await (const _ of ctx.stream) { /* read it all */ } return name; };
 	env.register('data', {

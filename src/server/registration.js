@@ -4,8 +4,10 @@ import { LiveError } from './live-error.js';
 import { _IS_DEV } from './env.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 
-export const CALL_PATH = Symbol('svelte-realtime.call-path');
-export const CALL_HANDLER = Symbol('svelte-realtime.call-handler');
+// A wrapper can come from another copy of the library than the call. It has to
+// find the route too, or its results would be shared with every other route.
+export const CALL_PATH = Symbol.for('svelte-realtime.call-path');
+export const CALL_HANDLER = Symbol.for('svelte-realtime.call-handler');
 /** Set when the caller gets no reply, so a handler can settle without holding its permit. */
 export const CALL_ONE_WAY = Symbol('svelte-realtime.call-one-way');
 /** A handler property called with (ws, platform, args) when admission refuses a one-way call. */
