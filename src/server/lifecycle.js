@@ -44,6 +44,21 @@ let _inFlight = 0;
 /** @type {Array<{ handler: (ctx: { platform: any, drain: ShutdownDrainResult }) => any, drainMs: number | undefined, generation: number, owner: { id: number } | null, serverId: string | undefined, cancelled: boolean }>} */
 let _handlers = [];
 const _devLifecycleContext = Symbol.for('svelte-adapter-uws.dev-lifecycle-context');
+/**
+ * Vite can run this module twice: natively for the Vite plugin, and in the SSR
+ * graph of an adapter that keeps svelte-realtime inside it. The plugin only
+ * reaches the native copy, so each copy lists itself for reload adoption and
+ * server close. The key is weak, since every SSR reload retires a copy. The
+ * value holds a copy while it has callbacks of a hooks evaluation to run.
+ * @type {Map<WeakRef<DevCopy>, DevCopy | null> | null}
+ */
+const _devCopies = _IS_DEV ? (globalThis[Symbol.for('svelte-realtime.dev-lifecycles')] ??= new Map()) : null;
+/** @typedef {{ adopt: (evaluation: object, owner: object) => void, close: (serverId: string, native: boolean) => Promise<void> }} DevCopy */
+/** @type {DevCopy} */
+const _devCopy = { adopt: _adoptHere, close: _closeHere };
+const _devCopyRef = new WeakRef(_devCopy);
+/** The server whose SSR graph runs this copy. The native copy serves them all. */
+const _devCopyServer = _IS_DEV ? globalThis.__uws_dev_platform?.processId : undefined;
 /** Owners with a platform waiting for their own shutdown, even after an init timeout. */
 let _activatedOwners = new WeakSet();
 /** @type {WeakMap<object, () => Promise<void>>} */
@@ -433,11 +448,24 @@ export function onShutdown(handler, options) {
 		serverId: owner ? vite?.processId : undefined, cancelled: false
 	};
 	_handlers.push(entry);
+	if (owner) _listDevCopy();
 	return () => {
 		entry.cancelled = true;
 		const i = _handlers.indexOf(entry);
 		if (i !== -1) _handlers.splice(i, 1);
+		if (owner) _listDevCopy();
 	};
+}
+
+function _listDevCopy() {
+	if (!_devCopies) return;
+	for (const [ref, held] of _devCopies) if (!held && !ref.deref()) _devCopies.delete(ref);
+	_devCopies.set(_devCopyRef, _handlers.some(entry => entry.owner) ? _devCopy : null);
+}
+_listDevCopy();
+
+function _liveDevCopies() {
+	return [...(_devCopies ?? [])].map(([ref, held]) => held ?? ref.deref()).filter(copy => copy !== undefined);
 }
 
 // Claim synchronously, preserving registration order and allowing off() while
@@ -466,11 +494,16 @@ function _claimHandlers(platform, generation, late) {
 		(take ? claimed : remaining).push(entry);
 	}
 	_handlers = remaining;
+	_listDevCopy();
 	return claimed;
 }
 
 /** Adopt a cached runner evaluation when the adapter receives its exports. */
 export function _adoptDevEvaluation(evaluation, owner) {
+	for (const copy of _liveDevCopies()) copy.adopt(evaluation, owner);
+}
+
+function _adoptHere(evaluation, owner) {
 	if (_activatedOwners.has(evaluation)) return;
 	for (const entry of _handlers) {
 		if (entry.owner === evaluation) entry.owner = owner;
@@ -484,20 +517,30 @@ export function _adoptDevEvaluation(evaluation, owner) {
  * @param {string} serverId
  */
 export async function _closeDevEvaluations(serverId) {
-	const platform = globalThis.__uws_dev_platform;
-	if (!_IS_DEV || !serverId || platform?.processId !== serverId) return;
+	if (!_IS_DEV || !serverId) return;
+	for (const copy of _liveDevCopies()) await copy.close(serverId, copy === _devCopy);
+}
+
+/** @param {string} serverId @param {boolean} native */
+async function _closeHere(serverId, native) {
 	const dev = globalThis[_devLifecycleContext];
 	if (!dev) return;
+	// The global names the newest server. An older one that closes first may
+	// have no platform left here, but its skipped evaluations still end.
+	const platform = [globalThis.__uws_dev_platform, _devPlatform].find(p => p?.processId === serverId);
 	const active = dev.ownerOf(platform);
+	const copyServer = native ? undefined : _devCopyServer;
 	const claimed = [];
 	_handlers = _handlers.filter(entry => {
-		if (!entry.owner || entry.serverId !== serverId || entry.owner === active || _activatedOwners.has(entry.owner)) return true;
+		if (!entry.owner || (copyServer ?? entry.serverId) !== serverId || entry.owner === active || _activatedOwners.has(entry.owner)) return true;
 		claimed.push(entry);
 		return false;
 	});
+	_listDevCopy();
 	// A cold import can start cron before throwing. With no active hooks the
 	// adapter has no shutdown to call, so drain this server's registry here.
-	if (!active && dev.ownerSymbol in platform && (!_devPlatform || _devPlatform === platform) && !_shutdownPromise) {
+	if (platform && !active && dev.ownerSymbol in platform && (!copyServer || copyServer === serverId)
+		&& (!_devPlatform || _devPlatform === platform) && !_shutdownPromise) {
 		const drain = await _runShutdown({ platform });
 		await _runHandlers({ platform }, drain, claimed);
 	} else if (claimed.length) {
@@ -766,6 +809,7 @@ export function _resetLifecycle() {
 	_shuttingDown = false;
 	_inFlight = 0;
 	_handlers = [];
+	_listDevCopy();
 	_platformTeardowns = new WeakMap();
 	_shutdownPromise = null;
 	_drainPromise = null;

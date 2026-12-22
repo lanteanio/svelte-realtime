@@ -220,6 +220,429 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 		expect(skippedCleanup).toHaveBeenCalledTimes(1);
 	});
 
+	it('adopts SSR runner reloads, serves live RPCs across edits, and clears a failed final edit with WS selected', async () => {
+		const { createServer } = await import('vite');
+		const { EventEmitter } = await import('node:events');
+		const { createRequire } = await import('node:module');
+		const { fileURLToPath } = await import('node:url');
+		const { default: plugin } = await import('../src/vite.js');
+		const packageRoot = fileURLToPath(new URL('../', import.meta.url));
+		const serverEntry = join(packageRoot, 'src/server.js');
+		const req = createRequire(import.meta.url);
+		const wsShimPlugin = {
+			name: 'svelte-adapter-ws',
+			enforce: 'pre',
+			resolveId(id) {
+				if (id.startsWith('svelte-adapter-ws/')) {
+					return req.resolve('svelte-adapter-uws/' + id.slice('svelte-adapter-ws/'.length));
+				}
+			}
+		};
+		const root = await mkdtemp(join(tmpdir(), 'shutdown-vite-ws-runner-'));
+		const first = dev.createOwner();
+		const previous = platformFor(first);
+		const priorCleanup = vi.fn();
+		const adoptedCleanup = vi.fn();
+		const liveCleanup = vi.fn();
+		const leakedTimers = [];
+		const clearedTimers = [];
+		const emitter = new EventEmitter();
+		const otherCleanup = vi.fn();
+		const ws = mockWs({ id: 'u-runner' });
+		const rootOther = await mkdtemp(join(tmpdir(), 'shutdown-vite-ws-runner-b-'));
+		let server, serverOther, platform, otherPlatform, activeHooks, otherHooks;
+		try {
+			const entry = '/hooks.ws.js';
+			const writeHooks = (mode, version) => writeFile(join(root, entry), `
+				import { __register, live, onShutdown, realtime } from 'svelte-realtime/server';
+				export const ssrOnShutdown = onShutdown;
+				export const hooks = realtime();
+				const state = globalThis.__ssrLifecycleState;
+				if (${JSON.stringify(mode)} === 'ok') {
+					__register('ws-hot/ping', live((_ctx, n) => ${JSON.stringify(version)} + ':' + n));
+					onShutdown(state.cleanups[${JSON.stringify(version)}]);
+				} else {
+					const timer = setInterval(() => {}, 1000);
+					const onTick = () => {};
+					state.emitter.on('tick', onTick);
+					state.leakedTimers.push(timer);
+					onShutdown(() => {
+						clearInterval(timer);
+						state.emitter.off('tick', onTick);
+						state.clearedTimers.push(timer);
+					});
+					throw new Error('broken final edit');
+				}
+			`);
+			await writeFile(join(rootOther, entry), `
+				import { __register, live, onShutdown, realtime } from 'svelte-realtime/server';
+				export const ssrOnShutdown = onShutdown;
+				export const hooks = realtime();
+				__register('ws-hot/ping', live((_ctx, n) => 'other:' + n));
+				onShutdown(globalThis.__ssrLifecycleState.cleanups.other);
+			`);
+			vi.stubGlobal('__ssrLifecycleState', {
+				cleanups: { v1: priorCleanup, v2: adoptedCleanup, v3: liveCleanup, other: otherCleanup },
+				emitter,
+				leakedTimers,
+				clearedTimers
+			});
+			await writeHooks('ok', 'v1');
+			server = await createServer({
+				root, configFile: false, logLevel: 'silent',
+				resolve: { alias: [{ find: 'svelte-realtime/server', replacement: serverEntry }] },
+				plugins: [
+					{ name: 'vite-plugin-sveltekit-setup', api: { options: { paths: {}, adapter: { name: 'adapter-ws' } } } },
+					wsShimPlugin,
+					plugin({ devtools: false, offline: false })
+				],
+				server: { host: '127.0.0.1', port: 0, watch: null, fs: { allow: [root, packageRoot] } },
+				optimizeDeps: { noDiscovery: true }
+			});
+			await server.listen();
+			// Verify WS default SSR resolution (noExternal svelte-realtime, not externalized).
+			expect(server.config.ssr.noExternal).toContain('svelte-realtime');
+			expect(Array.isArray(server.config.ssr.external) && server.config.ssr.external.includes('svelte-realtime/server')).toBe(false);
+
+			const runner = server.environments.ssr.runner;
+			const graph = server.environments.ssr.moduleGraph;
+			const invalidateEntry = () => {
+				for (const mod of graph.getModulesByFile(join(root, entry).replaceAll('\\', '/')) || []) {
+					graph.invalidateModule(mod);
+				}
+			};
+			const sendRpc = async (hooksObj, plat, id, arg) => {
+				hooksObj.message(ws, { data: toArrayBuffer({ rpc: 'ws-hot/ping', id, args: [arg] }), isBinary: false, platform: plat });
+				await flush();
+				return plat.sent.find((m) => m.event === id)?.data;
+			};
+
+			// Edit 1: initial load + live RPC.
+			const initialMod = await dev.run(first, () => runner.import(entry));
+			expect(initialMod.ssrOnShutdown).not.toBe(onShutdown);
+			initialMod.hooks.init({ platform: previous });
+			expect(await sendRpc(initialMod.hooks, previous, 'r1', 1)).toMatchObject({ ok: true, data: 'v1:1' });
+
+			// Separate active runner server B in the same process.
+			const otherOwner = dev.createOwner();
+			otherPlatform = platformFor(otherOwner);
+			otherPlatform.processId = 'hooks-dev-runner-b';
+			serverOther = await createServer({
+				root: rootOther, configFile: false, logLevel: 'silent',
+				resolve: { alias: [{ find: 'svelte-realtime/server', replacement: serverEntry }] },
+				plugins: [
+					{ name: 'vite-plugin-sveltekit-setup', api: { options: { paths: {}, adapter: { name: 'adapter-ws' } } } },
+					{ ...wsShimPlugin },
+					plugin({ devtools: false, offline: false })
+				],
+				server: { host: '127.0.0.1', port: 0, watch: null, fs: { allow: [rootOther, packageRoot] } },
+				optimizeDeps: { noDiscovery: true }
+			});
+			await serverOther.listen();
+			const otherMod = await dev.run(otherOwner, () => serverOther.environments.ssr.runner.import(entry));
+			expect(otherMod.ssrOnShutdown).not.toBe(initialMod.ssrOnShutdown);
+			otherHooks = otherMod.hooks;
+			otherHooks.init({ platform: otherPlatform });
+			expect(await sendRpc(otherHooks, otherPlatform, 'ob1', 1)).toMatchObject({ ok: true, data: 'other:1' });
+
+			// Switch back to server A's platform for server A's edits.
+			globalThis.__uws_dev_platform = previous;
+
+			// Edit 2: direct edit replacement + live RPC.
+			await writeHooks('ok', 'v2');
+			invalidateEntry();
+			const evalV1 = runner.evaluatedModules.getModuleByUrl(entry);
+			if (evalV1) runner.evaluatedModules.invalidateModule(evalV1);
+			const second = dev.createOwner();
+			const secondMod = await dev.run(second, () => runner.import(entry));
+			await initialMod.hooks.shutdown({ platform: previous });
+			expect(priorCleanup).toHaveBeenCalledTimes(1);
+			expect(adoptedCleanup).not.toHaveBeenCalled();
+
+			const secondPlatform = platformFor(second);
+			secondMod.hooks.init({ platform: secondPlatform });
+			expect(await sendRpc(secondMod.hooks, secondPlatform, 'r2', 2)).toMatchObject({ ok: true, data: 'v2:2' });
+
+			// Edit 3: runner full reload (evaluated outside adapter scope, then adopted
+			// as the active live instance) + live RPC.
+			await writeHooks('ok', 'v3');
+			invalidateEntry();
+			runner.evaluatedModules.clear();
+			const replacement = await runner.import(entry);
+			const third = dev.createOwner();
+			expect(await dev.run(third, () => runner.import(entry))).toBe(replacement);
+			await secondMod.hooks.shutdown({ platform: secondPlatform });
+			expect(adoptedCleanup).toHaveBeenCalledTimes(1);
+			expect(liveCleanup).not.toHaveBeenCalled();
+
+			platform = platformFor(third);
+			activeHooks = replacement.hooks;
+			activeHooks.init({ platform });
+			expect(await sendRpc(activeHooks, platform, 'r3', 3)).toMatchObject({ ok: true, data: 'v3:3' });
+
+			// Edit 4: final failing edit creates a real timer + listener before throwing.
+			await writeHooks('fail', 'v4');
+			invalidateEntry();
+			const evalV3 = runner.evaluatedModules.getModuleByUrl(entry);
+			if (evalV3) runner.evaluatedModules.invalidateModule(evalV3);
+			await expect(dev.run(dev.createOwner(), () => runner.import(entry))).rejects.toThrow(/broken final edit/);
+			expect(leakedTimers).toHaveLength(1);
+			expect(clearedTimers).toHaveLength(0);
+			expect(emitter.listenerCount('tick')).toBe(1);
+
+			// Close server A; server B stays active and untouched.
+			const httpServer = server.httpServer;
+			await server.close();
+			server = null;
+			expect(httpServer.listening).toBe(false);
+			expect(clearedTimers).toEqual(leakedTimers);
+			expect(emitter.listenerCount('tick')).toBe(0);
+			expect(liveCleanup).not.toHaveBeenCalled();
+			expect(otherCleanup).not.toHaveBeenCalled();
+			// Drained runtimes can be collected. Only the live ones of A and B are held.
+			expect([...globalThis[Symbol.for('svelte-realtime.dev-lifecycles')].values()].filter(Boolean)).toHaveLength(2);
+
+			// Server B still serves live RPCs cleanly after server A closed.
+			globalThis.__uws_dev_platform = otherPlatform;
+			expect(await sendRpc(otherHooks, otherPlatform, 'ob2', 2)).toMatchObject({ ok: true, data: 'other:2' });
+			await serverOther.close();
+			serverOther = null;
+			await otherHooks.shutdown({ platform: otherPlatform });
+			expect(otherCleanup).toHaveBeenCalledTimes(1);
+		} finally {
+			await server?.close();
+			await serverOther?.close();
+			for (const t of leakedTimers) clearInterval(t);
+			emitter.removeAllListeners();
+			await rm(root, { force: true, recursive: true });
+			await rm(rootOther, { force: true, recursive: true });
+		}
+		globalThis.__uws_dev_platform = platform;
+		await activeHooks.shutdown({ platform });
+		expect(liveCleanup).toHaveBeenCalledTimes(1);
+	}, 20000);
+
+	it('clears a failed final hook edit on ssrLoadModule with WS selected without creating a runner, serves live RPCs, and isolates separate servers', async () => {
+		const { createServer } = await import('vite');
+		const { EventEmitter } = await import('node:events');
+		const { createRequire } = await import('node:module');
+		const { fileURLToPath } = await import('node:url');
+		const { default: plugin } = await import('../src/vite.js');
+		const packageRoot = fileURLToPath(new URL('../', import.meta.url));
+		const serverEntry = join(packageRoot, 'src/server.js');
+		const req = createRequire(import.meta.url);
+		const makeWsShim = () => ({
+			name: 'svelte-adapter-ws',
+			enforce: 'pre',
+			resolveId(id) {
+				if (id.startsWith('svelte-adapter-ws/')) {
+					return req.resolve('svelte-adapter-uws/' + id.slice('svelte-adapter-ws/'.length));
+				}
+			}
+		});
+		const rootA = await mkdtemp(join(tmpdir(), 'shutdown-vite-ws-a-'));
+		const rootB = await mkdtemp(join(tmpdir(), 'shutdown-vite-ws-b-'));
+		const clearedA = [];
+		const clearedB = [];
+		const timers = [];
+		const emitterA = new EventEmitter();
+		const emitterB = new EventEmitter();
+		const ws = mockWs({ id: 'u-legacy' });
+		let serverA, serverB, modB, platformB;
+		try {
+			const makeHooksFile = (rootDir, tag, version, shouldThrow) => writeFile(join(rootDir, 'hooks.ws.js'), `
+				import { __register, live, onShutdown, realtime } from 'svelte-realtime/server';
+				export const ssrOnShutdown = onShutdown;
+				export const hooks = realtime();
+				const st = globalThis.__ssrLifecycleIso;
+				if (!${JSON.stringify(shouldThrow)}) {
+					__register('ws-hot/echo', live((_ctx, v) => ${JSON.stringify(version)} + ':' + v));
+				}
+				const t = setInterval(() => {}, 1000);
+				const onTick = () => {};
+				st[${JSON.stringify(tag === 'clearedA' ? 'emitterA' : 'emitterB')}].on('tick', onTick);
+				st.timers.push(t);
+				onShutdown(() => {
+					clearInterval(t);
+					st[${JSON.stringify(tag === 'clearedA' ? 'emitterA' : 'emitterB')}].off('tick', onTick);
+					st[${JSON.stringify(tag)}].push(t);
+				});
+				${shouldThrow ? "throw new Error('final edit failed');" : ''}
+			`);
+			vi.stubGlobal('__ssrLifecycleIso', { clearedA, clearedB, timers, emitterA, emitterB });
+			const makeWsServer = (rootDir) => createServer({
+				root: rootDir, configFile: false, logLevel: 'silent',
+				resolve: { alias: [{ find: 'svelte-realtime/server', replacement: serverEntry }] },
+				plugins: [makeWsShim(), plugin({ devtools: false, offline: false })],
+				server: { host: '127.0.0.1', port: 0, watch: null, fs: { allow: [rootDir, packageRoot] } },
+				optimizeDeps: { noDiscovery: true }
+			});
+			const invalidate = (srv, rootDir) => {
+				const graph = srv.environments?.ssr?.moduleGraph ?? srv.moduleGraph;
+				for (const mod of graph.getModulesByFile(join(rootDir, 'hooks.ws.js').replaceAll('\\', '/')) || []) {
+					graph.invalidateModule(mod);
+				}
+			};
+			const sendRpc = async (hooksObj, plat, id, arg) => {
+				hooksObj.message(ws, { data: toArrayBuffer({ rpc: 'ws-hot/echo', id, args: [arg] }), isBinary: false, platform: plat });
+				await flush();
+				return plat.sent.find((m) => m.event === id)?.data;
+			};
+
+			// Server A: edit 1 -> edit 2 -> live RPCs -> failed final edit 3 via ssrLoadModule.
+			const ownerA1 = dev.createOwner();
+			const platformA1 = platformFor(ownerA1);
+			platformA1.processId = 'hooks-dev-a';
+			await makeHooksFile(rootA, 'clearedA', 'a1', false);
+			serverA = await makeWsServer(rootA);
+			await serverA.listen();
+			expect(serverA.config.ssr.noExternal).toContain('svelte-realtime');
+			const modA1 = await dev.run(ownerA1, () => serverA.ssrLoadModule('/hooks.ws.js'));
+			expect(modA1.ssrOnShutdown).not.toBe(onShutdown);
+			modA1.hooks.init({ platform: platformA1 });
+			expect(await sendRpc(modA1.hooks, platformA1, 'a1', 'ok')).toMatchObject({ ok: true, data: 'a1:ok' });
+
+			await makeHooksFile(rootA, 'clearedA', 'a2', false);
+			invalidate(serverA, rootA);
+			const ownerA2 = dev.createOwner();
+			const modA2 = await dev.run(ownerA2, () => serverA.ssrLoadModule('/hooks.ws.js'));
+			await modA1.hooks.shutdown({ platform: platformA1 });
+			expect(clearedA).toHaveLength(1);
+			const platformA2 = platformFor(ownerA2);
+			platformA2.processId = 'hooks-dev-a';
+			modA2.hooks.init({ platform: platformA2 });
+			expect(await sendRpc(modA2.hooks, platformA2, 'a2', 'ok')).toMatchObject({ ok: true, data: 'a2:ok' });
+
+			// Final failing edit on Server A, followed by a graph-wide invalidateAll +
+			// full-reload, which drops Vite's own reference to the evaluated modules.
+			await makeHooksFile(rootA, 'clearedA', 'a3', true);
+			invalidate(serverA, rootA);
+			await expect(dev.run(dev.createOwner(), () => serverA.ssrLoadModule('/hooks.ws.js'))).rejects.toThrow(/final edit failed/);
+			expect(emitterA.listenerCount('tick')).toBe(2); // a2 live + a3 failed
+			serverA.environments?.ssr?.moduleGraph?.invalidateAll();
+			serverA.environments?.ssr?.hot?.send({ type: 'full-reload', path: '*' });
+
+			// Server B: separate Vite server with its own processId and active evaluation.
+			const ownerB = dev.createOwner();
+			platformB = platformFor(ownerB);
+			platformB.processId = 'hooks-dev-b';
+			await makeHooksFile(rootB, 'clearedB', 'b1', false);
+			serverB = await makeWsServer(rootB);
+			await serverB.listen();
+			modB = await dev.run(ownerB, () => serverB.ssrLoadModule('/hooks.ws.js'));
+			expect(modB.ssrOnShutdown).not.toBe(onShutdown);
+			expect(modB.ssrOnShutdown).not.toBe(modA1.ssrOnShutdown);
+			modB.hooks.init({ platform: platformB });
+			expect(await sendRpc(modB.hooks, platformB, 'b1', 'ok')).toMatchObject({ ok: true, data: 'b1:ok' });
+
+			// Close Server A while Server B is the newest: cleans up only Server A's
+			// failed final edit (a3), leaves a2 live cleanup for adapter shutdown, does
+			// not create a runner, and does not touch Server B.
+			const httpA = serverA.httpServer;
+			const ssrEnvA = serverA.environments?.ssr;
+			await serverA.close();
+			serverA = null;
+			expect(ssrEnvA?._runner).toBeUndefined();
+			expect(httpA.listening).toBe(false);
+			expect(clearedA).toHaveLength(2); // a1 + failed a3
+			expect(emitterA.listenerCount('tick')).toBe(1); // only a2 live remains
+			expect(clearedB).toHaveLength(0);
+			expect(emitterB.listenerCount('tick')).toBe(1);
+
+			// Adapter shuts down Server A's live hooks -> zero timers/listeners left for A.
+			await modA2.hooks.shutdown({ platform: platformA2 });
+			expect(clearedA).toHaveLength(3);
+			expect(emitterA.listenerCount('tick')).toBe(0);
+
+			// Server B continues serving live RPCs cleanly after Server A closed.
+			globalThis.__uws_dev_platform = platformB;
+			expect(await sendRpc(modB.hooks, platformB, 'b2', 'still-live')).toMatchObject({ ok: true, data: 'b1:still-live' });
+			const httpB = serverB.httpServer;
+			await serverB.close();
+			serverB = null;
+			expect(httpB.listening).toBe(false);
+			expect(clearedB).toHaveLength(0);
+			await modB.hooks.shutdown({ platform: platformB });
+			expect(clearedB).toHaveLength(1);
+			expect(emitterB.listenerCount('tick')).toBe(0);
+		} finally {
+			await serverA?.close();
+			await serverB?.close();
+			for (const t of timers) clearInterval(t);
+			emitterA.removeAllListeners();
+			emitterB.removeAllListeners();
+			await rm(rootA, { force: true, recursive: true });
+			await rm(rootB, { force: true, recursive: true });
+		}
+	}, 20000);
+
+	it('preserves SSR lifecycle cleanup across server.restart() with a reused plugin instance', async () => {
+		const { createServer } = await import('vite');
+		const { createRequire } = await import('node:module');
+		const { fileURLToPath } = await import('node:url');
+		const { default: plugin } = await import('../src/vite.js');
+		const packageRoot = fileURLToPath(new URL('../', import.meta.url));
+		const serverEntry = join(packageRoot, 'src/server.js');
+		const req = createRequire(import.meta.url);
+		const sharedPlugin = plugin({ devtools: false, offline: false });
+		const wsShim = {
+			name: 'svelte-adapter-ws',
+			enforce: 'pre',
+			resolveId(id) {
+				if (id.startsWith('svelte-adapter-ws/')) {
+					return req.resolve('svelte-adapter-uws/' + id.slice('svelte-adapter-ws/'.length));
+				}
+			}
+		};
+		const root = await mkdtemp(join(tmpdir(), 'shutdown-vite-ws-restart-'));
+		const cleared = [];
+		const timers = [];
+		let server;
+		try {
+			await writeFile(join(root, 'hooks.ws.js'), `
+				import { onShutdown } from 'svelte-realtime/server';
+				const t = setInterval(() => {}, 1000);
+				globalThis.__ssrRestartState.timers.push(t);
+				onShutdown(() => {
+					clearInterval(t);
+					globalThis.__ssrRestartState.cleared.push(t);
+				});
+				throw new Error('restart final fail');
+			`);
+			vi.stubGlobal('__ssrRestartState', { cleared, timers });
+			const p1 = platformFor(null);
+			p1.processId = 'hooks-restart-1';
+			server = await createServer({
+				root, configFile: false, logLevel: 'silent',
+				resolve: { alias: [{ find: 'svelte-realtime/server', replacement: serverEntry }] },
+				plugins: [wsShim, sharedPlugin],
+				server: { host: '127.0.0.1', port: 0, watch: null, fs: { allow: [root, packageRoot] } },
+				optimizeDeps: { noDiscovery: true }
+			});
+			await server.listen();
+			await expect(dev.run(dev.createOwner(), () => server.ssrLoadModule('/hooks.ws.js'))).rejects.toThrow(/restart final fail/);
+			expect(cleared).toHaveLength(0);
+
+			// Restart the dev server reusing the exact same plugin instance: old server
+			// must clean up its failed timer on close without breaking the restarted server.
+			await server.restart();
+			expect(cleared).toHaveLength(1);
+
+			// Now fail a final edit on the restarted server and close it.
+			const p2 = platformFor(null);
+			p2.processId = 'hooks-restart-1';
+			await expect(dev.run(dev.createOwner(), () => server.ssrLoadModule('/hooks.ws.js'))).rejects.toThrow(/restart final fail/);
+			expect(cleared).toHaveLength(1);
+			await server.close();
+			server = null;
+			expect(cleared).toHaveLength(2);
+		} finally {
+			await server?.close();
+			for (const t of timers) clearInterval(t);
+			await rm(root, { force: true, recursive: true });
+		}
+	}, 20000);
+
 	it('onShutdown validates its arguments', () => {
 		expect(() => onShutdown(123)).toThrow(/handler must be a function/);
 		expect(() => onShutdown(() => {}, null)).toThrow(/options must be an object/);
