@@ -40,7 +40,7 @@ A server that is reconnecting when the command is published keeps its connection
 | --- | --- | --- |
 | Targets | User, session or tenant | One identity per connection, taken from the user data |
 | Stay connected | `excludeSessionId` | `keep`, a socket on this worker |
-| Workers of one server | Built in | Through Redis |
+| Workers of one server | Built in | Through Redis, each with its own `workerId` |
 | Other servers | Through your transport, once and without a retry | Through Redis, also after a lost connection |
 | Connection that opens just after the command | Check the credentials at open | Refused for `windowMs` |
 
@@ -48,42 +48,68 @@ A server that is reconnecting when the command is published keeps its connection
 // src/lib/server/revocations.js
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createRevocation } from 'svelte-adapter-uws-extensions/redis/revocation';
+import { workerNumber } from '#lib/server/worker-number.js';
 
-export const revocations = createRevocation(createRedisClient(), {
-  key: (user) => user.userId,
-  workerId: process.env.REVOCATION_WORKER_ID, // unique and the same after a restart
-  secret: Buffer.from(process.env.REVOCATION_KEY, 'base64') // the same 32 or more random bytes everywhere
-});
+export let revocations;
+
+/** Called by `init`. */
+export function startRevocations(workerData) {
+  const server = process.env.REVOCATION_SERVER_ID; // unique, and the same after a restart
+  if (!server) throw new Error('Set REVOCATION_SERVER_ID');
+
+  revocations = createRevocation(createRedisClient(), {
+    key: (user) => (user.userId ?? user.id)?.toString(),
+    workerId: server + '-' + workerNumber(workerData),
+    secret: Buffer.from(process.env.REVOCATION_KEY, 'base64') // the same 32 or more random bytes everywhere
+  });
+  return revocations;
+}
 ```
 
 ```js
 // src/hooks.ws.js
 import { realtime } from 'svelte-realtime/server';
-import { revocations } from '#lib/server/revocations.js';
+import { startRevocations } from '#lib/server/revocations.js';
+import { findUser } from '#lib/server/sessions.js';
 
 const hooks = realtime();
 export const { message, unsubscribe } = hooks;
 
+let registry, started;
+const starting = new Promise((resolve) => { started = resolve; });
+
 export async function init(ctx) {
   await hooks.init(ctx);
-  await revocations.ready();
+  registry = startRevocations(ctx.workerData);
+  started();
+  await registry.ready();
+}
+
+export async function upgrade({ cookies }) {
+  await starting;
+  await registry.ready();
+  return findUser(cookies.session);
 }
 
 export function open(ws, ctx) {
-  if (revocations.hooks.open(ws)) return hooks.open(ws, ctx);
+  if (registry.hooks.open(ws)) return hooks.open(ws, ctx);
 }
 
 export async function close(ws, ctx) {
   await hooks.close(ws, ctx);
-  revocations.hooks.close(ws, ctx);
+  registry.hooks.close(ws, ctx);
 }
 
 export async function shutdown(ctx) {
   await hooks.shutdown(ctx);
-  await revocations.destroy();
+  await registry?.destroy();
 }
 ```
 
-Then call `await revocations.revoke(userId, { reason: 'user_banned' })`. If user IDs are unique only within a tenant, put the tenant into `key` too.
+- `workerNumber` is the function from [clustering](clustering.md#a-number-for-each-worker). Two workers with the same `workerId` replace each other: the older one closes its connections and refuses every later ban.
+- The adapter accepts connections before `init` has finished. While the registry is not ready, also during a Redis outage, `open` would close a signed-in connection with 4403, and the client does not try again after that. A failed `upgrade` is retried.
+- `key` reads the user data that `upgrade` returns. A connection without an ID there stays open, whatever you revoke. Name your own field if it is neither `userId` nor `id`.
+
+Then call `await revocations.revoke(String(userId), { reason: 'user_banned' })`. If user IDs are unique only within a tenant, put the tenant into `key` too.
 
 The two do not know of each other, and both close with 4403. An app may use both, for example `live.revoke` to sign out one session and `createRevocation` for a ban. See [Redis identity revocation](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/docs/redis-revocation.md) for all options. `svelte-adapter-uws/plugins/revocation` exports a function of the same name that reaches only its own worker.

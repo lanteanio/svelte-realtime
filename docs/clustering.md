@@ -32,6 +32,39 @@ export const increment = live(async (ctx) => {
 
 For an externally ordered stream, supply the authoritative sequence and `relay: false` and provide fan-out through that authority. Use `ctx.publishBatched(entries)` for a group of updates.
 
+### A number for each worker
+
+All workers of a server share one environment, so an ID from `process.env` is the same in each of them. Where every worker needs its own, for example for [revocation](revoke.md#several-servers), give each one a number. When a worker stops or crashes, its replacement can take the number over.
+
+```js
+// src/lib/server/cluster.js
+export default function primaryInit() {
+  return { numbers: new SharedArrayBuffer(4 * 128) };
+}
+```
+
+```js
+// src/lib/server/worker-number.js
+import { isMainThread } from 'node:worker_threads';
+
+let number = isMainThread ? 0 : undefined;
+
+/** A number that no other running worker of this server has. */
+export function workerNumber(workerData) {
+  if (number === undefined) {
+    if (!workerData?.numbers) throw new Error('Set websocket.primaryInit to src/lib/server/cluster.js');
+    const taken = new Int32Array(workerData.numbers);
+    number = taken.findIndex((_, i) => Atomics.compareExchange(taken, i, 0, 1) === 0);
+    process.once('exit', () => Atomics.store(taken, number, 0));
+  }
+  return number;
+}
+```
+
+Set `websocket: { primaryInit: './src/lib/server/cluster.js' }` in the adapter options and call `workerNumber(workerData)` in the `init` hook, which receives `workerData`. Without `CLUSTER_WORKERS` the number is 0.
+
+### Restarts and shutdown
+
 Workers receive a health check every 10 seconds. A worker that fails to respond within 30 seconds is terminated and restarted. The retry delay grows exponentially from 100 ms to 5 seconds. After 50 unsuccessful restart attempts, the process exits.
 
 On `SIGTERM` or `SIGINT`, the primary stops accepting connections and signals all workers to shut down. It waits for workers to finish requests and close WebSockets with code 1001 (Going Away) so clients can reconnect to another instance.

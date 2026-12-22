@@ -5,24 +5,29 @@ import * as serverExports from '../../src/server.js';
 import { findExample, runExample } from './doc-example.js';
 
 const [name] = process.argv.slice(2);
-let redis;
-const { revocations } = await runExample(findExample('docs/revoke.md', 'key: (user) => user.userId'), {
+let redis, revocations, destroyed = false;
+const lib = await runExample(findExample('docs/revoke.md', 'export function startRevocations'), {
 	// Only what separates this run from others on the same Redis is added.
 	'svelte-adapter-uws-extensions/redis': {
 		createRedisClient: () => redis = createRedisClient({ url: process.env.REDIS_URL, keyPrefix: name + ':', autoShutdown: false })
 	},
-	'svelte-adapter-uws-extensions/redis/revocation': { createRevocation }
+	'svelte-adapter-uws-extensions/redis/revocation': { createRevocation },
+	'#lib/server/worker-number.js': { workerNumber: () => 0 }
 });
-const hooks = await runExample(findExample('docs/revoke.md', 'revocations.hooks.open(ws)'), {
+const hooks = await runExample(findExample('docs/revoke.md', 'registry.hooks.open(ws)'), {
 	'svelte-realtime/server': serverExports,
-	'#lib/server/revocations.js': { revocations }
+	'#lib/server/revocations.js': { startRevocations(workerData) {
+		revocations = lib.startRevocations(workerData);
+		const { destroy } = revocations;
+		revocations.destroy = async () => { await destroy(); destroyed = true; };
+		return revocations;
+	} },
+	// The user "7" has a number under the name `id`, as many databases give it.
+	'#lib/server/sessions.js': { findUser: (user) => user === '7' ? { id: 7 } : { userId: user } }
 });
-let destroyed = false;
-const { destroy } = revocations;
-revocations.destroy = async () => { await destroy(); destroyed = true; };
 const server = await createTestServer({ handler: {
 	...hooks,
-	upgrade: ({ url }) => ({ userId: new URL(url, 'http://localhost').searchParams.get('user') })
+	upgrade: (ctx) => hooks.upgrade({ ...ctx, cookies: { session: new URL(ctx.url, 'http://localhost').searchParams.get('user') } })
 } });
 
 process.on('message', async ({ action, userId }) => {
