@@ -134,6 +134,9 @@ export function _copiedKeys(value) {
  * @returns {any}
  */
 export function _copyEventData(value, seen = new Map()) {
+	// V8 keeps the whole text alive that a string was cut from. Joining makes a
+	// text of its own. Strings below 13 characters are always copies.
+	if (typeof value === 'string') return value.length < 13 ? value : (' ' + value).slice(1);
 	if (value === null || typeof value !== 'object') return value;
 	const known = seen.get(value);
 	if (known) return known;
@@ -145,7 +148,7 @@ export function _copyEventData(value, seen = new Map()) {
 	seen.set(value, copy);
 	for (const key of keys) {
 		const item = copy[key];
-		if (item !== null && typeof item === 'object') copy[key] = _copyEventData(item, seen);
+		if (typeof item === 'string' || (item !== null && typeof item === 'object')) copy[key] = _copyEventData(item, seen);
 	}
 	return copy;
 }

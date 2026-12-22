@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
@@ -851,6 +852,39 @@ it('uses the room of events that it gave up', async () => {
 	await _resolveAllLazy();
 	await pause(5);
 	expect(seen).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+});
+
+it.each([
+	['number keys', () => Array.from({ length: 6000 }, () => ({ 1023: 0 }))],
+	['key names', () => ({ ['k'.repeat(65 * 1024 * 1024)]: 0 })]
+])('counts the memory that %s take', async (_what, make) => {
+	const lost = countLost();
+	server = await createTestServer({ handler: realtime() });
+	const topic = 'keys' + ++serial, load = Promise.withResolvers(), seen = [];
+	__registerEffect('keys/a' + serial, effectAfter(load, [topic], seen));
+	// Sparse ids take little room, however high they are.
+	const byId = Array.from({ length: 2000 }, (_, i) => [{ [70000 + i]: 0 }, { 1000: 0, 2000: 0, 3000: 0, 4000: 0, 5000: 0 }]);
+	server.platform.publish(topic, 'x', { id: 1, byId });
+	server.platform.publish(topic, 'x', make());
+	load.resolve();
+	await _resolveAllLazy();
+	await pause(5);
+	expect(seen).toEqual([1]);
+	expect(lost).toEqual([1]);
+});
+
+it('keeps a short text without the long one it was cut from', () => {
+	const script = `
+		import '${serverUrl}';
+		import { _copyEventData } from '${new URL('./server/reactive.js', serverUrl)}';
+		const heap = () => { for (let i = 0; i < 4; i++) gc(); return process.memoryUsage().heapUsed; };
+		const long = i => i + 'x'.repeat(1000000);
+		const before = heap(), kept = [];
+		for (let i = 0; i < 40; i++) kept.push(_copyEventData({ preview: long(i).slice(0, 200), tags: [long(i).slice(5, 50)] }), _copyEventData(long(i).slice(0, 99)));
+		process.stdout.write(String(heap() - before));
+		if (kept[0].preview !== long(0).slice(0, 200)) throw new Error('changed');`;
+	const held = execFileSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', script], { encoding: 'utf8', windowsHide: true });
+	expect(Number(held)).toBeLessThan(5_000_000);
 });
 
 it('does not walk what a row points at', async () => {

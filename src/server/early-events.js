@@ -96,29 +96,52 @@ function busiest(kept, byCount) {
 /**
  * About how many bytes the copy of an event takes. An object that is not copied
  * counts with its own fields only: what it points at, such as the connection of
- * a database row, lives without the event. Getters and `toJSON` never run, and
- * the count ends once it is past the limit.
+ * a database row, lives without the event. Getters of an object and `toJSON`
+ * never run, and the count ends once it is past the limit.
  * @param {any} data
  * @returns {number}
  */
 export function _roughSize(data) {
-	let bytes = 0;
-	const seen = new Set();
-	const rest = [data];
-	while (rest.length > 0 && bytes <= MAX_BYTES) {
-		const value = rest.pop();
-		bytes += _flatSize(value);
-		if (value === null || typeof value !== 'object' || seen.has(value)) continue;
-		seen.add(value);
+	let bytes = _flatSize(data);
+	if (data === null || typeof data !== 'object') return bytes;
+	const objects = new Set([data]);
+	// The loop also reaches the objects that it adds.
+	for (const value of objects) {
 		const copied = _copiedKeys(value);
 		if (!copied && (ArrayBuffer.isView(value) || value instanceof ArrayBuffer)) continue;
-		for (const key of copied ?? Object.keys(value)) {
-			const field = Object.getOwnPropertyDescriptor(value, key)?.value;
-			if (copied) rest.push(field);
-			else bytes += _flatSize(field);
+		const keys = copied ?? Object.keys(value);
+		const list = copied !== null && Array.isArray(value);
+		if (!list) bytes += _keysSize(keys);
+		for (let i = 0; i < keys.length; i++) {
+			const field = list ? value[i] : Object.getOwnPropertyDescriptor(value, keys[i])?.value;
+			bytes += _flatSize(field);
+			if (copied && field !== null && typeof field === 'object') objects.add(field);
 		}
+		if (bytes > MAX_BYTES) break;
 	}
 	return bytes;
+}
+
+/**
+ * What the keys of an object take: their characters, and the slots that V8
+ * reserves up to the highest number among them. A copy of `{"1023":0}` has
+ * 1,551 slots, so many small objects can take a thousand times their JSON.
+ * @param {string[]} keys
+ */
+function _keysSize(keys) {
+	let characters = 0;
+	for (const key of keys) characters += key.length;
+	let slots = 0;
+	// Numbers come first, in rising order.
+	for (const key of keys) {
+		const index = Number(key);
+		if (Number.isNaN(index)) break;
+		const gap = index - slots;
+		if (gap >= 0) slots = index + (index >> 1) + 17;
+		// V8 uses a hash table after such a gap, and past 5,000 slots unless most are taken.
+		if (gap >= 1024 || slots > 5000) return characters;
+	}
+	return characters + slots * 8;
 }
 
 /** @param {any} value */
