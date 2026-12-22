@@ -250,6 +250,30 @@ it('recognizes a cut only when every installed file is the archived one', () => 
 	}
 }, PROCESS_TEST_TIMEOUT);
 
+it('reads long and accented paths from an npm archive', () => {
+	const root = mkdtempSync(join(tmpdir(), 'realtime-cut-paths-'));
+	try {
+		const installed = join(root, 'node_modules', adapter);
+		// The header has a field for long folders; a long name takes an extra entry.
+		const folder = 'src/' + 'deep/'.repeat(16), long = 'n'.repeat(101) + '.js';
+		mkdirSync(join(installed, folder), { recursive: true });
+		writeFileSync(join(installed, 'package.json'), JSON.stringify({ name: adapter, version }));
+		writeFileSync(join(installed, folder, 'a-file-in-a-deep-folder.js'), 'export const a = 1;\n');
+		writeFileSync(join(installed, long), 'export const a = 1;\n');
+		writeFileSync(join(installed, 'src/l\u00e4nge.js'), 'export const b = 2;\n');
+		const [packed] = JSON.parse(execFileSync(process.execPath, [
+			resolveNpmCli(), 'pack', '--ignore-scripts', '--json', '--pack-destination', root
+		], { cwd: installed, encoding: 'utf8' }));
+		const cut = { version, commit: 'a1234567890b', tarball: join(root, packed.filename) };
+		writeFileSync(join(root, 'node_modules/.siblings.json'), JSON.stringify({ [adapter]: cut }));
+		expect(installedCut(root)).toEqual(cut);
+		writeFileSync(join(installed, long), 'export const a = 2;\n');
+		expect(installedCut(root)).toBeNull();
+	} finally {
+		removeFixture(root, 'realtime-cut-paths-');
+	}
+}, PROCESS_TEST_TIMEOUT);
+
 it('includes all five ecosystem packages in dependency order in FAMILY', () => {
 	expect(FAMILY).toEqual([
 		'svelte-adapter-uws',

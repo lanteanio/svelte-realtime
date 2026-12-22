@@ -4,8 +4,9 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { resolveNpmCli } from './npm-cli.js';
 import { isScriptEntry } from './script-entry.js';
 
@@ -20,24 +21,52 @@ const read = file => JSON.parse(readFileSync(file, 'utf8'));
 const record = directory => join(directory, 'node_modules', '.siblings.json');
 const cutsAt = directory => existsSync(record(directory)) ? read(record(directory)) : {};
 
+// The files of an npm archive by path. Read in memory, because unpacking
+// hundreds of files for every app takes seconds on Windows.
+function archivedFiles(tarball) {
+	const tar = gunzipSync(readFileSync(tarball));
+	const files = new Map();
+	let longPath;
+	for (let at = 0; tar[at];) {
+		const field = (from, length) => tar.toString('utf8', at + from, at + from + length).split('\0', 1)[0];
+		const size = parseInt(field(124, 12), 8);
+		if (!(size >= 0)) throw new Error('Damaged archive');
+		const type = field(156, 1);
+		const body = tar.subarray(at + 512, at + 512 + size);
+		if (type === 'x') longPath = /(?:^|\n)\d+ path=(.*)\n/.exec(body.toString())?.[1];
+		else {
+			const prefix = field(345, 155);
+			const path = longPath ?? (prefix ? prefix + '/' : '') + field(0, 100);
+			longPath = undefined;
+			if (type === '0') files.set(path, body);
+			else if (type !== '5') throw new Error('Unexpected entry ' + path);
+		}
+		at += 512 + Math.ceil(size / 512) * 512;
+	}
+	return files;
+}
+
 // npm can rewrite its hidden lock without replacing files, or reinstall a
-// different build at the same version. Compare the installed files with the
-// unpacked cut. Nested dependencies can be hoisted by npm.
+// different build at the same version. Compare every installed file with the
+// cut. Nested dependencies can be hoisted by npm.
 function matchesCut(directory, name, cut) {
 	const installed = join(directory, 'node_modules', name);
 	if (!cut.tarball || !existsSync(cut.tarball) || !existsSync(join(installed, 'package.json'))) return false;
-	const unpacked = mkdtempSync(join(tmpdir(), 'realtime-cut-'));
 	try {
-		// Through stdin: the tar of Git for Windows accepts no drive letters.
-		execFileSync('tar', ['-xzf', '-', '--exclude=package/node_modules'], {
-			cwd: unpacked, input: readFileSync(cut.tarball), stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true
+		const archived = archivedFiles(cut.tarball);
+		for (const path of archived.keys()) if (path.startsWith('package/node_modules/')) archived.delete(path);
+		const matches = (dir, prefix) => readdirSync(dir, { withFileTypes: true }).every(entry => {
+			const path = prefix + entry.name;
+			if (path === 'package/node_modules') return true;
+			if (entry.isDirectory()) return matches(join(dir, entry.name), path + '/');
+			const content = archived.get(path);
+			archived.delete(path);
+			return content !== undefined && readFileSync(join(dir, entry.name)).equals(content);
 		});
-		return sameFiles(installed, join(unpacked, 'package'));
+		return matches(installed, 'package/') && archived.size === 0;
 	} catch {
 		// A cut can be pruned after the install. Never claim an unverified build.
 		return false;
-	} finally {
-		rmSync(unpacked, { recursive: true, force: true });
 	}
 }
 
@@ -49,17 +78,15 @@ export function installedCut(directory, name = adapter) {
 // An archive can be pruned while the root installation remains in use.
 // Compare both trees, including extra files that could affect resolution.
 // Installed dependencies may be hoisted differently in each app.
-function samePackage(left, right) {
-	const pkg = read(join(left, 'package.json'));
-	for (const name of pkg.bundleDependencies ?? pkg.bundledDependencies ?? []) {
-		const a = join(left, 'node_modules', name);
-		const b = join(right, 'node_modules', name);
-		if (!existsSync(a) || !existsSync(b) || !sameFiles(a, b, false)) return false;
+function samePackage(left, right, packageRoot = true) {
+	if (packageRoot) {
+		const pkg = read(join(left, 'package.json'));
+		for (const name of pkg.bundleDependencies ?? pkg.bundledDependencies ?? []) {
+			const a = join(left, 'node_modules', name);
+			const b = join(right, 'node_modules', name);
+			if (!existsSync(a) || !existsSync(b) || !samePackage(a, b, false)) return false;
+		}
 	}
-	return sameFiles(left, right);
-}
-
-function sameFiles(left, right, packageRoot = true) {
 	const entries = dir => readdirSync(dir).filter(name => !packageRoot || name !== 'node_modules');
 	const files = entries(left);
 	const other = new Set(entries(right));
@@ -68,7 +95,7 @@ function sameFiles(left, right, packageRoot = true) {
 		const a = join(left, name);
 		const b = join(right, name);
 		return statSync(a).isDirectory()
-			? statSync(b).isDirectory() && sameFiles(a, b, false)
+			? statSync(b).isDirectory() && samePackage(a, b, false)
 			: statSync(b).isFile() && readFileSync(a).equals(readFileSync(b));
 	});
 }
