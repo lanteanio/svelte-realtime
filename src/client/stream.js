@@ -3528,7 +3528,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	/**
-	 * Listen for lost frames and replay generation changes on the bound topic.
+	 * Listen for lost frames, replay generation changes and incomplete replays
+	 * on the bound topic.
 	 * The adapter delivers them on the reserved `__replay:<topic>` store,
 	 * which has no wire subscription of its own.
 	 */
@@ -3542,7 +3543,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// The store hands a new subscriber the last event it saw, which may
 			// be a marker an earlier listener already acted on.
 			if (initial || !envelope) return;
-			if (envelope.event === 'gap' || envelope.event === 'rehydrate') _onGapMarker(envelope);
+			if (envelope.event === 'gap' || envelope.event === 'rehydrate'
+				|| (envelope.event === 'end' && envelope.data?.truncated === true)) _onGapMarker(envelope);
 		});
 		initial = false;
 	}

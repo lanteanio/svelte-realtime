@@ -701,3 +701,33 @@ it('delivers refused application sequences in the buffer generation and forwards
 	expect(delivered.mock.calls.map(args => args[3].seq)).toEqual([10, 5, false, false, false, false, false, 50]);
 	expect(replay.seq(topic)).toBe(50);
 });
+
+it('reloads without a cursor when the replay buffer cannot cover a client', async () => {
+	const topic = 'replay-end-truncated-' + ++n;
+	const path = 'replayEnd' + n + '/items';
+	let generation = 1;
+	let socket;
+	const loader = vi.fn(async (ctx) => { socket = ctx.ws; return [{ id: 1, gen: generation }]; });
+	__register(path, live.public(live.stream(topic, loader, { merge: 'crud', key: 'id', replay: true })));
+	const replay = server.platform.replay = createReplay({ size: 2 });
+	replay.publish(server.platform, topic, 'created', { id: 1, gen: 1 });
+
+	const store = __stream(path, { merge: 'crud', key: 'id' });
+	const off = store.subscribe(() => {});
+	try {
+		await until(() => Array.isArray(get(store)) && get(store)[0]?.gen === 1, 'initial snapshot');
+		expect(loader).toHaveBeenCalledTimes(1);
+
+		// A complete replay leaves the view alone.
+		server.platform.publish('__replay:' + topic, 'end', { reqId: 'ok-1' });
+		await sleep(40);
+		expect(loader).toHaveBeenCalledTimes(1);
+
+		// The adapter answers a cursor from another generation with a truncated end
+		// marker (0.6.0-next.99) or a rehydrate notice (later versions).
+		generation = 2;
+		replay.replay(socket, topic, 0, server.platform, 'req-1', 'another-generation');
+		await until(() => Array.isArray(get(store)) && get(store)[0]?.gen === 2, 'cursor-free reload after truncated __replay end');
+		expect(loader).toHaveBeenCalledTimes(2);
+	} finally { off(); }
+});

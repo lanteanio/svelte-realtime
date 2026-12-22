@@ -13224,6 +13224,42 @@ describe('__stream() received frames waiting for an animation frame', () => {
 		} finally { vi.unstubAllEnvs(); }
 	});
 
+	it('reloads without a cursor on a truncated replay end marker and ignores a complete one', async () => {
+		const mod = await import('../src/client.js');
+		const s = await open(mod.__stream, 'fq/replay-end', { merge: 'crud', key: 'id' }, {
+			topic: 'fq-replay-end', key: 'id', data: [{ id: 1, v: 'old' }], seq: 10, epoch: 'ep1'
+		});
+		try {
+			const before = sendQueuedFn.mock.calls.length;
+			simulateTopicMessage('__replay:fq-replay-end', { event: 'end', data: { reqId: 'r-ok' } });
+			simulateTopicMessage('__replay:fq-replay-end', { event: 'end', data: { reqId: 'r-false', truncated: false } });
+			simulateTopicMessage('__replay:fq-replay-end', { event: 'end', data: null });
+			await sleep(20);
+			expect(sendQueuedFn.mock.calls.length).toBe(before);
+
+			simulateTopicMessage('__replay:fq-replay-end', { event: 'end', data: { reqId: 'r-trunc', truncated: true } });
+			await sleep(20);
+			const refetch1 = requestFor('fq/replay-end');
+			expect(refetch1.seq).toBeUndefined();
+			expect(refetch1.epoch).toBeUndefined();
+			simulateRpcResponse(refetch1.id, {
+				ok: true, data: [{ id: 1, v: 'fresh-1' }], topic: 'fq-replay-end', merge: 'crud', key: 'id', seq: 20, epoch: 'ep2'
+			});
+			expect(s.last()).toEqual([{ id: 1, v: 'fresh-1' }]);
+
+			simulateTopicMessage('__replay:fq-replay-end', { event: 'end', data: { truncated: true } });
+			await sleep(20);
+			const refetch2 = requestFor('fq/replay-end');
+			expect(refetch2.id).not.toBe(refetch1.id);
+			expect(refetch2.seq).toBeUndefined();
+			expect(refetch2.epoch).toBeUndefined();
+			simulateRpcResponse(refetch2.id, {
+				ok: true, data: [{ id: 1, v: 'fresh-2' }], topic: 'fq-replay-end', merge: 'crud', key: 'id', seq: 30, epoch: 'ep3'
+			});
+			expect(s.last()).toEqual([{ id: 1, v: 'fresh-2' }]);
+		} finally { s.unsub(); }
+	});
+
 	it('does not read application request ids as replay markers during a production cursor burst', async () => {
 		vi.stubEnv('PROD', true);
 		try {

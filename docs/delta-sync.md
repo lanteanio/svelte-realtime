@@ -131,7 +131,7 @@ A frame from another generation, such as an unbuffered worker publish, triggers 
 - If the buffer still holds the original generation, the client keeps its view and cursor.
 - If the buffer restarted, the loader replaces the view.
 
-A `rehydrate` notice or a persistent sequence gap also triggers recovery over the open socket. Application logs can number events sparsely, so a jump in their live numbers requests a snapshot on the next resume.
+A `rehydrate` notice, a truncated replay or a persistent sequence gap also triggers recovery over the open socket. Application logs can number events sparsely, so a jump in their live numbers requests a snapshot on the next resume.
 
 <!-- doc-code: ambient names="live" -->
 ```js

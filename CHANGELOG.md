@@ -240,6 +240,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Stream rows with a `reqId` property are delivered normally. Only an unnumbered replay terminator ends replay.
 
+- A stream reloads when the server can only replay part of what it missed. With `svelte-adapter-uws` 0.6.0-next.99 it ignored that notice and kept its old rows until the next live event.
+
 - The room, document, smooth and server rendering examples follow changing page parameters. The smooth and alarm guides name the generated view factory and the stream and room options.
 
 - Application examples import files from `src/lib` using the SvelteKit 3 starter's `#lib` paths with file extensions. SvelteKit 2 apps can keep using `$lib`.
