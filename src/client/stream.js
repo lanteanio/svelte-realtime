@@ -606,19 +606,26 @@ const _HOLE_WAIT_MS = 150;
 const _HOLE_WAIT_MAX_MS = 2400;
 
 // Compare decoded JSON values for hydration and repeated numbered events.
-// Object member order does not affect the payload.
+// Object member order does not affect the payload. Page data still holds the
+// dates and undefined fields that a stream receives as ISO strings and not at all.
 function sameData(a, b, depth = 0) {
+	if (a === b) return true;
+	if (a instanceof Date) a = a.toJSON();
+	if (b instanceof Date) b = b.toJSON();
 	if (a === b) return true;
 	if (depth > 100 || Array.isArray(a) !== Array.isArray(b)) return false;
 	if (Array.isArray(a)) {
 		if (a.length !== b.length) return false;
 	} else if (!isPlainObject(a) || !isPlainObject(b)) return false;
-	const keys = Object.keys(a);
-	if (keys.length !== Object.keys(b).length) return false;
-	for (const name of keys) {
-		if (!Object.hasOwn(b, name) || !sameData(a[name], b[name], depth + 1)) return false;
+	let shared = 0;
+	for (const name of Object.keys(a)) {
+		if (Object.hasOwn(b, name)) {
+			shared++;
+			if (!sameData(a[name], b[name], depth + 1)) return false;
+		} else if (a[name] !== undefined) return false;
 	}
-	return true;
+	const names = Object.keys(b);
+	return names.length === shared || names.every(name => b[name] === undefined || Object.hasOwn(a, name));
 }
 // A burst gets one immediate recovery. Repeated bursts back off, then stop.
 const _PRE_ANSWER_RETRY_DELAYS = [0, 100, 200];

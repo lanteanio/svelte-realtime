@@ -109,6 +109,27 @@ describe('hydrate on a stream with rows', () => {
 		} finally { store.detach(); }
 	});
 
+	it('asks for nothing when the page data holds the same rows with dates and undefined fields', async () => {
+		const d = declare(10);
+		const at = new Date(1700000000000);
+		d.write('created', { id: 1, at, meta: { seen: at }, note: undefined });
+		const store = __stream(d.path);
+		try {
+			await store.attach();
+			expect(store.current).toEqual([{ id: 1, at: at.toJSON(), meta: { seen: at.toJSON() } }]);
+			const page = { id: 1, at, meta: { seen: at }, note: undefined };
+			store.hydrate([page]);
+			store.hydrate([{ ...page, at: new Date(at) }]);
+			expect(quiescent.current).toBe(true);
+			expect(d.loads).toBe(1);
+
+			store.hydrate([{ ...page, meta: { seen: new Date(0) } }]);
+			expect(quiescent.current).toBe(false);
+			await store.attach();
+			expect(d.loads).toBe(2);
+		} finally { store.detach(); }
+	});
+
 	it.each([false, true])('settles page quiescence on release before the request leaves (hydrate on connect: %s)', async onConnect => {
 		const d = declare(10);
 		const store = __stream(d.path);
