@@ -110,12 +110,12 @@ Choose one mode per view. The default push mode schedules frames for you and exp
 
   The server silently ignores commands from the previous view. If that view fills its unacknowledged command window, recovery sync takes control back. Send commands from only one view per identity.
 
-  When the controlling connection closes while another open tab of the same identity is still in the room, the server keeps the entity and its state for up to five seconds and prompts the older tabs to resync. The first tab that rejoins takes over from the kept state without peers seeing the entity disappear; if none rejoins in five seconds, the entity is removed.
+  When the controlling connection closes while another open tab of the same identity is still in the room, the server keeps the entity and its state for up to five seconds and prompts the older tabs each second to resync. The first tab that rejoins takes over from the kept state without peers seeing the entity disappear; if none rejoins in five seconds, the entity is removed.
 - **Entity lifetime and keeping state.** Calling `view.destroy()` (for example when navigating to another page in the same app) leaves the room after five seconds if no new view of the room has joined on that connection in the meantime: peers no longer see the entity, the browser stops receiving frames for that room, `onEmpty` runs once the last participant has left, and returning later starts from `initial`. A remount or quick navigation back within five seconds keeps the entity and its state without peers seeing it disappear.
 
   An entity also ends when the controlling connection closes and no other open tab of the user takes it over. There is no reconnect grace window as for room presence: after a connection drop or a page reload, peers see the entity disappear and the next join starts from `initial`. `snapshot: true` only restores state when another server takes over the room on a cluster; it does not restore state when a client reconnects or returns after leaving.
 
-  To keep state across reconnects, store it in your application (for example in a bounded `Map` updated from `onTick`) and return it synchronously from `initial(key)` (never a Promise):
+  To keep state across reconnects, store it in your application (for example in a bounded `Map` updated from `onTick`) and return it synchronously from `initial(key)` (never a Promise). `initial` receives the user's key but not the room or the tenant, so this fits a declaration with one room. With several, a user would start each room where they left the last one:
 
   <!-- doc-code: ambient names="live" -->
   ```js
@@ -126,8 +126,8 @@ Choose one mode per view. The default push mode schedules frames for you and exp
     return { x: 0, y: 0, score: 0 };
   }
 
-  export const arena = live.smooth({
-    topic: (ctx, id) => 'arena:' + id,
+  export const lobby = live.smooth({
+    topic: 'lobby',
     apply: (state, cmd) => ({ ...state, x: state.x + (cmd.dx || 0), y: state.y + (cmd.dy || 0) }),
     initial: (key) => saved.get(key) ?? spawn(key),
     onTick(world) {
