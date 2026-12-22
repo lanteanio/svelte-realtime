@@ -105,7 +105,6 @@ A text field on `doc.text` has to do more than write its value: send only what c
   let missed = [];       // changes of others while an input method composes
   let latest = '';       // the shared text after those changes
   let composing = false;
-  let ready = $state(false);
 
   // The part in which two texts differ. An emoji has two halves, and both
   // stay on the same side of the cut.
@@ -166,19 +165,18 @@ A text field on `doc.text` has to do more than write its value: send only what c
     known = latest = value;
   }
   $effect(() => show(text.value));
-
-  // What somebody types into the server-rendered page before this runs is lost.
-  $effect(() => { ready = true; });
 </script>
 
 <textarea
   bind:this={field}
-  disabled={!ready || doc.readOnly}
+  disabled={!doc.access?.write}
   oninput={edited}
   oncompositionstart={() => (composing = true)}
   oncompositionend={() => { composing = false; edited(); }}
 ></textarea>
 ```
+
+`doc.access` is `null` until the server has answered, and stays `null` when the guard refuses the page. The field is disabled that long, so nobody types text that is never saved. `doc.readOnly` is still `false` then.
 
 The browser's own undo knows nothing of the edits of others. After one of them it may restore older text or do nothing.
 

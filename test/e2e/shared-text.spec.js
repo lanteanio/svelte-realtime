@@ -7,10 +7,11 @@ import { test, expect } from '@playwright/test';
 async function openNote(browser, baseURL) {
 	const id = randomUUID();
 	const contexts = [];
-	const open = async (user) => {
+	const open = async (user, prepare) => {
 		contexts.push(await browser.newContext());
 		if (user) await contexts.at(-1).addCookies([{ name: 'user', value: user, url: baseURL }]);
 		const page = await contexts.at(-1).newPage();
+		await prepare?.(page);
 		await page.goto('/note?id=' + id);
 		const field = page.locator('textarea');
 		await expect(field).toBeVisible();
@@ -121,6 +122,54 @@ test('puts composed text where it was typed while others type', async ({ browser
 		expect(await selection(note.ben.field)).toEqual([10, 10]);
 		await note.ben.page.keyboard.type('?');
 		await note.shows('new start\u4f60? end!');
+	} finally {
+		await note.close();
+	}
+});
+
+/** Hold back what the server sends until `release` is called. */
+function holdAnswers() {
+	const waiting = [];
+	let free = false;
+	return {
+		waiting,
+		prepare: (page) => page.routeWebSocket(/\/ws$/, (socket) => {
+			const server = socket.connectToServer();
+			server.onMessage((message) => free ? socket.send(message) : waiting.push(() => socket.send(message)));
+		}),
+		release() {
+			free = true;
+			for (const send of waiting.splice(0)) send();
+		}
+	};
+}
+
+test('takes no text from a page that the guard refuses', async ({ browser, baseURL }) => {
+	const note = await openNote(browser, baseURL);
+	try {
+		await write(note, 'one two');
+		const refused = await note.open('stranger');
+		// The other pages have long been answered when this one still is not.
+		await refused.page.waitForTimeout(1000);
+		await expect(refused.field).toBeDisabled();
+		await expect(refused.field).toHaveValue('');
+	} finally {
+		await note.close();
+	}
+});
+
+test('takes no text from a reader before the server has answered', async ({ browser, baseURL }) => {
+	const note = await openNote(browser, baseURL);
+	const answers = holdAnswers();
+	try {
+		await write(note, 'one two');
+		const reader = await note.open('reader', answers.prepare);
+		await expect.poll(() => answers.waiting.length).toBeGreaterThan(0);
+		await reader.page.waitForTimeout(500);
+		await expect(reader.field).toBeDisabled();
+		answers.release();
+		await expect(reader.field).toHaveValue('one two');
+		await expect(reader.field).toBeDisabled();
 	} finally {
 		await note.close();
 	}

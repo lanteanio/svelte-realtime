@@ -14,7 +14,6 @@
   let missed = [];       // changes of others while an input method composes
   let latest = '';       // the shared text after those changes
   let composing = false;
-  let ready = $state(false);
 
   // The part in which two texts differ. An emoji has two halves, and both
   // stay on the same side of the cut.
@@ -75,14 +74,11 @@
     known = latest = value;
   }
   $effect(() => show(text.value));
-
-  // What somebody types into the server-rendered page before this runs is lost.
-  $effect(() => { ready = true; });
 </script>
 
 <textarea
   bind:this={field}
-  disabled={!ready || doc.readOnly}
+  disabled={!doc.access?.write}
   oninput={edited}
   oncompositionstart={() => (composing = true)}
   oncompositionend={() => { composing = false; edited(); }}
