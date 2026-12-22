@@ -1178,10 +1178,6 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 					registered: false
 				}
 				: null,
-			// Reusable per-tick wire.state.pack cache (detached during a tick and
-			// cleared in finally) so ticks with wire.state avoid allocating a Map
-			// per tick while remaining safe under re-entrancy.
-			packCache: cfg.wire !== undefined && cfg.wire.state !== undefined ? new Map() : null,
 			// Receive-side cull state (a cluster non-owner with interest on; empty and
 			// untouched otherwise, so the OFF path and the owner path are byte-identical).
 			// `shadow` is this instance's running view of every entity's last-known state -
@@ -1416,22 +1412,15 @@ const _SMOOTH_NEG_ZERO = Symbol('smooth.negZero');
 /** Non-enumerable entity-key stamp attached to `emitEvent` options in cells mode. */
 const _SMOOTH_EVENT_ENTITY = Symbol('smooth.eventEntity');
 
-/** Acquire a clean per-tick pack cache (reusing the record's Map when available). */
-function _acquirePackCache(rec) {
-	if (rec.cfg.wire === undefined || rec.cfg.wire.state === undefined) return null;
-	const c = rec.packCache;
-	if (c != null) {
-		rec.packCache = null;
-		return c;
-	}
-	return new Map();
-}
-
-/** Clear and return a per-tick pack cache to the record for reuse on the next tick. */
-function _releasePackCache(rec, cache) {
-	if (cache === null) return;
-	cache.clear();
-	if (rec.packCache === null) rec.packCache = cache;
+/**
+ * The pack cache of one tick. Do not keep one Map and clear it: V8 links the
+ * table a clear() drops, still filled, to the next one, and does the same when
+ * deletes shrink a table. Once a dropped table is in the old generation, the
+ * states of every later tick follow it there and wait for a major collection.
+ * The other maps that hold the states of a tick are replaced for that reason.
+ */
+function _createPackCache(rec) {
+	return rec.cfg.wire === undefined || rec.cfg.wire.state === undefined ? null : new Map();
 }
 
 function _smoothPackKey(state) {
@@ -3838,7 +3827,7 @@ function _smoothCullTick(rec) {
 	if (!(rec.shadowDirty || rec.interestDirty || waiting) || rec.registry.size === 0 || rec.shadow.size === 0) {
 		rec.shadowDirty = false;
 		rec.interestDirty = false;
-		rec.pendingRelay.clear();
+		rec.pendingRelay = new Map();
 		return;
 	}
 	// No separate idle frame travels over the relay. Allow time for the
@@ -3880,18 +3869,13 @@ function _smoothCullTick(rec) {
 		if (rec.shadowDirty) _armSmoothTick(rec);
 		return;
 	}
-	const packCache = _acquirePackCache(rec);
-	try {
-		_smoothDeliverCulled(rec, relevancy, (key) => rec.shadow.get(key), rec.pendingRelay, t, epoch, packCache);
-	} finally {
-		_releasePackCache(rec, packCache);
-	}
+	_smoothDeliverCulled(rec, relevancy, (key) => rec.shadow.get(key), rec.pendingRelay, t, epoch, _createPackCache(rec));
 	if (epoch !== rec.lastSeenEpoch) {
 		rec.interest.invalidateDelivery();
 		if (rec.shadowDirty) _armSmoothTick(rec);
 		return;
 	}
-	rec.pendingRelay.clear();
+	rec.pendingRelay = new Map();
 	rec.shadowDirty = false;
 	rec.interestDirty = false;
 	if (rec.interest.owed) _armSmoothTick(rec);
@@ -3926,7 +3910,7 @@ function _smoothDemote(rec) {
 	rec.ownerGeneration++;
 	rec.ownerRenewing = false;
 	_resetPhases(rec);
-	rec.pendingAcks.clear();
+	rec.pendingAcks = new Map();
 	rec.ackTicks = 0;
 	rec.ackDue = false;
 	rec.pendingJoins.clear();
@@ -3979,7 +3963,7 @@ function _smoothAcceptEpoch(rec, epoch, owner) {
 		rec.lastSeenOwner = owner ?? null;
 		rec.lastSeenSeq = -1;
 		rec.shadow.clear();
-		rec.pendingRelay.clear();
+		rec.pendingRelay = new Map();
 		rec.shadowDirty = false;
 		if (rec.interest) rec.interest.invalidateDelivery();
 	} else if (owner !== undefined) rec.lastSeenOwner = owner;
@@ -4333,7 +4317,7 @@ function _smoothAcquire(rec, cluster, restoring = false) {
 				operation.generation = generation;
 				rec.ownerRenewing = false;
 				_resetPhases(rec);
-				rec.pendingAcks.clear();
+				rec.pendingAcks = new Map();
 				rec.ackTicks = 0;
 				rec.ackDue = false;
 				rec.pendingJoins.clear();
@@ -4454,6 +4438,7 @@ function _flushSmoothAck(rec, key, packCache, t) {
 function _flushSmoothAcks(rec, packCache = null, t = wallEpoch()) {
 	rec.ackDue = false;
 	for (const key of rec.pendingAcks.keys()) _flushSmoothAck(rec, key, packCache, t);
+	if (rec.pendingAcks.size === 0) rec.pendingAcks = new Map(); // see _createPackCache
 }
 
 // Retain only the successful wire value for this commit. A newer commit
@@ -4786,9 +4771,9 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 		}
 		if (wantInterest) rec.interestDirty = false;
 		// Pack each distinct entity state at most once per tick across cell/broadcast/
-		// culled updates and owner acknowledgements, reusing the record's Map.
+		// culled updates and owner acknowledgements.
 		if (wireUpdates.length > 0 || acks.length > 0 || relevancy !== null) {
-			packCache = _acquirePackCache(rec);
+			packCache = _createPackCache(rec);
 		}
 		// In a local broadcast the drain already contains the author socket.
 		// Read it in place instead of allocating a second list before the acks.
@@ -4876,7 +4861,6 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 	} finally {
 		if (rec.cells?.collecting) _resetCellGroups(rec.cells);
 		if (rec.cells?.woken) rec.cells.woken = null;
-		_releasePackCache(rec, packCache);
 		if (trackRemoved) {
 			rec.cells.recordRemoved = false;
 			rec.cells.tickRemovedCells = null;
@@ -5419,7 +5403,6 @@ function _smoothForget(rec) {
 		rec.cells.recordRemoved = false;
 		rec.cells.tickRemovedCells = null;
 	}
-	if (rec.packCache) rec.packCache.clear();
 	if (rec.lagComp !== null) rec.lagComp.reset();
 	rec.lcState?.clear();
 	rec.lcDeparted?.clear();
@@ -7230,7 +7213,7 @@ export const _smoothRegister = function smooth(config) {
 				// instance was already the owner or interest is off (the maps stay empty).
 				if (owned && (rec.shadow.size > 0 || rec.pendingRelay.size > 0)) {
 					rec.shadow.clear();
-					rec.pendingRelay.clear();
+					rec.pendingRelay = new Map();
 					rec.shadowDirty = false;
 				}
 				if (owned) {
