@@ -102,6 +102,49 @@ describe('createDeadLetterStore', () => {
 		expect(s.count()).toBe(2);
 	});
 
+	const letter = (author, extra) => ({ webhookId: 'w', topic: 'orders', event: 'created', data: { author }, attempts: 1, error: 'x', failedAt: Date.now(), ...extra });
+
+	it.each([[42, '42'], [42n, '42'], [0, '0'], [-1.5, '-1.5'], ['42', '42']])('forgets the user of a dead letter whose extractor returned %s', (author, userId) => {
+		const s = createDeadLetterStore({ forgetUserId: ({ data }) => data.author, forgetTenantId: ({ data }) => data.tenant ?? null });
+		s.add(letter(author));
+		s.add(letter(author, { topic: '@s/orders' }));
+		s.add(letter(author, { topic: '@s/orders', data: { author, tenant: 'acme' } }));
+		s.add(letter(7));
+		expect(s.purgeUser(null, userId)).toBe(2);
+		expect(s.list().map(record => record.data)).toEqual([{ author: 7 }, { author, tenant: 'acme' }]);
+		// A delivery that was on its way during the purge.
+		expect(s.add(letter(author, { startedAt: 0 }))).toBeNull();
+		expect(s.purgeUser('acme', userId)).toBe(1);
+	});
+
+	it('says once per store that an extractor returned no id, without the value', () => {
+		const events = [];
+		const restore = setOperationalEventSink(event => { events.push(event); });
+		try {
+			for (let i = 0; i < 2; i++) {
+				const s = createDeadLetterStore({ forgetUserId: ({ data }) => data.author });
+				for (const author of [null, undefined, '', { id: 'private' }, ['private'], true, NaN, Infinity]) {
+					s.add(letter(author));
+					expect(s.list({ limit: 1 })[0].userId).toBeNull();
+				}
+				expect(s.count()).toBe(8);
+				expect(events).toHaveLength(i + 1);
+			}
+			const throwing = createDeadLetterStore({ forgetUserId: () => { throw new Error('private'); } });
+			expect(throwing.add(letter('u1'))).not.toBeNull();
+		} finally { restore(); }
+		expect(events).toHaveLength(2);
+		expect(events[0]).toMatchObject({ event: 'erasure.forget-user-id.invalid', severity: 'warn', attributes: { store: 'dead-letter' } });
+		expect(JSON.stringify(events)).not.toContain('private');
+	});
+
+	it('refuses a shared dead letter whose extractor returned no id', () => {
+		for (const author of [undefined, '', {}, true, NaN]) {
+			const s = createDeadLetterStore({ forgetUserId: () => author, forgetTenantId: () => null });
+			expect(() => s.add(letter(author, { topic: '@s/orders' }))).toThrow('Shared forgetUserId');
+		}
+	});
+
 	it('forget tombstone uses MONOTONIC time: a backward wall-clock step cannot resurrect an in-flight delivery', () => {
 		let mono = 1000;
 		let wall = 1000; // wall and monotonic aligned at delivery start

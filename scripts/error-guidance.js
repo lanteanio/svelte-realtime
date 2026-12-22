@@ -601,6 +601,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None for this call. The next direct call runs the function again from the start.',
 		nextAction: 'Fix the error reported in the `error` attribute for `path`. Make sure the fallback value renders sensibly. Use `onError` if you need the raw error.'
 	}),
+	'erasure.forget-user-id.invalid': Object.freeze({
+		cause: 'The `forgetUserId` function of a dead-letter store returned an object, an array, a boolean, `NaN` or `Infinity`. The `store` attribute names the store. The value is left out.',
+		consequence: 'The record is kept without a user, so `live.forget` cannot erase it. Each store reports once.',
+		automaticRecovery: 'None. Records stored before the function is fixed stay without a user until they expire or are removed.',
+		nextAction: 'Return a string, a finite number or a bigint, or `null` for a record that belongs to nobody. Convert other ids, such as a database object id, with `String()`.'
+	}),
 	'forget-cluster.slot-kept': Object.freeze({
 		cause: 'A server that takes part in cluster erasure stopped, or ended a refused start, and its erasure store did not take the slot back within 5 seconds, or a loaded shared document could not be saved. Often Redis or PostgreSQL was away, or an erasure step was still running. The slot is in the `slot` attribute.',
 		consequence: 'The slot stays held by the process that is stopping. A start without `replace` is refused with the name of the slot and its holder. Erasures wait for the slot.',

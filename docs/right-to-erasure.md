@@ -84,7 +84,7 @@ configureForget({
 });
 ```
 
-Stores whose payloads are app-defined (sessions, dead-letter, replay buffers, task inputs) take a `forgetUserId(payload)` extractor so they can find the user; without it they are a documented no-op.
+Stores whose payloads are app-defined (sessions, dead-letter, replay buffers, task inputs) take a `forgetUserId(payload)` extractor so they can find the user; without it they are a documented no-op. Return a string, a finite number or a bigint. A number counts as its text, so `live.forget('42')` finds a record whose extractor returned `42`. `null`, `undefined` and an empty string mean that the record belongs to nobody. The built-in dead-letter store reports any other value once as [`erasure.forget-user-id.invalid`](errors.md#diagnostic-erasure.forget-user-id.invalid) and keeps the record without a user.
 
 The in-memory webhook dead-letter store follows the same contract: `configureWebhooks({ deadLetter: createDeadLetterStore({ forgetUserId: ({ data }) => data.authorId }) })` stamps each retained event with its authoring user at capture time so forget can drop them; the purge matches only records whose topic is in the forgotten tenant's scope.
 

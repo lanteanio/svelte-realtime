@@ -10,6 +10,7 @@
 
 import { createHash } from 'node:crypto';
 import { now, monotonicNow, randomUuid } from '../shared/runtime.js';
+import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _topicInTenant, _isSharedTopic, _validTenantId } from './tenant.js';
 import { _sharedParticipantKey } from './identity.js';
 
@@ -40,6 +41,18 @@ function _topicScope(topic) {
 	if (!topic.startsWith(_TENANT_TOPIC_NS)) return _NULL_SCOPE;
 	const slash = topic.indexOf('/', _TENANT_TOPIC_NS.length);
 	return slash > _TENANT_TOPIC_NS.length ? topic.slice(_TENANT_TOPIC_NS.length, slash) : undefined;
+}
+
+/**
+ * The user a `forgetUserId` result names. `live.forget` takes the id as text,
+ * so a number or bigint counts as its text, like the id of a connected user.
+ * @param {unknown} value
+ * @returns {string | null | undefined} null for no user, undefined for a value that names nobody
+ */
+function _forgetSubject(value) {
+	if (value == null || value === '') return null;
+	if (typeof value === 'string') return value;
+	return typeof value === 'bigint' || Number.isFinite(value) ? String(value) : undefined;
 }
 
 const _MAX_KEY_LENGTH = 256;
@@ -233,6 +246,7 @@ export function createDeadLetterStore(options = {}) {
 	// forgetUserId option).
 	const forgetUserId = options.forgetUserId;
 	const forgetTenantId = options.forgetTenantId;
+	let _reportedSubject = false;
 	if (forgetTenantId !== undefined && typeof forgetTenantId !== 'function') {
 		throw new TypeError('dead-letter: forgetTenantId must be a function');
 	}
@@ -362,16 +376,26 @@ export function createDeadLetterStore(options = {}) {
 				// application can identify its subject from the published data.
 				if (!forgetUserId || !forgetTenantId) throw new Error('Shared dead letters require forgetUserId and forgetTenantId');
 				const input = { topic: rec.topic, event: rec.event, data: rec.data };
-				const id = forgetUserId(input);
-				if (id !== null) {
-					if (typeof id !== 'string' || !id) throw new TypeError('Shared forgetUserId must return a user id or explicit null');
+				const result = forgetUserId(input);
+				if (result !== null) {
+					const id = _forgetSubject(result);
+					if (id == null) throw new TypeError('Shared forgetUserId must return a user id or explicit null');
 					const tenant = forgetTenantId(input);
 					userId = _sharedParticipantKey(tenant === null ? null : _validTenantId(tenant), id);
 				}
 			} else if (forgetUserId) {
 				try {
-					const u = forgetUserId({ topic: rec.topic, event: rec.event, data: rec.data });
-					if (typeof u === 'string' && u.length > 0) userId = u;
+					const subject = _forgetSubject(forgetUserId({ topic: rec.topic, event: rec.event, data: rec.data }));
+					if (subject !== undefined) userId = subject;
+					else if (!_reportedSubject) {
+						_reportedSubject = true;
+						emitOperationalEvent({
+							source: 'svelte-realtime', component: 'server.webhook', event: 'erasure.forget-user-id.invalid',
+							severity: 'warn', dataClass: 'operational',
+							message: 'forgetUserId returned a value that is not a string, finite number, bigint, null or undefined. live.forget cannot find the dead letter it was called for.',
+							attributes: { store: 'dead-letter' }
+						});
+					}
 				} catch { /* extractor best-effort */ }
 			}
 			if (userId !== null) {

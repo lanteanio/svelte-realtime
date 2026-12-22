@@ -7811,9 +7811,11 @@ export function createDeadLetterStore(options?: {
 	 * event at capture time so `live.forget` can purge the forgotten user's
 	 * dead-lettered events via `purgeUser`. The retained payload is
 	 * app-defined, so without this the store cannot tell whose event a record
-	 * holds and records are not user-purgeable.
+	 * holds and records are not user-purgeable. A finite number or bigint
+	 * counts as its text, so `live.forget('42')` finds `42`. Null, undefined
+	 * and an empty string mean no user. Any other value is reported once.
 	 */
-	forgetUserId?: (event: { topic: string; event: string; data: unknown }) => string | null | undefined;
+	forgetUserId?: (event: { topic: string; event: string; data: unknown }) => string | number | bigint | null | undefined;
 	/** Required with forgetUserId for shared outbound events. Read the subject's
 	 * server-stamped tenant from the event. Return null only for unscoped users. */
 	forgetTenantId?: (event: { topic: string; event: string; data: unknown }) => string | null;
