@@ -235,6 +235,8 @@ Return a new value from `reduce()`. If a reducer changes its state object in pla
 
 ## Cluster mode
 
+Every worker counts the events that reach it. Events from other workers arrive [only through a bus](clustering.md#what-server-code-sees-of-other-workers).
+
 Ordinary aggregate outputs relay by default, even to workers that follow only the output. A slide publishes only when the combined value changes.
 
 Set `relayOutput: false` only if all serving workers start with equivalent state and process the same source events in the same order. Each worker then publishes only to local subscribers and watchers.

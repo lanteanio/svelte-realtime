@@ -81,6 +81,20 @@ On `SIGTERM` or `SIGINT`, the primary stops accepting connections and signals al
 
 `ctx.publish()` relays across workers when given `{ seq: false }` (or explicit external ordering) and across separate processes with [Redis](redis.md). For targeted messaging, prefer `publish()` with a user-specific topic over `sendTo()`.
 
+### What server code sees of other workers
+
+The relay between worker threads reaches open pages only. Server code on another worker sees an event only through a bus. Wire the [Redis bus](redis.md) between worker threads too, or run several processes with it, if your application uses `live.flag`, `live.aggregate` or a `live.derived` with dynamic sources.
+
+| | Worker threads without a bus | Redis bus, pub/sub or sharded |
+|---|---|---|
+| Open pages | Get every event | Get every event |
+| [`live.flag()`](feature-flags.md): `.get()` and the value a new page loads | Only values set on the same worker, unless the workers share a replay store | Every value |
+| [`live.derived()`](derived-streams.md) with fixed sources | The worker that published computes the value for all pages | Every worker computes |
+| `live.derived()` with dynamic sources | Only events published on a worker that has a page with this view open | Every event |
+| [`live.aggregate()`](aggregates.md) | Each worker counts its own events and sends that count to all pages | Every worker counts every event |
+| [`live.effect()`](effects.md) | Once, on the worker that published. With `leaderOnly` only if that worker leads | Once per worker, or once with `leaderOnly` |
+| [`live.webhooks.outbound()`](outbound-webhooks.md) | Once, from the worker that published. With a leader only if that worker leads | Once per worker, or once with a leader. On a sharded bus only for topics that the worker follows |
+
 Each worker keeps its own list of room members. Set [`platform.redis`](redis.md#share-room-lists-between-instances) so `live.room` and `live.multiplayer` show one list, even on a single machine with several workers.
 
 A room host (`owner: true`) needs that shared list. With several workers and no `platform.redis`, no room has a host and `ownerOnly` actions answer `FORBIDDEN`; each worker logs the reason once. See [room ownership](rooms.md#room-ownership-owner-true).

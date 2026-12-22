@@ -127,6 +127,8 @@ On the client, dynamic derived streams are called like functions:
 
 Dynamic instances are isolated by authenticated identity, tenant, and arguments. Anonymous connections each get their own instance. Instances are created when the first subscriber connects and cleaned up when the last subscriber disconnects.
 
+An instance runs on the worker that serves the page. It gets events from other workers [only through a bus](clustering.md#what-server-code-sees-of-other-workers).
+
 Recomputations use the current user data of an active subscriber, and discard pending results when that subscriber leaves. The shared recomputation context has `ctx.ws === null`; scope callbacks receive the actual subscribing socket.
 
 Use `scopeKey(ctx, ...args)` to define an explicit sharing boundary. It must be deterministic and synchronously return a string or finite number. Callers with the same scope and arguments share every update, so the key must include all permissions that affect the result.
