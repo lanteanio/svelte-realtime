@@ -1267,8 +1267,11 @@ describe('SmoothEntity shoot', () => {
 			expect(rec.authority.get('ann')?.state).toEqual({ x: 20, y: 0 });
 			// Tab 1's next command counts from 20 -> 25
 			view.command({ dx: 5 });
-			view.sample();
-			await wait(() => expect(bobFrames.slice(bobBefore).some((f) => f.event === 'update' && f.data?.key === 'ann' && f.data?.data?.x === 25)).toBe(true));
+			await wait(() => {
+				// Like an app's frame loop: the tab may still be waiting for its join reply.
+				view.sample();
+				expect(bobFrames.slice(bobBefore).some((f) => f.event === 'update' && f.data?.key === 'ann' && f.data?.data?.x === 25)).toBe(true);
+			});
 			expect(bobFrames.slice(bobBefore).filter((f) => f.event === 'remove' && f.data?.key === 'ann')).toEqual([]);
 		} finally {
 			view?.destroy();
