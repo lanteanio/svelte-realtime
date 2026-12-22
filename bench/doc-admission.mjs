@@ -48,7 +48,7 @@ function fixture(size, count) {
 
 function checkSnapshot(bytes, count, records) {
 	const doc = new Y.Doc();
-	Y.applyUpdate(doc, Uint8Array.from(bytes));
+	Y.applyUpdate(doc, bytes);
 	const map = doc.getMap('root');
 	assert.equal(map.get('revision'), count);
 	assert.equal(map.size, records + 2);
@@ -135,11 +135,13 @@ async function open(input, shared, validate) {
 				assert.equal(reader.getMap('root').get('revision'), i + 1);
 			}
 			reader.destroy();
-			const result = await board.__docSync(context, [], 1);
-			checkSnapshot(result.diff, offset, input.records);
+			// Without a socket the whole document comes in one answer.
+			const result = await board.__docSync({ platform: context.platform }, []);
+			const bytes = Buffer.from(result.diff, 'base64');
+			checkSnapshot(bytes, offset, input.records);
 			if (shared) checkSnapshot(Y.mergeUpdates(stored.map(entry => entry.update)), offset, input.records);
 			await board.__docClose(context, 1);
-			return { finalBytes: result.diff.length, loads, commits, sentBytes, checked, checkedLoads, publications: frames.length };
+			return { finalBytes: bytes.length, loads, commits, sentBytes, checked, checkedLoads, publications: frames.length };
 		}
 	};
 }
