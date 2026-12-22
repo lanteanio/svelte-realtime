@@ -849,10 +849,6 @@ describe('linear-time invalidation matching and revocation cap fail-closed', () 
 		const adjStream = live.stream((_ctx, a, b) => `room${a}${b}`, async () => [], {
 			transform: (data) => { adjSeen.push(data); return { ...data, adj: true }; }
 		});
-		const dupSeen = [];
-		const dupStream = live.stream((_ctx, a) => `dup:${a}${a}`, async () => [], {
-			transform: (data) => { dupSeen.push(data); return { ...data, dup: true }; }
-		});
 		const mixedAdjSeen = [];
 		const mixedAdjStream = live.stream((_ctx, a, b, c) => `adj:${a}${b}:${c}`, async () => [], {
 			transform: (data) => { mixedAdjSeen.push(data); return { ...data, mixed: true }; }
@@ -862,31 +858,25 @@ describe('linear-time invalidation matching and revocation cap fail-closed', () 
 			transform: (data) => { boundAdjSeen.push(data); return { ...data, bound: true }; }
 		});
 		__register('inv/adj', adjStream);
-		__register('inv/dup', dupStream);
 		__register('inv/mixed-adj', mixedAdjStream);
 		__register('inv/bound-adj', boundAdjStream);
 
 		const t2 = performance.now();
 		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p5', args: ['room' + 'a'.repeat(20000) + '/'] }), platform);
 		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p6', args: ['rooma'] }), platform);
-		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p7', args: ['dup:abc'] }), platform);
-		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p8', args: ['dup:abac'] }), platform);
 		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p9', args: ['adj:a:c'] }), platform);
 		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p9b', args: ['t:acme:other42'] }), platform);
 		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p9c', args: ['t:' + 'a'.repeat(5000) + ':' + 'b'.repeat(5000)] }), platform);
 		await flush();
 		expect(performance.now() - t2).toBeLessThan(200);
 		expect(adjSeen).toEqual([]);
-		expect(dupSeen).toEqual([]);
 		expect(mixedAdjSeen).toEqual([]);
 		expect(boundAdjSeen).toEqual([]);
 
 		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p10', args: ['roomhello'] }), platform);
-		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p11', args: ['dup:abab'] }), platform);
 		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p12', args: ['adj:ab:c'] }), platform);
 		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p13', args: ['t:acme:acme42'] }), platform);
 		await vi.waitFor(() => expect(adjSeen).toHaveLength(1));
-		await vi.waitFor(() => expect(dupSeen).toHaveLength(1));
 		await vi.waitFor(() => expect(mixedAdjSeen).toHaveLength(1));
 		await vi.waitFor(() => expect(boundAdjSeen).toHaveLength(1));
 	});

@@ -2176,132 +2176,31 @@ function _coalesceTopicVerifier(factory, pattern, wholeArgument = false) {
 				return values;
 			};
 		} else {
-			// Ambiguous or adjacent placeholders inside a single segment: group adjacent
-			// placeholders into runs separated by non-empty literals and scan strictly
-			// left-to-right in linear time without regex backtracking.
+			// Ambiguous or adjacent placeholders inside a single segment: scan left to
+			// right without backtracking. Each value but the last is as short as its
+			// separator allows, or repeats the value its placeholder already has.
 			const lead = literals[0] || '';
 			const trail = literals[literals.length - 1] || '';
-			/** @type {{ positions: number[], sepAfter: string | null }[]} */
-			const runs = [];
-			let curPositions = [positions[0]];
-			for (let i = 1; i < positions.length; i++) {
-				const sep = literals[i];
-				if (sep.length === 0) {
-					curPositions.push(positions[i]);
-				} else {
-					runs.push({ positions: curPositions, sepAfter: sep });
-					curPositions = [positions[i]];
-				}
-			}
-			runs.push({ positions: curPositions, sepAfter: null });
 			extract = (topic) => {
 				if (lead.length > 0 && !topic.startsWith(lead)) return null;
 				const endLimit = topic.length - trail.length;
 				if (endLimit <= lead.length) return null;
 				if (trail.length > 0 && !topic.endsWith(trail)) return null;
 				const values = new Array(positions.length);
-				/** @type {(string | undefined)[]} */
-				const bound = [];
-				let outIdx = 0;
 				let pos = lead.length;
-				for (let r = 0; r < runs.length; r++) {
-					const run = runs[r];
-					const k = run.positions.length;
-					let minLen = 0;
-					for (let j = 0; j < k; j++) {
-						const prev = bound[run.positions[j]];
-						minLen += prev !== undefined ? prev.length : 1;
-					}
-					let segEnd;
-					if (run.sepAfter !== null) {
-						const idx = topic.indexOf(run.sepAfter, pos + minLen);
-						if (idx === -1 || idx + run.sepAfter.length >= endLimit) return null;
-						segEnd = idx;
-					} else {
-						if (endLimit - pos < minLen) return null;
-						segEnd = endLimit;
-					}
-					const seg = topic.slice(pos, segEnd);
-					if (seg.length < minLen || seg.includes('/') || seg.includes(':')) return null;
-					if (k === 1) {
-						const p = run.positions[0];
-						const prev = bound[p];
-						if (prev !== undefined && prev !== seg) return null;
-						bound[p] = seg;
-						values[outIdx++] = seg;
-					} else {
-						const runVals = new Array(k);
-						let left = 0, right = k - 1;
-						let sStart = 0, sEnd = seg.length;
-						while (left <= right) {
-							const prev = bound[run.positions[left]];
-							if (prev === undefined) break;
-							if (!seg.startsWith(prev, sStart)) return null;
-							runVals[left++] = prev;
-							sStart += prev.length;
-						}
-						while (right >= left) {
-							const prev = bound[run.positions[right]];
-							if (prev === undefined) break;
-							if (sEnd - prev.length < sStart || !seg.startsWith(prev, sEnd - prev.length)) return null;
-							runVals[right--] = prev;
-							sEnd -= prev.length;
-						}
-						if (left > right) {
-							if (sStart !== sEnd) return null;
-						} else {
-							const rem = right - left + 1;
-							const remLen = sEnd - sStart;
-							const firstPos = run.positions[left];
-							let allSame = true;
-							for (let j = left + 1; j <= right; j++) {
-								if (run.positions[j] !== firstPos) { allSame = false; break; }
-							}
-							if (allSame) {
-								if (remLen < rem || remLen % rem !== 0) return null;
-								const unit = seg.slice(sStart, sStart + remLen / rem);
-								if (unit.repeat(rem) !== seg.slice(sStart, sEnd)) return null;
-								bound[firstPos] = unit;
-								for (let j = left; j <= right; j++) runVals[j] = unit;
-							} else {
-								let cursor = sStart;
-								for (let j = left; j < right; j++) {
-									const p = run.positions[j];
-									const prev = bound[p];
-									if (prev !== undefined) {
-										if (cursor + prev.length > sEnd || !seg.startsWith(prev, cursor)) return null;
-										runVals[j] = prev;
-										cursor += prev.length;
-									} else {
-										const nextPrev = bound[run.positions[j + 1]];
-										if (nextPrev !== undefined) {
-											const hit = seg.indexOf(nextPrev, cursor + 1);
-											if (hit === -1 || hit + nextPrev.length > sEnd) return null;
-											const val = seg.slice(cursor, hit);
-											runVals[j] = val;
-											bound[p] = val;
-											cursor = hit;
-										} else {
-											if (cursor >= sEnd) return null;
-											const val = seg[cursor];
-											runVals[j] = val;
-											bound[p] = val;
-											cursor += 1;
-										}
-									}
-								}
-								if (cursor >= sEnd) return null;
-								const lastPos = run.positions[right];
-								const lastVal = seg.slice(cursor, sEnd);
-								if (bound[lastPos] !== undefined && bound[lastPos] !== lastVal) return null;
-								runVals[right] = lastVal;
-								bound[lastPos] = lastVal;
-							}
-						}
-						for (let j = 0; j < k; j++) values[outIdx++] = runVals[j];
-					}
-					if (run.sepAfter !== null) pos = segEnd + run.sepAfter.length;
+				for (let i = 0; i < positions.length - 1; i++) {
+					const sep = literals[i + 1];
+					const earlier = positions.indexOf(positions[i]);
+					const idx = topic.indexOf(sep, pos + (earlier < i ? values[earlier].length : 1));
+					if (idx === -1 || idx + sep.length >= endLimit) return null;
+					const seg = topic.slice(pos, idx);
+					if (!seg || seg.includes('/') || seg.includes(':')) return null;
+					values[i] = seg;
+					pos = idx + sep.length;
 				}
+				const lastVal = topic.slice(pos, endLimit);
+				if (!lastVal || lastVal.includes('/') || lastVal.includes(':')) return null;
+				values[positions.length - 1] = lastVal;
 				return values;
 			};
 		}
