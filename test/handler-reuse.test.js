@@ -573,6 +573,33 @@ it.each(guarded.flatMap(([a, wrap]) => [['nothing', fn => fn], ...again].map(([b
 	} finally { env.cleanup(); }
 });
 
+// A membrane answers with one proxy per object, so an export's entry names the proxy itself as its owner.
+const membrane = (fn, apply) => {
+	const seen = new Map();
+	const wrap = value => {
+		if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
+		if (!seen.has(value)) seen.set(value, new Proxy(value, { get: (target, key) => wrap(Reflect.get(target, key)), ...(value === fn && { apply }) }));
+		return seen.get(value);
+	};
+	return wrap(fn);
+};
+
+it.each([
+	['live()', fn => live(fn)],
+	['live.rateLimit()', fn => live.rateLimit({ points: 9, window: 60000 }, fn)],
+	['live(live.rateLimit())', fn => live(live.rateLimit({ points: 9, window: 60000 }, fn))],
+	['live.idempotent()', fn => live.idempotent({ keyFrom: () => 'same' }, fn)]
+].flatMap(([a, inner]) => [['nothing', fn => fn], ...again].map(([b, declare]) => [a, b, inner, declare])))('runs a membrane around %s that is declared with %s', async (around, again, inner, declare) => {
+	const env = createTestEnv();
+	try {
+		const deny = () => { throw new LiveError('FORBIDDEN', 'no'); };
+		env.register('odd', { save: declare(membrane(inner(async () => 'saved'), deny)), open: declare(membrane(inner(async () => 'open'))) });
+		const client = env.connect({ id: around + again });
+		await expect(client.call('odd/save')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		expect(await client.call('odd/open')).toBe('open');
+	} finally { env.cleanup(); }
+});
+
 it('gives an exported rate limit a budget for each route that declares it again', async () => {
 	const env = createTestEnv();
 	try {

@@ -99,7 +99,7 @@ import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-ad
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
 import { installPush, pushHooks, _openPushConnection, _resetPushRegistry } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig, _closeRateLimitGuest } from './server/rate-limit.js';
-import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _handlerOf, _hasNestedStream, _routeWrapperOf, _setRouteWrapper, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
+import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _handlerOf, _hasNestedStream, _isRouteWrapper, _routeWrapperOf, _setRouteWrapper, ExportEntry, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
 import { ON_CALL_REFUSED } from './server/registration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
@@ -1817,7 +1817,7 @@ function _exportPrototype(parent) {
 		set(_, key, value, receiver) {
 			// A function that inherits from an export or copies it keeps its own properties.
 			const entry = _isHandlerMark(key) ? undefined : receiver[HANDLER];
-			const fn = entry?.owner === receiver && Object.isExtensible(receiver) ? entry.source : null;
+			const fn = ExportEntry.owns(entry, receiver) && Object.isExtensible(receiver) ? entry.source : null;
 			if (!fn || (!Object.isExtensible(fn) && !Object.hasOwn(fn, key))) return Reflect.defineProperty(receiver, key, { value, writable: true, enumerable: true, configurable: true });
 			if (!Reflect.set(fn, key, value)) return false;
 			// Own from now on, so `in`, Object.keys() and a spread of the export show it.
@@ -1869,9 +1869,9 @@ function _forwarder(fn) {
 function _handlerExport(fn, recordLatest = true) {
 	if (typeof fn !== 'function') throw new TypeError('[svelte-realtime] Expected a handler function');
 	const shown = _routeWrapperOf(fn);
-	const bind = shown?.owner === fn ? shown.bind : undefined;
+	const bind = _isRouteWrapper(fn) ? shown?.bind : undefined;
 	const source = bind ? /** @type {any} */ (fn).__wrappedFn : fn;
-	const inner = bind && _routeWrapperOf(source)?.owner === source ? _handlerExport(source, recordLatest) : source;
+	const inner = bind && _isRouteWrapper(source) ? _handlerExport(source, recordLatest) : source;
 	/** @type {any} */
 	const handler = bind ? bind(inner) : _forwarder(fn);
 	for (const key of Reflect.ownKeys(fn)) {
@@ -1888,7 +1888,7 @@ function _handlerExport(fn, recordLatest = true) {
 	if (shown?.owner && !bind) handler.__wrappedFn = shown.owner;
 	else if (bind || !handler.__wrappedFn || handler.__isRateLimited || handler.__isIdempotent) handler.__wrappedFn = inner;
 	if (bind) _setRouteWrapper(handler, bind);
-	Object.defineProperty(handler, HANDLER, { value: { owner: handler, handler: bind ? handler : _handlerOf(fn), source: fn }, configurable: true });
+	Object.defineProperty(handler, HANDLER, { value: new ExportEntry(handler, bind ? handler : _handlerOf(fn), fn), configurable: true });
 	Object.setPrototypeOf(handler, _exportPrototype(Object.getPrototypeOf(fn)));
 	if (recordLatest) _latestExport.set(fn, handler);
 	return handler;

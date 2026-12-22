@@ -8,10 +8,21 @@ export const ROUTE_WRAPPER = Symbol.for('svelte-realtime.route-wrapper');
 
 export const HANDLER = Symbol('svelte-realtime.handler');
 
+// An application's proxy or copy can show everything a library function has,
+// and a proxy can name itself as the owner of it. What only the library's own
+// function may do is therefore decided without asking the function: by this
+// set, which two copies of the library share, and by a private field below.
+/** @type {WeakSet<Function>} */
+const _routeWrappers = /** @type {any} */ (globalThis)[Symbol.for('svelte-realtime.route-wrappers')] ??= new WeakSet();
+
+/** Whether the library made this very function as a path-aware wrapper. @param {any} fn */
+export const _isRouteWrapper = fn => _routeWrappers.has(fn);
+
 // Both entries are configurable: a read-only one would make reading it throw
 // on an application's proxy that answers something else for unknown symbols.
 /** @param {any} wrapper @param {(fn: any) => any} bind */
 export function _setRouteWrapper(wrapper, bind) {
+	_routeWrappers.add(wrapper);
 	Object.defineProperty(wrapper, ROUTE_WRAPPER, { value: { owner: wrapper, bind }, configurable: true });
 }
 
@@ -26,6 +37,22 @@ export function _routeWrapperOf(fn) {
 	return fn?.[ROUTE_WRAPPER];
 }
 
+/** What an export knows about itself, under `HANDLER`. */
+export class ExportEntry {
+	#owner;
+	/** @param {any} owner @param {any} handler the function dispatch calls @param {any} source the declared function */
+	constructor(owner, handler, source) {
+		this.#owner = owner;
+		this.handler = handler;
+		this.source = source;
+	}
+
+	/** @param {any} entry @param {any} fn the function that showed the entry */
+	static owns(entry, fn) {
+		return typeof entry === 'object' && entry !== null && #owner in entry && entry.#owner === fn;
+	}
+}
+
 /**
  * The function to call for an export. The library's own export only passes a
  * call on, so dispatch calls the handler behind it. A proxy, a mock or a
@@ -36,7 +63,7 @@ export function _routeWrapperOf(fn) {
  */
 export function _handlerOf(fn) {
 	const entry = fn[HANDLER];
-	return entry?.owner === fn ? entry.handler : fn;
+	return entry !== undefined && ExportEntry.owns(entry, fn) ? entry.handler : fn;
 }
 
 /** @param {unknown} merge @param {string} declaration */
