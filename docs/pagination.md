@@ -42,6 +42,8 @@ When `prepend: true` is set, older pages loaded by `loadMore()` attach at the ta
 
 A reload triggered by [`invalidateOn` or `staleAfterMs`](stream-lifecycle.md) replaces all loaded pages with page 1, including its `hasMore` and `cursor`. As on first load, `transform` runs on each row and `piiRedact` receives the resulting list. The next `loadMore()` fetches page 2.
 
-A `refreshed` event that your app publishes with plain rows carries no page position. It sets `hasMore` to `false` and `cursor` to `null`, so `loadMore()` has nothing left to load. Use `invalidateOn` to reload a paginated stream.
+A `refreshed` event that your app publishes with plain rows carries no page position. It sets `hasMore` to `false` and `cursor` to `null`, so `loadMore()` has nothing left to load. Use `invalidateOn` to reload a paginated stream. The reload runs on the server that publishes the change, if a subscriber of the stream is connected to it.
+
+Do not publish the `{ data, hasMore, cursor }` object yourself. `transform` and a `piiRedact` function then receive that object instead of its rows, so private fields can reach clients.
 
 If a reload, a full reconnect snapshot or [`hydrate()`](ssr-hydration.md) replaces the list while `loadMore()` is waiting, the client discards the old answer and asks again with the new cursor. It resolves with `false` if there is no next page. If the list changes again on each of three retries, the call rejects with `OVERLOADED`.
