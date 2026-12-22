@@ -173,6 +173,34 @@ describe('devtools redaction on the RPC/volatile paths', () => {
 		}
 	});
 
+	it('copies own __proto__, constructor and prototype keys as plain data', () => {
+		expect(__devtools, GATE).toBeTruthy();
+		const payload = JSON.parse('{"name":"alice","__proto__":{"admin":true,"password":"hunter2-PASS"},"constructor":"c","prototype":{"x":1}}');
+		_devtoolsStart('auth/login', 'dt-proto', [payload]);
+		_devtoolsEnd('dt-proto', true, { nested: payload });
+		const hist = __devtools.history.filter(Boolean).at(-1);
+		for (const copy of [hist.args[0], hist.result.nested]) {
+			expect(Object.getPrototypeOf(copy)).toBe(Object.prototype);
+			expect(copy.admin).toBeUndefined();
+			expect(JSON.stringify(copy)).toBe('{"name":"alice","__proto__":{"admin":true,"password":"[REDACTED]"},"constructor":"c","prototype":{"x":1}}');
+		}
+		expect({}.admin).toBeUndefined();
+	});
+
+	it('redacts a __proto__ key and keeps an unreadable one as own data', () => {
+		expect(__devtools, GATE).toBeTruthy();
+		__devtools.redactKeys.add('__proto__');
+		try {
+			_devtoolsStart('auth/login', 'dt-proto-key', [JSON.parse('{"__proto__":{"admin":true}}')]);
+			expect(JSON.stringify(__devtools.pending.get('dt-proto-key').args[0])).toBe('{"__proto__":"[REDACTED]"}');
+		} finally {
+			__devtools.redactKeys.delete('__proto__');
+		}
+		const throwing = Object.defineProperty({}, '__proto__', { enumerable: true, get() { throw new Error('locked'); } });
+		_devtoolsStart('auth/login', 'dt-proto-throw', [throwing]);
+		expect(JSON.stringify(__devtools.pending.get('dt-proto-throw').args[0])).toBe('{"__proto__":"[unreadable]"}');
+	});
+
 	// message/stack are own but NON-enumerable on an Error, so a generic
 	// Object.keys walk drops them - and a failed call in the history ring with no
 	// reason attached is useless for the thing devtools exists to do.

@@ -212,6 +212,9 @@ function _devtoolsRedact(value, redactKeys, depth, seen, dropStack) {
 		return out;
 	}
 	const out = /** @type {Record<string, any>} */ ({});
+	// Defined, not assigned: `out['__proto__'] = v` would replace the prototype of the copy.
+	/** @param {string} k @param {any} v */
+	const put = (k, v) => { Object.defineProperty(out, k, { value: v, enumerable: true, configurable: true, writable: true }); };
 	for (const k of Object.keys(value)) {
 		// Within an ERROR result, drop `stack` at EVERY depth, not just the top.
 		// An error chain (`err.cause.stack`) or a back-reference (`err.self === err`)
@@ -220,15 +223,15 @@ function _devtoolsRedact(value, redactKeys, depth, seen, dropStack) {
 		// field called `stack` is left alone.
 		if (dropStack && k === 'stack') continue;
 		if (redactKeys.has(k.toLowerCase())) {
-			out[k] = '[REDACTED]';
+			put(k, '[REDACTED]');
 		} else {
 			// Guarded: ANY own key may be a throwing accessor (a cross-realm error, a
 			// source-map hook, a locked-down realm). This walk runs inside the settle
 			// path, BEFORE the RPC's own `reject`, so an escaping throw would leave
 			// the caller's promise permanently unsettled - a hang, not a lost log line.
 			let v;
-			try { v = value[k]; } catch { out[k] = '[unreadable]'; continue; }
-			out[k] = _devtoolsRedact(v, redactKeys, depth + 1, seen, dropStack);
+			try { v = value[k]; } catch { put(k, '[unreadable]'); continue; }
+			put(k, _devtoolsRedact(v, redactKeys, depth + 1, seen, dropStack));
 		}
 	}
 	return out;
