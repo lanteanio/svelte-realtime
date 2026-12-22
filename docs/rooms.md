@@ -5,6 +5,8 @@ Bundle data, presence, cursors, and scoped actions into a single declaration.
 ```js
 // src/live/collab.js
 import { live, LiveError } from 'svelte-realtime/server';
+const signedIn = live.access.owner();
+
 export const board = live.room({
   topic: (ctx, boardId) => 'board:' + boardId,
   topicArgs: 1,
@@ -12,7 +14,7 @@ export const board = live.room({
   presence: (ctx) => ({ name: ctx.user.name, avatar: ctx.user.avatar }),
   cursors: true,
   guard: async (ctx, boardId) => {
-    if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED');
+    if (!signedIn(ctx)) throw new LiveError('UNAUTHENTICATED');
     if (!await db.members.has(boardId, ctx.user.id)) {
       throw new LiveError('FORBIDDEN', 'You are not a member of this board');
     }

@@ -20,21 +20,17 @@ export async function init(ctx) {
   await notify.activate(ctx.platform);
 }
 ```
-<!-- doc-code: ambient names="live, LiveError" -->
+<!-- doc-code: ambient names="live" -->
 ```js
 // src/live/orders.js - no ctx.publish needed, the DB trigger handles it
-export const createOrder = live(async (ctx, items) => {
-  if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED');
+export const createOrder = live.scoped(live.access.owner(), async (ctx, items) => {
   return db.orders.insert({ userId: ctx.user.id, items });
 });
 
 export const orders = live.stream(
-  (ctx) => {
-    if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED');
-    return `orders:${ctx.user.id}`;
-  },
+  (ctx) => `orders:${ctx.user.id}`,
   async (ctx) => db.orders.forUser(ctx.user.id),
-  { merge: 'crud', key: 'id' }
+  { merge: 'crud', key: 'id', access: live.access.owner() }
 );
 ```
 

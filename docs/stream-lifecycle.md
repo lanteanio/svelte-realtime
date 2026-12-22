@@ -81,7 +81,7 @@ Watchdog state is per-topic. Multiple subscribers share one timer; the timer arm
 
 The reload runs once under one current subscriber's `ctx` and `args` (skipping subscribers refused with `UNAUTHENTICATED` or `FORBIDDEN` to try the next binding; `onError` fires only on non-auth errors or if every binding is refused) and broadcasts `refreshed` to every subscriber of the topic.
 
-Because the broadcast is shared, `staleAfterMs` and `invalidateOn` require topic-identical loader output: scope the topic per viewer (for example `(ctx) => 'inbox:' + ctx.user.id`) for viewer-specific data, and do not combine them with per-subscriber pipe transforms such as `pipe.filter` (refused at declaration; a dev heuristic also warns on direct `ctx.user`/`ctx.ws` reads).
+Because the broadcast is shared, `staleAfterMs` and `invalidateOn` require topic-identical loader output: scope the topic per viewer (for example `live.stream((ctx) => 'inbox:' + ctx.user.id, loader, { access: live.access.owner() })`) for viewer-specific data, and do not combine them with per-subscriber pipe transforms such as `pipe.filter` (refused at declaration; a dev heuristic also warns on direct `ctx.user`/`ctx.ws` reads).
 
 `onError(err, ctx, topic)` observes loader failures on initial subscribe, staleness reload and `.load()` during SSR. If the handler itself throws, the server ignores that exception and preserves the original error.
 

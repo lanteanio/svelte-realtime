@@ -6,12 +6,10 @@ The handler reads an async iterable of chunks and returns a JSON-serializable re
 
 ```js
 // src/live/uploads.js
-import { live, LiveError } from 'svelte-realtime/server';
+import { live } from 'svelte-realtime/server';
 import { open } from 'node:fs/promises';
 
-export const avatar = live.upload(async (ctx, name, mime) => {
-  if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED');
-
+export const avatar = live.scoped(live.access.owner(), live.upload(async (ctx, name, mime) => {
   const sink = await open(`/var/uploads/${ctx.user.id}/${name}`, 'w');
   let bytes = 0;
   try {
@@ -31,7 +29,7 @@ export const avatar = live.upload(async (ctx, name, mime) => {
   maxBufferedChunks: 64,              // receiver window - the client pauses while this many chunks wait (default 64)
   reauthEvery: 5 * 1024 * 1024,       // re-run module guards every 5 MB received (default unset)
   diagnostics: true                   // debug upload.stream.started / .ended events (default false)
-});
+}));
 ```
 
 The handler signature is `(ctx, ...args)` like a regular RPC. `ctx` carries the usual fields plus these upload fields:

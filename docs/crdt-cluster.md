@@ -17,7 +17,7 @@ const redisClient = createRedisClient({ url: process.env.REDIS_URL });
 const admissionStore = createRedisDocAdmissionStore(redisClient, { namespace: 'labels_v1' });
 export const labels = live.map({
   topic: 'labels',
-  guard: ctx => Boolean(ctx.user?.id),
+  guard: live.access.owner(),
   admissionStore,
   maxDocumentBytes: 65536,
   validate: (_ctx, doc) => doc.getMap('root').size <= 100

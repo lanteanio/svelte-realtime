@@ -3,7 +3,7 @@
 Use `live.middleware()` to register cross-cutting logic that runs before per-module guards on every RPC and stream call, and around the loader re-runs described below.
 
 ```js
-import { live, LiveError } from 'svelte-realtime/server';
+import { live, guard } from 'svelte-realtime/server';
 
 // Logging middleware
 live.middleware(async (ctx, next) => {
@@ -14,13 +14,14 @@ live.middleware(async (ctx, next) => {
 });
 
 // Auth middleware - rejects unauthenticated requests globally
+const signedIn = guard({ authenticated: true });
 live.middleware(async (ctx, next) => {
-  if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED', 'Login required');
+  await signedIn(ctx);
   return next();
 });
 ```
 
-Check the ID, not `ctx.user` itself. Visitors without a session [also have a `ctx.user` object](access-control.md#require-a-signed-in-user).
+The guard checks the ID, not `ctx.user` itself. Visitors without a session [also have a `ctx.user` object](access-control.md#require-a-signed-in-user).
 
 Middleware runs in registration order and applies to RPC, stream and upload calls. Each must call `next()` and return its result, or return `{ ok: false, code, error }` (or throw a `LiveError`) to refuse the call.
 

@@ -131,7 +131,7 @@ import { live } from 'svelte-realtime/server';
 
 export const labels = live.map({
   topic: 'labels',
-  guard: ctx => Boolean(ctx.user?.id),
+  guard: live.access.owner(),
   maxUpdateBytes: 4096,
   maxDocumentBytes: 65536,
   validate(ctx, candidate) {

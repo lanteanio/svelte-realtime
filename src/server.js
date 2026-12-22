@@ -2784,7 +2784,7 @@ live.stream = function stream(topic, initFn, options) {
 				console.warn(
 					'[svelte-realtime] live.stream() combines staleAfterMs or invalidateOn with a loader that reads ctx.user or ctx.ws on a shared topic. ' +
 					'Background reloads run once under one subscriber and broadcast the refreshed payload to every subscriber of the topic. ' +
-					"Scope the topic per viewer (for example `(ctx) => 'inbox:' + ctx.user.id`) or keep viewer-specific data out of a shared reloadable topic.\n" +
+					"Scope the topic per viewer (for example `live.stream((ctx) => 'inbox:' + ctx.user.id, loader, { access: live.access.owner() })`) or keep viewer-specific data out of a shared reloadable topic.\n" +
 					'  See: https://svti.me/streams'
 				);
 			}
@@ -3016,8 +3016,9 @@ function _warnOwnerAliasMiss(ctx) {
 
 live.access = {
 	/**
-	 * Only allow subscription if `ctx.user[field]` is present (authenticated with that field).
-	 * For per-user data isolation, use dynamic topics instead: `(ctx) => \`items:\${ctx.user.id}\``.
+	 * Only allow subscription if `ctx.user[field]` identifies somebody.
+	 * For per-user data isolation, add a dynamic topic: `(ctx) => \`items:\${ctx.user.id}\``.
+	 * This check runs before the topic function.
 	 * @param {string} [field] - The field on ctx.user to check (default: 'id')
 	 * @returns {(ctx: any) => boolean}
 	 */
@@ -3075,8 +3076,8 @@ live.access = {
 	},
 
 	/**
-	 * Only allow subscription if `ctx.user.teamId` is present.
-	 * For per-team data isolation, use dynamic topics: `(ctx) => \`items:\${ctx.user.teamId}\``.
+	 * Only allow subscription if `ctx.user.teamId` identifies a team.
+	 * For per-team data isolation, add a dynamic topic: `(ctx) => \`items:\${ctx.user.teamId}\``.
 	 * @returns {(ctx: any) => boolean}
 	 */
 	team() {

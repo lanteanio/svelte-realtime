@@ -1,6 +1,6 @@
 # Access control
 
-Use the `filter` / `access` option on `live.stream()` to control who can subscribe. The predicate receives `ctx` and is checked once at subscription time. If it returns `false`, the subscription is denied with `{ ok: false, code: 'FORBIDDEN', error: 'Access denied' }` and no data is sent.
+Use the `filter` / `access` option on `live.stream()` to control who can subscribe. The predicate receives `ctx` and is checked once at subscription time. If it returns `false`, the subscription is denied and no data is sent: with `FORBIDDEN` for a signed-in caller, with `UNAUTHENTICATED` for a visitor [without an ID](#require-a-signed-in-user).
 
 For per-event projection or filtering on a live stream, use the `transform` option on `live.stream({ transform })`.
 
@@ -27,14 +27,14 @@ export const items = live.stream('items', async (ctx) => {
 });
 ```
 
-For **per-user data isolation**, use dynamic topics so each user subscribes to their own topic:
+For **per-user data isolation**, use dynamic topics so each user subscribes to their own topic. `access` runs before the topic function, so a visitor who is not signed in is refused before `ctx.user.id` is read:
 <!-- doc-code: ambient names="live" -->
 ```js
 // Each user gets their own topic - no cross-user data leakage
 export const myOrders = live.stream(
   (ctx) => `orders:${ctx.user.id}`,
   async (ctx) => db.orders.forUser(ctx.user.id),
-  { merge: 'crud', key: 'id' }
+  { merge: 'crud', key: 'id', access: live.access.owner() }
 );
 ```
 
@@ -89,7 +89,17 @@ import { guard } from 'svelte-realtime/server';
 export const _guard = guard({ authenticated: true });
 ```
 
-This refuses a connection with `UNAUTHENTICATED` unless `ctx.user` carries a non-empty `id`, `user_id` or `userId`. Inside a handler, write `if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED')`.
+This refuses a connection with `UNAUTHENTICATED` unless `ctx.user` carries an `id`, `user_id` or `userId` that [counts as an ID](#what-counts-as-an-id). A handler that reads `ctx.user.id` needs that exact field, so check it with `live.access.owner()`. It follows the same ID rules:
+
+```js
+import { live } from 'svelte-realtime/server';
+
+export const saveDraft = live.scoped(live.access.owner(), async (ctx, draft) => {
+  return db.drafts.save(ctx.user.id, draft);
+});
+```
+
+On a stream, use `access: live.access.owner()`. For sessions that carry `user_id` or `userId`, name the field in both places, as in `live.access.owner('user_id')` and `ctx.user.user_id`, or map it to `id` in `upgrade()`. The guard and `owner()` then admit the same users.
 
 Some sessions have no ID field. Auth.js returns `{ name, email, image }` and OIDC payloads use `sub`. Map one of their fields to `id` in `upgrade()`, or those users are refused too. Return `false` to refuse a connection outright:
 

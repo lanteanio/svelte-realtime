@@ -2049,6 +2049,12 @@ Some development logs include the original error from an application hook, store
 - Message pattern: <code>[svelte-realtime] live.smooth() cluster coordinator without ownershipVersion answered a lease call with neither true nor false</code>
 - [src/server/smooth.js](../src/server/smooth.js) (`console.error`): printed through [`REALTIME-ERR-SMOOTH-LEASE-ANSWER`](#realtime-err-smooth-lease-answer)
 
+<a id="diagnostic-console-1e177aa098b5ebc4"></a>
+### <code>console-1e177aa098b5ebc4</code>
+
+- Message pattern: <code>[svelte-realtime] live.stream() combines staleAfterMs or invalidateOn with a loader that reads ctx.user or ctx.ws on a shared topic. Background reloads run once under one subscriber and broadcast the refreshed payload to every subscriber of the topic. Scope the topic per viewer (for example `live.stream((ctx) =&gt; 'inbox:' + ctx.user.id, loader, { access: live.access.owner() })`) or keep viewer-specific data out of a shared reloadable topic.\n  See: https://svti.me/streams</code>
+- [src/server.js](../src/server.js) (`console.warn`)
+
 <a id="diagnostic-console-22272f48525dad70"></a>
 ### <code>console-22272f48525dad70</code>
 
@@ -2342,12 +2348,6 @@ Some development logs include the original error from an application hook, store
 
 - Message pattern: <code>[svelte-realtime] configureAlarm: the wired store has no due(nowMs); cross-restart alarm recovery is disabled.\n  In-memory timers still fire while the process lives, but alarms armed before a restart will not re-fire.\n  Provide due(nowMs) on the store for full durability.</code>
 - [src/server/alarm.js](../src/server/alarm.js) (`console.warn`)
-
-<a id="diagnostic-console-88f257e25d6524fb"></a>
-### <code>console-88f257e25d6524fb</code>
-
-- Message pattern: <code>[svelte-realtime] live.stream() combines staleAfterMs or invalidateOn with a loader that reads ctx.user or ctx.ws on a shared topic. Background reloads run once under one subscriber and broadcast the refreshed payload to every subscriber of the topic. Scope the topic per viewer (for example `(ctx) =&gt; 'inbox:' + ctx.user.id`) or keep viewer-specific data out of a shared reloadable topic.\n  See: https://svti.me/streams</code>
-- [src/server.js](../src/server.js) (`console.warn`)
 
 <a id="diagnostic-console-8c905b6ce2227e0a"></a>
 ### <code>console-8c905b6ce2227e0a</code>

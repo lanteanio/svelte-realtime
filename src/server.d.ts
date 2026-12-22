@@ -2536,8 +2536,7 @@ export namespace live {
 	 *
 	 * @example
 	 * ```js
-	 * export const avatar = live.upload(async (ctx, name, mime) => {
-	 *   if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED');
+	 * export const avatar = live.scoped(live.access.owner(), live.upload(async (ctx, name, mime) => {
 	 *   for await (const chunk of ctx.stream) {
 	 *     ctx.abortSignal.throwIfAborted();
 	 *     await sink.write(chunk);
@@ -2546,7 +2545,7 @@ export namespace live {
 	 * }, {
 	 *   maxSize: 50 * 1024 * 1024,
 	 *   reauthEvery: 5 * 1024 * 1024
-	 * });
+	 * }));
 	 * ```
 	 */
 	function upload<T extends (ctx: UploadContext, ...args: any[]) => any>(
@@ -3965,7 +3964,7 @@ export namespace live {
 	 * ```js
 	 * export const board = live.doc({
 	 *   topic: (ctx, boardId) => 'board:' + boardId,
-	 *   guard: ({ user }) => ({ read: user?.id != null, write: isEditor(user) }),
+	 *   guard: (ctx) => live.access.owner()(ctx) && { read: true, write: isEditor(ctx.user) },
 	 *   persist: {
 	 *     load: (topic) => db.loadSnapshot(topic),
 	 *     store: (topic, bytes) => db.saveSnapshot(topic, bytes)
@@ -5699,11 +5698,9 @@ export interface PipeTransform {
  * ```js
  * export const notifications = pipe(
  *   live.stream(
- *     (ctx) => {
- *       if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED');
- *       return `notifications:${ctx.user.id}`;
- *     },
- *     async (ctx) => db.notifications.forUser(ctx.user.id)
+ *     (ctx) => `notifications:${ctx.user.id}`,
+ *     async (ctx) => db.notifications.forUser(ctx.user.id),
+ *     { access: live.access.owner() }
  *   ),
  *   pipe.filter((ctx, item) => !item.dismissed),
  *   pipe.sort('createdAt', 'desc'),
@@ -5740,8 +5737,9 @@ export namespace pipe {
  * options object as the first argument:
  *
  * - `{ authenticated: true }` - throws `UNAUTHENTICATED` unless the
- *   connection carries an authenticated identity, i.e. `ctx.user` has a
- *   non-empty `id` (or `user_id` / `userId`). A non-null `ctx.user` is NOT
+ *   connection carries an authenticated identity, i.e. `ctx.user` has an
+ *   `id` (or `user_id` / `userId`) that identifies somebody: `0` does, `''`
+ *   does not. A non-null `ctx.user` is NOT
  *   enough: the adapter always upgrades with a userData object, so an
  *   anonymous socket has `ctx.user = { remoteAddress }` and is rejected.
  *   Cheaper to write than the equivalent function and harder to forget.
@@ -5762,8 +5760,7 @@ export namespace pipe {
  *
  * // Imperative
  * export const _guard = guard((ctx) => {
- *   if (!ctx.user?.id) throw new Error('login required');                        // -> UNAUTHENTICATED
- *   if (ctx.user.role !== 'admin') throw new LiveError('FORBIDDEN', 'Admin only');
+ *   if (ctx.user?.role !== 'admin') throw new Error('admins only'); // anonymous -> UNAUTHENTICATED, signed in -> FORBIDDEN
  * });
  *
  * // Composed

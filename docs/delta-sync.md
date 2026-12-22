@@ -205,7 +205,7 @@ export const hooks = realtime({
 export const entries = live.stream(
   (ctx, room) => 'archive:' + ctx.user.org + ':' + room,
   async (ctx, room) => loadEntries(ctx.user.org, room),
-  policy
+  { ...policy, access: live.access.owner('org') }
 );
 ```
 
