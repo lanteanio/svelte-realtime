@@ -651,7 +651,11 @@ describe('codegen for wrapped streams', () => {
 	it.each([
 		['live.volatile(live.upload(...))', 'live.volatile(live.upload(async (ctx) => 1))'],
 		['live.public(live.volatile(live.upload(...)))', 'live.public(live.volatile(live.upload(async (ctx) => 1)))'],
-		['live.volatile(live.lock(key, upload))', "live.volatile(live.lock('a', (live.upload)(async (ctx) => 1)))"]
+		['live.volatile(live.lock(key, upload))', "live.volatile(live.lock('a', (live.upload)(async (ctx) => 1)))"],
+		['live.gate(pred, live.upload(...))', 'live.gate(() => true, live.upload(async (ctx) => 1))'],
+		['live.validated(schema, pipe(live.upload(...)))', 'live.validated(schema, pipe(live.upload(async (ctx) => 1)))'],
+		['live.binary(live.upload(...))', 'live.binary(live.upload(async (ctx) => 1))'],
+		['live.breaker(cfg, live.binary(live.lock(key, upload)))', "live.breaker({ breaker }, live.binary(live.lock('a', live.upload(async (ctx) => 1))))"]
 	])('rejects %s during codegen and type generation', (_label, expr) => {
 		setup({ 'bad.js': header + `export const up = ${expr};\n` });
 		const plugin = createPlugin();
@@ -661,7 +665,7 @@ describe('codegen for wrapped streams', () => {
 			() => plugin.load('\0live:__registry', { ssr: true }),
 			() => _generateTypeDeclarations(liveDir, 'src/live')
 		]) {
-			expect(run).toThrow('live.volatile() cannot wrap live.upload()');
+			expect(run).toThrow(/(volatile|gate|pipe|binary)\(\) cannot wrap live\.upload\(\)/);
 		}
 	});
 });

@@ -77,7 +77,7 @@ export const avatar = live.validated(
 
 `live.breaker` counts what fails behind the handler. With a breaker that has `guard()`, an upload ended by a cancel, a lost connection, a limit or an upload deadline does not count, because one slow client could otherwise close the endpoint for everybody. Give the storage driver its own timeout to count a store that hangs. Set `timeout` on the upload too: a recovering breaker lets one call through as a test, and a slow upload holds that place until it ends. An open breaker refuses with `SERVICE_UNAVAILABLE` or answers with its `fallback`. Put `live.scoped` outside `live.breaker`.
 
-Uploads always return a result. An existing `live.upload(live.volatile(fn))` declaration works as an ordinary upload. Wrapping the upload itself in `live.volatile` fails at declaration and during the Vite build. Upload responses carry no deprecation notice, so tell callers about a deprecated endpoint separately.
+Uploads always return a result. An existing `live.upload(live.volatile(fn))` declaration works as an ordinary upload. Wrapping the upload itself in `live.volatile`, `live.binary`, `live.gate` or `pipe` fails on the server and during the Vite build. Upload responses carry no deprecation notice, so tell callers about a deprecated endpoint separately.
 
 ## Authorization during upload
 

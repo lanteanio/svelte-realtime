@@ -1919,6 +1919,10 @@ function _inspectExports(source, file) {
 			throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER, ' (' + where + inFile + ')'));
 		}
 	};
+	/** @param {string} wrapper @param {string} name */
+	const refuseUpload = (wrapper, name) => {
+		throw new Error('[svelte-realtime] ' + (wrapper === 'pipe' ? '' : 'live.') + wrapper + '() cannot wrap live.upload() (export ' + name + inFile + ')\n  See: https://svti.me/uploads');
+	};
 	let hasDefault = false;
 	for (const statement of body) {
 		// Babel also returns TSInterfaceDeclaration here for a type-only default.
@@ -1955,11 +1959,9 @@ function _inspectExports(source, file) {
 			}
 			// These wrappers preserve the endpoint's upload/binary transport, so the client still needs its transport stub.
 			if (kind === 'upload') {
-				if (wrappers.includes('volatile')) {
-					throw new Error('[svelte-realtime] live.volatile() cannot wrap live.upload() (export ' + id.name + inFile + ')');
-				}
-				if (init?.start != null && init.end != null && (call !== init || !source.startsWith('live.upload(', call.start))
-					&& wrappers.every(name => _UPLOAD_WRAPPER_KINDS.has(name))) {
+				const refused = wrappers.find(name => !_UPLOAD_WRAPPER_KINDS.has(name));
+				if (refused) refuseUpload(refused, id.name);
+				if (init?.start != null && init.end != null && (call !== init || !source.startsWith('live.upload(', call.start))) {
 					// The scanners expect live.upload(...) even for a parenthesized
 					// callee or explicit type arguments. Keep the original argument list.
 					const open = _skipBlank(source, call.typeParameters?.end ?? call.callee.end);
@@ -1969,6 +1971,7 @@ function _inspectExports(source, file) {
 				&& init?.start != null && init.end != null) {
 				edits.push({ from: init.start, to: init.end, start: call.start, end: call.end });
 			}
+			if (kind === 'binary' && _inlineLiveCallName(_unwrapInlineHandler(call.arguments[0], bindings)) === 'upload') refuseUpload(kind, id.name);
 			if (kind === 'binary' || kind === 'upload') assertTarget(call.arguments[0], 'live.' + kind + '(), export ' + id.name);
 			else if (kind === 'stream' || kind === 'derived') assertLoaderTransport(call.arguments[1], 'live.' + kind + '() loader, export ' + id.name);
 			else if (kind === 'room' || kind === 'multiplayer') {

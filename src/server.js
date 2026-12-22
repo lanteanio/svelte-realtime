@@ -2869,6 +2869,7 @@ live.channel = function channel(topic, options) {
  */
 live.binary = function binary(fn, options) {
 	_assertRpcWrapperTarget('live.binary()', fn);
+	if (/** @type {any} */ (fn)?.__isUpload === true) throw new LiveError('VALIDATION', '[svelte-realtime] live.binary() cannot wrap live.upload(); export the upload itself\n  See: https://svti.me/uploads');
 	validateFunctionTimeout(options?.timeout);
 	fn = _handlerExport(fn);
 	_markRoute(fn, { timeout: options?.timeout, perRouteConcurrent: options?.perRouteConcurrent }, 'live.binary');
@@ -5330,6 +5331,7 @@ function _fnReadsViewerCtx(fn) {
  * @returns {Function}
  */
 export function pipe(stream, ...transforms) {
+	if (/** @type {any} */ (stream)?.__isUpload === true) throw new LiveError('VALIDATION', '[svelte-realtime] pipe() cannot wrap live.upload(); export the upload itself\n  See: https://svti.me/uploads');
 	const hasPerSubscriberTransform = transforms.some(_transformInitTakesCtx);
 	if (/** @type {any} */ (stream)?.__derivedSources) _assertSharedDerivedPipe(hasPerSubscriberTransform);
 	if (hasPerSubscriberTransform && stream && (/** @type {any} */ (stream).__streamStaleAfterMs || /** @type {any} */ (stream).__streamInvalidateOn)) {

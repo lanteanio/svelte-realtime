@@ -237,4 +237,12 @@ describe('server wrappers around live.upload()', () => {
 		expect(() => live.volatile(base)).toThrow(/live\.volatile\(\) cannot wrap live\.upload\(\)/);
 		expect(() => live.volatile(live.rateLimit({ points: 1, window: 1000 }, base))).toThrow(/live\.volatile\(\) cannot wrap live\.upload\(\)/);
 	});
+
+	it('rejects an upload inside live.binary() and pipe(), even through a wrapper', async () => {
+		const { live, pipe } = await setup();
+		const base = live.lock('files', live.upload(async (ctx) => drainBytes(ctx)));
+		expect(() => live.binary(base)).toThrow('live.binary() cannot wrap live.upload()');
+		expect(() => pipe(base)).toThrow('pipe() cannot wrap live.upload()');
+		expect(live.upload(live.binary(async () => 1)).__isUpload).toBe(true);
+	});
 });
