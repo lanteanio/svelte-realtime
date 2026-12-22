@@ -1,34 +1,41 @@
 # Tauri and Capacitor
 
-svelte-realtime works with Tauri and Capacitor without any static build or architectural changes.
+A hosted SvelteKit page can open a WebSocket from a webview just as it does in a browser. The server still handles SSR and live functions. Bundling a static frontend lets the app start offline, but live calls still need a running server.
 
-Point the webview at your live SvelteKit URL. The server still handles SSR, and the app keeps its WebSocket hydration, live stores and RPCs. The native wrapper gives you access to the camera, push notifications, filesystem and other platform APIs.
+## Capacitor
 
-**Capacitor** - `capacitor.config.ts`:
+Use `server.url` only for a [development preview with live reload](https://capacitorjs.com/docs/config). Before shipping, remove this setting and point `webDir` at your built web assets.
+
+**`capacitor.config.ts`**
 
 ```ts
-import { CapacitorConfig } from '@capacitor/cli';
+import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
   appId: 'com.example.app',
   appName: 'My App',
   server: {
-    url: 'https://yourapp.com'
+    url: 'https://dev.example.com'
   }
 };
 
 export default config;
 ```
 
-**Tauri 2** (`tauri.conf.json`)
+## Tauri
+
+Use the [Tauri 2 build options](https://v2.tauri.app/reference/config/#buildconfig) in `src-tauri/tauri.conf.json`. Set `devUrl` to your running development server. To load your hosted app in a release build, set `frontendDist` to its HTTPS URL.
 
 ```json
 {
+  "identifier": "com.example.app",
   "build": {
-    "devUrl": "https://yourapp.com",
-    "frontendDist": "https://yourapp.com"
+    "devUrl": "http://localhost:5173",
+    "frontendDist": "https://app.example.com"
   }
 }
 ```
 
-The webview loads your server directly. No static adapter, no URL configuration in the client, nothing special in your SvelteKit code.
+Replace the example URL with your deployment. Loading that URL gives the page no native permissions by default. To expose a native command, a [Tauri capability](https://v2.tauri.app/security/capabilities/) must match the webview, list the hosted URL under `remote.urls` and grant the relevant permission. All content served from a matching URL gets that access. Limit the list to your own origin and the commands the app needs.
+
+For a bundled frontend, follow the [Tauri SvelteKit setup](https://v2.tauri.app/start/frontend/sveltekit/) and use a local build directory instead.
