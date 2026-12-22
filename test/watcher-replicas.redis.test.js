@@ -125,3 +125,28 @@ it.skipIf(!process.env.REDIS_URL)('shares and releases sharded watcher subscript
 		_prepareHmr();
 	}
 }, 20000);
+
+it('drops a source that lost its last watcher while the bus was still joining it', async () => {
+	const joins = [], left = [];
+	const bus = {
+		wrap: platform => platform,
+		activate() {},
+		deactivate() {},
+		followBatch: topics => new Promise(resolve => joins.push({ topics, resolve })),
+		unfollow: async topic => { left.push(topic); }
+	};
+	const server = await createTestServer({ handler: realtime({ bus }) });
+	try {
+		__registerEffect('events/late', live.effect(['late'], () => {}));
+		await expect.poll(() => joins.map(join => join.topics)).toEqual([['late']]);
+		_prepareHmr();
+		// Let the refresh see the removed source before the bus answers.
+		await new Promise(resolve => setTimeout(resolve, 20));
+		joins[0].resolve();
+		await expect.poll(() => left).toEqual(['late']);
+	} finally {
+		await server.close();
+		setBus(null);
+		_prepareHmr();
+	}
+});
