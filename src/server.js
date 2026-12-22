@@ -6484,6 +6484,7 @@ function _drainConnectionState(ws, ctx, forTest) {
 	}
 	if (subscribedTopics && _streamsWithUnsubscribe.size > 0) {
 		const subSet = subscribedTopics instanceof Set ? subscribedTopics : new Set(subscribedTopics);
+		let tenantId;
 		for (const fn of [..._streamsWithUnsubscribe]) {
 			const rawTopic = /** @type {any} */ (fn).__streamTopic;
 			if (typeof rawTopic !== 'string') continue;
@@ -6494,7 +6495,8 @@ function _drainConnectionState(ws, ctx, forTest) {
 			let closeCtx;
 			try {
 				if (!userAvailable) throw new Error('Closed socket user data is unavailable');
-				closeCtx = _buildCtx(user, ws, platform, _getCloseHelpers(), null, undefined, undefined, _resolveTenant(user));
+				if (tenantId === undefined) tenantId = _resolveTenant(user);
+				closeCtx = _buildCtx(user, ws, platform, _getCloseHelpers(), null, undefined, undefined, tenantId);
 				closeCtx[CALL_PATH] = _leavePath(fn);
 			} catch {
 				// There is no admitted tenant to reuse for manual subscriptions.

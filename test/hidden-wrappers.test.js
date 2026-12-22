@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { close, live, guard, LiveError, __register, __registerCron, _clearCron, _resetIdempotencyStore, _resetRateLimits, _tickCron, setCronPlatform, unsubscribe } from '../src/server.js';
+import { close, live, guard, realtime, LiveError, __register, __registerCron, _clearCron, _resetIdempotencyStore, _resetRateLimits, _tickCron, setCronPlatform, unsubscribe } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
+import { _resetTenantResolver } from '../src/server/tenant.js';
 import { resetRuntimeEnv, setRuntimeEnv } from '../src/shared/runtime.js';
 
 /** @type {any} */ let env;
@@ -10,6 +11,7 @@ afterEach(() => {
 	_clearCron();
 	_resetIdempotencyStore();
 	_resetRateLimits();
+	_resetTenantResolver();
 	setCronPlatform(null);
 	vi.restoreAllMocks();
 	resetRuntimeEnv();
@@ -446,6 +448,8 @@ it('runs the unsubscribe hook of each stream', async () => {
 	await vi.waitFor(() => expect(left.sort()).toEqual(['a', 'b', 'c', 'd', 'e']));
 	// A socket that the application subscribed itself.
 	const user = { id: 'bob' };
+	let asked = 0;
+	realtime({ tenant: () => { if (asked++) throw new Error('asked again'); return 'acme'; } });
 	close({ getUserData: () => user }, { platform: env.platform, subscriptions: new Set(['leave-f', 'leave-g']) });
 	await vi.waitFor(() => expect(left.sort()).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g']));
 });
