@@ -2,6 +2,8 @@
 
 Add Realtime to an existing SvelteKit app. These steps cover SvelteKit 2 and 3. If you're starting from scratch, try the [quick start](../README.md#quick-start).
 
+Plain WebSockets need only the adapter. Follow [its quick start](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/README.md#quick-start) and come back here for typed calls and live stores.
+
 ## Step 1: Install everything
 
 Run the install and native preflight commands in [Version compatibility](compatibility.md).
@@ -20,6 +22,8 @@ Continue when the last command prints `preflight OK`. On failure it names the mi
 
 Use one adapter per app and pair it with the matching Vite plugin.
 This example pairs `svelte-adapter-uws` with `svelte-adapter-uws/vite`.
+
+It takes the place of the adapter your app uses now. Coming from `@sveltejs/adapter-node`, change the import below and run `npm uninstall @sveltejs/adapter-node`. The build still lands in `build` and starts with `node build`. `HOST`, `PORT` and `ORIGIN` keep working. Check your other settings against the adapter's [environment variables](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/environment.md) and [options](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/adapter-options.md).
 
 The [adapter reference](https://svelte-realtime.dev/docs/ecosystem/adapter)
 covers [configuration](https://svelte-realtime.dev/docs/ecosystem/adapter/config),

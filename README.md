@@ -24,7 +24,8 @@ npm run dev
 
 Open the URL Vite prints in two tabs. Click the counter in one and watch both update.
 
-Already have a SvelteKit app? Follow the [manual setup](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/manual-setup.md).
+Already have a SvelteKit app? The [manual setup](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/manual-setup.md) replaces your adapter and adds typed calls and live stores.
+For plain WebSockets, [the adapter alone](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/README.md#quick-start) is enough.
 See [first run](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/first-run.md) for templates and authentication setup.
 
 ## What it looks like
