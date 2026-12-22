@@ -25,6 +25,7 @@ import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import { _dropResult } from './plain-value.js';
 import { state as _serverState, _closedWs as _smoothClosedWs } from './state.js';
 import { _checkOptionNames } from './option-names.js';
+import { _report } from './reporter.js';
 
 // Seam: the shared topic-fn resolver (_callTopicFn) stays in server.js (used by
 // several live.* families); smooth registration reaches it through this, set at
@@ -5210,9 +5211,8 @@ function _smoothValidCommands(batch) {
  * @param {'command' | 'onMissing' | 'injection' | 'position' | 'observer' | 'pack' | 'publish' | null} phase
  */
 function _smoothReportFailure(rec, err, wrapped, phase) {
-	const handler = _serverState.serverErrorHandler;
-	if (typeof handler === 'function') {
-		try { handler(rec.name, err); } catch { /* observer-only */ }
+	if (_serverState.serverErrorHandler) {
+		_report(_serverState, 'serverErrorHandler', rec.name, err);
 		return;
 	}
 	const now = monotonicNow();
@@ -5425,13 +5425,15 @@ function _smoothForget(rec) {
 		_smoothReleaseOwner(rec, cluster, rec.ownerEpoch);
 	}
 	if (removed && rec.cfg.onEmpty) {
-		try { rec.cfg.onEmpty(rec.name); }
-		catch (err) {
-			emitRuntimeFailure({
-				component: 'server.smooth', event: 'smooth.empty.failed', severity: 'warn',
-				message: 'A live.smooth() onEmpty callback failed after room cleanup.'
-			}, { error: err, topic: rec.name });
-		}
+		/** @param {unknown} err */
+		const failed = err => emitRuntimeFailure({
+			component: 'server.smooth', event: 'smooth.empty.failed', severity: 'warn',
+			message: 'A live.smooth() onEmpty callback failed after room cleanup.'
+		}, { error: err, topic: rec.name });
+		try {
+			const pending = rec.cfg.onEmpty(rec.name);
+			if (typeof pending?.then === 'function') Promise.resolve(pending).catch(failed);
+		} catch (err) { failed(err); }
 	}
 }
 
@@ -6468,6 +6470,18 @@ function _smoothWorld(rec) {
 			return true;
 		}
 	};
+	// App logic riding the framework tick: a failure must never kill the tick
+	// (the drain's own updates still publish). Surface it once per record to
+	// bound reports from a continuously ticking world.
+	/** @param {unknown} err */
+	const failed = (err) => {
+		if (rec.worldThrowWarned) return;
+		rec.worldThrowWarned = true;
+		emitRuntimeFailure({
+			component: 'server.smooth', event: 'smooth.tick.failed', severity: 'warn',
+			message: 'A live.smooth() onTick callback failed. The tick continues without its remaining changes.'
+		}, { error: err, topic: rec.name });
+	};
 	return {
 		/**
 		 * Bind the view to this tick's drain result and run the hook. Returns
@@ -6483,19 +6497,10 @@ function _smoothWorld(rec) {
 			armed = false;
 			let more = false;
 			try {
-				more = rec.cfg.onTick(world, t) === true;
-			} catch (err) {
-				// App logic riding the framework tick: a throw must never kill the
-				// tick (the drain's own updates still publish). Surface it once per
-				// record to bound reports from a continuously ticking world.
-				if (!rec.worldThrowWarned) {
-					rec.worldThrowWarned = true;
-					emitRuntimeFailure({
-						component: 'server.smooth', event: 'smooth.tick.failed', severity: 'warn',
-						message: 'A live.smooth() onTick callback failed. The tick continues without its remaining changes.'
-					}, { error: err, topic: rec.name });
-				}
-			}
+				const answer = rec.cfg.onTick(world, t);
+				more = answer === true;
+				if (!more && typeof answer?.then === 'function') Promise.resolve(answer).catch(failed);
+			} catch (err) { failed(err); }
 			const result = { dirty, rearm: dirty || armed || more };
 			if (removedUpdate) {
 				// Compact once so survivors keep their wire order and a rejoin

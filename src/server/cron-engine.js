@@ -16,6 +16,7 @@ import { _afterInit, _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloadi
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { _assertPlainOption, _plainValue } from './plain-value.js';
+import { _report } from './reporter.js';
 
 /** @type {ReturnType<typeof setTimeout> | null} */
 let _cronInterval = null;
@@ -495,9 +496,7 @@ export async function _tickCron(_at, epoch) {
 		try {
 			await _afterInit(_resolveAllLazy);
 		} catch (err) {
-			if (state.serverErrorHandler) {
-				try { state.serverErrorHandler('*', err); } catch { /* observer-only */ }
-			}
+			_report(state, 'serverErrorHandler', '*', err);
 			emitOperationalEvent({
 				source: 'svelte-realtime',
 				component: 'server.cron',
@@ -687,9 +686,7 @@ export async function _tickCron(_at, epoch) {
 					state.metricsInstruments.cronCount.inc({ path, status: 'error' });
 					state.metricsInstruments.cronErrors.inc({ path });
 				}
-				if (state.serverErrorHandler) {
-					try { state.serverErrorHandler(path, err); } catch { /* observer-only */ }
-				}
+				_report(state, 'serverErrorHandler', path, err);
 				emitOperationalEvent({
 					source: 'svelte-realtime',
 					component: 'server.cron',

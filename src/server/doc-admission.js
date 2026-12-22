@@ -1,6 +1,7 @@
 import { randomBytes as runtimeRandomBytes, randomFloat, monotonicNow, setTimer, clearTimer, setImmediateTimer } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
+import { _report } from './reporter.js';
 
 // Admission for documents with a validator or a shared store. Both decide on
 // an isolated copy of the document, and a store answers over the network, so
@@ -167,9 +168,7 @@ export function reportDocFailure(config, error, topic, op) {
 		message: 'A document admission hook failed. Check the document policy and storage hooks.',
 		attributes: { op }
 	}, { error, topic });
-	if (config.onError) {
-		try { Promise.resolve(config.onError(error, { topic, op })).catch(() => {}); } catch {}
-	}
+	_report(config, 'onError', error, { topic, op });
 }
 
 /**

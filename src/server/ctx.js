@@ -25,18 +25,14 @@ import { hasPlatformCapability } from './platform-contract.js';
 import { _plainValue } from './plain-value.js';
 import { _resolveTenant, _tenantTopic, _makeTenantScope, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _isTenancyEnabled, _validTenantId, _sharedTopic, _assertPublishSharedTopic, _assertNotSharedPrefix, _publishShared } from './tenant.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
+import { _report } from './reporter.js';
 
 const multiWorker = Number.isInteger(workerData?.totalWorkers) && workerData.totalWorkers > 1;
 
 // No application value from a failed context is safe to put on the wire or
 // in a diagnostic: tenant validation errors can contain the rejected id.
 export function _contextFailure(path, requestId, err, options) {
-	if (options?.onError) {
-		try {
-			const pending = options.onError(path, err, null);
-			if (pending && typeof pending.then === 'function') Promise.resolve(pending).catch(() => {});
-		} catch {}
-	}
+	_report(options, 'onError', path, err, null);
 	try {
 		emitOperationalEvent({
 			source: 'svelte-realtime', component: 'server.rpc',
@@ -628,7 +624,7 @@ export function _getCtxHelpers(platform) {
 					if (typeof coalesceKey === 'object') _plainValue(coalesceKey, 'live.stream: coalesceBy');
 				} catch (err) {
 					if (c.onError) {
-						try { c.onError(err, null, topic); } catch {}
+						_report(c, 'onError', err, null, topic);
 						return false;
 					}
 					throw err;
@@ -644,7 +640,7 @@ export function _getCtxHelpers(platform) {
 					wireData = data == null ? data : (Array.isArray(data) ? _applyTransform(t.transform, data) : _transformRow(t.transform, data));
 				} catch (err) {
 					if (t.onError) {
-						try { t.onError(err, null, topic); } catch {}
+						_report(t, 'onError', err, null, topic);
 						return false;
 					}
 					throw err;
@@ -662,7 +658,7 @@ export function _getCtxHelpers(platform) {
 					wireData = r.redact(wireData);
 				} catch (err) {
 					if (r.onError) {
-						try { Promise.resolve(r.onError(err, null, topic)).catch(() => {}); } catch {}
+						_report(r, 'onError', err, null, topic);
 						return false;
 					} else {
 						throw err;
@@ -892,7 +888,7 @@ export function _getCtxHelpers(platform) {
 						if (typeof coalesceKey === 'object') _plainValue(coalesceKey, 'live.stream: coalesceBy');
 					} catch (err) {
 						if (c.onError) {
-							try { c.onError(err, null, wireTopic); } catch {}
+							_report(c, 'onError', err, null, wireTopic);
 							continue;
 						}
 						throw err;
@@ -905,7 +901,7 @@ export function _getCtxHelpers(platform) {
 						wireData = rawData == null ? rawData : (Array.isArray(rawData) ? _applyTransform(t.transform, rawData) : _transformRow(t.transform, rawData));
 					} catch (err) {
 						if (t.onError) {
-							try { t.onError(err, null, wireTopic); } catch {}
+							_report(t, 'onError', err, null, wireTopic);
 							continue;
 						}
 						throw err;

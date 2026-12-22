@@ -13,6 +13,7 @@ import { _handlerOf } from './stream-declaration.js';
 import { CALL_HANDLER, CALL_ONE_WAY, CALL_PATH, ON_CALL_REFUSED, _assertRegistrationRevision } from './registration.js';
 import { reportObserverFailure } from './runtime-failure.js';
 import { _serializationError, _reportUnserializableResponse } from './response-serialize.js';
+import { _report } from './reporter.js';
 import { _bindResponseFence, _fenceResponse, _responseFenceFailure } from './response-fence.js';
 import { _subscribeTracked } from './membership.js';
 import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, TENANT_GUARD_REQUIRED, TENANT_GUARD_CLIENT_MESSAGE, _subscribeAnswer } from './subscribe-gate.js';
@@ -1331,16 +1332,8 @@ function _rpcFailure(ws, path, id, ctx, requestId, metricsStart, options, err) {
 
 /** Tell the operator about an error whose text the client never sees. */
 function _reportUnexpected(path, requestId, ctx, options, err) {
-	if (options?.onError) {
-		try { options.onError(path, err, ctx); } catch {}
-	}
+	_report(options, 'onError', path, err, ctx);
 	_reportRpcError(path, requestId, err);
-}
-
-async function _streamLoadFailed(fn, err, ctx, topic) {
-	const onError = fn.__streamOnError;
-	if (!onError) return;
-	try { await onError(err, ctx, topic); } catch {}
 }
 
 /**
@@ -1720,7 +1713,7 @@ async function _rejectOversizedBatch(ws, platform, options, started) {
 			if (issues !== undefined) result.issues = issues;
 			respond(result);
 		} else {
-			if (options?.onError) { try { options.onError(path, err, null); } catch {} }
+			_report(options, 'onError', path, err, null);
 			respond({ ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error' });
 		}
 	} finally {
@@ -2380,12 +2373,12 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		_assertRegistrationRevision(registrationRevision);
 		result = await _runTracked(tracked, fn, ctx, ...streamArgs);
 	} catch (err) {
-		await _streamLoadFailed(fn, err, ctx, topic);
+		_report(fn, '__streamOnError', err, ctx, topic);
 		throw err;
 	}
 	if (tracked?.failure) {
 		subscribedRef.failure = tracked.failure;
-		await _streamLoadFailed(fn, tracked.failure.err, ctx, topic);
+		_report(fn, '__streamOnError', tracked.failure.err, ctx, topic);
 	}
 
 	// A fallback is not the next page: the client keeps its rows and its cursor.
@@ -2417,7 +2410,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		try {
 			resultData = redactor.redact(resultData);
 		} catch (err) {
-			if (redactor.onError) { try { redactor.onError(err, ctx, topic); } catch {} }
+			_report(redactor, 'onError', err, ctx, topic);
 			resultData = null;
 		}
 	}
@@ -2541,7 +2534,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		if (resolved.reason !== undefined) return { id, ..._overloaded(path, resolved, _metricsStart, ws) };
 		if (resolved.failure) {
 			if (options?.onError) {
-				try { options.onError(path, resolved.error, _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, requestId)); } catch {}
+				try { _report(options, 'onError', path, resolved.error, _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, requestId)); } catch {}
 			}
 			_recordRpcMetrics(path, 'INTERNAL_ERROR', _metricsStart);
 			return { id, ...resolved.failure };
@@ -2853,7 +2846,7 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 		}
 		if (resolved.failure) {
 			if (options?.onError) {
-				try { options.onError(path, resolved.error, _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), null, null, requestId)); } catch {}
+				try { _report(options, 'onError', path, resolved.error, _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), null, null, requestId)); } catch {}
 			}
 			_recordRpcMetrics(path, 'INTERNAL_ERROR', _metricsStart);
 			_respond(ws, platform, id, resolved.failure, requestId, path);
@@ -2947,9 +2940,7 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 			if (issues !== undefined) result.issues = issues;
 			_respond(ws, platform, id, result, requestId, path, false, options, ctx);
 		} else {
-			if (options?.onError) {
-				try { options.onError(path, err, ctx); } catch {}
-			}
+			_report(options, 'onError', path, err, ctx);
 			emitOperationalEvent({
 					source: 'svelte-realtime',
 					component: 'server.rpc',
@@ -3259,13 +3250,12 @@ function _respond(ws, platform, correlationId, payload, requestId, paths, isBatc
  * @param {string} path - RPC path (e.g. 'chat/messages')
  * @param {any[]} args - Arguments to pass (excluding ctx)
  * @param {import('svelte-adapter-uws').Platform} platform
- * @param {{ user?: any, fallback?: any, onError?: (err: any) => void }} [options]
+ * @param {{ user?: any, fallback?: any, onError?: (err: any) => void | Promise<void> }} [options]
  * @returns {Promise<any>}
  */
 export async function __directCall(path, args, platform, options) {
 	const hasFallback = options ? ('fallback' in options) : false;
 	const fallback = hasFallback ? options.fallback : undefined;
-	const onError = options && typeof options.onError === 'function' ? options.onError : null;
 
 	_enterInFlight();
 	try {
@@ -3292,9 +3282,7 @@ export async function __directCall(path, args, platform, options) {
 			message: 'A direct live-function call failed and returned its configured fallback.',
 			attributes: { path, error: diagnosticError(err) }
 		});
-		if (onError) {
-			try { onError(err); } catch {}
-		}
+		_report(options, 'onError', err);
 		return fallback;
 	} finally {
 		_exitInFlight();
@@ -3418,10 +3406,7 @@ async function _runDirectCall(path, args, platform, options, execution) {
 				_assertRegistrationRevision(registrationRevision);
 				result = await fn(ctx, ...args);
 			} catch (err) {
-				const streamOnError = /** @type {any} */ (fn).__streamOnError;
-				if (streamOnError) {
-					try { await streamOnError(err, ctx, topic); } catch {}
-				}
+				_report(fn, '__streamOnError', err, ctx, topic);
 				throw err;
 			}
 		} finally {
@@ -3452,7 +3437,7 @@ async function _runDirectCall(path, args, platform, options, execution) {
 					result = redactor.redact(result);
 				}
 			} catch (err) {
-				if (redactor.onError) { try { redactor.onError(err, ctx, topic); } catch {} }
+				_report(redactor, 'onError', err, ctx, topic);
 				if (result && typeof result === 'object' && !Array.isArray(result) && 'data' in result && 'hasMore' in result) result = { ...result, data: null };
 				else result = null;
 			}

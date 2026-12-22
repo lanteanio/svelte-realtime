@@ -83,7 +83,7 @@ The reload runs once under one current subscriber's `ctx` and `args` (skipping s
 
 Because the broadcast is shared, `staleAfterMs` and `invalidateOn` require topic-identical loader output: scope the topic per viewer (for example `live.stream((ctx) => 'inbox:' + ctx.user.id, loader, { access: live.access.owner() })`) for viewer-specific data, and do not combine them with per-subscriber pipe transforms such as `pipe.filter` (refused at declaration; a dev heuristic also warns on direct `ctx.user`/`ctx.ws` reads).
 
-`onError(err, ctx, topic)` observes loader failures on initial subscribe, staleness reload and `.load()` during SSR. If the handler itself throws, the server ignores that exception and preserves the original error.
+`onError(err, ctx, topic)` observes loader failures on initial subscribe, staleness reload and `.load()` during SSR. It may be async: the server does not wait for it, ignores its failure and preserves the original error. A publish in the handler does not start the reload that failed again. If it publishes after an `await`, return the promise, as an `async` handler does.
 
 To signal degraded service for a topic, publish a system event from the handler.
 

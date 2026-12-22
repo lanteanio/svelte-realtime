@@ -11,6 +11,7 @@ import { _stripAnyTenantTopic, _isSharedTopic, _SHARED_TOPIC_NS, _TENANT_TOPIC_N
 import { _observeSilentTopicPublish } from './dev-warnings.js';
 import { _isPromised } from './plain-value.js';
 import { createTopicReservations, topicFamily } from './topic-reservations.js';
+import { _report } from './reporter.js';
 
 /** Framework frames do not use an adapter worker's local sequence counter. */
 export const UNSEQUENCED = Object.freeze({ seq: false });
@@ -317,7 +318,7 @@ export function _projectAndRedactOrDrop(topic, data, deferred = true, ownedOutpu
 			entry = _resolveTransform(topic, undefined, ownedOutput);
 			if (entry) data = _applyTransform(entry.transform, data);
 		} catch (error) {
-			if (entry?.onError) { try { Promise.resolve(entry.onError(error, null, topic)).catch(() => {}); } catch {} }
+			if (entry?.onError) _report(entry, 'onError', error, null, topic);
 			else if (!deferred) throw error;
 			return REDACT_DROP;
 		}
@@ -438,7 +439,7 @@ export function _redactOrDrop(topic, data, projection, ownedOutput = false) {
 	try {
 		return e.redact(data);
 	} catch (err) {
-		if (e.onError) { try { Promise.resolve(e.onError(err, null, topic)).catch(() => {}); } catch {} }
+		_report(e, 'onError', err, null, topic);
 		return REDACT_DROP;
 	}
 }

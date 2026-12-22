@@ -31,6 +31,7 @@ import { _cancelRetry, _retriesFailure, _runTracked, _scheduleRetry, _trackFallb
 import { _derivedScope, _matchesDerivedScope } from './derived-topic.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { hasPlatformCapability } from './platform-contract.js';
+import { _report } from './reporter.js';
 
 // Seam: the cron leader gate lives in server.js (configureCron). The webhook
 // fan-out in fireWatchers consults it through this getter, injected at init.
@@ -1731,9 +1732,7 @@ function _currentDerivedContext(entry, platform, select = true, cursor = null) {
  * @param {string} path
  */
 export function _reportReactiveError(kind, err, path) {
-	if (state.serverErrorHandler) {
-		try { state.serverErrorHandler(kind, err, { kind, path }); } catch {}
-	}
+	_report(state, 'serverErrorHandler', kind, err, { kind, path });
 }
 
 function _releaseDerivedRun(entry, run, outcome) {

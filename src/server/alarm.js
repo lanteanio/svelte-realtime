@@ -27,6 +27,7 @@ import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { _bgClock, _bgCount, _bgDone, _bgInflight } from './background-metrics.js';
 import { _validTenantId, _topicInTenant, _isSharedTopic } from './tenant.js';
+import { _report } from './reporter.js';
 
 /**
  * @typedef {{ alarmId?: string, path?: string, tenantId?: string | null, traceContext?: { traceparent: string, tracestate?: string } }} AlarmMeta
@@ -682,9 +683,7 @@ async function _invokeAlarm(wireTopic, onAlarm, meta, fire = null) {
 		outcome = 'ok';
 		return true;
 	} catch (err) {
-		if (state.serverErrorHandler) {
-			try { state.serverErrorHandler(wireTopic, err); } catch { /* observer-only */ }
-		}
+		_report(state, 'serverErrorHandler', wireTopic, err);
 		emitOperationalEvent({
 			source: 'svelte-realtime',
 			component: 'server.alarm',

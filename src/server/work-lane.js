@@ -3,6 +3,7 @@ import { setIntervalTimer, clearIntervalTimer, monotonicNow } from '../shared/ru
 import { state } from './state.js';
 import { _leaveLocks, _mayHoldLock } from './lock-signal.js';
 import { _bgDone, _bgCount, _bgTotals, _bgChanged, _bgQueuedAt, _bgQueueWaiting, _bgQueueIdle } from './background-metrics.js';
+import { _report } from './reporter.js';
 
 // Bounded execution for work a publish schedules off its own path: effect
 // handlers and outbound webhook deliveries. Each effect and each outbound
@@ -350,9 +351,7 @@ function _handlers(lane, tick, startedAt) {
  * @param {unknown} err
  */
 function _reportRejection(lane, err) {
-	if (lane.onError) {
-		try { lane.onError(err); } catch {}
-	}
+	_report(lane, 'onError', err);
 }
 
 /**

@@ -1,6 +1,7 @@
 // @ts-check
 import { _IS_DEV } from './env.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
+import { _report } from './reporter.js';
 
 const IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
@@ -97,9 +98,7 @@ export function _findUnserializableLocation(envelope) {
  * @param {any} ctx
  */
 export function _reportUnserializableResponse(component, path, requestId, err, envelope, onError, ctx) {
-	if (onError) {
-		try { onError(path, err, ctx); } catch {}
-	}
+	_report({ onError }, 'onError', path, err, ctx);
 	// The lines after the first name the properties of a cycle, and a record
 	// keyed by user has its data there.
 	const reason = diagnosticErrorMessage(err).split('\n', 1)[0];

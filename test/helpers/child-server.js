@@ -15,7 +15,7 @@ export async function startChildServer(source) {
 		${source}
 		const server = await createTestServer({ handler });
 		console.log('URL ' + server.wsUrl);
-	`], { env: { ...process.env, NODE_ENV: 'production' }, stdio: ['ignore', 'pipe', 'pipe'] });
+	`], { env: { ...process.env, NODE_ENV: 'production', NODE_OPTIONS: '--unhandled-rejections=strict' }, stdio: ['ignore', 'pipe', 'pipe'] });
 	let output = '';
 	child.stdout.on('data', chunk => { output += chunk; });
 	child.stderr.on('data', chunk => { output += chunk; });
@@ -45,7 +45,7 @@ export async function startChildServer(source) {
 		stop,
 		output: () => output,
 		alive: () => child.exitCode === null && child.signalCode === null,
-		/** A socket of its own: sends one request and resolves with its answer. */
+		/** A socket of its own: sends one request and resolves with its answer. `send` sends a string or bytes as they are. */
 		async connect() {
 			const socket = new WebSocket(url);
 			sockets.add(socket);
@@ -53,7 +53,7 @@ export async function startChildServer(source) {
 				socket.addEventListener('open', resolve);
 				socket.addEventListener('error', () => reject(new Error('No connection to ' + url)));
 			})]);
-			return (/** @type {{ rpc: string, id: string, args?: any[], stream?: boolean }} */ request) => Promise.race([gone, new Promise(resolve => {
+			const ask = (/** @type {{ rpc: string, id: string, args?: any[], stream?: boolean }} */ request) => Promise.race([gone, new Promise(resolve => {
 				socket.addEventListener('message', ({ data }) => {
 					const frame = JSON.parse(data);
 					if (frame.event === request.id) resolve(frame.data);
@@ -61,6 +61,7 @@ export async function startChildServer(source) {
 				// Dispatch reads the kind of a frame from its first key.
 				socket.send(JSON.stringify({ ...request, args: request.args ?? [] }));
 			})]);
+			return Object.assign(ask, { send: (/** @type {string | Uint8Array} */ frame) => socket.send(frame), close: () => socket.close() });
 		}
 	};
 }

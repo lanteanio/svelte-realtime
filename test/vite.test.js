@@ -2311,7 +2311,7 @@ export const items = live.stream('items', async (ctx): Promise<Item[]> => [], { 
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('$Client.StreamStore<$Server.StreamValue<__Live["items"]> | undefined>');
-		expect(content).toContain('load<Args extends any[] | []>(platform: any, options?: { args?: $Server.StreamLoadArgs<Args, $Server.StreamClientArgs<__Live["items"]>>; user?: import(\'svelte-realtime/server\').RegisteredUser; fallback?: any; onError?: (err: any) => void }): Promise<$Server.StreamLoadResult<__Live["items"]>>');
+		expect(content).toContain('load<Args extends any[] | []>(platform: any, options?: { args?: $Server.StreamLoadArgs<Args, $Server.StreamClientArgs<__Live["items"]>>; user?: import(\'svelte-realtime/server\').RegisteredUser; fallback?: any; onError?: (err: any) => void | Promise<void> }): Promise<$Server.StreamLoadResult<__Live["items"]>>');
 	});
 
 	it('generates .load() type on dynamic stream declarations', () => {
@@ -2331,7 +2331,7 @@ export const notes = live.stream(
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('(...args: $Server.StreamClientArgs<__Live["notes"]>) => $Client.StreamStore<$Server.StreamValue<__Live["notes"]> | undefined>');
-		expect(content).toContain('load<Args extends any[] | []>(platform: any, options?: { args?: $Server.StreamLoadArgs<Args, $Server.StreamClientArgs<__Live["notes"]>>; user?: import(\'svelte-realtime/server\').RegisteredUser; fallback?: any; onError?: (err: any) => void }): Promise<$Server.StreamLoadResult<__Live["notes"]>>');
+		expect(content).toContain('load<Args extends any[] | []>(platform: any, options?: { args?: $Server.StreamLoadArgs<Args, $Server.StreamClientArgs<__Live["notes"]>>; user?: import(\'svelte-realtime/server\').RegisteredUser; fallback?: any; onError?: (err: any) => void | Promise<void> }): Promise<$Server.StreamLoadResult<__Live["notes"]>>');
 	});
 
 	it('generates .load() type on JS stream declarations', () => {
@@ -2346,7 +2346,7 @@ export const feed = live.stream('feed', async (ctx) => [], { merge: 'latest' });
 		plugin.buildStart();
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
-		expect(content).toContain('$Client.StreamStore<$Server.StreamValue<__Live["feed"], true> | undefined> & { load<Args extends any[] | []>(platform: any, options?: { args?: $Server.StreamLoadArgs<Args, $Server.JsClientArgs<$Server.StreamClientArgs<__Live["feed"]>>>; user?: import(\'svelte-realtime/server\').RegisteredUser; fallback?: any; onError?: (err: any) => void }): Promise<$Server.StreamLoadResult<__Live["feed"], true>> }');
+		expect(content).toContain('$Client.StreamStore<$Server.StreamValue<__Live["feed"], true> | undefined> & { load<Args extends any[] | []>(platform: any, options?: { args?: $Server.StreamLoadArgs<Args, $Server.JsClientArgs<$Server.StreamClientArgs<__Live["feed"]>>>; user?: import(\'svelte-realtime/server\').RegisteredUser; fallback?: any; onError?: (err: any) => void | Promise<void> }): Promise<$Server.StreamLoadResult<__Live["feed"], true>> }');
 	});
 
 	it('generates .load() type on channel declarations', () => {
@@ -2376,7 +2376,7 @@ export const feed = live.stream('feed', async () => []);
 		plugin.buildStart();
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
-		expect(content).toContain('fallback?: any; onError?: (err: any) => void');
+		expect(content).toContain('fallback?: any; onError?: (err: any) => void | Promise<void>');
 	});
 });
 

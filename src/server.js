@@ -10,6 +10,7 @@ import {
 	randomBytes,
 	setTimer,
 	setIntervalTimer,
+	setImmediateTimer,
 	clearTimer,
 	clearIntervalTimer,
 	microtask,
@@ -186,6 +187,7 @@ export { WRAPPED_FOR_REPLAY, _resetReplayRouting };
 export { assert, fatal, setFatalSink, resetFatalSink, getAssertionCounters, _resetAssertCounters } from './shared/assert.js';
 export { colorForKey, hueForKey } from './shared/color.js';
 import { createShortCode } from './shared/short-code.js';
+import { _report } from './server/reporter.js';
 import { configureDeliveryAuthorization, ensureDeliveryAuthorization, guardDeliveryAuthorization, abandonDeliveryAuthorization, forgetDeliverySubscription } from './server/delivery-authorization.js';
 export { LiveError };
 export { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers };
@@ -1095,11 +1097,10 @@ class _RerunFailure {
  * @param {any} run The completed run, when the failure came after it
  * @param {string} topic
  */
-async function _reportReloadFailure(failure, run, topic) {
-	const rerun = failure instanceof _RerunFailure;
-	const onError = (rerun ? failure.fn : run?.fn)?.__streamOnError;
-	if (!onError) return;
-	try { await onError(rerun ? failure.err : failure, rerun ? failure.ctx : run?.ctx ?? null, topic); } catch {}
+function _reportReloadFailure(failure, run, topic) {
+	return failure instanceof _RerunFailure
+		? _report(failure.fn, '__streamOnError', failure.err, failure.ctx, topic)
+		: _report(run?.fn, '__streamOnError', failure, run?.ctx ?? null, topic);
 }
 
 /**
@@ -1121,9 +1122,8 @@ function _publishReload(fn, topic, platform, result) {
 	if (initTransform) finalData = _applyTransform(initTransform, finalData);
 	const redactor = /** @type {any} */ (fn).__streamPiiRedact;
 	if (redactor && finalData != null) {
-		// Fail-closed: a throwing redactor must never broadcast un-redacted
-		// reload data, so skip the publish entirely.
-		try { finalData = redactor(finalData); } catch { return; }
+		// A throwing redactor fails the reload, so nothing un-redacted goes out.
+		finalData = redactor(finalData);
 	}
 	const topicRedactor = _resolveRedactor(topic);
 	if (topicRedactor && topicRedactor.redact !== redactor) {
@@ -1267,7 +1267,15 @@ function _invalidationReload(watcher, pendingOrigin) {
 			else if (run) _publishReload(run.fn, watcher.topic, run.platform, run.result);
 		} catch (failure) {
 			heldBack = failure instanceof _RerunFailure && _retriesFailure(failure.fn, failure.err);
-			await _reportReloadFailure(failure, run, watcher.topic);
+			// What the reporter publishes belongs to this reload until the reporter
+			// has settled, which may be long after the reload, and until the effects
+			// of those publishes had a turn.
+			/** @type {{ path: symbol[] | null }} */
+			const reporter = { path: frame.path };
+			const settled = _invalidationOrigin.run(reporter, () => _reportReloadFailure(failure, run, watcher.topic));
+			const release = () => setImmediateTimer(() => { reporter.path = null; });
+			if (settled) settled.then(release);
+			else release();
 		} finally {
 			// A timer or listener created inside the loader can publish
 			// independently after the run that created it finishes.
@@ -1362,7 +1370,7 @@ async function _staleReload(topic) {
 		run = await _rerunStreamLoader(topic, entry.bindings, 'staleAfterMs');
 		if (run && !run.fallback) _publishReload(run.fn, topic, run.platform, run.result);
 	} catch (failure) {
-		await _reportReloadFailure(failure, run, topic);
+		_reportReloadFailure(failure, run, topic);
 	} finally {
 		entry.reloading = false;
 		// Re-arm only if this entry is still registered. The last

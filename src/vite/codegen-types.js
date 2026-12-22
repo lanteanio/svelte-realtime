@@ -13,7 +13,7 @@ import { RPC_EXPORT_PATTERNS, STREAM_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_
 // (mirrors the internal `__directCall` options type in server.d.ts).
 /** @param {string} [args] */
 function loadOptions(args = 'any[]') {
-	return `{ args?: ${args}; user?: import('svelte-realtime/server').RegisteredUser; fallback?: any; onError?: (err: any) => void }`;
+	return `{ args?: ${args}; user?: import('svelte-realtime/server').RegisteredUser; fallback?: any; onError?: (err: any) => void | Promise<void> }`;
 }
 const LOAD_OPTS = loadOptions();
 const RPC_STUB = "ReturnType<typeof import('svelte-realtime/client').__rpc>";

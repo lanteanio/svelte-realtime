@@ -1426,8 +1426,9 @@ export interface StreamOptions<
 	 * Receives the thrown error, the `ctx` available at the call site,
 	 * and the resolved topic string when available.
 	 *
-	 * Observer-only: errors thrown inside `onError` are silently
-	 * swallowed so a buggy logger never breaks the original error path.
+	 * Observer-only: it may be async, nobody waits for it, and a throw or
+	 * a rejection is ignored, so a buggy logger never breaks the original
+	 * error path.
 	 * The original error continues to propagate to the caller (or, on
 	 * stale-reload, drives the timer re-arm). Sibling to the global
 	 * `onError` setter - per-stream observers fire alongside the
@@ -1465,9 +1466,10 @@ export interface HandleRpcOptions {
 	/**
 	 * Called when an RPC handler throws a non-LiveError or context creation fails.
 	 * Context creation failures pass null because no LiveContext was admitted.
-	 * Use for server-side error reporting (Sentry, logging, etc.).
+	 * Use for server-side error reporting (Sentry, logging, etc.). It may be
+	 * async: nobody waits for it, and its own failure is ignored.
 	 */
-	onError?(path: string, error: unknown, ctx: LiveContext | null): void;
+	onError?(path: string, error: unknown, ctx: LiveContext | null): void | Promise<void>;
 
 	/**
 	 * Maximum nesting depth allowed in an inbound RPC envelope. Envelopes
@@ -1520,9 +1522,10 @@ export interface CreateMessageOptions {
 	/**
 	 * Called when an RPC handler throws a non-LiveError or context creation fails.
 	 * Context creation failures pass null because no LiveContext was admitted.
-	 * Use for server-side error reporting (Sentry, logging, etc.).
+	 * Use for server-side error reporting (Sentry, logging, etc.). It may be
+	 * async: nobody waits for it, and its own failure is ignored.
 	 */
-	onError?(path: string, error: unknown, ctx: LiveContext | null): void;
+	onError?(path: string, error: unknown, ctx: LiveContext | null): void | Promise<void>;
 
 	/**
 	 * Called when a non-RPC text frame parses as a JSON object envelope.
@@ -5053,10 +5056,11 @@ export interface SmoothConfig {
 	 * Called once when this instance discards the room record after its last
 	 * entity or local subscriber leaves. Use it to release state keyed by the
 	 * resolved topic. It does not fire for an ownership handoff that keeps local
-	 * subscribers. Synchronous and best-effort: a throwing hook does not stop
-	 * cleanup, and a later join creates a fresh room record.
+	 * subscribers. Best-effort: a throwing hook does not stop cleanup, nothing
+	 * waits for an async one, and a later join creates a fresh room record. A
+	 * throw or a rejection is reported as `smooth.empty.failed`.
 	 */
-	onEmpty?: (topic: string) => void;
+	onEmpty?: (topic: string) => void | Promise<void>;
 	/**
 	 * The topic's wire views: app-owned codec pairs applied at the CLIENT wire
 	 * boundary and nowhere else. `state` packs every state the clients receive
@@ -5627,8 +5631,8 @@ export interface DocConfig {
 	persistOnEmpty?: boolean;
 	/** CRDT garbage collection on the server replica. @default true */
 	gc?: boolean;
-	/** Observe persistence and document admission hook failures. */
-	onError?: (err: unknown, info: { topic: string; op: 'load' | 'store' | 'validate' }) => void;
+	/** Observe persistence and document admission hook failures. Nobody waits for it, and its own failure is ignored. */
+	onError?: (err: unknown, info: { topic: string; op: 'load' | 'store' | 'validate' }) => void | Promise<void>;
 	/** Number of room-identifying args the topic function expects (excluding ctx). @default topicFn.length - 1 */
 	topicArgs?: number;
 	/** Surface addressing scope (`'shared'` shares the document under `__crdt:@s/<logical>` and persists under `@s/<logical>`). @default 'tenant' */
@@ -6209,10 +6213,10 @@ export function __directCall(
 		fallback?: any;
 		/**
 		 * Called with the caught error before the fallback is returned.
-		 * Errors thrown by `onError` itself are silently swallowed so
+		 * Nobody waits for it, and a throw or a rejection is ignored, so
 		 * an observer hook never breaks SSR.
 		 */
-		onError?: (err: any) => void;
+		onError?: (err: any) => void | Promise<void>;
 	}
 ): Promise<any>;
 
@@ -7097,11 +7101,14 @@ export function _clearCron(options?: { preserveSlots?: boolean }): void;
  */
 export function _tickCron(): Promise<void>;
 
-/** For derived recomputations, effects and aggregates, source.path is the registered export path shared by all instances. */
+/**
+ * For derived recomputations, effects and aggregates, source.path is the registered export path shared by all instances.
+ * The handler may be async: nobody waits for it, and its own failure is ignored.
+ */
 export type ServerErrorHandler = (
 	path: string, error: unknown,
 	source?: { readonly kind: 'derived' | 'effect' | 'aggregate'; readonly path: string }
-) => void;
+) => void | Promise<void>;
 
 /**
  * Set a global error handler for server-side errors (cron, effects, derived,

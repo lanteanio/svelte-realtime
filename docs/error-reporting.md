@@ -42,6 +42,12 @@ When error text, a topic or a path is available as a string, these
 diagnostics use a worker-local reference. You can group repeat failures
 on that worker without logging the original text.
 
+## Reporters that fail
+
+Every `onError` on this page, the `onError` of a document and the `onFailure` of an outbound webhook may be async. Nobody waits for it, and a throw or a rejection is ignored. If your monitoring service is down, calls are still answered and the server keeps running.
+
+Most failures also produce an operational event, so they are not lost with the reporter. These reach only the reporter: a failed background reload, a `piiRedact` that throws, a `transform` or `coalesceBy` that throws during a publish, a refused oversized batch, and `live.smooth()` once a standalone handler is set.
+
 ## onError hook
 
 Pass `onError` to `handleRpc` or `createMessage` to report unexpected

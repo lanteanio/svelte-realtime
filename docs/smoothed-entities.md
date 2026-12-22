@@ -509,9 +509,9 @@ In a cluster only the topic owner runs `onTick`. Server entities live with that 
 
 Reserve a key prefix such as `npc:` for server entities. Client identities share the same key space. A matching identity takes control of the entity on sync.
 
-A throwing `onTick` never kills the tick. Off by default.
+A throwing `onTick` never kills the tick. It is synchronous: only a returned `true` requests the next tick, and a rejection is reported like a throw. Off by default.
 
-Free per-room state in `onEmpty(topic)`. The hook runs synchronously once after the instance discards the room when its last entity or local subscriber leaves. A throwing hook cannot interrupt cleanup.
+Free per-room state in `onEmpty(topic)`. The hook runs once after the instance discards the room when its last entity or local subscriber leaves. A hook that throws or rejects cannot interrupt cleanup and is reported as `smooth.empty.failed`.
 
 A handoff with local subscribers keeps the room open. After cleanup, a later join creates a fresh record.
 

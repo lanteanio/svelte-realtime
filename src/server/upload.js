@@ -17,6 +17,7 @@ import { _checkRegistryRateLimit } from './rate-limit.js';
 import { hasPlatformCapability } from './platform-contract.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 import { _serializationError, _reportUnserializableResponse } from './response-serialize.js';
+import { _report } from './reporter.js';
 
 const textDecoder = new TextDecoder();
 
@@ -1315,9 +1316,7 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 				if (issues !== undefined) result.issues = issues;
 				_respondUpload(ws, platform, streamId, result, { path, onError: options?.onError, ctx });
 			} else {
-				if (options?.onError) {
-					try { options.onError(path, err, ctx); } catch {}
-				}
+				_report(options, 'onError', path, err, ctx);
 				emitOperationalEvent({
 					source: 'svelte-realtime',
 					component: 'server.upload',

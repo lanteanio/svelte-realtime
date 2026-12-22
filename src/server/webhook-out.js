@@ -8,6 +8,7 @@ import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnost
 import { _createLane, _laneSubmit, LANE_FAILED, WEBHOOK_MAX_CONCURRENT, WEBHOOK_MAX_QUEUED, LANE_SKIPPED } from './work-lane.js';
 import { LiveError } from './live-error.js';
 import { _bgRetryExhausted, _bgDeadLetterChanged } from './background-metrics.js';
+import { _report } from './reporter.js';
 
 // The generic SSRF-gated, retrying delivery engine now lives in the adapter
 // plugin (svelte-adapter-uws/plugins/webhooks); this module is the realtime glue
@@ -53,14 +54,8 @@ function _reportAdmissionDenied(entry) {
 
 function _reportWebhookOutFailure(entry, err, event, data, attempts, admissionDenied) {
 	const config = entry.config;
-	if (config.onFailure) {
-		try {
-			const r = config.onFailure(err, event, data, attempts);
-			if (r && typeof r.then === 'function') r.catch(() => {});
-		} catch { /* swallow listener errors */ }
-	} else if (state.serverErrorHandler) {
-		try { state.serverErrorHandler('webhook', err); } catch {}
-	}
+	if (config.onFailure) _report(config, 'onFailure', err, event, data, attempts);
+	else _report(state, 'serverErrorHandler', 'webhook', err);
 	if (admissionDenied) {
 		_reportAdmissionDenied(entry);
 		return;
@@ -447,14 +442,8 @@ function _webhookOverflow(entry, lane, topic, event, data) {
 	const config = entry.config;
 	// onFailure is the per-event report. The global handler and the operational
 	// event hear the first rejection of an overflow episode only.
-	if (config.onFailure) {
-		try {
-			const r = config.onFailure(err, event, data, 0);
-			if (r && typeof r.then === 'function') r.catch(() => {});
-		} catch { /* swallow listener errors */ }
-	} else if (first && state.serverErrorHandler) {
-		try { state.serverErrorHandler('webhook', err); } catch {}
-	}
+	if (config.onFailure) _report(config, 'onFailure', err, event, data, 0);
+	else if (first) _report(state, 'serverErrorHandler', 'webhook', err);
 	if (first) {
 		emitOperationalEvent({
 			source: 'svelte-realtime',

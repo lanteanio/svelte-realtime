@@ -23,6 +23,7 @@ import { _platformSource } from './ctx.js';
 import { adapterPackage, getPlatformCapabilities, hasPlatformCapability } from './platform-contract.js';
 import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, DOC_RESYNC_EVENT, isDocRefusal } from '../shared/doc-refusal.js';
 import { _checkOptionNames } from './option-names.js';
+import { _report } from './reporter.js';
 
 // Seam: the shared topic-fn resolver (_callTopicFn) stays in server.js (used by
 // several live.* families); crdt registration reaches it through this, set at init.
@@ -425,9 +426,7 @@ function _assertClusterMount(cfg, platform, name) {
 	const error = reportDeploymentFault('crdt-admission-store', new LiveError('UNAVAILABLE', cfg.label + ': Clustered document validation requires admissionStore'));
 	if (!cfg.reported) {
 		cfg.reported = true;
-		if (cfg.onError) {
-			try { Promise.resolve(cfg.onError(error, { topic: name, op: 'load' })).catch(() => {}); } catch {}
-		}
+		_report(cfg, 'onError', error, { topic: name, op: 'load' });
 	}
 	throw error;
 }
@@ -1267,16 +1266,14 @@ export function _crdtRegister(kind, config) {
 						rec.waiting.add(info.topic);
 						return;
 					}
-					const handler = rec.current.onError;
+					const { current } = rec;
 					// Observe the original failure before the application can mutate info.
 					emitRuntimeFailure({
 						component: 'server.crdt', event: 'doc.persist.failed', severity: 'error',
 						message: realtimeErrorMessage(REALTIME_ERROR_IDS.DOC_PERSIST, ' check the persistence hooks.'),
 						attributes: { op: info.op === 'load' ? 'load' : 'store' }
 					}, { error: err, topic: info.topic });
-					if (typeof handler === 'function') {
-						try { handler(err, info); } catch { /* the host's handler must not break the schedule */ }
-					}
+					_report(current, 'onError', err, info);
 				}
 			});
 			_crdtDecls.set(declKey, rec);
