@@ -296,8 +296,9 @@ export function __rpc(path, defaults) {
 	 * Attach per-call options. Returns a callable bound to those options.
 	 *
 	 * - `idempotencyKey` - the server-side handler must be wrapped with
-	 *   `live.idempotent({...})` for the key to take effect. Calls bound
-	 *   to the same key dedup against each other within a microtask.
+	 *   `live.idempotent({...})` for the key to take effect. Calls with
+	 *   the same key and the same arguments share one request within a
+	 *   microtask. Other arguments go to the server, which refuses them.
 	 * - `timeout` - per-RPC override of the global timeout (default 30s).
 	 *   Use for known-slow queries; the call waits up to `timeout` ms
 	 *   before rejecting with `TIMEOUT`. Per-call `timeout` is ignored
@@ -314,11 +315,12 @@ export function __rpc(path, defaults) {
 			let serialized;
 			try { serialized = _serializeArgs(args, path); }
 			catch (cause) { return _invalidArgs(path, args, cause); }
-			// Dedup only when an idempotency key is bound. Timeout-only calls
+			// Dedup only when an idempotency key is bound, and only the same
+			// arguments: another payload has its own answer. Timeout-only calls
 			// bypass dedup - the longer-waiting caller would otherwise be
 			// rejected at the shorter call's timeout.
 			if (!clientState.batchCollector && idempotencyKey) {
-				const dedupKey = path + '\0K' + idempotencyKey;
+				const dedupKey = _buildDedupKey(path + '\0K' + idempotencyKey, args, serialized);
 				const existing = _dedupMap.get(dedupKey);
 				if (existing) {
 					_warnCoalesceOnce(path);

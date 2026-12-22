@@ -10,6 +10,8 @@ const [a, b] = await Promise.all([
 ]);
 ```
 
+Calls made with [`.with({ idempotencyKey })`](idempotency.md) are merged only if the key and the arguments are the same. With other arguments each call is sent, and `live.idempotent` refuses the later one with `IDEMPOTENCY_KEY_REUSED`.
+
 To bypass deduplication and force a fresh request:
 
 ```js

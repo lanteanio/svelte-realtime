@@ -139,14 +139,17 @@ export interface RpcClientHelpers<
 	 *
 	 * - `idempotencyKey` is forwarded in the wire envelope; the server-side
 	 *   handler must be wrapped with `live.idempotent({...})` for the key
-	 *   to take effect. Calls made via `.with({ idempotencyKey })` dedup
-	 *   against each other within a microtask under that key, independent
-	 *   of the default `(path, args)` dedup.
+	 *   to take effect. Calls with the same key and the same arguments
+	 *   share one request within a microtask, apart from calls without a
+	 *   key. Use a new key for each operation: the server refuses a key
+	 *   that comes with other arguments with `IDEMPOTENCY_KEY_REUSED`.
 	 * - `timeout` overrides the global RPC timeout (default 30s) for this
 	 *   call only. Use for known-slow queries; the call waits up to
 	 *   `timeout` ms before rejecting with `RpcError('TIMEOUT', ...)`.
 	 *   Per-call `timeout` is ignored inside `batch(fn)` - the
-	 *   batch-level timer governs all collected calls there.
+	 *   batch-level timer governs all collected calls there. The server
+	 *   keeps its own budget: declare a slow function with
+	 *   `live(fn, { timeout })`, which sets both ends.
 	 *
 	 * Calling `.with({})` (or omitting both options) returns the base
 	 * callable unchanged.
@@ -158,11 +161,14 @@ export interface RpcClientHelpers<
 	 * const draft = { key: crypto.randomUUID(), order: { sku: 'A-1', quantity: 1 } };
 	 * const submit = () => createOrder.with({ idempotencyKey: draft.key })(draft.order);
 	 *
-	 * // Long-running query: wait up to 2 minutes
-	 * const report = await generateReport.with({ timeout: 120_000 })(params);
+	 * // Slow query, on the server: both ends wait up to 2 minutes
+	 * export const generateReport = live(runReport, { timeout: 120_000 });
+	 *
+	 * // Wait up to 10 seconds for this one call. The server's budget stays.
+	 * const report = await generateReport.with({ timeout: 10_000 })(params);
 	 *
 	 * // Both at once
-	 * await charge.with({ idempotencyKey: 'k1', timeout: 90_000 })(payload);
+	 * await charge.with({ idempotencyKey: crypto.randomUUID(), timeout: 90_000 })(payload);
 	 * ```
 	 */
 	with: (opts: { idempotencyKey?: string; timeout?: number }) => Fn;

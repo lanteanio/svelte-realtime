@@ -7880,6 +7880,19 @@ describe('__rpc() dedup-coalesce dev-warn', () => {
 		simulateRpcResponse(sendQueuedFn.mock.calls[1][0].id, { ok: true, data: 'ok' });
 	});
 
+	it.each([
+		['one string', ['a'], ['b']], ['one number', [10], [25]], ['an object', [{ amount: 10 }], [{ amount: 25 }]],
+		['more arguments', ['a', 1], ['a', 2]], ['no argument', [], [null]], ['a type', ['1'], [1]]
+	])('sends keyed calls with other arguments apart and does not warn: %s', (_name, first, second) => {
+		const bound = __rpc('promo/apart').with({ idempotencyKey: 'k-1' });
+		const calls = [bound(...first), bound(...second)];
+		expect(calls[0]).not.toBe(calls[1]);
+		expect(bound(...first)).toBe(calls[0]);
+		expect(sendQueuedFn.mock.calls.map(([frame]) => [frame.idempotencyKey, frame.args])).toEqual([['k-1', first], ['k-1', second]]);
+		expect(warnSpy).toHaveBeenCalledTimes(1); // for the repeated first call
+		for (const [frame] of sendQueuedFn.mock.calls) simulateRpcResponse(frame.id, { ok: true, data: 'ok' });
+	});
+
 	it('also warns on .with({ idempotencyKey }) coalesce on the same path', async () => {
 		const claim = __rpc('promo/claim');
 		const bound = claim.with({ idempotencyKey: 'k-1' });
