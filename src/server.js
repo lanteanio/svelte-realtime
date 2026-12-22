@@ -71,7 +71,8 @@ import {
 	_aggregateBySource,
 	_aggregateByTopic,
 	_watchedTopics,
-	_dynamicDerivedByFn
+	_dynamicDerivedByFn,
+	_openDerived
 } from './server/state.js';
 import { _IS_DEV } from './server/env.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from './error-registry.js';
@@ -106,12 +107,12 @@ import { _setBus, _getBus } from './server/bus.js';
 import { startWatcherSources, stopWatcherSources, refreshWatcherSources } from './server/watcher-sources.js';
 import { _publishTransformedAndRedacted, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
-import { _pruneWatchedTopic, _stopDerivedEntry, _stopEffectEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, _deliverEarly, _deliverRestored, installReactive } from './server/reactive.js';
+import { _pruneWatchedTopic, _unwatchDerived, _reopenDerived, _stopDerivedEntry, _stopEffectEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, _deliverEarly, _deliverRestored, installReactive } from './server/reactive.js';
 import { _validateLaneTimeout } from './server/work-lane.js';
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtCurrentConfigs, _saveDocsOnShutdown, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothDropForReload, _smoothRestoreForReload, _smoothLiteralTopics, installSmooth } from './server/smooth.js';
 import { _reportEarlyLost } from './server/early-events.js';
-import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload as _beginReload, _isHmrReloading, _waitForHmrReload } from './server/lazy.js';
+import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload as _beginReload, _isHmrReloading, _loadForEvents, _waitForHmrReload } from './server/lazy.js';
 export { _isHmrReloading };
 export function _beginHmrReload(timeoutMs) {
 	const finish = _beginReload(timeoutMs);
@@ -120,6 +121,8 @@ export function _beginHmrReload(timeoutMs) {
 		if (!_isHmrReloading()) {
 			_holdTransforms(null);
 			refreshWatcherSources();
+			// The load for open views gives up when a reload takes too long.
+			if (_openDerived.size > 0) _loadForEvents();
 		}
 	};
 }
@@ -5743,21 +5746,10 @@ function _removeDerivedRegistration(path) {
 	const prev = derivedRegistry.get(path);
 	if (!prev) return;
 	if (prev.dynamic) {
-		if (_dynamicDerivedByFn.get(prev.fn) === prev) _dynamicDerivedByFn.delete(prev.fn);
-		if (prev.instances) {
-			for (const inst of prev.instances.values()) {
-				_stopDerivedEntry(inst);
-				for (const src of inst.resolvedSources || []) {
-					const set = _derivedBySource.get(src);
-					if (set) {
-						set.delete(inst);
-						if (set.size === 0) {
-							_derivedBySource.delete(src);
-							_pruneWatchedTopic(src);
-						}
-					}
-				}
-			}
+		for (const fn of [prev.fn, ...prev.fns]) if (_dynamicDerivedByFn.get(fn) === prev) _dynamicDerivedByFn.delete(fn);
+		for (const inst of prev.instances.values()) {
+			_stopDerivedEntry(inst);
+			_unwatchDerived(inst);
 		}
 	} else {
 		_stopDerivedEntry(prev);
@@ -5799,6 +5791,8 @@ export function __registerDerived(path, fn) {
 	const timeoutMs = /** @type {any} */ (fn).__derivedTimeoutMs;
 	const replay = Boolean(/** @type {any} */ (fn).__replay);
 	if (/** @type {any} */ (fn).__derivedDynamic) {
+		const existing = derivedRegistry.get(path);
+		const previous = existing?.fn === fn ? existing : _openDerived.get(path);
 		_removeDerivedRegistration(path);
 		const sourceFactory = /** @type {any} */ (fn).__derivedSourceFactory;
 		const debounce = /** @type {any} */ (fn).__derivedDebounce || 0;
@@ -5808,11 +5802,12 @@ export function __registerDerived(path, fn) {
 
 		const entry = {
 			id: path, sources: null, sourceFactory, fn, _declaration: fn, topic: topicFn, snapshotEvent, replay,
-			debounce, leaderOnly: Boolean(/** @type {any} */ (fn).__derivedLeaderOnly), timeoutMs, timer: null, dynamic: true, instances: new Map()
+			debounce, leaderOnly: Boolean(/** @type {any} */ (fn).__derivedLeaderOnly), timeoutMs, timer: null, dynamic: true, instances: new Map(), fns: new Set()
 		};
 		derivedRegistry.set(path, entry);
 		_dynamicDerivedByFn.set(fn, entry);
 		_hasDynamicDerived = true;
+		if (previous) _reopenDerived(entry, previous);
 		return;
 	}
 
@@ -6004,6 +5999,8 @@ export function _prepareHmr() {
 		const entries = e.instances ? e.instances.values() : [e];
 		for (const entry of entries) _stopDerivedEntry(entry);
 	}
+	for (const [path, entry] of derivedRegistry) if (entry.instances?.size) _openDerived.set(path, entry);
+	for (const [path, entry] of _openDerived) if (entry.instances.size === 0) _openDerived.delete(path);
 	for (const e of effectRegistry.values()) _stopEffectEntry(e);
 	for (const e of aggregateRegistry.values()) {
 		_dropGenerationWait(e);
@@ -6031,7 +6028,7 @@ export function _prepareHmr() {
 
 	// Clear lazy queue and reset lazy init state
 	_lazyQueue.length = 0;
-	_resetLazy();
+	_resetLazy(_openDerived.size > 0);
 	// A reload can fix a module that failed before, so its next failure reports.
 	_clearLoadFailureReports();
 	// Clear all registries and lookup maps
@@ -6070,6 +6067,8 @@ export function _prepareHmr() {
 	_streamsWithUnsubscribe.clear();
 	_hasDynamicDerived = false;
 	_dynamicDerivedByFn.clear();
+	// A view can close before its stream registers again.
+	for (const entry of _openDerived.values()) for (const fn of entry.fns) _dynamicDerivedByFn.set(fn, entry);
 	state.activateDerivedCalled = false;
 	state.warnedActivateDerived = false;
 
@@ -6141,18 +6140,7 @@ export function _restoreHmr(snap) {
 		if (v.dynamic) {
 			_hasDynamicDerived = true;
 			_dynamicDerivedByFn.set(v.fn, v);
-			if (v.instances) {
-				for (const inst of v.instances.values()) {
-					inst.timer = null;
-					inst.active = true;
-					for (const src of inst.resolvedSources) {
-						let set = _derivedBySource.get(src);
-						if (!set) { set = new Set(); _derivedBySource.set(src, set); }
-						set.add(inst);
-						_watchedTopics.add(src);
-					}
-				}
-			}
+			_reopenDerived(v, _openDerived.get(k) || v);
 		} else {
 			v.active = true;
 			for (const src of v.sources) {

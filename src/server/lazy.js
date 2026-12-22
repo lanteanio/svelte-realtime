@@ -289,8 +289,11 @@ export function _snapshotLazyQueue() {
 	return [...pending, ..._lazyQueue];
 }
 
-/** Reset lazy init state for HMR teardown (staying _prepareHmr cannot assign imported bindings). */
-export function _resetLazy() {
+/**
+ * Reset lazy init state for HMR teardown (staying _prepareHmr cannot assign imported bindings).
+ * @param {boolean} [load] Load the next registry without waiting for a call
+ */
+export function _resetLazy(load = false) {
 	_lazyGeneration++;
 	_activeQueue = null;
 	_lazyWatchers.clear();
@@ -299,5 +302,5 @@ export function _resetLazy() {
 	_loadingForEvents = false;
 	_reloadEarly();
 	// The next registry receives the events that wait, or releases them.
-	if (_hasEarly()) microtask(_loadForEvents);
+	if (load || _hasEarly()) microtask(_loadForEvents);
 }

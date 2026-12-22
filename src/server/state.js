@@ -349,6 +349,13 @@ export const _presenceRef = new (class PresenceRefs extends Map {
 /** @type {Map<Function, object>} O(1) lookup from fn reference to dynamic derived registry entry */
 export const _dynamicDerivedByFn = new Map();
 
+/**
+ * Derived streams with dynamic sources that had open views at the last
+ * development reload, by path. Their next registration takes the views over.
+ * @type {Map<string, any>}
+ */
+export const _openDerived = new Map();
+
 /** @type {Map<string, Set<any>>} Source topic -> derived entries that watch it */
 export const _derivedBySource = new Map();
 

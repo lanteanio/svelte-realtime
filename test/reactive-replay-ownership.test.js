@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from 'vitest';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
 import {
-	live, __register, __registerAggregate, __registerDerived, _activateDerived, handleRpc,
+	live, __register, __registerAggregate, __registerDerived, _activateDerived, close, handleRpc,
 	_prepareHmr, _resetAggregates, _resetRedactRegistry, _resetReplayRouting, setCronPlatform
 } from '../src/server.js';
 import { state } from '../src/server/state.js';
@@ -64,7 +64,8 @@ it.each([false, true])('uses the configured derived replay setting (%s) and igno
 	const dynamic = live.derived(() => ['votes'], () => ({ count: 2 }), { scope, replay });
 	__register('stats/detail', dynamic);
 	__registerDerived('stats/detail', dynamic);
-	handleRpc(mockWs({ id: 'alice' }), toArrayBuffer({ rpc: 'stats/detail', args: [], stream: true, id: 'join' }), platform);
+	const ws = mockWs({ id: 'alice' });
+	handleRpc(ws, toArrayBuffer({ rpc: 'stats/detail', args: [], stream: true, id: 'join' }), platform);
 	const reply = () => platform.sent.find(p => p.event === 'join' && p.data?.ok)?.data;
 	await expect.poll(reply, { interval: 5 }).toBeDefined();
 	platform.publish('@s/votes', 'add', { id: 1 });
@@ -74,4 +75,5 @@ it.each([false, true])('uses the configured derived replay setting (%s) and igno
 		const retained = await platform.replay.since(topic, 0);
 		expect(retained.map(item => item.data)).toEqual(replay ? [{ count }] : []);
 	}
+	close(ws, { platform });
 });

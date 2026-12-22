@@ -2225,6 +2225,7 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 	const streamScope = /** @type {any} */ (fn).__streamScope;
 	const isShared = streamScope === 'shared';
 
+	entry.fns.add(fn);
 	const existing = entry.instances.get(resolvedTopic);
 	if (existing) {
 		existing.refCount++;
@@ -2275,12 +2276,59 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 	};
 
 	entry.instances.set(resolvedTopic, instance);
+	_watchDerived(instance);
+}
 
-	for (const src of resolvedSources) {
+/**
+ * Hand the open views of a stream with dynamic sources to its registration
+ * after a development reload, and compute their values again. A subscriber
+ * leaves through the function it subscribed with, so `fns` keeps those.
+ * @param {any} entry @param {any} previous
+ */
+export function _reopenDerived(entry, previous) {
+	entry.instances = previous.instances;
+	if (entry.instances.size === 0) return;
+	entry.fns = previous.fns;
+	for (const fn of entry.fns) _dynamicDerivedByFn.set(fn, entry);
+	const platform = state.derivedPlatform;
+	for (let [topic, instance] of entry.instances) {
+		if (instance.fn !== entry.fn) {
+			const { fn, snapshotEvent, replay, debounce, leaderOnly, timeoutMs } = entry;
+			// A copy, because calls of the old function that hang still count in the old instance.
+			instance = { ...instance, fn, snapshotEvent, replay, debounce, leaderOnly, timeoutMs, abandoned: 0 };
+			entry.instances.set(topic, instance);
+			try { instance.resolvedSources = _resolveDerivedSources(fn.__streamScope, instance.tenantId, entry.sourceFactory(...instance.args)) || []; }
+			catch (err) {
+				instance.resolvedSources = [];
+				_reportReactiveError('derived', err, entry.id);
+			}
+		}
+		instance.active = true;
+		_watchDerived(instance);
+		if (platform) _triggerDerived(instance, platform, 1);
+	}
+}
+
+/** @param {any} instance */
+function _watchDerived(instance) {
+	for (const src of instance.resolvedSources) {
 		let set = _derivedBySource.get(src);
 		if (!set) { set = new Set(); _derivedBySource.set(src, set); }
 		set.add(instance);
 		_watchedTopics.add(src);
+	}
+}
+
+/** @param {any} instance */
+export function _unwatchDerived(instance) {
+	for (const src of instance.resolvedSources) {
+		const set = _derivedBySource.get(src);
+		if (!set) continue;
+		set.delete(instance);
+		if (set.size === 0) {
+			_derivedBySource.delete(src);
+			_pruneWatchedTopic(src);
+		}
 	}
 }
 
@@ -2320,18 +2368,7 @@ export function _deactivateDynamicDerived(fn, resolvedTopic, ctx) {
 	instance.refCount--;
 	if (instance.refCount > 0) return;
 	_stopDerivedEntry(instance);
-
-	for (const src of instance.resolvedSources) {
-		const set = _derivedBySource.get(src);
-		if (set) {
-			set.delete(instance);
-			if (set.size === 0) {
-				_derivedBySource.delete(src);
-				_pruneWatchedTopic(src);
-			}
-		}
-	}
-
+	_unwatchDerived(instance);
 	entry.instances.delete(resolvedTopic);
 }
 

@@ -15,6 +15,11 @@ clients reconnect automatically within a few seconds. Streams keep
 their last data on screen until they have [subscribed again](reconnection.md)
 to the new handlers.
 
+An open `live.derived()` stream with
+[dynamic sources](derived-streams.md#dynamic-derived-streams) moves to the
+new handlers without subscribing again. It computes its value once after each
+save, so an edited function shows its result at once.
+
 Vite updates `*.shared.js` and `*.shared.ts` like other modules. If a
 handler imports the shared file, the plugin also registers the handlers
 again.
@@ -34,4 +39,6 @@ other handler type.
 
 If a syntax error prevents the reload, the plugin restores the previous
 handlers so the server can keep serving requests. Fix the error and save
-the file again.
+the file again. If you save another file in the meantime, a handler of the
+broken file that was not called since its last good save answers
+`INTERNAL_ERROR` until the file is fixed.
