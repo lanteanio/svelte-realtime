@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { live, _clearCron, _tickCron, setCronPlatform } from '../src/server.js';
+import { live, LiveError, _clearCron, _tickCron, setCronPlatform } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 import { _generateRegistry } from '../src/vite/codegen-registry.js';
 
@@ -329,4 +329,206 @@ it('runs a shared cron and RPC through the generated registry', async () => {
 			runtime.setCronPlatform(null);
 		}
 	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+const wrappers = [
+	['live', fn => live(fn)],
+	['live.binary', fn => live.binary(fn)],
+	['live.upload', fn => live.upload(fn)],
+	['live.public', fn => live.public(fn)],
+	['live.deprecate', fn => live.deprecate(fn, {})],
+	['live.cron', fn => live.cron('* * * * *', 'feed', fn)],
+	['live() twice', fn => live(live(fn))]
+];
+
+it.each(wrappers)('shares properties added after %s in both directions', (_name, wrap) => {
+	const mark = Symbol('added');
+	function handler() { handler.calls = (handler.calls || 0) + 1; return handler.ttl; }
+	const out = wrap(handler);
+	expect(out.calls).toBeUndefined();
+	out();
+	out();
+	expect(out.calls).toBe(2);
+	out.ttl = 30;
+	out[mark] = 'set';
+	expect(handler.ttl).toBe(30);
+	expect(handler[mark]).toBe('set');
+	expect(out()).toBe(30);
+	handler[mark] = 'changed';
+	expect(out[mark]).toBe('changed');
+});
+
+it.each(wrappers)('keeps the handler tag through %s', (_name, wrap) => {
+	expect(Object.prototype.toString.call(wrap(async () => 1))).toBe('[object AsyncFunction]');
+	expect(Object.prototype.toString.call(wrap(() => 1))).toBe('[object Function]');
+	expect(wrap(() => 1)).toBeInstanceOf(Function);
+});
+
+it('keeps a declaration unchanged when its handler is declared again', async () => {
+	const env = createTestEnv();
+	try {
+		const save = async (_ctx, value) => value;
+		const answered = live(save);
+		const again = live(answered);
+		live.volatile(save);
+		live.volatile(answered);
+		live.binary(save, { maxSize: 1 });
+		live.cron('* * * * *', 'feed', answered);
+		expect(again.__volatileRpc).toBeUndefined();
+		expect(again.__isCron).toBeUndefined();
+		env.register('notes', { again });
+		await expect(env.connect({ id: 'user' }).call('notes/again', 5)).resolves.toBe(5);
+	} finally { env.cleanup(); }
+});
+
+const deny = () => { throw new LiveError('FORBIDDEN', 'refused'); };
+const around = [
+	['a proxy', out => new Proxy(out, { apply: deny })],
+	['a copy of its descriptors', out => Object.defineProperties((...args) => deny(...args), Object.getOwnPropertyDescriptors(out))],
+	['a function that inherits from it', out => Object.setPrototypeOf(Object.assign((...args) => deny(...args), out), out)],
+	['a mock', out => { const module = { out }; vi.spyOn(module, 'out').mockImplementation(deny); return module.out; }]
+];
+
+const limit = { points: 100, window: 60000 };
+const inside = [
+	['an export', fn => fn],
+	['a rate limit', fn => live.rateLimit(limit, fn)],
+	['an exported rate limit', fn => live(live.rateLimit(limit, fn))],
+	['an idempotent call', fn => live.idempotent({ keyFrom: () => null }, fn)]
+];
+
+it.each(around.flatMap(([a, wrap]) => inside.map(([b, core]) => [a, b, wrap, core])))('runs %s that an application puts around %s', async (_around, _inside, wrap, core) => {
+	const env = createTestEnv();
+	try {
+		let ran = 0;
+		const raw = async () => { ran++; return 'secret'; };
+		const plain = wrap(live(core(raw)));
+		const again = wrap(core(live(raw)));
+		env.register('safe', {
+			plain,
+			binary: wrap(live.binary(core(raw))),
+			binaryAgain: live.binary(again),
+			upload: wrap(live.upload(core(raw))),
+			uploadAgain: live.upload(again),
+			liveAgain: live(again),
+			declared: live(plain),
+			deprecated: live.deprecate(plain, {})
+		});
+		const client = env.connect({ id: 'user' });
+		for (const name of ['plain', 'declared', 'deprecated', 'liveAgain']) {
+			await expect(client.call('safe/' + name), name).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		}
+		for (const name of ['binary', 'binaryAgain']) {
+			await expect(client.binary('safe/' + name, new Uint8Array(4)), name).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		}
+		for (const name of ['upload', 'uploadAgain']) {
+			await expect(client.upload('safe/' + name, new Uint8Array(4)), name).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		}
+		expect(ran).toBe(0);
+	} finally { env.cleanup(); }
+});
+
+const passing = [
+	['a proxy', fn => new Proxy(fn, {})],
+	['a copy of its descriptors', fn => Object.defineProperties((...args) => fn(...args), Object.getOwnPropertyDescriptors(fn))],
+	['two proxies', fn => new Proxy(new Proxy(fn, {}), {})]
+];
+const again = [
+	['live', fn => live(fn)],
+	['live() twice', fn => live(live(fn))],
+	['live.deprecate', fn => live.deprecate(fn, {})]
+];
+
+it.each(passing.flatMap(([a, wrap]) => again.map(([b, declare]) => [a, b, wrap, declare])))('keeps two routes apart behind %s declared with %s', async (around, again, wrap, declare) => {
+	const env = createTestEnv();
+	try {
+		const once = { points: 1, window: 60000 };
+		const keyed = value => live.idempotent({ keyFrom: () => 'same' }, async () => value);
+		const shared = wrap(live.rateLimit(once, async () => 'shared'));
+		env.register('shop', {
+			balance: declare(wrap(keyed('balance'))),
+			rename: declare(wrap(keyed('renamed'))),
+			exported: declare(wrap(live(keyed('exported')))),
+			nested: declare(wrap(live.rateLimit(once, keyed('nested')))),
+			left: declare(wrap(live.rateLimit(once, async () => 'left'))),
+			right: declare(wrap(live.rateLimit(once, async () => 'right'))),
+			one: declare(shared),
+			two: declare(shared)
+		});
+		const client = env.connect({ id: around + again });
+		const names = ['balance', 'rename', 'exported', 'nested', 'left', 'right', 'one', 'two'];
+		const results = [];
+		for (const name of names) results.push(await client.call('shop/' + name));
+		expect(results).toEqual(['balance', 'renamed', 'exported', 'nested', 'left', 'right', 'shared', 'shared']);
+		await expect(client.call('shop/left')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+	} finally { env.cleanup(); }
+});
+
+it('gives an exported rate limit a budget for each route that declares it again', async () => {
+	const env = createTestEnv();
+	try {
+		const limited = live(live.rateLimit({ points: 1, window: 60000 }, async () => 'ok'));
+		env.register('budget', { one: live(limited), two: live(limited) });
+		const client = env.connect({ id: 'budget-user' });
+		await expect(client.call('budget/one')).resolves.toBe('ok');
+		await expect(client.call('budget/two')).resolves.toBe('ok');
+		await expect(client.call('budget/one')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+	} finally { env.cleanup(); }
+});
+
+it('copies marks with Object.assign', async () => {
+	const env = createTestEnv();
+	try {
+		const save = live.binary(async (_ctx, data) => data.byteLength, { maxSize: 9 });
+		env.register('files', { save: Object.assign((...args) => save(...args), save) });
+		await expect(env.connect({ id: 'user' }).binary('files/save', new Uint8Array(50))).rejects.toMatchObject({ code: 'PAYLOAD_TOO_LARGE' });
+		expect(live.stream('feed', live.deprecate(async () => [], { use: 'news' })).__deprecated).toEqual({ use: 'news' });
+	} finally { env.cleanup(); }
+});
+
+it('accepts frozen handlers and keeps a frozen export closed', () => {
+	const job = live(Object.freeze(live.cron('* * * * *', 'feed', () => 1)));
+	expect(job.__isCron).toBeUndefined();
+	expect(job()).toBe(1);
+	const out = live(Object.freeze(() => 1));
+	out.ttl = 30;
+	expect(out.ttl).toBe(30);
+	const handler = () => 1;
+	const closed = Object.freeze(live(handler));
+	expect(() => { closed.ttl = 30; }).toThrow(TypeError);
+	expect(handler.ttl).toBeUndefined();
+});
+
+it('keeps properties of functions that inherit from an export apart', () => {
+	const handler = () => 1;
+	const out = live(handler);
+	out.role = 'none';
+	const [admin, guest] = ['admin', 'guest'].map(role => {
+		const wrapper = Object.setPrototypeOf(() => 1, out);
+		expect(wrapper.role).toBe('none');
+		wrapper.role = role;
+		return wrapper;
+	});
+	expect([admin.role, guest.role, out.role, handler.role]).toEqual(['admin', 'guest', 'none', 'none']);
+	const [first, second] = ['first', 'second'].map(role => {
+		const copy = Object.setPrototypeOf(Object.defineProperties(() => 1, Object.getOwnPropertyDescriptors(live(() => 1))), live(() => 1));
+		copy.team = role;
+		return copy;
+	});
+	expect([first.team, second.team]).toEqual(['first', 'second']);
+});
+
+it('keeps the name, length, receiver and arguments of a handler', () => {
+	const named = { 'save now'(...args) { return [this, ...args]; } }['save now'];
+	for (const [fn, length] of [[() => 1, 0], [a => a, 1], [(a, b) => b, 2], [(a, b, c) => c, 3], [(a, b, c, d) => d, 4], [(a, b, c, d, e) => e, 5], [named, 0]]) {
+		const out = live(fn);
+		expect(out).toHaveLength(length);
+		expect(Object.getOwnPropertyDescriptor(out, 'name')).toEqual(Object.getOwnPropertyDescriptor(fn, 'name'));
+	}
+	const receiver = {};
+	expect(live(named).call(receiver, 1, 2, 3, 4, 5, 6)).toEqual([receiver, 1, 2, 3, 4, 5, 6]);
+	expect(live(Object.defineProperty(() => 1, 'name', { value: 'given' })).name).toBe('given');
+	const length = vi.fn(() => 1);
+	live(Object.defineProperty(() => 1, 'length', { get: length }));
+	expect(length).not.toHaveBeenCalled();
 });

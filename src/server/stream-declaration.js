@@ -6,6 +6,37 @@ import { LiveError } from './live-error.js';
 // needs its own callable even when both share one configured wrapper.
 export const ROUTE_WRAPPER = Symbol.for('svelte-realtime.route-wrapper');
 
+export const HANDLER = Symbol('svelte-realtime.handler');
+
+/** @param {any} wrapper @param {(fn: any) => any} bind */
+export function _setRouteWrapper(wrapper, bind) {
+	Object.defineProperty(wrapper, ROUTE_WRAPPER, { value: { owner: wrapper, bind } });
+}
+
+/**
+ * The wrapper `fn` is, or the one it shows when it is a proxy or a copy that
+ * an application put around a wrapper. `bind` makes the wrapper again around
+ * another function.
+ * @param {any} fn
+ * @returns {{ owner: any, bind: (fn: any) => any } | undefined}
+ */
+export function _routeWrapperOf(fn) {
+	return fn?.[ROUTE_WRAPPER];
+}
+
+/**
+ * The function to call for an export. The library's own export only passes a
+ * call on, so dispatch calls the handler behind it. A proxy, a mock or a
+ * wrapper that an application puts around an export can show the export's
+ * entry too; it is not the owner and is called itself.
+ * @param {any} fn
+ * @returns {any}
+ */
+export function _handlerOf(fn) {
+	const entry = fn[HANDLER];
+	return entry !== undefined && entry.owner === fn ? entry.handler : fn;
+}
+
 /** @param {unknown} merge @param {string} declaration */
 export function _assertMergeStrategy(merge, declaration) {
 	if (merge !== 'crud' && merge !== 'latest' && merge !== 'set' && merge !== 'presence' && merge !== 'cursor') {

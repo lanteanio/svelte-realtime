@@ -99,7 +99,7 @@ import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-ad
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
 import { installPush, pushHooks, _openPushConnection, _resetPushRegistry } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig, _closeRateLimitGuest } from './server/rate-limit.js';
-import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _hasNestedStream, ROUTE_WRAPPER } from './server/stream-declaration.js';
+import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _handlerOf, _hasNestedStream, _routeWrapperOf, _setRouteWrapper, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
 import { ON_CALL_REFUSED } from './server/registration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
@@ -1764,18 +1764,75 @@ async function _resolveGuard(modulePath) {
 const _scopedExportOwners = new WeakMap();
 // The latest export declared from each handler.
 const _latestExport = new WeakMap();
+// One prototype per prototype of a handler, such as that of async functions.
+const _exportPrototypes = new WeakMap();
 const _UNSHARED_HANDLER_KEYS = new Set([
-	'prototype', 'caller', 'arguments', RPC_ROUTE,
+	'prototype', 'caller', 'arguments', RPC_ROUTE, HANDLER, ROUTE_WRAPPER,
 	'__isCron', '__cronSchedule', '__cronScope', '__cronTopic', '__cronParsed',
 	'__isEffect', '__effectSources', '__effectScope', '__effectDebounce', '__effectLimits', '__effectLeaderOnly'
 ]);
-const _INTERNAL_HANDLER_SYMBOLS = new Set([ROUTE_WRAPPER, ON_CALL_REFUSED]);
+const _INTERNAL_HANDLER_SYMBOLS = new Set([ROUTE_WRAPPER, ON_CALL_REFUSED, RPC_ROUTE, HANDLER]);
+
+/** @param {string | symbol} key */
+const _isHandlerMark = key => typeof key === 'string' ? key.startsWith('__') : _INTERNAL_HANDLER_SYMBOLS.has(key);
+
+/**
+ * The prototype of every export whose handler has the prototype `parent`.
+ * It finds what the application adds to the handler after the declaration,
+ * and writes it back. Marks stay with the function they were set on, so a
+ * later declaration cannot change an earlier one. Exports share the object
+ * because V8 gives functions with different prototypes different shapes,
+ * which would slow down the reads in dispatch.
+ * @param {any} parent
+ */
+function _exportPrototype(parent) {
+	let view = parent === null ? undefined : _exportPrototypes.get(parent);
+	if (view) return view;
+	view = Object.create(new Proxy(Object.create(parent), {
+		get: (_, key, receiver) => _isHandlerMark(key) ? undefined : receiver[HANDLER]?.source[key],
+		set(_, key, value, receiver) {
+			// A function that inherits from an export or copies it keeps its own properties.
+			const entry = receiver[HANDLER];
+			const fn = !_isHandlerMark(key) && entry?.owner === receiver && Object.isExtensible(receiver) ? entry.source : null;
+			if (fn && (Object.isExtensible(fn) || Object.hasOwn(fn, key))) return Reflect.set(fn, key, value);
+			return Reflect.defineProperty(receiver, key, { value, writable: true, enumerable: true, configurable: true });
+		}
+	}));
+	// Dispatch reads these on every call. Answer them before the proxy.
+	for (const key of ['__lazy', '__isStream', '__deprecated', '__maxBinarySize']) {
+		Object.defineProperty(view, key, { value: undefined, writable: true });
+	}
+	if (parent !== null) _exportPrototypes.set(parent, view);
+	// An export of an export has this view as its parent already.
+	_exportPrototypes.set(view, view);
+	return view;
+}
+
+/**
+ * A function that calls `fn`, made with its name and length. Setting those
+ * on a finished function turns it into a slow dictionary object in V8, and
+ * dispatch reads several marks of the export on every call.
+ * @param {any} fn
+ * @returns {any}
+ */
+function _forwarder(fn) {
+	const name = Object.getOwnPropertyDescriptor(fn, 'name')?.value;
+	const key = typeof name === 'string' ? name : '';
+	switch (Object.getOwnPropertyDescriptor(fn, 'length')?.value) {
+		case 0: return { [key]: function () { return Reflect.apply(fn, this, arguments); } }[key];
+		case 1: return { [key]: function (/** @type {any} */ _a) { return Reflect.apply(fn, this, arguments); } }[key];
+		case 2: return { [key]: function (/** @type {any} */ _a, /** @type {any} */ _b) { return Reflect.apply(fn, this, arguments); } }[key];
+		case 3: return { [key]: function (/** @type {any} */ _a, /** @type {any} */ _b, /** @type {any} */ _c) { return Reflect.apply(fn, this, arguments); } }[key];
+		default: return { [key]: function (/** @type {any} */ _a, /** @type {any} */ _b, /** @type {any} */ _c, /** @type {any} */ _d) { return Reflect.apply(fn, this, arguments); } }[key];
+	}
+}
 
 /**
  * Give each declaration a callable of its own. Preserve the handler's
  * signature and metadata without running getters or inheriting a registered
  * route's admission record. Properties the application assigned stay shared
- * with the handler, so a counter or cache kept on it reads the same on both.
+ * with the handler, whenever they are added, so a counter or cache kept on it
+ * reads the same on both.
  * @template {Function} T
  * @param {T} fn
  * @param {boolean} [recordLatest]
@@ -1783,21 +1840,17 @@ const _INTERNAL_HANDLER_SYMBOLS = new Set([ROUTE_WRAPPER, ON_CALL_REFUSED]);
  */
 function _handlerExport(fn, recordLatest = true) {
 	if (typeof fn !== 'function') throw new TypeError('[svelte-realtime] Expected a handler function');
-	const bind = /** @type {any} */ (fn)[ROUTE_WRAPPER];
+	const shown = _routeWrapperOf(fn);
+	const bind = shown?.owner === fn ? shown.bind : undefined;
 	const source = bind ? /** @type {any} */ (fn).__wrappedFn : fn;
-	const inner = bind && source?.[ROUTE_WRAPPER] ? _handlerExport(source, recordLatest) : source;
+	const inner = bind && _routeWrapperOf(source)?.owner === source ? _handlerExport(source, recordLatest) : source;
 	/** @type {any} */
-	const handler = bind ? bind(inner) : function (/** @type {any[]} */ ...args) {
-		return Reflect.apply(fn, this, args);
-	};
+	const handler = bind ? bind(inner) : _forwarder(fn);
 	for (const key of Reflect.ownKeys(fn)) {
 		if (_UNSHARED_HANDLER_KEYS.has(key)) continue;
 		const property = /** @type {PropertyDescriptor} */ (Object.getOwnPropertyDescriptor(fn, key));
-		const forwardWritable = property.writable && (
-			typeof key === 'string'
-				? !key.startsWith('__')
-				: !_INTERNAL_HANDLER_SYMBOLS.has(key)
-		);
+		if ((key === 'name' || key === 'length') && property.configurable && !property.writable && property.value === handler[key]) continue;
+		const forwardWritable = property.writable && !_isHandlerMark(key);
 		Object.defineProperty(handler, key, forwardWritable
 			? {
 				get: () => /** @type {any} */ (fn)[key],
@@ -1808,7 +1861,13 @@ function _handlerExport(fn, recordLatest = true) {
 			: property);
 	}
 	if (handler.__isScoped) _scopedExportOwners.set(handler, _scopedExportOwners.get(fn) || fn);
-	if (bind || !handler.__wrappedFn) handler.__wrappedFn = inner;
+	// The route is stamped along this chain. It has to reach the wrapper behind
+	// an application's own function, or its routes would share budgets and keys.
+	if (shown && !bind) handler.__wrappedFn = shown.owner;
+	else if (bind || !handler.__wrappedFn) handler.__wrappedFn = inner;
+	if (bind) _setRouteWrapper(handler, bind);
+	Object.defineProperty(handler, HANDLER, { value: { owner: handler, handler: bind ? handler : _handlerOf(fn), source: fn } });
+	Object.setPrototypeOf(handler, _exportPrototype(Object.getPrototypeOf(fn)));
 	if (recordLatest) _latestExport.set(fn, handler);
 	return handler;
 }

@@ -9,6 +9,7 @@ import { isPage } from '../shared/merge.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
 import { monotonicNow, randomUuid } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
+import { _handlerOf } from './stream-declaration.js';
 import { CALL_HANDLER, CALL_ONE_WAY, CALL_PATH, ON_CALL_REFUSED, _assertRegistrationRevision } from './registration.js';
 import { reportObserverFailure } from './runtime-failure.js';
 import { _serializationError, _reportUnserializableResponse } from './response-serialize.js';
@@ -1010,7 +1011,7 @@ async function _executePlainRpc(ws, msg, platform, options, fn, user, route, con
 					result = { id, ok: false, code: 'RATE_LIMITED', error: 'Too many requests', retryAfter };
 				} else {
 					_assertRegistrationRevision(registrationRevision);
-					let data = fn(ctx, ...(msg.args || []));
+					let data = _handlerOf(fn)(ctx, ...(msg.args || []));
 					// Only objects and functions can be thenables; `await` settles them.
 					if (data !== null && (typeof data === 'object' || typeof data === 'function')) data = await data;
 					else await _settled;
@@ -2353,7 +2354,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 				return { id, ok: false, code: 'RATE_LIMITED', error: 'Too many requests', retryAfter: _retryAfter };
 			}
 			_assertRegistrationRevision(registrationRevision);
-			let result = fn(ctx, ...args);
+			let result = _handlerOf(fn)(ctx, ...args);
 			// Only objects and functions can be thenables. Let await inspect
 			// them directly, including a getter for then that can throw.
 			if (result !== null && (typeof result === 'object' || typeof result === 'function')) result = await result;
@@ -2602,7 +2603,7 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 			}
 
 			_assertRegistrationRevision(registrationRevision);
-			const result = await fn(ctx, payload, ...(extraArgs || []));
+			const result = await _handlerOf(fn)(ctx, payload, ...(extraArgs || []));
 			return { ok: true, data: result };
 		}, _hasMiddleware() ? { path, cancel() { detached = true; }, settled() { _releaseRpc(route, conn, _endCall(ctx)); } } : undefined);
 		_assertRegistrationRevision(registrationRevision);
@@ -3138,7 +3139,7 @@ async function _runDirectCall(path, args, platform, options, execution) {
 	}
 
 	_assertRegistrationRevision(registrationRevision);
-	return fn(ctx, ...args);
+	return _handlerOf(fn)(ctx, ...args);
 	}
 }
 

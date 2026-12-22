@@ -2,6 +2,7 @@
 import { copyErrorIssues, copyErrorMetadata } from '../shared/error-metadata.js';
 import { monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
+import { _handlerOf } from './stream-declaration.js';
 import { CALL_HANDLER, CALL_PATH, _assertRegistrationRevision } from './registration.js';
 import { _IS_DEV } from './env.js';
 import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './validate.js';
@@ -1211,7 +1212,7 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 
 			_assertRegistrationRevision(registrationRevision);
 			handlerStarted = true;
-			const result = await fn(ctx, ...args);
+			const result = await _handlerOf(fn)(ctx, ...args);
 			while (upload.phase !== 'settled' && upload._reauthInflight) await upload._reauthInflight;
 			_assertRegistrationRevision(registrationRevision);
 			if (upload.phase !== 'settled') {

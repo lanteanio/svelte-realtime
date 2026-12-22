@@ -5,7 +5,7 @@ import { state as serverState } from './state.js';
 import { LiveError } from './live-error.js';
 import { _wrapperPath } from './registration.js';
 import { _RPC_DISCONNECTED, _RPC_DEADLINE } from './rpc-admission.js';
-import { _assertRpcWrapperTarget, _copyUploadMeta, ROUTE_WRAPPER } from './stream-declaration.js';
+import { _assertRpcWrapperTarget, _copyUploadMeta, _setRouteWrapper } from './stream-declaration.js';
 import { _tenantKey, _isTenancyEnabled } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _workOrigin } from './ctx.js';
@@ -1058,7 +1058,7 @@ const _liveIdempotent = function idempotent(config, fn) {
 	};
 
 	const wrapper = bind(fn);
-	Object.defineProperty(wrapper, ROUTE_WRAPPER, { value: bind });
+	_setRouteWrapper(wrapper, bind);
 	/** @type {any} */ (wrapper).__isLive = true;
 	/** @type {any} */ (wrapper).__isIdempotent = true;
 	/** @type {any} */ (wrapper).__idempotency = { keyFrom, store: customStore, ttl: ttlSec };
