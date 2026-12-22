@@ -85,7 +85,7 @@ The signal aborts when the lock reports a loss or `maxExecutionMs` expires. On l
 
 Every held lock provides this signal, even the in-process lock, which cannot lose its key. If a call bypasses the lock, `ctx.lockSignal` is undefined unless the caller holds an outer lock.
 
-Read `ctx.lockSignal` once at the start of the handler and pass that signal on. An event listener or another callback that starts outside the handler reads undefined, or the signal of a different lock. On Node 22 the same happens to work that continues after the handler has finished. The signal you read at the start keeps working in all of these places. A copy such as `{ ...ctx }` does not carry `lockSignal`.
+Read `ctx.lockSignal` once at the start of the handler and pass that signal on. An event listener or another callback that starts outside the handler reads undefined, or the signal of a different lock. On Node 22, work that continues after the handler has finished can read undefined too. The signal you read at the start keeps working in all of these places. A copy such as `{ ...ctx }` does not carry `lockSignal`.
 
 If you call the locked function yourself with your own context object, the handler receives that same object. If the object is frozen or sealed, or already has a `lockSignal`, it stays unchanged and does not show the signal of the lock.
 

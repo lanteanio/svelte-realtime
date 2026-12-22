@@ -285,6 +285,23 @@ it('tells a nested call that is still running about an outer lock lost before bo
 	expect(await left).toBe('outer');
 });
 
+it('keeps the loss of an outer lock for first reads after the lock in between has ended too', async () => {
+	const { lock, lose } = leases('outer', 'middle', 'inner');
+	const over = Promise.withResolvers(), ended = Promise.withResolvers();
+	const lost = ctx => ended.promise.then(() => ctx.lockSignal.reason?.key);
+	const inner = live.lock({ key: 'inner', lock }, lost);
+	let between, reads;
+	const middle = live.lock({ key: 'middle', lock }, async ctx => {
+		reads = Promise.all([inner(ctx), lost(ctx)]);
+		await over.promise;
+	});
+	await live.lock({ key: 'outer', lock }, ctx => { between = middle(ctx); lose('outer'); })({});
+	over.resolve();
+	await between;
+	ended.resolve();
+	expect(await reads).toEqual(['outer', 'outer']);
+});
+
 it.each(deadlines)('keeps the lost lock of a publisher out of the work it triggers with %j', async options => {
 	const { lock, lose } = leases('order');
 	const ran = [];
@@ -305,6 +322,8 @@ it.each(deadlines)('keeps the lost lock of a publisher out of the work it trigge
 			ctx.publish('orders', 'created', { id: 1 });
 			await ctx.setAlarm(Date.now());
 			await vi.waitFor(() => expect(ran.toSorted()).toEqual(['alarm', 'list', 'mail', 'total']));
+			// The handler itself still runs under its lock.
+			expect(ctx.lockSignal.reason?.key).toBe('order');
 			return [];
 		}), { alarm: { onAlarm: own('alarm') } })
 	});
@@ -314,6 +333,34 @@ it.each(deadlines)('keeps the lost lock of a publisher out of the work it trigge
 	ran.length = 0;
 	const order = client.subscribe('shop/order');
 	await vi.waitFor(() => expect(order.value).toEqual([]), { timeout: 3000 });
+});
+
+it('starts new work without the lost lock of a handler that has ended', async () => {
+	const { lock, lose } = leases('order');
+	const busy = Promise.withResolvers(), ended = Promise.withResolvers(), idle = Promise.withResolvers();
+	const own = key => live.lock({ key, maxExecutionMs: 30000 }, ctx => ctx.lockSignal.aborted);
+	const work = [], seen = [];
+	env = createTestEnv();
+	env.register('shop', {
+		total: live.derived(() => ['orders'], ctx => { seen.push(ctx.lockSignal); return 1; }, { topic: () => 'total' }),
+		order: live.lock({ key: 'order', lock }, ctx => {
+			work.push(own('busy')(ctx), ended.promise.then(() => { ctx.publish('orders', 'created', {}); return own('later')(ctx); }));
+			idle.promise.then(() => ctx.publish('orders', 'created', {}));
+			lose('order');
+		})
+	});
+	const client = env.connect({ id: 'm' }), total = client.subscribe('shop/total');
+	await vi.waitFor(() => expect(total.value).toBe(1));
+	const holder = live.lock('busy', () => busy.promise)({});
+	await client.call('shop/order');
+	ended.resolve();
+	busy.resolve();
+	expect(await Promise.all(work)).toEqual([false, false]);
+	await vi.waitFor(() => expect(seen).toEqual([undefined, undefined]));
+	await holder;
+	// Now without any held lock.
+	idle.resolve();
+	await vi.waitFor(() => expect(seen).toEqual([undefined, undefined, undefined]));
 });
 
 it.skipIf(parseInt(process.versions.node) >= 24)('stops tracking async work while no lock is held', async () => {

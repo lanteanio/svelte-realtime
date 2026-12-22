@@ -18,6 +18,9 @@ function _releaseHooks() {
 	if (_scope.held === 0) _scope.disable();
 }
 
+/** Whether the running code carries a lock, held or ended. */
+export const _carriesLock = () => _scope.getStore() !== undefined;
+
 /**
  * Start work that a publish or an alarm triggers. It has a caller of its own,
  * so the lock of the code that triggered it says nothing about it.
@@ -25,7 +28,17 @@ function _releaseHooks() {
  * @param {(...args: A) => any} fn
  * @param {A} args
  */
-export const _outsideLocks = (fn, ...args) => _scope.getStore() ? _scope.run(undefined, fn, ...args) : fn(...args);
+export const _outsideLocks = (fn, ...args) => _carriesLock() ? _scope.run(undefined, fn, ...args) : fn(...args);
+
+/**
+ * The same in two steps, for a job that has a microtask of its own: ask where
+ * it is submitted, which is one comparison while no lock is held, and leave
+ * where it starts. Leaving in the turn of a handler would take the lock away
+ * from that handler. Work left running after the last lock ended counts as
+ * outside, because a lock that such a job starts skips ended locks anyway.
+ */
+export const _mayHoldLock = () => _scope.held > 0 && _carriesLock();
+export const _leaveLocks = () => _scope.enterWith(undefined);
 
 /**
  * Skip settled locks: work that a handler left running still carries its lock.
@@ -76,6 +89,8 @@ async function _settle(lock, run) {
 	finally {
 		lock.settled = true;
 		// Locks that keep starting one another must not build an endless chain.
+		// The signal keeps the loss of an outer lock that has ended.
+		if (lock.parent?.settled && lock.parent.signal.aborted) void lock.signal;
 		lock.parent = _stillHeld(lock.parent);
 		if (--_scope.held === 0 && !_releasing) {
 			_releasing = true;
