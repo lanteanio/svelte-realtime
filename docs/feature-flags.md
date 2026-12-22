@@ -6,6 +6,7 @@ a store. Each flag wraps a `live.stream` topic with `merge: 'set'`, so
 
 ```js
 // src/live/flags.js
+// realtime-allow-public: every client may read the flag
 import { live } from 'svelte-realtime/server';
 
 export const maintenance = live.flag('flag:maintenance', false);
@@ -14,9 +15,22 @@ export const maintenance = live.flag('flag:maintenance', false);
 Any handler can change the flag. Realtime publishes the update through
 the server platform to all local subscribers. A configured bus relays it
 to the other replicas.
-<!-- doc-code: ambient names="live" -->
+
+Changing a flag is an admin action. Put it in a module with its own
+[guard](module-auth.md). In `flags.js` that guard would also stop everybody
+else from reading the flag. The comment there turns off the build warning
+about the missing guard.
+
 ```js
-export const toggleMaintenance = live(async (ctx, on) => {
+// src/live/admin.js
+import { live, guard, LiveError } from 'svelte-realtime/server';
+import { maintenance } from './flags.js';
+
+export const _guard = guard((ctx) => {
+  if (ctx.user?.role !== 'admin') throw new LiveError('FORBIDDEN', 'Admin only');
+});
+
+export const setMaintenance = live(async (ctx, on) => {
   maintenance.set(on);
 });
 ```

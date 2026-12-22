@@ -7,21 +7,26 @@ The handler reads an async iterable of chunks and returns a JSON-serializable re
 ```js
 // src/live/uploads.js
 import { live } from 'svelte-realtime/server';
-import { open } from 'node:fs/promises';
+import { mkdir, open, rm } from 'node:fs/promises';
 
 export const avatar = live.scoped(live.access.owner(), live.upload(async (ctx, name, mime) => {
-  const sink = await open(`/var/uploads/${ctx.user.id}/${name}`, 'w');
+  const key = `${ctx.user.id}/${crypto.randomUUID()}`;
+  await mkdir(`/var/uploads/${ctx.user.id}`, { recursive: true });
+  const sink = await open(`/var/uploads/${key}`, 'w');
   let bytes = 0;
   try {
     for await (const chunk of ctx.stream) {
       ctx.abortSignal.throwIfAborted();
-      await sink.write(chunk);
+      await sink.appendFile(chunk); // write() can stop halfway when the disk is full
       bytes += chunk.byteLength;
     }
-    return { url: `/uploads/${ctx.user.id}/${name}`, bytes, mime };
-  } finally {
     await sink.close();
+  } catch (err) {
+    await sink.close().catch(() => {});
+    await rm(`/var/uploads/${key}`);
+    throw err;
   }
+  return { url: `/uploads/${key}`, name, bytes, mime };
 }, {
   maxSize: 50 * 1024 * 1024,         // hard cap per upload (default 100MB)
   maxConcurrentPerSession: 2,         // protect a node from one chatty client (default 4)
@@ -31,6 +36,8 @@ export const avatar = live.scoped(live.access.owner(), live.upload(async (ctx, n
   diagnostics: true                   // debug upload.stream.started / .ended events (default false)
 }));
 ```
+
+The server chooses where the file goes, and the name from the browser is only a label. A path built from that name could contain `../` or hit another user's file.
 
 The handler signature is `(ctx, ...args)` like a regular RPC. `ctx` carries the usual fields plus these upload fields:
 
@@ -70,7 +77,11 @@ export const avatar = live.validated(
   z.object({ name: z.string().min(1) }),
   live.breaker(
     { breaker: storageBreaker },
-    live.upload(async (ctx, meta) => storage.put(meta.name, ctx.stream, { signal: ctx.abortSignal }))
+    live.upload(async (ctx, meta) => {
+      const key = crypto.randomUUID();
+      await storage.put(key, ctx.stream, { signal: ctx.abortSignal });
+      return { key, name: meta.name };
+    })
   )
 );
 ```

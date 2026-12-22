@@ -6,11 +6,14 @@ Use `live.binary()` to send raw binary data (file uploads, images, protobuf) ove
 // src/live/upload.js
 import { live } from 'svelte-realtime/server';
 
-export const uploadAvatar = live.binary(async (ctx, buffer, filename) => {
-  await storage.put(`avatars/${ctx.user.id}/${filename}`, buffer);
-  return { url: `/avatars/${ctx.user.id}/${filename}` };
-}, { maxSize: 5 * 1024 * 1024 }); // reject payloads over 5MB (default: 10MB)
+export const uploadAvatar = live.binary(live.scoped(live.access.owner(), async (ctx, buffer, filename) => {
+  const key = `avatars/${ctx.user.id}/${crypto.randomUUID()}`;
+  await storage.put(key, buffer);
+  return { url: `/${key}`, name: filename };
+}), { maxSize: 5 * 1024 * 1024 }); // reject payloads over 5MB (default: 10MB)
 ```
+
+The server chooses where the file goes, and the name from the browser is only a label. A path built from that name could contain `../` or hit another file.
 
 ```svelte
 <script>

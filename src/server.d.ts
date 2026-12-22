@@ -2490,10 +2490,12 @@ export namespace live {
 	 *
 	 * @example
 	 * ```js
-	 * export const uploadAvatar = live.binary(async (ctx, buffer, filename) => {
-	 *   await storage.put(filename, buffer);
-	 *   return { url: `/avatars/${filename}` };
-	 * });
+	 * export const uploadAvatar = live.binary(live.scoped(live.access.owner(), async (ctx, buffer, filename) => {
+	 *   // The server picks the key. The name comes from the browser and is only a label.
+	 *   const key = `avatars/${ctx.user.id}/${crypto.randomUUID()}`;
+	 *   await storage.put(key, buffer);
+	 *   return { url: `/${key}`, name: filename };
+	 * }));
 	 * ```
 	 */
 	function binary<T extends (ctx: LiveContext, buffer: ArrayBuffer, ...args: any[]) => any>(
@@ -2537,11 +2539,10 @@ export namespace live {
 	 * @example
 	 * ```js
 	 * export const avatar = live.scoped(live.access.owner(), live.upload(async (ctx, name, mime) => {
-	 *   for await (const chunk of ctx.stream) {
-	 *     ctx.abortSignal.throwIfAborted();
-	 *     await sink.write(chunk);
-	 *   }
-	 *   return { url: `/uploads/${name}` };
+	 *   // The server picks the key. The name comes from the browser and is only a label.
+	 *   const key = `uploads/${ctx.user.id}/${crypto.randomUUID()}`;
+	 *   await storage.put(key, ctx.stream, { signal: ctx.abortSignal });
+	 *   return { url: `/${key}`, name, mime };
 	 * }, {
 	 *   maxSize: 50 * 1024 * 1024,
 	 *   reauthEvery: 5 * 1024 * 1024
@@ -3607,9 +3608,17 @@ export namespace live {
 	 * @example
 	 * ```js
 	 * // src/live/flags.js
+	 * // realtime-allow-public: every client may read the flag
 	 * export const maintenance = live.flag('flag:maintenance', false);
 	 *
-	 * export const toggleMaintenance = live(async (ctx, on) => {
+	 * // src/live/admin.js, since a guard in flags.js would also stop clients from reading the flag
+	 * import { maintenance } from './flags.js';
+	 *
+	 * export const _guard = guard((ctx) => {
+	 *   if (ctx.user?.role !== 'admin') throw new LiveError('FORBIDDEN');
+	 * });
+	 *
+	 * export const setMaintenance = live(async (ctx, on) => {
 	 *   maintenance.set(on);
 	 * });
 	 * ```

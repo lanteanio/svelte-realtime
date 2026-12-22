@@ -78,11 +78,19 @@ let _derivedIdCounter = 0;
  * @example
  * ```js
  * // src/live/flags.js
+ * // realtime-allow-public: every client may read the flag
  * import { live } from 'svelte-realtime/server';
  * export const maintenance = live.flag('flag:maintenance', false);
  *
- * // Flip it from any handler:
- * export const toggleMaintenance = live(async (ctx, on) => {
+ * // src/live/admin.js, since a guard in flags.js would also stop clients from reading the flag
+ * import { live, guard, LiveError } from 'svelte-realtime/server';
+ * import { maintenance } from './flags.js';
+ *
+ * export const _guard = guard((ctx) => {
+ *   if (ctx.user?.role !== 'admin') throw new LiveError('FORBIDDEN');
+ * });
+ *
+ * export const setMaintenance = live(async (ctx, on) => {
  *   maintenance.set(on);
  * });
  * ```
