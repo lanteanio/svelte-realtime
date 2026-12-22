@@ -240,7 +240,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Stream rows with a `reqId` property are delivered normally. Only an unnumbered replay terminator ends replay.
 
-- A stream reloads when the server can only replay part of what it missed. With `svelte-adapter-uws` 0.6.0-next.99 it ignored that notice and kept its old rows until the next live event.
+- A stream reloads when the replay buffer can only return part of what it missed. It used to ignore that notice from the in-memory, Redis and Postgres buffers and kept its old rows until the next live event.
 
 - The room, document, smooth and server rendering examples follow changing page parameters. The smooth and alarm guides name the generated view factory and the stream and room options.
 

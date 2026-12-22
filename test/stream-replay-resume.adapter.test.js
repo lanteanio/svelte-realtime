@@ -719,7 +719,7 @@ it('reloads without a cursor when the replay buffer cannot cover a client', asyn
 		expect(loader).toHaveBeenCalledTimes(1);
 
 		// A complete replay leaves the view alone.
-		server.platform.publish('__replay:' + topic, 'end', { reqId: 'ok-1' });
+		replay.replay(socket, topic, replay.seq(topic), server.platform, 'ok-1', replay.currentEpoch(topic));
 		await sleep(40);
 		expect(loader).toHaveBeenCalledTimes(1);
 
@@ -729,5 +729,13 @@ it('reloads without a cursor when the replay buffer cannot cover a client', asyn
 		replay.replay(socket, topic, 0, server.platform, 'req-1', 'another-generation');
 		await until(() => Array.isArray(get(store)) && get(store)[0]?.gen === 2, 'cursor-free reload after truncated __replay end');
 		expect(loader).toHaveBeenCalledTimes(2);
+
+		// Every version answers a cursor below the trimmed buffer with a truncated end.
+		for (let id = 2; id < 6; id++) replay.publish(server.platform, topic, 'created', { id, gen: 2 });
+		await until(() => get(store).some(row => row.id === 5), 'live rows');
+		generation = 3;
+		replay.replay(socket, topic, 1, server.platform, 'req-2', replay.currentEpoch(topic));
+		await until(() => get(store)[0]?.gen === 3, 'reload after a trimmed buffer');
+		expect(loader).toHaveBeenCalledTimes(3);
 	} finally { off(); }
 });
