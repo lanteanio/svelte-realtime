@@ -145,8 +145,8 @@ export function _copyEventData(value, seen = new Map()) {
 
 /**
  * Fold one event into `holder.state` and count its contributor, unless an
- * erasure has cleared the cohort since the event (`boundary`). False when the
- * aggregate was reset or replaced meanwhile.
+ * erasure has cleared the cohort since the event (`boundary`). Returns false
+ * after such an erasure, or when the aggregate was reset or replaced.
  * @param {any} entry @param {any} holder @param {string} event @param {any} data
  * @param {number} generation @param {any} boundary
  */
@@ -157,7 +157,7 @@ export function _reduceAggregate(entry, holder, event, data, generation, boundar
 		if (generation !== entry._generation) return false;
 		holder.state[field] = value;
 	}
-	if (holder.privacy?.contributor && boundary === entry._generationChanged) {
+	if (holder.privacy?.contributor) {
 		try {
 			const contributor = holder.privacy.contributor(data);
 			if (boundary !== entry._generationChanged) return false;
@@ -190,9 +190,9 @@ export function _gateRestoredAggregate(entry, holder) {
 
 /**
  * Publish a holder's current value outside the event fold, after its debounce.
- * @param {any} entry @param {any} holder @param {any} platform @param {number} depth
+ * @param {any} entry @param {any} holder @param {any} platform
  */
-export function _publishRestoredAggregate(entry, holder, platform, depth) {
+export function _publishRestoredAggregate(entry, holder, platform) {
 	// A pending publish carries the value from before the load.
 	if (holder.timer) clearTimer(holder.timer);
 	holder.timer = null;
@@ -202,19 +202,12 @@ export function _publishRestoredAggregate(entry, holder, platform, depth) {
 	if (wire === REDACT_DROP) return;
 	const publish = () => {
 		holder.timer = null;
-		holder._pendingDepth = undefined;
-		if (generation !== entry._generation || entry._aggregateBlocked) return;
-		const frame = { depth, active: true };
-		_reactiveDepth.run(frame, () => {
-			try { _publishAggregateOutput(platform, entry, holder.outputTopic ?? entry.topic, 'set', wire); }
-			catch (error) { _reportWatcherFailure(entry.source, error); }
-			finally { frame.active = false; }
-		});
+		if (generation !== entry._generation) return;
+		try { _publishAggregateOutput(platform, entry, holder.outputTopic ?? entry.topic, 'set', wire); }
+		catch (error) { _reportWatcherFailure(entry.source, error); }
 	};
-	if (holder.debounce > 0) {
-		holder._pendingDepth = depth;
-		holder.timer = setTimer(publish, holder.debounce);
-	} else publish();
+	if (holder.debounce > 0) holder.timer = setTimer(publish, holder.debounce);
+	else publish();
 }
 
 /**
@@ -1171,8 +1164,7 @@ function _wrapPlatformPublish(platform) {
 						if (win.type === 'tumbling' && win.nextBoundary < _closingBoundary && (win.near || cached >= win.nextBoundary || _closingBoundary !== Infinity)) {
 							_rollTumblingWindow(entry, win, wallEpoch(), platform);
 						}
-						if (generation !== entry._generation) break;
-						if (win._snapshot && win._snapshot.capture(event, data, platform, depth, boundary)) continue;
+						if (win._snapshot && win._snapshot.capture(event, data, platform, boundary)) continue;
 						if (win.type === 'sliding') {
 							const bucket = win.buckets[win.bucketIndex];
 							for (const [field, reducer] of entry._reducerEntries) {
@@ -1224,7 +1216,7 @@ function _wrapPlatformPublish(platform) {
 					continue;
 				}
 
-				if (entry._snapshot && entry._snapshot.capture(event, data, platform, depth, boundary)) continue;
+				if (entry._snapshot && entry._snapshot.capture(event, data, platform, boundary)) continue;
 				if (!_reduceAggregate(entry, entry, event, data, generation, boundary)) continue;
 				// Privacy gate (k-anon suppress / keyed noise), then uniform piiRedact.
 				const raw = _computeAggregateState(entry.state, entry.reducers, entry._reducerEntries);

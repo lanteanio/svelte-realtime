@@ -42,7 +42,6 @@ export function prepareSnapshot(entry, holder, load, changed = false) {
 	let counting = false; // holder.state takes events directly
 	let visible = false; // the ordinary fold publishes again
 	let delay = 1000;
-	let depth = Infinity;
 	/** @type {any} */
 	let platform;
 	/** @type {any} */
@@ -61,10 +60,9 @@ export function prepareSnapshot(entry, holder, load, changed = false) {
 	};
 
 	/** Take an event before the fold does. False leaves it to the ordinary fold. */
-	function capture(event, data, target, level, boundary) {
+	function capture(event, data, target, boundary) {
 		if (!started) return true;
 		platform = target;
-		depth = Math.min(depth, level);
 		changed = true;
 		if (reading) {
 			const item = { event, data: _copyEventData(data), boundary };
@@ -98,19 +96,17 @@ export function prepareSnapshot(entry, holder, load, changed = false) {
 
 	function unblock() {
 		ready.resolve(undefined);
-		if (holder._hydrationPromise === ready.promise) holder._hydrationPromise = null;
+		holder._hydrationPromise = null;
 	}
 
 	function current() {
-		if (holder._snapshot !== pending || generation !== entry._generation) return false;
+		if (holder._snapshot !== pending) return false;
 		if (holder.type === 'tumbling') _rollTumblingWindow(entry, holder, wallEpoch(), platform);
 		return holder._snapshot === pending;
 	}
 
 	async function read() {
 		if (!current()) return;
-		events = [];
-		dropped = 0;
 		started = reading = true;
 		deadline = arm(() => failed(new Error('Aggregate snapshot exceeded 60 seconds'), true), READ_TIMEOUT_MS);
 		let restored;
@@ -127,6 +123,7 @@ export function prepareSnapshot(entry, holder, load, changed = false) {
 			clearTimer(deadline);
 			failed(error, false);
 			events = [];
+			dropped = 0;
 			return;
 		}
 		reading = visible = false;
@@ -195,7 +192,7 @@ export function prepareSnapshot(entry, holder, load, changed = false) {
 	}
 
 	function publish() {
-		_publishRestoredAggregate(entry, holder, platform ?? state.derivedPlatform ?? state.cronPlatform, depth === Infinity ? 1 : depth);
+		_publishRestoredAggregate(entry, holder, platform ?? state.derivedPlatform ?? state.cronPlatform);
 	}
 
 	/** Readers of a private aggregate get the last value that passed its gate. */
