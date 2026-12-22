@@ -2741,7 +2741,7 @@ function _respond(ws, platform, correlationId, payload, requestId, paths, isBatc
 		}
 	} catch (err) {
 		let handled = false;
-		if (!_rpcClosedSockets.has(ws)) {
+		if (!_closedWs.has(ws)) {
 			const members = isBatch && Array.isArray(payload?.batch) ? payload.batch : null;
 			if (members) {
 				const batchCalls = Array.isArray(ctxOrBatch) ? ctxOrBatch : null;
@@ -2847,7 +2847,7 @@ function _respond(ws, platform, correlationId, payload, requestId, paths, isBatc
 		if (!handled) {
 			if (trackDelivery && _rpcClosedSockets.has(ws)) outcome = 'closed';
 			// uWS throws when accessing a closed WebSocket - expected during mid-RPC disconnect.
-			if (_IS_DEV && !_rpcClosedSockets.has(ws)) {
+			if (_IS_DEV && !_closedWs.has(ws)) {
 				console.warn(formatDiagnostic({
 					source: 'svelte-realtime',
 					component: 'server.rpc',

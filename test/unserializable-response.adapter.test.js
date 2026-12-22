@@ -523,13 +523,13 @@ describe('unserializable RPC, binary RPC, stream and upload responses', () => {
 		]);
 	});
 
-	it('emits no event, calls no onError and writes no log line when the socket closes mid-call', async () => {
+	it.each([{ done: true }, { total: 5n }])('emits no event, calls no onError and writes no log line when the socket closes mid-call (%o)', async result => {
 		const started = Promise.withResolvers();
 		const release = Promise.withResolvers();
 		__register('slow/ok', live(async () => {
 			started.resolve();
 			await release.promise;
-			return { done: true };
+			return result;
 		}));
 
 		await startServer();
