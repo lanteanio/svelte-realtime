@@ -4831,7 +4831,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * Two patterns for the optimistic change:
 		 *
 		 * 1. Event-based (uses the stream's merge strategy):
-		 *    `{ event: 'created', data: { id: tempId(), title: 'X' } }`
+		 *    `{ event: 'created', data: { id, title: 'X' } }`, with the id
+		 *    made once before the call and sent in the RPC arguments
 		 *
 		 * 2. Free-form mutator (bypasses merge strategy; full control):
 		 *    `(current) => current.filter(t => t.id !== 'foo')`

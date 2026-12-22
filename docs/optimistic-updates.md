@@ -45,7 +45,9 @@ If the optimistic change throws, `mutate()` rejects before starting the RPC.
 Svelte stops processing its shared notification queue after a subscriber throws, so stores on the page stay stale until reload.
 
 ```js
-// Event-based: pass the client-generated id so the confirming event reconciles by key
+// Event-based: make the id once, before the call, and send it along,
+// so the confirming event reconciles by key
+const id = crypto.randomUUID();
 const todo = await todos.mutate(
   () => addTodo({ id, text }),
   { event: 'created', data: { id, text } }
@@ -64,7 +66,7 @@ Replace whole items instead: `draft[i] = { ...draft[i], name: 'x' }`. A change t
 
 ## Concurrent edits
 
-**Concurrent mutations roll back independently.** After each server event or completed call, the store rebuilds the displayed value by replaying pending mutations over the latest server state.
+**Concurrent mutations roll back independently.** After each server event or completed call, the store rebuilds the displayed value by replaying pending mutations over the latest server state. A function change therefore runs several times. It must not create IDs or have other side effects.
 
 For example, if A and B both fail, neither placeholder survives. The user sees the latest server state.
 
@@ -83,10 +85,12 @@ import { sendMessage, messages } from '$live/chat';
 
 await sendMessage.createOptimistic(
   messages,
-  ['Hello!'],
-  (current, args) => [...current, { id: tempId(), text: args[0] }]
+  [{ id: crypto.randomUUID(), text: 'Hello!' }],
+  (current, [message]) => [...current, message]
 );
 ```
+
+The handler stores the row under the ID from the arguments and publishes it. With an ID made inside the change, the server's row has another key, and the sender sees both until a reload.
 
 In the three-argument form, pass `callArgs` as an array, even for one argument (`[arg]`). The third argument accepts a function `(current, args) => newValue` or an object `{ event, data }`.
 
@@ -103,10 +107,10 @@ Both forms handle success, rollback and server confirmation the same way. Use `s
 ```js
 const optimisticSend = sendMessage.createOptimistic(
   messages,
-  (current, args) => [...current, { id: tempId(), text: args[0] }]
+  (current, [message]) => [...current, message]
 );
-await optimisticSend('Hello!');
-await optimisticSend('There!');
+await optimisticSend({ id: crypto.randomUUID(), text: 'Hello!' });
+await optimisticSend({ id: crypto.randomUUID(), text: 'There!' });
 ```
 
 **Stream-side spelling** - the same flow can be expressed from the stream's perspective via `store.createOptimistic(rpc, callArgs, change)`:
@@ -114,8 +118,8 @@ await optimisticSend('There!');
 ```js
 await messages.createOptimistic(
   sendMessage,
-  ['Hello!'],
-  (current, args) => [...current, { id: tempId(), text: args[0] }]
+  [{ id: crypto.randomUUID(), text: 'Hello!' }],
+  (current, [message]) => [...current, message]
 );
 ```
 

@@ -186,17 +186,17 @@ export interface RpcClientHelpers<
 	 * // Direct form - one-shot
 	 * await sendMessage.createOptimistic(
 	 *   messages,
-	 *   ['Hello!'],
-	 *   (current, args) => [...current, { id: tempId(), text: args[0] }]
+	 *   [{ id: crypto.randomUUID(), text: 'Hello!' }],
+	 *   (current, [message]) => [...current, message]
 	 * );
 	 *
 	 * // Curried form - bind once, call many times
 	 * const optimisticSend = sendMessage.createOptimistic(
 	 *   messages,
-	 *   (current, args) => [...current, { id: tempId(), text: args[0] }]
+	 *   (current, [message]) => [...current, message]
 	 * );
-	 * await optimisticSend('Hi');
-	 * await optimisticSend('There');
+	 * await optimisticSend({ id: crypto.randomUUID(), text: 'Hi' });
+	 * await optimisticSend({ id: crypto.randomUUID(), text: 'There' });
 	 * ```
 	 */
 	createOptimistic: RpcOptimisticHelper<Fn>;
@@ -341,15 +341,17 @@ export interface StreamStore<T = any> extends CurrentReadable<T> {
 	 * `reportError` and does not fail the mutate, which settles as its call
 	 * did; Svelte's stores stop notifying after a subscriber throws, so the
 	 * page's stores stay stale until it reloads.
-	 * On success, returns the asyncOp's result and leaves the store as-is
-	 * (the server's confirming event will reconcile via the merge strategy).
+	 * On success, returns the asyncOp's result and the change stays in place.
+	 * The server's confirming event with the same key replaces it, so make the
+	 * id of a new row once, before the call, and send it in the RPC arguments.
+	 * A function change runs again after server events and must not create ids.
 	 * On failure, the optimistic change is rolled back and the rejection
 	 * propagates to the caller.
 	 *
 	 * Two patterns for the optimistic change:
 	 *
 	 * 1. Event-based (uses the stream's merge strategy):
-	 *    `{ event: 'created', data: { id: tempId(), title: 'X' } }`
+	 *    `{ event: 'created', data: { id, title: 'X' } }`
 	 *
 	 * 2. Free-form mutator (bypasses merge strategy; full control):
 	 *    `(current) => current.filter(t => t.id !== 'foo')`
@@ -358,10 +360,11 @@ export interface StreamStore<T = any> extends CurrentReadable<T> {
 	 *
 	 * @example
 	 * ```js
-	 * // Event-based: server's confirming `created` event replaces the placeholder.
+	 * // Event-based: the server keeps the id, and its `created` event replaces the placeholder.
+	 * const row = { id: crypto.randomUUID(), title: 'Buy milk' };
 	 * const todo = await todos.mutate(
-	 *   () => createTodo({ title: 'Buy milk' }),
-	 *   { event: 'created', data: { id: tempId(), title: 'Buy milk' } }
+	 *   () => createTodo(row),
+	 *   { event: 'created', data: row }
 	 * );
 	 * ```
 	 *
@@ -408,8 +411,8 @@ export interface StreamStore<T = any> extends CurrentReadable<T> {
 	 *
 	 * await messages.createOptimistic(
 	 *   sendMessage,
-	 *   ['Hello!'],
-	 *   (current, args) => [...current, { id: tempId(), text: args[0] }]
+	 *   [{ id: crypto.randomUUID(), text: 'Hello!' }],
+	 *   (current, [message]) => [...current, message]
 	 * );
 	 * ```
 	 */
