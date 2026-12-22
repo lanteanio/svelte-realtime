@@ -103,7 +103,8 @@ Preserve published release bodies and artifact identities.
 Keep dependency changes and their root or fixture lockfiles together. Use npm to
 update lockfiles, review the resolved diff, and do not hand-edit generated lock data.
 
-Run `npm run generate:errors` when adding a public diagnostic. Keep the
+`npm run check` refreshes `docs/errors.md` from the diagnostics in the source;
+commit the page with your change. Keep the
 [first-run guide](docs/first-run.md) in sync with the CLI. Update simulation goldens only for an intentional
 behavior change, recording the seed and rationale. Never bless a failing result
 just to make a check green.

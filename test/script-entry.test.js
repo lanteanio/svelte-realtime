@@ -47,6 +47,32 @@ describe('script entry guards', () => {
 		expect(readFileSync(doc, 'utf8')).toBe('# Local edits\n');
 	}, PROCESS_TEST_TIMEOUT);
 
+	it('refreshes an outdated error page and leaves a current one alone', () => {
+		const { actual, linked } = fixture();
+		const doc = join(actual, 'docs/errors.md');
+		writeFileSync(doc, '# Outdated\n');
+		writeFileSync(join(actual, 'src/example.js'), "console.warn('Updated warning');\n");
+		const write = () => spawnSync(process.execPath, [join(linked, 'scripts/generate-error-reference.js'), '--write'], { encoding: 'utf8', windowsHide: true });
+		const first = write();
+		expect(first.status, first.stderr).toBe(0);
+		expect(first.stdout).toContain('docs/errors.md refreshed');
+		const page = readFileSync(doc, 'utf8');
+		expect(page).toContain('Updated warning');
+
+		// A checkout with CRLF line endings is current as well.
+		writeFileSync(doc, page.replaceAll('\n', '\r\n'));
+		const second = write();
+		expect(second.status, second.stderr).toBe(0);
+		expect(second.stdout).toBe('');
+		expect(readFileSync(doc, 'utf8')).toBe(page.replaceAll('\n', '\r\n'));
+	}, PROCESS_TEST_TIMEOUT);
+
+	it('refreshes the error page as part of the package checks', () => {
+		const { scripts } = JSON.parse(readFileSync(join(repository, 'package.json'), 'utf8'));
+		expect(scripts['generate:errors']).toBe('node scripts/generate-error-reference.js --write');
+		for (const name of ['check', 'verify:docs']) expect(scripts[name].split(' && '), name).toContain('npm run generate:errors');
+	});
+
 	it.each([[], ['--preserve-symlinks-main']])('executes a failing gate through a directory link (%j)', (...flags) => {
 		const { linked } = fixture();
 		const result = spawnSync(process.execPath, [...flags, join(linked, 'scripts/generate-error-reference.js'), '--check'], { encoding: 'utf8', windowsHide: true });

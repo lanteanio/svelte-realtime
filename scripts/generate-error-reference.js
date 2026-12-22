@@ -336,8 +336,12 @@ export function renderErrorReference(registry = REALTIME_ERROR_REGISTRY, invento
 if (isScriptEntry(import.meta.url)) {
 	const mode = process.argv[2];
 	if (mode === '--write') {
-		mkdirSync(dirname(OUTPUT), { recursive: true });
-		writeFileSync(OUTPUT, renderErrorReference(), 'utf8');
+		const next = renderErrorReference();
+		if (!existsSync(OUTPUT) || readFileSync(OUTPUT, 'utf8').replaceAll('\r\n', '\n') !== next) {
+			mkdirSync(dirname(OUTPUT), { recursive: true });
+			writeFileSync(OUTPUT, next, 'utf8');
+			console.log('docs/errors.md refreshed; commit it with your change.');
+		}
 	} else if (mode === '--check') {
 		renderErrorReference();
 	} else {
