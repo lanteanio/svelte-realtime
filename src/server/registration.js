@@ -68,8 +68,7 @@ function _registeredPath(ctx, wrapper, registered) {
 /** The text of a wrapper's handler, also of a proxy or a function with a `toString` of its own. @param {any} wrapper @returns {string} */
 const _sourceOf = wrapper => Function.prototype.toString.call(wrapper.__wrappedFn);
 
-const _WINDOWS_CAP = 4;
-/** @type {Map<string, Map<number, string>>} Budget names by handler source and window. */
+/** @type {Map<string, Map<number, string>>} Budget names by handler source and size of the window. */
 const _sources = new Map();
 
 /**
@@ -77,8 +76,10 @@ const _sources = new Map();
  * without a registered path is told apart by itself: two of them never meet,
  * and one that serves several routes, a guard or a middleware keeps one budget.
  * One that a call made would start afresh every time. It counts with all
- * others of its window made around the same handler text, whatever route made
- * them, because a guard can make one for every route it protects.
+ * others made around the same handler text, whatever route made them, because
+ * a guard can make one for every route it protects. Windows of about the same
+ * length count together, since one can be computed for each call. Others stay
+ * apart: a short window would end the count of a long one.
  * @param {any} ctx
  * @param {Function} wrapper
  * @param {string | undefined} registered
@@ -91,13 +92,11 @@ export function _budgetPath(ctx, wrapper, registered, own, windowMs) {
 	if (own.name) return own.name;
 	if (_isLasting(ctx, own)) return own.name = '/' + ++_budgets;
 	const source = _sourceOf(wrapper);
-	let windows = _sources.get(source);
-	if (!windows) _sources.set(source, windows = new Map());
-	// Past a few, the windows are computed for each call and must not start a
-	// budget each time.
-	const window = windows.has(windowMs) || windows.size < _WINDOWS_CAP ? windowMs : 0;
-	let name = windows.get(window);
-	if (!name) windows.set(window, name = '/' + ++_budgets);
+	let sizes = _sources.get(source);
+	if (!sizes) _sources.set(source, sizes = new Map());
+	const size = Math.floor(Math.log2(windowMs));
+	let name = sizes.get(size);
+	if (!name) sizes.set(size, name = '/' + ++_budgets);
 	return own.name = name;
 }
 

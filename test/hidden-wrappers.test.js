@@ -195,6 +195,31 @@ it.each([
 	expect([await answer(client.call('odd/hit')), await answer(client.call('odd/hit')), await answer(client.call('odd/save'))]).toEqual(['ok', 'RATE_LIMITED', 'ok']);
 });
 
+it('keeps the budgets of a helper apart by window, however many windows it is used with', async () => {
+	vi.useFakeTimers();
+	setRuntimeEnv({ clock: { now: () => Date.now() } });
+	try {
+		env.cleanup();
+		env = createTestEnv();
+		const helper = (points, window) => live(ctx => live.rateLimit({ points, window }, () => 'ok')(ctx));
+		const windows = [50, 1000, 10000, 60000, 3600000, 90000000];
+		env.register('any', { ...Object.fromEntries(windows.map((window, i) => ['w' + i, helper(1000, window)])), redeem: helper(3, 86400000) });
+		const client = env.connect({ id: 'alice' });
+		const call = async path => { const p = answer(client.call(path)); await vi.advanceTimersByTimeAsync(0); return p; };
+		for (let i = 0; i < 5; i++) expect(await call('any/w' + i)).toBe('ok');
+		let redeemed = 0;
+		for (let round = 0; round < 5; round++) {
+			for (let i = 0; i < 3; i++) if (await call('any/redeem') === 'ok') redeemed++;
+			await vi.advanceTimersByTimeAsync(1100);
+			await call('any/w0');
+		}
+		expect(redeemed).toBe(3);
+		// About as long as the day, so it counts with it.
+		expect(await call('any/w5')).toBe('ok');
+		expect(await call('any/redeem')).toBe('RATE_LIMITED');
+	} finally { vi.useRealTimers(); }
+});
+
 it('does not renew a budget when another route loads or a shorter window counts in it', async () => {
 	vi.useFakeTimers();
 	setRuntimeEnv({ clock: { now: () => Date.now() } });
@@ -225,7 +250,7 @@ it('does not renew a budget when another route loads or a shorter window counts 
 		expect(await call('wait/long')).toBe('RATE_LIMITED');
 		let counted = 0;
 		for (let i = 0; i < 40; i++) if (await call('wait/moving') === 'moved') counted++;
-		expect(counted).toBe(5);
+		expect(counted).toBe(1);
 		let daily = 0;
 		for (let i = 0; i < 40; i++) if (await call('wait/daily') === 'daily') daily++;
 		expect(daily).toBe(3);
