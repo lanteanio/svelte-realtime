@@ -300,9 +300,9 @@ describe('live.revoke - local multi-socket registry', () => {
 
 		const forgetRes = await live.forget('u1', { tenantId: 'acme' });
 
-		// Push erasure count stays exact (b1 replaced the shared userId push route,
-		// so acme owns the 2 session entries a1 and a2).
-		expect(forgetRes.surfaces.push).toBe(2);
+		// One user id and two session ids of acme, also while globex owns the
+		// newest connection of the same user id.
+		expect(forgetRes.surfaces.push).toBe(3);
 		// Sockets were not forcibly closed (forget erases data at rest).
 		expect(a1.ended).toEqual([]);
 		expect(a2.ended).toEqual([]);

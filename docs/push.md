@@ -107,7 +107,7 @@ A push/notify target names exactly one of `{ userId }`, `{ sessionId }`, or `{ t
 
 The userId and sessionId registries are independent: one connection can register under both, either, or neither, and the same `pushHooks.open` / `pushHooks.close` maintain both.
 
-Session routing is **resume-aware** by the same most-recent-open-connection lifecycle as userId - a session that opens another tab or reconnects with the same id routes to the newest socket, and when that socket closes the next newest open socket for that session takes over. `NOT_FOUND` is thrown only when no open connection remains for the sessionId.
+Session routing is **resume-aware** by the same most-recent-open-connection lifecycle as userId - a session that opens another tab or reconnects with the same id routes to the newest socket, and when that socket closes the next newest open socket for that session takes over. `NOT_FOUND` is thrown only when no open connection remains for the sessionId. Give every signed-in user their own session id: when two users share one, a push can reach a tab of either.
 
 To reach a session on another instance with `live.push({ sessionId })`, use a remote registry that registers session keys and implements `requestSession`. The extensions string-key registry registers those keys when you supply `sessionIdentify`.
 

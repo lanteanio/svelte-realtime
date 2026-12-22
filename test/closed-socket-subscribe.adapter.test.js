@@ -7,6 +7,7 @@ import {
 	live,
 	realtime,
 	pushHooks,
+	introspect,
 	__register,
 	_prepareHmr,
 	_resetCoalesceRegistry,
@@ -26,7 +27,6 @@ import {
 	_topicRedact,
 	state
 } from '../src/server/state.js';
-import { _pushRegistry } from '../src/server/push.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
 import { _clearEnumGatesForTests } from '../src/server/rooms-gate.js';
 import { _registeredReplayTopicCount } from '../src/server/replay-routing.js';
@@ -390,7 +390,7 @@ describe('closed socket during async subscribe/access/open checks (real adapter)
 		const tab1Conn = connect({ url: server.wsUrl });
 		const offPush = onPush('ping', (data) => ({ tab: 1, got: data }));
 		try {
-			await waitFor(() => _pushRegistry.has('u-push'), 'tab1 registered in push registry');
+			await waitFor(() => introspect().push.users === 1, 'tab1 registered in push registry');
 
 			// Tab 2 starts opening, closes while its async open hook awaits, then open resumes and calls hooks.open.
 			const tab2 = await openClient(server.wsUrl);
@@ -406,8 +406,7 @@ describe('closed socket during async subscribe/access/open checks (real adapter)
 
 			// Closing Tab 1 leaves no route behind in the push registry.
 			tab1Conn.close();
-			await waitFor(() => !_pushRegistry.has('u-push'), 'push registry cleared after last tab closed');
-			expect(_pushRegistry.has('u-push')).toBe(false);
+			await waitFor(() => introspect().push.users === 0, 'push registry cleared after last tab closed');
 		} finally {
 			offPush();
 			tab1Conn.close();
