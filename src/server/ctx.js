@@ -74,9 +74,10 @@ function _assertNotReservedTopic(topic, surface = 'ctx.publish') {
 const _scopedPublishCache = new WeakMap();
 /**
  * Tenants whose wrappers one helper bag keeps. The bag lives as long as the
- * worker and tenants come and go, so a full cache starts over.
+ * worker and tenants come and go, so a full cache starts over. One tenant takes
+ * about 1.2 KB. A cap below the tenants in use would rebuild them on every call.
  */
-const _MAX_CACHED_TENANTS = 1000;
+const _MAX_CACHED_TENANTS = 10_000;
 function _getScopedPublish(rawPublish, tenantId) {
 	let byTenant = _scopedPublishCache.get(rawPublish);
 	if (!byTenant) { byTenant = new Map(); _scopedPublishCache.set(rawPublish, byTenant); }
