@@ -15,13 +15,13 @@ This example forwards every application event published to `alerts`, whether loc
 
 ### Cluster delivery and retries
 
-In a single process, each publish starts one delivery. In a cluster, every replica receives the event and every worker sends it unless you configure a leader. Use the same leader as cron to let only the leader send.
+In a single process, each publish starts one delivery. In a cluster, every replica receives the event and every worker sends it unless you configure a leader. The leader that cron uses then sends alone. A webhook has no option of its own for this.
 
 On a [sharded Redis bus](redis.md), a webhook alone does not make a worker follow its source. The leader can then miss events from another worker. Use a broadcast bus, or follow the webhook topics on every worker that can become leader. A flag, effect, derived stream or aggregate on the same source also makes the worker receive it.
-<!-- doc-code: ambient names="configureCron" -->
+<!-- doc-code: ambient names="realtime, bus, redis" -->
 ```js
 import { createLeader } from 'svelte-adapter-uws-extensions/redis/leader';
-configureCron({ leader: createLeader(redis).isLeader });
+export const { open, close, message, unsubscribe, init, shutdown } = realtime({ bus, leader: createLeader(redis).isLeader });
 ```
 
 Delivery is **at-least-once**. If the sender loses the response, it cannot tell whether the receiver got the request. Retrying can deliver the same event twice. A leadership change can also cause two replicas to send the same event.

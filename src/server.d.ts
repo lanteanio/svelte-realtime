@@ -3887,9 +3887,10 @@ export namespace live {
 			 */
 			relayOutput?: boolean;
 			/**
-			 * Gate aggregate output publishing on the configured cluster leader
-			 * (`configureCron({ leader })`). Followers still fold incoming events
-			 * locally for warm failover without broadcasting duplicate or cold outputs.
+			 * Publish the output only on the worker elected by `realtime({ bus, leader })`.
+			 * The others keep counting, so that one of them can take over. A worker that
+			 * starts counts from `init()` unless `snapshot` gives it a start value.
+			 * Cannot be combined with `relayOutput: false`.
 			 * @default false
 			 */
 			leaderOnly?: boolean;
@@ -3955,6 +3956,10 @@ export namespace live {
 	 * `maxQueued` more in publish order; a publish past both limits follows
 	 * `overflow`.
 	 *
+	 * Every worker that receives an event runs the effect, so two servers on a bus
+	 * send two mails. With `leaderOnly` only the worker elected by
+	 * `realtime({ bus, leader })` runs it.
+	 *
 	 * @param sources - Topic names to watch
 	 * @param fn - Async function called on each matching publish
 	 * @param options - Debounce and concurrency settings
@@ -3965,7 +3970,7 @@ export namespace live {
 	 *   if (event === 'created') {
 	 *     await email.send(data.userEmail, 'Order confirmed', templates.orderConfirm(data));
 	 *   }
-	 * });
+	 * }, { leaderOnly: true });
 	 * ```
 	 */
 	function effect(
@@ -4027,13 +4032,6 @@ export namespace live {
 			scope?: SurfaceScope;
 			/** Enable replay buffering on the derived output topic. @default false */
 			replay?: boolean | { size?: number };
-			/**
-			 * Gate source-triggered recomputation and publishing on the configured
-			 * cluster leader (`configureCron({ leader })`). Fails closed if the
-			 * leader callback throws.
-			 * @default false
-			 */
-			leaderOnly?: boolean;
 		}
 	): T & { readonly __derivedSourceFactory: Sources };
 	function derived<T extends () => any>(
@@ -4053,9 +4051,8 @@ export namespace live {
 			/** Enable replay buffering on the derived output topic. @default false */
 			replay?: boolean | { size?: number };
 			/**
-			 * Gate source-triggered recomputation and publishing on the configured
-			 * cluster leader (`configureCron({ leader })`). Fails closed if the
-			 * leader callback throws.
+			 * Recompute and publish only on the worker elected by `realtime({ bus, leader })`.
+			 * While `leader()` throws, this worker skips the recompute.
 			 * @default false
 			 */
 			leaderOnly?: boolean;
@@ -5695,10 +5692,10 @@ export interface EffectOptions {
 	/** Wait this many milliseconds after the last publish and run once with that publish. */
 	debounce?: number;
 	/**
-	 * Gate effect execution on the configured cluster leader
-	 * (`configureCron({ leader })`) so side effects run on one replica instead
-	 * of once per node receiving relayed events. Fails closed if the leader
-	 * callback throws.
+	 * Run the effect only on the worker elected by `realtime({ bus, leader })`
+	 * instead of on every worker that receives the event. While `leader()` throws,
+	 * this worker skips the effect. During a leader change an event can be skipped
+	 * by all workers or run on two.
 	 * @default false
 	 */
 	leaderOnly?: boolean;

@@ -106,6 +106,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - With a tracing provider on the adapter, binary RPCs, direct server calls and alarms get their own spans (`realtime.rpc.binary`, `realtime.direct` and `realtime.alarm`). An alarm continues the trace that scheduled it, also after a restart. See [distributed tracing](docs/request-correlation.md#distributed-tracing).
 - `realtime()` also returns `dispose`. An adapter or custom server can call `shutdown({ platform, deferDispose: true })` to drain first, and `dispose({ platform })` once connections are closed to release the bus and run `onShutdown` callbacks. `shutdown({ platform })` still does both. See [shutdown in two steps](docs/graceful-shutdown.md#shutdown-in-two-steps).
 - Generated `$live` RPCs and room actions type `.fresh`, `.with()`, `.fireAndForget()`, `.send()` and `.createOptimistic()` with the handler's arguments and result, including each of up to twelve overloads.
+- `live.effect`, `live.derived` with a fixed source list and `live.aggregate` accept `leaderOnly: true` to run only on the worker elected by `realtime({ bus, leader })`. Other workers skip the effect or the recompute, and keep counting aggregate events without publishing. See [multi-node deployments](docs/effects.md#multi-node-deployments).
+- `reactive.leader.failed` reports a `leader()` that throws when a `leaderOnly` watcher or an outbound webhook needs it. `reactive.leader.no-bus` reports events that cannot reach the leader because no bus is configured. See [multi-node deployments](docs/effects.md#multi-node-deployments).
 
 ### Changed
 

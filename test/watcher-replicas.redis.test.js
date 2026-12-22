@@ -30,7 +30,7 @@ it.skipIf(!process.env.REDIS_URL).each(['pubsub', 'sharded'])(
 			await expect.poll(() => both('snapshot'), { timeout: 5000 }).toEqual(
 				[firstRuns, secondRuns].map(runs => ({
 					flag: id, effects, derived: id, sales: { count: id }, shipped: { count: id },
-					leaderEffects: runs, leaderDerived: runs.length, leaderOutputs: runs
+					leaderEffects: runs, leaderDerived: runs.length, leaderOutputs: effects
 				}))
 			);
 		}

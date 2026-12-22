@@ -3,23 +3,48 @@ import {
 	__registerAggregate,
 	__registerDerived,
 	__registerEffect,
+	__registerWebhookOut,
 	_activateDerived,
 	_prepareHmr,
 	configureCron,
-	live
+	live,
+	setBus,
+	setOperationalEventSink
 } from '../src/server.js';
-import { createTestEnv } from '../src/testing.js';
 import { mockPlatform } from './helpers/mock-platform.js';
-
-let env;
 
 describe('leaderOnly multi-node gating for reactive watchers', () => {
 	afterEach(() => {
-		env?.cleanup();
-		env = null;
 		_prepareHmr();
 		configureCron(null);
 		vi.useRealTimers();
+	});
+
+	// First, because the note comes once per process.
+	it('says once that events of a worker that is not the leader go nowhere without a bus', () => {
+		const events = [];
+		setOperationalEventSink((event) => events.push(event.event));
+		try {
+			const platform = mockPlatform();
+			const notes = () => events.filter((event) => event === 'reactive.leader.no-bus').length;
+			__registerEffect('effects/plain', live.effect(['stock'], () => {}));
+			__registerEffect('effects/notify', live.effect(['orders'], () => {}, { leaderOnly: true }));
+			_activateDerived(platform);
+			let isLeader = true;
+			configureCron({ leader: () => isLeader, bus: { wrap: (target) => target } });
+			isLeader = false;
+			platform.publish('orders', 'created', 1);
+			expect(notes()).toBe(0);
+			setBus(null);
+			isLeader = true;
+			platform.publish('orders', 'created', 2);
+			isLeader = false;
+			platform.publish('stock', 'created', 3);
+			expect(notes()).toBe(0);
+			platform.publish('orders', 'created', 4);
+			platform.publish('orders', 'created', 5);
+			expect(notes()).toBe(1);
+		} finally { setOperationalEventSink(null); setBus(null); }
 	});
 
 	it('rejects non-boolean leaderOnly on effect, derived, and aggregate', () => {
@@ -68,6 +93,58 @@ describe('leaderOnly multi-node gating for reactive watchers', () => {
 		platform.publish('orders', 'created', { id: 4 });
 		await vi.waitFor(() => expect(seen).toHaveLength(2));
 		expect(seen.map((entry) => entry.data.id)).toEqual([1, 4]);
+	});
+
+	it('refuses combinations that leave the subscribers of other workers with an old value', () => {
+		const reducers = { n: { init: () => 0, reduce: (n) => n + 1 } };
+		expect(() => live.derived((room) => ['room:' + room], () => 1, { leaderOnly: true })).toThrow(/cannot combine leaderOnly with a source function/);
+		expect(() => live.aggregate('orders', reducers, { topic: 'total', leaderOnly: true, relayOutput: false })).toThrow(/cannot combine leaderOnly with relayOutput: false/);
+		live.derived((room) => ['room:' + room], () => 1, { leaderOnly: false });
+		live.aggregate('orders', reducers, { topic: 'total', leaderOnly: false, relayOutput: false });
+	});
+
+	it('reports a throwing leader once until it answers again, also for outbound webhooks', async () => {
+		const events = [];
+		setOperationalEventSink((event) => events.push(event.event));
+		const sent = [];
+		try {
+			const platform = mockPlatform();
+			__registerWebhookOut('hooks/orders', live.webhooks.outbound(['orders'], { url: 'https://example.com/hook', urlMode: 'off', transform: (_event, data) => { sent.push(data); return null; } }));
+			_activateDerived(platform);
+			let broken = true;
+			configureCron({ leader: () => { if (broken) throw new Error('lease unknown'); return true; } });
+			const failures = () => events.filter((event) => event === 'reactive.leader.failed').length;
+			platform.publish('orders', 'created', 1);
+			platform.publish('orders', 'created', 2);
+			expect(failures()).toBe(1);
+			broken = false;
+			platform.publish('orders', 'created', 3);
+			await vi.waitFor(() => expect(sent).toEqual([3]));
+			broken = true;
+			platform.publish('orders', 'created', 4);
+			expect(failures()).toBe(2);
+			configureCron({ leader: () => { throw new Error('another election'); } });
+			platform.publish('orders', 'created', 5);
+			expect(failures()).toBe(3);
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			expect(sent).toEqual([3]);
+		} finally { setOperationalEventSink(null); }
+	});
+
+	it.each([['effect'], ['derived']])('runs a debounced %s on the worker that leads when the wait ends', async (kind) => {
+		vi.useFakeTimers();
+		let isLeader = false, runs = 0, asked = 0;
+		const platform = mockPlatform();
+		const run = () => { runs++; };
+		if (kind === 'effect') __registerEffect('w/late', live.effect(['orders'], run, { debounce: 50, leaderOnly: true }));
+		else __registerDerived('w/late', live.derived(['orders'], run, { debounce: 50, leaderOnly: true }));
+		_activateDerived(platform);
+		configureCron({ leader: () => { asked++; return isLeader; } });
+		platform.publish('orders', 'created', 1);
+		await vi.advanceTimersByTimeAsync(20);
+		isLeader = true;
+		await vi.advanceTimersByTimeAsync(40);
+		expect([runs, asked]).toEqual([1, 1]);
 	});
 
 	it('re-checks leadership after live.effect debounce before running', async () => {
@@ -178,58 +255,37 @@ describe('leaderOnly multi-node gating for reactive watchers', () => {
 		expect(aggOut[0].data).toEqual({ count: 2 });
 	});
 
-	it('gates dynamic live.derived and skips coalesced retries after leadership loss', async () => {
+	it('finishes accepted calls after the lease has moved to another worker', async () => {
 		let isLeader = true;
-		let computes = 0;
-		let releaseFirst;
-		const derived = live.derived((room) => ['room:' + room], () => {
-			computes++;
-			if (computes === 1) return 0;
-			if (computes === 2) return new Promise((resolve) => { releaseFirst = resolve; });
-			return computes;
-		}, { leaderOnly: true });
-
-		env = createTestEnv();
-		env.register('stats', { derived });
-		configureCron({ leader: () => isLeader });
-		const stream = env.connect().subscribe('stats/derived', 'alpha');
-		await stream.waitFor((v) => v === 0);
-		expect(computes).toBe(1);
-
-		// First source event starts recompute while leader; second queues behind it.
-		env.platform.publish('room:alpha', 'tick', 1);
-		await vi.waitFor(() => expect(computes).toBe(2));
-		env.platform.publish('room:alpha', 'tick', 2);
-
-		// Leadership drops before first recompute settles: coalesced retry must NOT launch.
-		isLeader = false;
-		releaseFirst(2);
-		for (let i = 0; i < 10; i++) await Promise.resolve();
-		expect(computes).toBe(2);
-	});
-
-	it('skips queued live.effect lane entries when leadership drops before execution', async () => {
-		let isLeader = true;
-		let releaseFirst;
-		const ran = [];
+		const ran = [], waiting = [];
+		const hold = () => new Promise((resolve) => { waiting.push(resolve); });
 		const platform = mockPlatform();
-		const fx = live.effect(['orders'], async (_event, data) => {
+		__registerEffect('effects/queued', live.effect(['orders'], async (_event, data) => {
 			ran.push(data.id);
-			if (data.id === 1) await new Promise((resolve) => { releaseFirst = resolve; });
-		}, { leaderOnly: true, maxConcurrent: 1, maxQueued: 4 });
-		__registerEffect('effects/queued', fx);
+			await hold();
+		}, { leaderOnly: true, maxConcurrent: 1, maxQueued: 4 }));
+		let computes = 0;
+		__registerDerived('orders/summary', live.derived(['orders'], async () => {
+			const n = ++computes;
+			await hold();
+			return n;
+		}, { leaderOnly: true }));
 		_activateDerived(platform);
 		configureCron({ leader: () => isLeader });
 
 		platform.publish('orders', 'created', { id: 1 });
-		await vi.waitFor(() => expect(ran).toEqual([1]));
 		platform.publish('orders', 'created', { id: 2 });
-
-		// Lose leadership while item 2 is queued in the effect lane.
+		await vi.waitFor(() => expect(ran).toEqual([1]));
 		isLeader = false;
-		releaseFirst();
+		platform.publish('orders', 'created', { id: 3 });
+		await vi.waitFor(() => {
+			for (const resolve of waiting.splice(0)) resolve();
+			expect(ran).toEqual([1, 2]);
+			expect(platform.published.filter((p) => p.topic === 'orders/summary').map((p) => p.data)).toEqual([2]);
+		});
 		for (let i = 0; i < 10; i++) await Promise.resolve();
-		expect(ran).toEqual([1]);
+		expect(ran).toEqual([1, 2]);
+		expect(computes).toBe(2);
 	});
 
 	it('gates windowed live.aggregate publishes on leadership while keeping follower windows warm', async () => {

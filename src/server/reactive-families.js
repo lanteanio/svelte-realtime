@@ -229,9 +229,12 @@ function _validateDebounce(label, debounce) {
  * Static form: sources is a string[] of topic names.
  * Dynamic form: sources is a function (...args) => string[] that resolves topics at subscribe time.
  *
+ * With `leaderOnly` (static form only) the worker elected by
+ * `realtime({ bus, leader })` recomputes and publishes for all of them.
+ *
  * @param {string[] | Function} sources - Topic names to watch, or a factory that receives runtime args
  * @param {Function} fn - Async function that computes the derived value
- * @param {{ merge?: string, debounce?: number, scopeKey?: Function }} [options]
+ * @param {{ merge?: string, debounce?: number, scopeKey?: Function, leaderOnly?: boolean }} [options]
  * @returns {Function}
  */
 export const _derivedRegister = function derived(sources, fn, options) {
@@ -291,6 +294,12 @@ export const _derivedRegister = function derived(sources, fn, options) {
 	if (options?.leaderOnly !== undefined && typeof options.leaderOnly !== 'boolean') {
 		throw new TypeError('[svelte-realtime] live.derived(): leaderOnly must be a boolean');
 	}
+	if (dynamic && options?.leaderOnly) {
+		throw new LiveError(
+			'VALIDATION',
+			'[svelte-realtime] live.derived() cannot combine leaderOnly with a source function - such a stream runs only on the workers with its subscribers, so the leader cannot update it for them. Use a fixed source list or drop leaderOnly.'
+		);
+	}
 	/** @type {any} */ (derivedFn).__derivedScopeKey = options?.scopeKey;
 	/** @type {any} */ (derivedFn).__derivedLeaderOnly = options?.leaderOnly === true;
 
@@ -346,9 +355,12 @@ export function _configureDynamicDerived(fn, baseTopic) {
  * still pending `timeoutMs` after it started (default 30000) gives its slot
  * back and is reported as `TIMEOUT`; the handler itself is not stopped.
  *
+ * Every worker that receives an event runs the effect. With `leaderOnly` only
+ * the worker elected by `realtime({ bus, leader })` does.
+ *
  * @param {string[]} sources - Topic names to watch
  * @param {Function} fn - Async function (event, data, platform) called on each matching publish
- * @param {{ debounce?: number, maxConcurrent?: number, maxQueued?: number, overflow?: 'reject' | 'coalesce', timeoutMs?: number }} [options]
+ * @param {{ debounce?: number, leaderOnly?: boolean, maxConcurrent?: number, maxQueued?: number, overflow?: 'reject' | 'coalesce', timeoutMs?: number }} [options]
  * @returns {Function}
  */
 export const _effectRegister = function effect(sources, fn, options) {
@@ -429,11 +441,13 @@ export const _effectRegister = function effect(sources, fn, options) {
  *
  * Output relays by default so workers that do not fold the source can deliver
  * it. Set `relayOutput: false` only when every serving worker folds the same
- * source history and can deliver its own aggregate output.
+ * source history and can deliver its own aggregate output. With `leaderOnly`
+ * every worker counts and only the worker elected by `realtime({ bus, leader })`
+ * publishes.
  *
  * @param {string} source - Topic to watch for events
  * @param {Record<string, { init?: () => any, reduce?: (acc: any, event: string, data: any) => any, compute?: (state: any) => any, combine?: (...buckets: any[]) => any }>} reducers
- * @param {{ topic: string, snapshot?: () => Promise<any>, snapshots?: Record<string, () => Promise<any>>, debounce?: number, relayOutput?: boolean, windows?: Record<string, any>, forget?: 'reset' | 'retain' }} options
+ * @param {{ topic: string, snapshot?: () => Promise<any>, snapshots?: Record<string, () => Promise<any>>, debounce?: number, relayOutput?: boolean, leaderOnly?: boolean, windows?: Record<string, any>, forget?: 'reset' | 'retain' }} options
  * @returns {Function}
  */
 export const _aggregateRegister = function aggregate(source, reducers, options) {
@@ -476,6 +490,12 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 		throw new LiveError(
 			'VALIDATION',
 			'[svelte-realtime] live.aggregate cannot combine relayOutput: false with replay - local-only aggregate outputs bypass replay buffering. Drop replay or enable relayOutput.'
+		);
+	}
+	if (leaderOnly && !relayOutput) {
+		throw new LiveError(
+			'VALIDATION',
+			'[svelte-realtime] live.aggregate cannot combine leaderOnly with relayOutput: false - only the leader publishes, and a local-only output never reaches the subscribers of other workers. Drop one of them.'
 		);
 	}
 	if (replayOpt && forget === 'reset') {

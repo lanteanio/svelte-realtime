@@ -239,6 +239,10 @@ Ordinary aggregate outputs relay by default, even to workers that follow only th
 
 Set `relayOutput: false` only if all serving workers start with equivalent state and process the same source events in the same order. Each worker then publishes only to local subscribers and watchers.
 
+By default every worker counts and publishes, so N workers send the same result N times. A worker that has just started, or that missed events while the bus was down, sends its own low count over the right one. With `leaderOnly: true` only the worker elected by `realtime({ bus, leader })` publishes. The others keep counting so that one of them can take over. See [multi-node deployments](effects.md#multi-node-deployments).
+
+A restarted worker counts from `init()` and publishes that count if it becomes leader. Give the aggregate a [start value](#per-window-snapshots) to prevent this. It is loaded once, so it does not bring back events that were missed later: with `leaderOnly` every page then follows the count of the leader, right or wrong. For a number that has to be exact, use a [derived stream](derived-streams.md) that queries the total. A new page on another worker first gets the count of that worker. `leaderOnly` cannot be combined with `relayOutput: false`.
+
 See [aggregate cluster delivery](0.6-upgrade.md#aggregate-cluster-delivery) for snapshot and rollout requirements.
 
 ## Capacity bound

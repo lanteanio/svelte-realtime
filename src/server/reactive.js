@@ -347,15 +347,41 @@ let _localOnlyTarget = null;
 /** @type {string | null} */
 let _localOnlyTopic = null;
 
+/** The leader function whose failure has been reported, until it answers again. @type {any} */
+let _failedLeader = null;
+let _warnedLeaderWithoutBus = false;
+
 /**
- * Check whether this worker is allowed to run a `leaderOnly` reactive watcher.
- * When no cluster leader callback is configured via `configureCron({ leader })`,
- * single-node execution proceeds; when configured, fails closed if the callback throws.
+ * Whether this worker runs `leaderOnly` watchers and outbound webhooks. True
+ * without a configured leader. A leader function that throws counts as "no":
+ * better to skip a call than to make it on every worker.
  */
 function _isReactiveLeader() {
 	const leader = _cronLeaderGet();
 	if (leader === null) return true;
-	try { return !!_plainValue(leader(), 'leader'); } catch { return false; }
+	try {
+		const elected = !!_plainValue(leader(), 'leader');
+		_failedLeader = null;
+		if (elected) return true;
+	} catch (error) {
+		if (_failedLeader !== leader) {
+			_failedLeader = leader;
+			emitRuntimeFailure({
+				component: 'server.reactive', event: 'reactive.leader.failed', severity: 'error',
+				message: 'The leader function threw. This worker skips leaderOnly watchers and outbound webhooks until it answers.'
+			}, { error });
+		}
+		return false;
+	}
+	if (!state.bus && !_warnedLeaderWithoutBus) {
+		_warnedLeaderWithoutBus = true;
+		emitOperationalEvent({
+			source: 'svelte-realtime', component: 'server.reactive', event: 'reactive.leader.no-bus',
+			severity: 'warn', dataClass: 'operational',
+			message: 'A worker that is not the leader skipped an event for a leaderOnly watcher or outbound webhook, and no bus takes the event to the leader. Pass a bus: realtime({ bus, leader }).'
+		});
+	}
+	return false;
 }
 
 /**
@@ -1281,7 +1307,9 @@ function _wrapPlatformPublish(platform) {
 		const derivedEntries = only ? only.derived : _derivedBySource.get(topic);
 		if (derivedEntries) {
 			for (const entry of derivedEntries) {
-				if (entry.leaderOnly && !_isReactiveLeader()) continue;
+				// With a debounce every worker waits and asks when its timer fires, so
+				// the run goes to whoever leads then.
+				if (entry.leaderOnly && !(entry.debounce > 0) && !_isReactiveLeader()) continue;
 				let link = links.get(entry);
 				if (!link) {
 					link = { entry, depth, next: null };
@@ -1305,30 +1333,17 @@ function _wrapPlatformPublish(platform) {
 		const effectEntries = only ? only.effect : _effectBySource.get(topic);
 		if (effectEntries) {
 			for (const entry of effectEntries) {
-				if (entry.leaderOnly && !_isReactiveLeader()) continue;
+				if (entry.leaderOnly && !(entry.debounce > 0) && !_isReactiveLeader()) continue;
 				_fireEffect(entry, event, data, platform, depth);
 			}
 		}
 
-		// Fire matching outbound webhooks. Leader-gated SYNCHRONOUSLY here, before
-		// scheduling, so non-leader replicas do ~zero work (one cached-boolean
-		// read) - the fetch / signing / retries all run off the publish path.
-		// Default (no leader) is "every worker fires", same as cron; wire
-		// `configureCron({ leader })` for cluster dedup. At-least-once by design
-		// (strict exactly-once over HTTP is unachievable); each POST carries an
-		// idempotency-key header so receivers can dedup to effectively-once.
+		// Fire matching outbound webhooks. The leader is asked here, before any
+		// scheduling, so the other workers do almost nothing. Each POST carries an
+		// idempotency-key header, because a retry can deliver an event twice.
 		const webhookOutEntries = only ? only.webhookOut : _webhookOutBySource.get(topic);
-		if (webhookOutEntries) {
-			let _isLeader = true;
-			const _cl = _cronLeaderGet();
-			if (_cl !== null) {
-				// Fail closed on a throwing leader fn, exactly like the cron tick:
-				// better to skip a delivery than double-fire because election broke.
-				try { _isLeader = !!_cl(); } catch { _isLeader = false; }
-			}
-			if (_isLeader) {
-				for (const entry of webhookOutEntries) _submitWebhookOut(entry, topic, event, data, platform);
-			}
+		if (webhookOutEntries && _isReactiveLeader()) {
+			for (const entry of webhookOutEntries) _submitWebhookOut(entry, topic, event, data, platform);
 		}
 
 		// An unrelated reducer must still see the event if a sibling throws.
@@ -1798,17 +1813,30 @@ function _triggerDerived(entry, platform, depth) {
 		if (entry.timer) clearTimer(entry.timer);
 		entry.timer = setTimer(() => {
 			entry.timer = null;
-			_recomputeDerived(entry, platform);
+			_recomputeHeld(entry, platform);
 		}, entry.debounce);
 	} else {
 		_recomputeDerived(entry, platform);
 	}
 }
 
+/** Start the recompute of a debounced derived stream. @param {any} entry @param {any} platform */
+function _recomputeHeld(entry, platform) {
+	if (entry.leaderOnly && !_isReactiveLeader()) {
+		entry.pending = false;
+		entry._pendingDepth = undefined;
+		return;
+	}
+	_recomputeDerived(entry, platform);
+}
+
 /** @param {any} entry @param {string} event @param {any} data @param {any} platform @param {number} depth */
 function _fireEffect(entry, event, data, platform, depth) {
 	if (!(entry.debounce > 0)) return _submitEffect(entry, event, data, platform, depth);
-	_hold(entry, depth, (hops, round) => _submitEffect(entry, event, data, platform, hops, round));
+	_hold(entry, depth, (hops, round) => {
+		if (entry.leaderOnly && !_isReactiveLeader()) return;
+		_submitEffect(entry, event, data, platform, hops, round);
+	});
 }
 
 /** Whether anybody misses the result of a watcher that never finishes. @param {any} entry @param {string} topic */
@@ -1839,7 +1867,7 @@ export function _startHeldWork() {
 		started = true;
 		clearTimer(entry.timer);
 		entry.timer = null;
-		_recomputeDerived(entry, entry._heldFor);
+		_recomputeHeld(entry, entry._heldFor);
 	}
 	return started;
 }
@@ -1931,11 +1959,6 @@ function _mayFinishDerived(entry, run, generation) {
 function _recomputeDerived(entry, platform) {
 	if (entry.running || !entry.active) return;
 	if (_carriesLock()) return _outsideLocks(_recomputeDerived, entry, platform);
-	if (entry.leaderOnly && !_isReactiveLeader()) {
-		entry.pending = false;
-		entry._pendingDepth = undefined;
-		return;
-	}
 	// A deadline frees the slot, but cannot cancel application work. Keep at
 	// most two calls alive per output, with one latest invalidation behind them.
 	if (entry.abandoned >= 2) {
@@ -2339,7 +2362,6 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 		replay: entry.replay,
 		resolvedSources,
 		debounce: entry.debounce,
-		leaderOnly: Boolean(entry.leaderOnly),
 		timeoutMs: entry.timeoutMs,
 		timer: null,
 		refCount: 1,
@@ -2454,10 +2476,7 @@ export function _deactivateDynamicDerived(fn, resolvedTopic, ctx) {
 function _effectLane(entry) {
 	const limits = entry.limits || { maxConcurrent: EFFECT_MAX_CONCURRENT, maxQueued: EFFECT_MAX_QUEUED, timeoutMs: EFFECT_TIMEOUT_MS };
 	const id = entry.id || 'unknown';
-	const lane = _createLane('effect', limits, (event, data, platform) => {
-		if (entry.leaderOnly && !_isReactiveLeader()) return;
-		return entry.fn(event, data, platform);
-	}, {
+	const lane = _createLane('effect', limits, (event, data, platform) => entry.fn(event, data, platform), {
 		onError: err => _reportEffectFailure(err, id),
 		onReject: _effectRejected,
 		onOverflowEnded: _effectOverflowEnded,
@@ -2478,7 +2497,6 @@ function _effectLane(entry) {
  * @param {number} [round]
  */
 function _submitEffect(entry, event, data, platform, depth = 1, round = _workRound()) {
-	if (entry.leaderOnly && !_isReactiveLeader()) return;
 	_laneSubmit(entry.lane || _effectLane(entry), event, data, platform, depth, round);
 }
 

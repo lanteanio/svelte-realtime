@@ -475,6 +475,18 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'The timer stays active. The next boundary can publish and initialize again.',
 		nextAction: 'Check the reducer initialization and combine functions. For perturb or hybrid privacy settings, check that `privacySecret` is configured.'
 	}),
+	'reactive.leader.failed': Object.freeze({
+		cause: 'The leader function passed to `realtime({ leader })` or `configureCron` threw when an event for a `leaderOnly` watcher or an outbound webhook arrived.',
+		consequence: 'This worker skips `leaderOnly` effects, derived streams and aggregate outputs and all outbound webhooks. If it is the leader, nobody runs them.',
+		automaticRecovery: 'The leader function is asked again for the next event. The failure is reported again only after it has answered in between.',
+		nextAction: 'Check election health and have the callback read the current lease state synchronously. Repeat important work that was skipped meanwhile.'
+	}),
+	'reactive.leader.no-bus': Object.freeze({
+		cause: 'A leader is configured without a bus, and an event for a `leaderOnly` watcher or an outbound webhook was published on a worker that is not the leader. The relay between the workers of `CLUSTER_WORKERS` reaches browsers, not watchers.',
+		consequence: 'No worker runs the effect or webhook for such an event, and derived streams and aggregates miss it. Reported once per worker.',
+		automaticRecovery: 'None.',
+		nextAction: 'Pass the Redis bus to `realtime({ bus, leader })`, also between the workers of one machine.'
+	}),
 	'reactive.source.follow-failed': Object.freeze({
 		cause: 'The sharded bus could not update a server-side watcher subscription after startup.',
 		consequence: 'A watcher can miss remote updates or keep receiving traffic for a source it no longer uses.',

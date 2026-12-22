@@ -39,13 +39,13 @@ __registerDerived('shop/report', report);
 let shippedCount;
 const shipped = declaration(() => {
 	shippedCount = live.public(live.aggregate(topic('shipments'), reducers, {
-		...leaderOnly, topic: topic('shipped'), relayOutput: false
+		...leaderOnly, topic: topic('shipped')
 	}));
 	return shippedCount;
 });
 __register('shop/shipped', shipped);
 __registerAggregate('shop/shipped', shipped);
-// Local output identifies the publisher. On promotion its count includes earlier shipments.
+// The output reaches both workers. A second publisher would show up as a doubled count.
 __registerEffect('shop/observe', live.effect([topic('shipped')], (_, data) => {
 	seen.leaderOutputs.push(data.count);
 }));

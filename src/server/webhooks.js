@@ -105,7 +105,7 @@ export const _webhookRegister = function webhook(topic, config) {
  * Webhook namespace. `live.webhooks.inbound(topic, config)` is `live.webhook`
  * (bridge an external HTTP webhook into a topic). `live.webhooks.outbound(
  * sources, config)` fires an outbound HTTP webhook when any source topic
- * publishes: leader-gated (wire `configureCron({ leader })` for cluster dedup;
+ * publishes: leader-gated (pass `realtime({ bus, leader })` for cluster dedup;
  * without a leader every worker fires, same as cron), retried with backoff,
  * optionally HMAC-signed, with an `idempotency-key` header so receivers can
  * dedup to effectively-once. The target URL is SSRF-checked (strict by default)

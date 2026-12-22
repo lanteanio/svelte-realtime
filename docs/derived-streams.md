@@ -180,4 +180,5 @@ Dynamic derived compute functions receive `ctx.user` from the subscribing client
 | `merge` | `'set'` | Merge strategy for the derived topic |
 | `debounce` | `0` | Wait for a quiet period before recomputing. Use a finite number from 0 to 2147483647 ms. |
 | `timeoutMs` | - | Discard a background recomputation that takes longer. `100` to `2147483647`, or `Infinity` to wait without a limit. |
+| `leaderOnly` | `false` | Recompute and publish only on the worker elected by `realtime({ bus, leader })`, instead of once per worker. Needs a fixed source list. See [multi-node deployments](effects.md#multi-node-deployments). |
 | `scopeKey` | per user | `(ctx, ...args) => string \| number`. Callers with the same key and arguments share one output. Dynamic streams only. |

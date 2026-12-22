@@ -52,8 +52,10 @@ queue directly.
 By default, every worker on the cluster bus runs the effect once per
 publish. With N replicas, one order can trigger N confirmation emails.
 To send emails or call external webhooks from one replica, set
-`leaderOnly: true` and call `configureCron({ leader })`. Supply a leader
-check from `svelte-adapter-uws-extensions` or your own election hook.
+`leaderOnly: true` and pass the elected leader next to the bus:
+`realtime({ bus, leader: leader.isLeader })`. The leader check comes from
+`svelte-adapter-uws-extensions/redis/leader` or your own election.
+[Redis](redis.md) shows the complete setup.
 
 ```js
 import { live } from 'svelte-realtime/server';
@@ -65,16 +67,30 @@ export const orderNotifications = live.effect(['orders'], async (event, data) =>
 }, { leaderOnly: true });
 ```
 
-With `leaderOnly: true`, followers skip the effect. If `leader()` throws,
-that replica also skips it. Without a configured leader, the effect runs
-normally, as in local development. Keep receivers idempotent because
-delivery during a leadership change is at least once.
+Each worker asks `leader()` when an event arrives, or with a `debounce` when
+the quiet period ends. A call that was accepted runs to its end, also when
+another worker becomes leader meanwhile. Without a configured leader, the
+effect runs normally, as in local development.
 
-For `live.derived()` and `live.aggregate()`, `{ leaderOnly: true }` lets
-only the leader publish results to the bus. This avoids N x N broadcasts
-and keeps a restarted follower from overwriting cluster counts with its
-initial values. Followers still process aggregate events locally so they
-can take over.
+While `leader()` throws, that worker skips the effect and reports
+[`reactive.leader.failed`](errors.md#diagnostic-reactive.leader.failed).
+
+This is not a delivery guarantee. While no worker is leader, all of them skip
+the event. While two believe to be leader, or when a stopping leader finishes
+a debounced effect early, it can run twice. Keep receivers idempotent. For work
+that must not be lost, such as a payment, write a task to a durable queue in the
+handler that publishes the event.
+
+The leader only sees what reaches it:
+
+| Setup | Events from other workers |
+|---|---|
+| Redis pub/sub bus | All |
+| [Sharded Redis bus](redis.md) | All, because every worker follows the sources of its watchers. An outbound webhook alone [does not count](outbound-webhooks.md) |
+| `CLUSTER_WORKERS` without a bus | None. The relay between workers reaches browsers only. The server reports [`reactive.leader.no-bus`](errors.md#diagnostic-reactive.leader.no-bus) |
+
+[`live.derived()`](derived-streams.md#options) with a fixed source list and
+[`live.aggregate()`](aggregates.md#cluster-mode) take `leaderOnly` too.
 
 ## When the server stops
 

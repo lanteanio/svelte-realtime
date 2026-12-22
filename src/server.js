@@ -5897,7 +5897,7 @@ export function __registerDerived(path, fn) {
 
 		const entry = {
 			id: path, sources: null, sourceFactory, fn, _declaration: fn, topic: topicFn, snapshotEvent, replay,
-			debounce, leaderOnly: Boolean(/** @type {any} */ (fn).__derivedLeaderOnly), timeoutMs, timer: null, dynamic: true, instances: new Map(), fns: new Set()
+			debounce, timeoutMs, timer: null, dynamic: true, instances: new Map(), fns: new Set()
 		};
 		derivedRegistry.set(path, entry);
 		_dynamicDerivedByFn.set(fn, entry);
