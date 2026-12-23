@@ -6518,7 +6518,15 @@ export interface ForgetClusterIntent {
 		tenantId: string | null;
 		cascade: boolean | { crdt?: string[] };
 		aggregateErasure?: AggregateErasureToken;
+		/** When the erasure was requested, in epoch milliseconds. */
+		at?: number;
 	};
+}
+
+/** Two epoch times in milliseconds. `at` names the erasure of a document. Pages that synced before `until` may hold its old content. */
+export interface ForgetClusterDocErasure {
+	at: number;
+	until: number;
 }
 
 /**
@@ -6542,6 +6550,15 @@ export interface ForgetClusterStore {
 	record(worker: string, incarnation: string, id: string, receipt: ForgetClusterReceipt): Promise<boolean>;
 	/** Return null for an unknown request or an expired receipt. */
 	get(id: string): Promise<ForgetClusterStatus | null>;
+	/**
+	 * Keep an erasure for each document digest, durably and without expiry. Of
+	 * the stored and the new times keep the later ones. Resolve `true` when all
+	 * are stored. Without this method and `erasure`, a worker that starts after
+	 * an erasure does not refuse pages from before it.
+	 */
+	markErased?(digests: string[], erasure: ForgetClusterDocErasure): Promise<boolean>;
+	/** The erasure of a document, or null. */
+	erasure?(digest: string): Promise<ForgetClusterDocErasure | null>;
 }
 
 /** Redis exposes the current owner for explicit worker replacement. */

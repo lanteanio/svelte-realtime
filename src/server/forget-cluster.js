@@ -1,9 +1,10 @@
 import { workerData } from 'node:worker_threads';
-import { randomUuid, setTimer, clearTimer, monotonicNow } from '../shared/runtime.js';
+import { randomUuid, setTimer, clearTimer, monotonicNow, wallEpoch } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { _setForgetClusterActive, _issueAggregateErasure } from './aggregate-generation.js';
 import { _currentEvaluation, _isShuttingDown, _isViteDev, _onRelease } from './lifecycle.js';
 import { _endDocWrites } from './crdt.js';
+import { shareDocErasures } from './doc-erasure.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 
 const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
@@ -95,6 +96,7 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 	_setForgetClusterActive(true);
 	current = member;
 	left = false;
+	shareDocErasures(store);
 
 	/** @param {boolean} force try requests again whose pause has not passed */
 	async function consume(force) {
@@ -250,6 +252,7 @@ export async function _coordinateForget(run, shared) {
 	const { worker, store, slots, incarnation, timeoutMs, pollIntervalMs } = member;
 	const id = randomUuid();
 	let workers = Object.fromEntries(slots.map(slot => [slot, { status: 'pending' }]));
+	run.at = wallEpoch();
 	try { run.cascade = snapshot(run.cascade); }
 	catch { throw new LiveError('INVALID_REQUEST', 'live.forget: cluster cascade must contain only JSON data'); }
 	const deadline = monotonicNow() + timeoutMs;

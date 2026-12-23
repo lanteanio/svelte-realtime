@@ -122,9 +122,24 @@ await live.forget(targetUserId, {
 });
 ```
 
-Erasure destroys the loaded server replicas without persisting them. Connected editors observe the drop. `surfaces.crdtDocs` counts the replicas actually dropped and is zero if none were loaded.
+Erasure destroys the loaded server replicas without persisting them. `surfaces.crdtDocs` counts the replicas actually dropped and is zero if none were loaded.
 
-The document reloads from your persistence on its next open, so delete the persisted copies as part of your application's erasure: in `purgeUser`, or after `live.forget` has answered. A copy that you delete earlier can come back with a save that is running. `live.forget` waits for such a save, for at most `timeoutMs` of `configureForget` or 60 seconds, and rejects with `FORGET_INCOMPLETE` if it has not ended by then. Call it again, or with [erasure jobs](erasure-jobs.md#worker-jobs) wait until `listForgetJobs` shows no open `local` step, before you delete the copy yourself. Let the `guard` refuse the document until the erasure is complete: who opens it earlier loads the old copy. `persist.load` and `persist.store` receive the key `@t/<tenantId>/<logicalName>` for tenant documents and the logical name alone in the untenanted scope.
+The document reloads from your persistence on its next open, so delete the persisted copies as part of your application's erasure: in `purgeUser`, or after `live.forget` has answered. A copy that you delete earlier can come back with a save that is running. `live.forget` waits for such a save, for at most `timeoutMs` of `configureForget` or 60 seconds, and rejects with `FORGET_INCOMPLETE` if it has not ended by then. Call it again, or with [erasure jobs](erasure-jobs.md#worker-jobs) wait until `listForgetJobs` shows no open `local` step, before you delete the copy yourself. Let the `guard` refuse the document until the erasure is complete and the copy is deleted: open pages sync again at once, and who opens it earlier loads the old copy. While `live.forget` runs on a worker, documents of the cascade open there only after it has answered. After five seconds a sync gets `UNAVAILABLE` and the page tries again. `persist.load` and `persist.store` receive the key `@t/<tenantId>/<logicalName>` for tenant documents and the logical name alone in the untenanted scope.
+
+### What open pages see
+
+A page keeps its own copy of a document, and that copy must not bring the content back.
+
+- **Connected pages** clear their view when the replica is dropped and sync again. `lastRefusal` has the code `UNAVAILABLE` and the message `Reopen the document after erasure`.
+- **Pages that were offline** are refused when they sync again and start over in the same way. What they wrote offline into the erased document is lost, because it cannot be separated from the old content.
+- **Pages built with an earlier version** do not tell the server when they last synced. Once a document was erased, their copy is refused at every reconnect unless it is empty. Reload them.
+- Other documents keep their offline edits.
+
+The server remembers when it erased which document as a digest of the name and two times. With [cluster erasure](erasure-jobs.md#cluster-erasure) and `createRedisForgetClusterStore`, all workers share this, also those that start later. The entries never expire.
+
+Everywhere else a process keeps it in memory, and a restart forgets it. A page that was offline at the erasure and comes back after the restart then uploads its old copy. So that this cannot happen, put a generation into the name, for example `'notes:' + id + ':' + generation`. Raise it with each erasure and let the `guard` refuse older ones. A process keeps up to 50,000 erased documents. Beyond that it forgets the oldest, and then refuses every page that last synced before that erasure, also for other documents.
+
+### Names of documents
 
 Pass the original logical names in `cascade.crdt`. Realtime prepends the selected tenant to the whole name, including a literal `@t/` prefix. With `tenantId: null`, a name starting with `@t/` is refused with `INVALID_REQUEST`. The durable erasure store receives the tenant and logical names separately.
 

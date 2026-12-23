@@ -43,7 +43,7 @@ async function migrateSnapshot(redisClient, topic, existingSnapshot) {
 }
 ```
 
-For erasure, fence new writes across the cluster and drain outstanding operations before deleting the durable key. The application owns that deletion. The Redis store exposes `key(tenantQualifiedTopic)` for this purpose. Run the normal in-memory document erasure on every worker and reopen the affected views. Do not reuse the key while an earlier storage operation could still complete.
+For erasure, fence new writes across the cluster and drain outstanding operations before deleting the durable key. The application owns that deletion. The Redis store exposes `key(tenantQualifiedTopic)` for this purpose. Then erase the document with `live.forget` on every worker, which [resets open pages](right-to-erasure.md#what-open-pages-see). Use [cluster erasure](erasure-jobs.md#cluster-erasure) for it: with `scope: 'worker'` calls the workers do not share when a document was erased, so for one minute they ignore each other's edits of it, and a worker that starts later accepts old copies. Do not reuse the key while an earlier storage operation could still complete.
 
 ## Migrating a coordinator
 

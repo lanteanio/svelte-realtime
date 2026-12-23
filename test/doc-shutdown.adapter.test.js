@@ -378,7 +378,7 @@ describe('an erasure while a save is running', () => {
 		expect(held.bytes).toBeNull();
 	});
 
-	it('drops an idle document of the same erasure again too', async () => {
+	it('keeps an idle document of the same erasure closed until all is deleted', async () => {
 		const held = storage(300);
 		const other = { bytes: typing('old secret') };
 		const idle = live.doc({ topic: 'idle', guard: () => true, ...running, persist: {
@@ -390,14 +390,15 @@ describe('an erasure while a save is running', () => {
 		const erased = live.forget('ann', { tenantId: null, cascade: { crdt: ['page', 'idle'] } });
 		await sleep(50);
 		const bob = { platform: mockPlatform(), ws: mockWs({ id: 'bob' }), user: { id: 'bob' }, abortSignal: new AbortController().signal };
-		expect(text(Buffer.from((await idle.__docSync(bob, [], 1)).diff, 'base64'))).toBe('old secret');
+		expect(text(Buffer.from((await idle.__docSync(bob, [], 1)).diff, 'base64'))).toBe('');
+		expect(other.bytes).toBeNull();
 		await erased;
 		await idle.__docUpdate(bob, typing('bob '), 1);
 		await sleep(50);
-		expect(text(other.bytes)).toBe('');
+		expect(text(other.bytes)).toBe('bob ');
 	});
 
-	it('drops the document again when somebody opened it meanwhile', async () => {
+	it('opens the document only after the stored copy is gone', async () => {
 		const held = storage(300);
 		held.bytes = typing('old secret');
 		configureForget({ store: { purgeUser: async () => { held.bytes = null; return 1; } } });
@@ -406,7 +407,7 @@ describe('an erasure while a save is running', () => {
 		const erased = erase();
 		await sleep(50);
 		const opened = async () => text(Buffer.from((await (await visit())('sync', [[], 1])).data.diff, 'base64'));
-		expect(await opened()).toBe('old secret');
+		expect(await opened()).toBe('');
 		expect(await erased).toMatchObject({ ok: true });
 		expect(await opened()).toBe('');
 		expect(held).toMatchObject({ bytes: null, stores: 1 });

@@ -7,6 +7,7 @@ import { registry, state, _closedWs as _crdtClosedWs } from './state.js';
 import { _validPathRe } from './validate.js';
 import { monotonicNow, wallEpoch, randomBytes as runtimeRandomBytes, setTimer, clearTimer } from '../shared/runtime.js';
 import { cameTooEarly, closeDocAdmissions, decideDocEdit, issueDocWrite, loadYjs, queueDocEdit, refreshDoc, renewDocAdmissions, validateLoadedDoc } from './doc-admission.js';
+import { erasureDone, isBeforeErasure, isErasing, lastErasure, learnDocErasure, markDocsErased, mayPredateErasure, sharesDocErasures, syncTime, _resetDocErasures } from './doc-erasure.js';
 import { CALL_ONE_WAY, ON_CALL_REFUSED } from './registration.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
@@ -164,7 +165,7 @@ export function _setCrdtRuntime(mod) {
  * re-attaches by key. The mutable `current` config is swapped on re-attach so
  * edited persist hooks and knobs take effect against the LIVE replicas (the
  * authority reads its hooks through a facade over `current`).
- * @type {Map<string, { key: string, authority: any, codec: any, prefix: string, platform: any, current: any, generations: Map<string, { refs: number, saved?: string }>, admissions: Map<string, any>, writes: Map<string, Set<Promise<any>>>, waiting: Set<string>, accessByWs: WeakMap<any, CrdtAccessMap> }>}
+ * @type {Map<string, { key: string, authority: any, codec: any, prefix: string, platform: any, current: any, generations: Map<string, { refs: number, erasure: import('./doc-erasure.js').DocErasure, slots: Set<{ ws: any, mounts: Set<number> }>, saved?: string }>, admissions: Map<string, any>, writes: Map<string, Set<Promise<any>>>, waiting: Set<string>, accessByWs: WeakMap<any, CrdtAccessMap> }>}
  */
 export const _crdtDecls = new Map();
 
@@ -434,13 +435,34 @@ function _assertClusterMount(cfg, platform, name) {
 /** The relay is shared across declarations. A coordinator registered by a
  * different document must leave local-only replicas alone.
  * @param {string} key @param {string} topic */
-function _clusterRecord(key, topic) {
+function _clusterRecord(relayKey, topic) {
 	if (_writesEnded()) return;
+	const [key, there] = _readRelayKey(relayKey);
 	const rec = _crdtDecls.get(key);
 	if (!rec?.authority?.has(topic) || _localAdmissionOnly(rec.current)) return;
 	const current = _crdtCurrentConfigs.get(key);
 	if (current && _localAdmissionOnly(current)) return;
+	// With a shared store peers only send hints, never content.
+	const erasure = rec.generations.get(topic)?.erasure;
+	if (erasure && erasure.at !== there && !rec.current.admissionStore && mayPredateErasure(erasure, there)) return;
 	return rec;
+}
+
+/**
+ * The key under which a document is relayed. That of an erased one names the
+ * time, so that a worker which still has the old content is not believed.
+ * @param {any} rec @param {string} name
+ */
+function _relayKey(rec, name) {
+	const at = rec.generations.get(name)?.erasure.at ?? 0;
+	return at === 0 ? rec.key : '\u0000' + at + '\u0000' + rec.key;
+}
+
+/** @param {string} relayKey @returns {[string, number]} */
+function _readRelayKey(relayKey) {
+	if (relayKey.charCodeAt(0) !== 0) return [relayKey, 0];
+	const end = relayKey.indexOf('\u0000', 1);
+	return [relayKey.slice(end + 1), Number(relayKey.slice(1, end))];
 }
 
 /** @type {Map<string, { key: string, count: number }>} */
@@ -487,6 +509,7 @@ export function _resetCrdt() {
 	_crdtPendingSyncs = new WeakMap();
 	_crdtSyncSnapshots = new WeakMap();
 	_crdtAdmissions = new WeakMap();
+	_resetDocErasures();
 }
 
 function releaseGeneration(rec, name, generation) {
@@ -499,8 +522,21 @@ function releaseGeneration(rec, name, generation) {
 function _retireDoc(rec, name) {
 	_clearDocSyncSnapshots(rec, name);
 	closeDocAdmissions(rec, name);
-	rec.generations.delete(name);
-	rec.authority.drop(name);
+	const generation = rec.generations?.get(name);
+	rec.generations?.delete(name);
+	const dropped = rec.authority.drop(name);
+	// Pages that have the document open discard their copy and sync again.
+	if (generation) for (const { ws, mounts } of generation.slots) for (const mountId of mounts) _sendErased(rec, ws, name, mountId);
+	return dropped;
+}
+
+const ERASED = 'Reopen the document after erasure';
+
+/** Make a mount discard its copy of an erased document, as after a refused edit. @param {any} rec @param {any} ws @param {string} name @param {number} mountId */
+function _sendErased(rec, ws, name, mountId) {
+	try {
+		rec.platform.send(ws, DOC_REFUSAL_TOPIC, DOC_REFUSAL_EVENT, { topic: name, mountId, code: 'UNAVAILABLE', message: ERASED });
+	} catch { /* The next sync of the page is refused. */ }
 }
 
 /** Release one socket's reference on one document and forget its access record. */
@@ -510,6 +546,7 @@ function _crdtRelease(rec, ws, name) {
 	if (docs) docs.delete(rec.key + '\u0000' + name);
 	const acc = rec.accessByWs.get(ws);
 	if (acc) acc.delete(name);
+	held?.generation.slots.delete(held);
 	if (held && rec.generations.get(name) === held.generation) {
 		releaseGeneration(rec, name, held.generation);
 		rec.authority.release(name);
@@ -527,8 +564,9 @@ function _crdtRelease(rec, ws, name) {
  * app knows which documents the user contributed to). The drop destroys the
  * replica WITHOUT persisting (an erasure never writes back the state it
  * erases); deleting the durably persisted copy is the app's half, in its own
- * `persist` store. Connected editors observe the document as unloaded; their
- * local replicas die with their sessions.
+ * `persist` store. Pages that have the document open are told to discard their
+ * copy, and pages from before it are refused from then on, also when nothing
+ * is loaded here.
  *
  * Returns the number of replicas dropped. Missing or failed drop methods
  * reject after all named replicas are attempted, so an incomplete cascade
@@ -549,9 +587,10 @@ function _crdtRelease(rec, ws, name) {
  * @param {string[]} names document topic keys (tenant-qualified when scoped)
  * @param {{ done: Set<string>, failed: Set<string>, never: Set<string>, known: Set<string>, scoped: boolean }} [holders]
  * @param {(writes: Promise<any>) => any} [wait]
+ * @param {number} [at] when the erasure was requested, if every worker does it
  * @returns {Promise<number>}
  */
-export async function _purgeCrdtDocs(names, holders, wait = writes => writes) {
+export async function _purgeCrdtDocs(names, holders, wait = writes => writes, at = undefined) {
 	const retry = holders?.scoped === true;
 	/** Every holder this run may drop. A declaration can get its first document during a wait. */
 	function* open() {
@@ -568,6 +607,9 @@ export async function _purgeCrdtDocs(names, holders, wait = writes => writes) {
 	let count = 0;
 	/** @type {Set<string>} */
 	const failed = new Set();
+	// A retry leaves the documents alone that were opened since they were dropped.
+	const marked = markDocsErased(retry ? [...new Set([...open()].map(({ name }) => name))] : names, at);
+	marked.catch(() => {});
 	for (const { key, rec, name } of open()) {
 		holders?.known.add(key);
 		if (typeof rec.authority.drop !== 'function') {
@@ -579,12 +621,10 @@ export async function _purgeCrdtDocs(names, holders, wait = writes => writes) {
 		// durable store holds then, with no merge left over from before.
 		if (rec.mergePending) rec.mergePending.delete(name);
 		try {
-			_clearDocSyncSnapshots(rec, name);
-			closeDocAdmissions(rec, name);
-			rec.generations?.delete(name);
-			if (rec.authority.drop(name)) count++;
+			if (_retireDoc(rec, name)) count++;
 		} catch { failed.add(key); }
 	}
+	await wait(marked);
 	const left = () => [...open()].filter(({ key }) => !failed.has(key));
 	for (;;) {
 		const running = left().filter(({ rec, name }) => rec.writes?.has(name));
@@ -629,9 +669,11 @@ export function _drainCrdtOnClose(ws) {
 	if (!docs || docs.size === 0) return;
 	const entries = [...docs.values()];
 	docs.clear();
-	for (const { rec, name, generation } of entries) {
+	for (const held of entries) {
+		const { rec, name, generation } = held;
 		const acc = rec.accessByWs.get(ws);
 		if (acc) acc.delete(name);
+		generation.slots.delete(held);
 		if (rec.generations.get(name) === generation) {
 			releaseGeneration(rec, name, generation);
 			rec.authority.release(name);
@@ -799,7 +841,7 @@ function _announceCommit(rec, name) {
 	const crdt = rec.platform?.crdt;
 	if (typeof crdt?.relayUpdate !== 'function') return;
 	// A lost hint is repaired by the next sync.
-	try { crdt.relayUpdate(rec.key, name, _clusterBytes(crdt, _emptyUpdate)); } catch {}
+	try { crdt.relayUpdate(_relayKey(rec, name), name, _clusterBytes(crdt, _emptyUpdate)); } catch {}
 }
 
 const NEVER_ABORTED = new AbortController().signal;
@@ -941,7 +983,7 @@ async function _storeClusterSnapshot(rec, crdt, topic, p, attemptSignal) {
 		// snapshot again on every write would block the event loop.
 		if (generation?.saved === _digest(stored)) return;
 		const added = _mergeAndFanOut(rec, topic, stored, true);
-		if (added && typeof crdt.relayUpdate === 'function') crdt.relayUpdate(rec.key, topic, _clusterBytes(crdt, added));
+		if (added && typeof crdt.relayUpdate === 'function') crdt.relayUpdate(_relayKey(rec, topic), topic, _clusterBytes(crdt, added));
 	}
 
 	function getState() {
@@ -1283,6 +1325,36 @@ export function _crdtRegister(kind, config) {
 		return rec;
 	}
 
+	/**
+	 * Whether a document is about to be loaded, or a page brings content over a new connection.
+	 * @param {any} ws @param {string} name @param {number} mountId @param {boolean} blank
+	 */
+	function _mayHaveMissedErasure(ws, name, mountId, blank) {
+		const live = _crdtDecls.get(declKey)?.generations.get(name);
+		if (!live) return true;
+		const held = ws && _crdtWsDocs.get(ws)?.get(declKey + '\u0000' + name);
+		return !blank && !(held?.generation === live && held.mounts.has(mountId));
+	}
+
+	/**
+	 * Before a document is loaded, let an erasure of it finish and learn of an
+	 * earlier one. Whoever loads it sooner reads the copy that is about to go.
+	 * @param {string} name @param {boolean} blank
+	 */
+	async function _afterErasure(name, blank) {
+		if (isErasing(name) && !await erasureDone(name)) throw new LiveError('UNAVAILABLE', 'Document is being erased; retry sync');
+		if (!sharesDocErasures()) return;
+		try { await learnDocErasure(name); }
+		catch (cause) {
+			// An empty page brings nothing back. Another one keeps its edits and tries again.
+			if (!blank) throw new LiveError('UNAVAILABLE', 'Document erasures could not be read; retry sync');
+			emitRuntimeFailure({
+				component: 'server.crdt', event: 'doc.erasure.unknown', severity: 'warn',
+				message: 'The cluster erasure store did not say whether a document was erased. The document was opened.'
+			}, { error: cause });
+		}
+	}
+
 	/** @param {any} ctx @param {string} [name] */
 	function observeSyncRefusal(ctx, name) {
 		if (!ctx.ws || _crdtCurrentConfigs.get(declKey) !== cfg) return;
@@ -1312,6 +1384,7 @@ export function _crdtRegister(kind, config) {
 		const rawMount = args[argCount + 1];
 		const mountId = _normalizeCrdtMountId(rawMount);
 		const rawPart = args[argCount + 2];
+		const syncedAt = args[argCount + 3];
 		let partReq = null;
 		if (rawPart !== undefined && rawPart !== null) {
 			if (
@@ -1410,6 +1483,25 @@ export function _crdtRegister(kind, config) {
 				diff: _base64Bytes(slice)
 			};
 		}
+		const blank = !stateVector?.length || (stateVector.length === 1 && stateVector[0] === 0);
+		if (isErasing(name) || (sharesDocErasures() && _mayHaveMissedErasure(ws, name, mountId, blank))) {
+			// A close during this wait has to find the sync.
+			if (ws) {
+				admissions = _crdtAdmissions.get(ws);
+				if (!admissions) _crdtAdmissions.set(ws, admissions = new Set());
+				admissions.add(admission);
+			}
+			try { await _afterErasure(name, blank); }
+			finally {
+				admissions?.delete(admission);
+				if (admissions?.size === 0 && _crdtAdmissions.get(ws) === admissions) _crdtAdmissions.delete(ws);
+			}
+			if (admission.closed) throw new LiveError('UNAVAILABLE', 'Document mount closed during sync');
+			if (ws && _crdtClosedWs.has(ws)) throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during document sync');
+			if (_crdtCurrentConfigs.get(declKey) !== cfg) throw new LiveError('UNAVAILABLE', 'Document declaration changed; retry sync');
+			_assertCrdtLiteralTopic(declKey, name, ctx.tenantId);
+			_assertCrdtTopicOwner(declKey, name);
+		}
 		const rec = _record(rt);
 		// The record follows the caller's live platform (dev-server restarts
 		// and multi-platform test processes otherwise publish into a dead
@@ -1424,9 +1516,17 @@ export function _crdtRegister(kind, config) {
 		if (ctx.ws && !_hasCrdtMountRoom(docs, _crdtPendingSyncs.get(ctx.ws), wsKey, mountId)) {
 			throw new LiveError('RATE_LIMITED', 'Document mount limit reached; close unused document stores');
 		}
-		const heldAtStart = docs?.get(wsKey);
-		if (heldAtStart && rec.generations.get(name) !== heldAtStart.generation) {
-			throw new LiveError('UNAVAILABLE', 'Reopen the document after erasure');
+		let heldAtStart = docs?.get(wsKey);
+		const dropped = heldAtStart !== undefined && rec.generations.get(name) !== heldAtStart.generation;
+		if (isBeforeErasure(name, syncedAt, blank) || (dropped && !blank && heldAtStart.mounts.has(mountId))) {
+			if (ctx.ws) _sendErased(rec, ctx.ws, name, mountId);
+			throw new LiveError('UNAVAILABLE', ERASED);
+		}
+		if (dropped) {
+			// The mounts of the old content were told to start again.
+			docs.delete(wsKey);
+			rec.accessByWs.get(ctx.ws)?.delete(name);
+			heldAtStart = undefined;
 		}
 		const alreadyHeld = !!heldAtStart;
 		heldAtStart?.resyncing?.delete(mountId);
@@ -1440,7 +1540,7 @@ export function _crdtRegister(kind, config) {
 		}
 		let acquired = false;
 		const claim = ctx.ws ? _claimCrdtSync(ctx.ws, wsKey, mountId, cfg) : null;
-		const generation = rec.generations.get(name) ?? { refs: 0 };
+		const generation = rec.generations.get(name) ?? { refs: 0, erasure: lastErasure(name), slots: new Set() };
 		generation.refs++;
 		rec.generations.set(name, generation);
 		try {
@@ -1540,6 +1640,7 @@ export function _crdtRegister(kind, config) {
 				maxUpdateBytes: rec.maxUpdateBytes,
 				maxFrameBytes,
 				t: wallEpoch(),
+				syncedAt: syncTime(name),
 				diff: '',
 				sv: svB64
 			};
@@ -1607,7 +1708,9 @@ export function _crdtRegister(kind, config) {
 					// same document, and one store's close must not sever the
 					// others' subscription or authorization.
 					generation.refs++;
-					m.set(wsKey, { rec, name, generation, mounts: new Set([mountId]) });
+					const slot = { ws: ctx.ws, rec, name, generation, mounts: new Set([mountId]) };
+					m.set(wsKey, slot);
+					generation.slots.add(slot);
 					acquired = false;
 				}
 				// A sync record proves this socket mounted this document. Writes
@@ -1631,7 +1734,7 @@ export function _crdtRegister(kind, config) {
 			if (_crdtSync) {
 				_ensureCrdtCluster(_crdtSync);
 				if (!cfg.admissionStore && !alreadyHeld && typeof _crdtSync.requestSync === 'function') {
-					_crdtSync.requestSync(rec.key, name, _clusterBytes(_crdtSync, sv ?? _emptyBytes));
+					_crdtSync.requestSync(_relayKey(rec, name), name, _clusterBytes(_crdtSync, sv ?? _emptyBytes));
 				}
 			}
 			if (ctx.ws) {
@@ -1700,7 +1803,11 @@ export function _crdtRegister(kind, config) {
 		// fence across re-syncs, release/re-acquire and connection teardown.
 		const acc = rec.accessByWs.get(ctx.ws);
 		const access = acc ? acc.get(name) : undefined;
-		if (!acc || !access || rec.generations.get(name) !== access.generation) return;
+		if (!acc || !access) return;
+		if (rec.generations.get(name) !== access.generation) {
+			if (typeof mountId === 'number' && _crdtWsDocs.get(ctx.ws)?.get(declKey + '\u0000' + name)?.mounts.has(mountId)) _sendErased(rec, ctx.ws, name, mountId);
+			return;
+		}
 		const held = bytes instanceof Uint8Array || mountId !== undefined ? _crdtWsDocs.get(ctx.ws)?.get(declKey + '\u0000' + name) : null;
 		const mounts = held && held.mounts;
 		if (bytes instanceof Uint8Array && !mounts?.has(mountId)) return;
@@ -1825,7 +1932,7 @@ export function _crdtRegister(kind, config) {
 		// so there is no loop; peers echo-suppress our own instance id.
 		const crdt = ctx.platform && ctx.platform.crdt;
 		if (crdt && typeof crdt.relayUpdate === 'function') {
-			crdt.relayUpdate(rec.key, name, _clusterBytes(crdt, out));
+			crdt.relayUpdate(_relayKey(rec, name), name, _clusterBytes(crdt, out));
 		}
 	});
 

@@ -410,6 +410,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'The writer reloads after a reported refusal. A shared document reads the canonical snapshot on every successful sync.',
 		nextAction: 'Inspect the original error with onError. Check shared storage and the validator before retrying. Resync to confirm the committed state.'
 	}),
+	'doc.erasure.unknown': Object.freeze({
+		cause: 'The `erasure` method of the store passed to `startForgetCluster` failed or returned an invalid value while a page without a copy opened a document.',
+		consequence: 'The document opened. If it was erased before this worker started, the worker does not know, and workers that do ignore its edits of this document.',
+		automaticRecovery: 'Each sync of a page asks again until the document is open on this worker. A page that brings a copy is refused with `UNAVAILABLE` meanwhile, keeps its edits and tries again.',
+		nextAction: 'Restore the erasure store. Then reload the pages that opened the document meanwhile.'
+	}),
 	'doc.cluster.peer-refused': Object.freeze({
 		cause: 'Workers without an admissionStore enforce maxDocumentBytes and the adapter root-type limit (default 1,024 root types) on their own replica. Edits accepted on different workers fit separately and exceed a size or root-type limit together, or the workers use different limits.',
 		consequence: 'The receiving worker keeps its own state, so people connected to different workers see different documents. The snapshot of the worker that holds the persist lease is the one stored.',

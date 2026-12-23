@@ -58,12 +58,31 @@ it.each(['mount', 'socket'])('an erased writer cannot commit or release a new re
 	expect(await read(board, next, 22)).toEqual({});
 	await board.__docUpdate(former, edit('stale'), 21);
 	expect(admissionStore.state).toBeNull();
-	await expect(read(board, former, 21)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+	const held = Array.from(Y.encodeStateVectorFromUpdate(edit('stale')));
+	await expect(board.__docSync(former, held, 21)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
 	if (close === 'mount') await board.__docClose(former, 21);
 	else _drainCrdtOnClose(former.ws);
 	await nextTurn(); // Let an erroneous last-reference release unload the replica.
 	await board.__docUpdate(next, edit('current'), 22);
 	expect(await read(board, next, 22)).toEqual({ current: true });
+});
+
+it('an erased writer that starts again empty takes part in the new document', async () => {
+	const former = client('former');
+	const next = client('next', former.platform);
+	const board = live.doc({ topic, guard: () => true, validate: () => true, admissionStore: memoryStore() });
+	await read(board, former, 21);
+	await erase();
+	expect(former.platform.sent).toEqual([expect.objectContaining({
+		topic: '__realtime', event: 'document-refusal', data: { topic, mountId: 21, code: 'UNAVAILABLE', message: 'Reopen the document after erasure' }
+	})]);
+	expect(await read(board, former, 21)).toEqual({});
+	expect(await read(board, next, 22)).toEqual({});
+	await board.__docUpdate(former, edit('again'), 21);
+	expect(await read(board, next, 22)).toEqual({ again: true });
+	_drainCrdtOnClose(former.ws);
+	await board.__docUpdate(next, edit('current'), 22);
+	expect(await read(board, next, 22)).toEqual({ again: true, current: true });
 });
 
 it.each([true, false])('cannot report successful erasure while an already issued document commit is pending (time limit: %s)', async limited => {

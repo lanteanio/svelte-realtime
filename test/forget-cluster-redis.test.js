@@ -130,6 +130,22 @@ describe.skipIf(!url)('durable Redis cluster erasure', () => {
 		expect(await second.join('alpha', b, await second.owner('alpha'))).toBe(true);
 	});
 
+	it('keeps the latest erasure of each document, also from two workers at once', async () => {
+		const { first: store, second: other } = await fixture();
+		const [one, two, never] = [...'abc'].map(letter => letter.repeat(43));
+		expect(await store.markErased([one, two], { at: 5, until: 1_800_000_060_000 })).toBe(true);
+		await Promise.all([store.markErased([one], { at: 9, until: 10 }), other.markErased([one], { at: 7, until: 1_800_000_060_001 })]);
+		expect(await other.erasure(one)).toEqual({ at: 9, until: 1_800_000_060_001 });
+		expect(await other.erasure(two)).toEqual({ at: 5, until: 1_800_000_060_000 });
+		expect(await other.erasure(never)).toBeNull();
+		const many = Array.from({ length: 1201 }, (_, i) => String(i).padStart(43, '0'));
+		await store.markErased(many, { at: 1, until: 2 });
+		expect(await other.erasure(many[1200])).toEqual({ at: 1, until: 2 });
+		await expect(store.markErased(['private-doc'], { at: 1, until: 2 })).rejects.toThrow('invalid document erasure');
+		await expect(store.markErased([one], { at: 1.5, until: 2 })).rejects.toThrow('invalid document erasure');
+		await expect(store.erasure('private-doc')).rejects.toThrow('invalid document digest');
+	});
+
 	it('keeps failed and offline work until the final acknowledgment, then expires only the receipt', async () => {
 		const { first, second, redis, other, opts, prefix } = await fixture({ receiptTtlSeconds: 1 });
 		const request = intent();

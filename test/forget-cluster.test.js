@@ -69,7 +69,7 @@ it('counts local and confirmed remote steps once, issues one token and audits on
 	await expect(live.forget('target', { aggregateErasure: token })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
 	const result = await live.forget('target', { onForget });
 	expect(issueErasure).toHaveBeenCalledTimes(1);
-	expect(store.begin.mock.calls[0][2].run).toEqual({ userId: 'target', tenantId: null, cascade: true, aggregateErasure: token });
+	expect(store.begin.mock.calls[0][2].run).toEqual({ userId: 'target', tenantId: null, cascade: true, aggregateErasure: token, at: expect.any(Number) });
 	expect(result).toMatchObject({ ok: true, rowsAffected: 4, surfaces: { push: 4 }, workers: {
 		local: { status: 'completed', incarnation: client.incarnation }, remote: { status: 'completed' }
 	} });

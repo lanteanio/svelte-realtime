@@ -192,6 +192,8 @@ class SharedDoc {
 		// current reply, without pinning a full snapshot between exchanges.
 		/** @type {WeakRef<Uint8Array | number[]> | undefined} */
 		let serverDiff;
+		/** Time of the last answer, null before the first. Tells the server whether an erasure came later. @type {number | null} */
+		let syncedAt = null;
 		this.channel = this.#makeChannel((topic, id, limits) => {
 			if (this.#destroyed || generation !== this.#generation || typeof topic !== 'string') return;
 			serverDiff = limits?.diff instanceof Uint8Array || Array.isArray(limits?.diff) ? new WeakRef(limits.diff) : undefined;
@@ -226,8 +228,9 @@ class SharedDoc {
 			let claimed = false;
 			this.#releaseParkedSync();
 			try {
-				const first = await callSync(sv, id);
+				const first = await callSync(sv, id, null, syncedAt);
 				if (first && typeof first === 'object') claimed = true;
+				if (typeof first?.syncedAt === 'number') syncedAt = first.syncedAt;
 				if (stale()) return claimed ? {} : null;
 				if (!claimed) return first;
 				const firstDiff = first.diff === undefined ? undefined : _decodeDocBytes(first.diff);

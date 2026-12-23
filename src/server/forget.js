@@ -35,6 +35,7 @@ import { _coordinateForget, _startCluster } from './forget-cluster.js';
 import { _isForgetCluster, _readAggregateErasure } from './aggregate-generation.js';
 import { _authenticatedIdentityKey } from './identity.js';
 import { _purgeCrdtDocs } from './crdt.js';
+import { closeDuringErasure } from './doc-erasure.js';
 import { _roomRedis } from './room-redis.js';
 import { _ownerEmit } from './room-owner.js';
 import { state } from './state.js';
@@ -178,8 +179,20 @@ function _sharedSteps() {
  */
 function _localSteps(cascade, shared) {
 	const steps = _descriptors.map((d) => d.name).filter((name) => !shared.includes(name));
-	if (cascade !== null && typeof cascade === 'object' && (Array.isArray(cascade.crdt) || Array.isArray(cascade.sharedCrdt))) steps.push('crdtDocs');
+	if (_namesDocuments(cascade)) steps.push('crdtDocs');
 	return steps;
+}
+
+/** @param {any} cascade */
+const _namesDocuments = (cascade) => cascade !== null && typeof cascade === 'object' && (Array.isArray(cascade.crdt) || Array.isArray(cascade.sharedCrdt));
+
+/** @param {string | null} tenantId @param {any} cascade @returns {string[]} */
+function _documentNames(tenantId, cascade) {
+	if (!_namesDocuments(cascade)) return [];
+	return [
+		...(cascade.crdt ?? []).map((/** @type {string} */ name) => _resolveTenantTopic(tenantId, name)),
+		...(cascade.sharedCrdt ?? []).map((/** @type {string} */ name) => _sharedTopic(name))
+	];
 }
 
 /** @param {string} step */
@@ -614,6 +627,7 @@ async function _applyClusterIntent(intent, worker, progress) {
 	const { problem, value: cascade } = _validateCascade(run.cascade, tenantId);
 	if (problem) throw new Error('Invalid cluster erasure cascade');
 	const token = _readAggregateErasure(run.aggregateErasure);
+	if (run.at !== undefined && !(Number.isSafeInteger(run.at) && run.at >= 0)) throw new Error('Invalid cluster erasure time');
 	if (!progress.steps) {
 		progress.steps = new Set(_localSteps(cascade, shared));
 		if (origin === worker) for (const step of shared) progress.steps.add(step);
@@ -626,7 +640,7 @@ async function _applyClusterIntent(intent, worker, progress) {
 	const failure = { failedSurfaces: [], doneSurfaces: [], rowsAffected: 0, surfaces: {} };
 	_enterInFlight();
 	try {
-		await _erase(userId, tenantId, cascade, id, failure, progress.steps, progress.holders, undefined, undefined, token, progress.stores);
+		await _erase(userId, tenantId, cascade, id, failure, progress.steps, progress.holders, undefined, undefined, token, progress.stores, run.at);
 	} finally {
 		_exitInFlight();
 		for (const step of _confirmed(progress.steps, failure.doneSurfaces)) progress.steps.delete(step);
@@ -1246,11 +1260,19 @@ function _noteBlocked(failure, step, holders) {
  *   its lease: no further shared step starts, and their waits end
  * @param {any} [aggregateErasure]
  * @param {{durable: any, webhook: any}} [clusterStores]
+ * @param {number} [at] time of the request in a cluster
  * @returns {Promise<{ surfaces: Record<string, number>, rowsAffected: number }>}
  */
-async function _erase(userId, tenantId, cascade, jobId, failure, plan, holders = null, signal = undefined, sharedSignal = signal, aggregateErasure = undefined, clusterStores = undefined) {
-	const crdtDocs = cascade !== null && typeof cascade === 'object' && Array.isArray(cascade.crdt) ? cascade.crdt : null;
-	const sharedCrdtDocs = cascade !== null && typeof cascade === 'object' && Array.isArray(cascade.sharedCrdt) ? cascade.sharedCrdt : null;
+async function _erase(userId, tenantId, cascade, jobId, failure, plan, holders, signal, sharedSignal, aggregateErasure, clusterStores, at) {
+	// Pages sync again as soon as their document is dropped. Nobody may load
+	// the stored copy before the durable store deleted it.
+	const open = closeDuringErasure(_documentNames(tenantId, cascade));
+	try { return await _eraseSteps(userId, tenantId, cascade, jobId, failure, plan, holders, signal, sharedSignal, aggregateErasure, clusterStores, at); }
+	finally { open(); }
+}
+
+/** @type {typeof _erase} */
+async function _eraseSteps(userId, tenantId, cascade, jobId, failure, plan, holders = null, signal = undefined, sharedSignal = signal, aggregateErasure = undefined, clusterStores = undefined, at = undefined) {
 	/** @type {Record<string, number>} */
 	const surfaces = failure.surfaces ?? {};
 	const { failedSurfaces, doneSurfaces } = failure;
@@ -1300,20 +1322,12 @@ async function _erase(userId, tenantId, cascade, jobId, failure, plan, holders =
 	// Whole-document CRDT drops (cascade.crdt / cascade.sharedCrdt): erase the
 	// named documents' loaded replicas. Deleting the durably persisted copies is
 	// the app's half, in its own persist store.
-	if ((crdtDocs !== null || sharedCrdtDocs !== null) && (plan === null || plan.has('crdtDocs'))) {
+	if (_namesDocuments(cascade) && (plan === null || plan.has('crdtDocs'))) {
 		stopIfCancelled();
 		let dropped = 0;
 		try {
-			/** @type {string[]} */
-			const scopedDocs = [];
-			if (crdtDocs !== null) {
-				for (const name of crdtDocs) scopedDocs.push(_resolveTenantTopic(tenantId, name));
-			}
-			if (sharedCrdtDocs !== null) {
-				for (const name of sharedCrdtDocs) scopedDocs.push(_sharedTopic(name));
-			}
-			dropped = await _purgeCrdtDocs(scopedDocs, holders?.get('crdtDocs'),
-				writes => clusterStores ? writes : _bounded(writes, undefined, signal, _forgetTimeoutMs ?? _DOC_WRITE_LIMIT_MS));
+			dropped = await _purgeCrdtDocs(_documentNames(tenantId, cascade), holders?.get('crdtDocs'),
+				writes => clusterStores ? writes : _bounded(writes, undefined, signal, _forgetTimeoutMs ?? _DOC_WRITE_LIMIT_MS), at);
 			doneSurfaces.push('crdtDocs');
 		} catch {
 			failedSurfaces.push('crdtDocs');

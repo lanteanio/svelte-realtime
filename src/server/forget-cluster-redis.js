@@ -117,6 +117,22 @@ end
 return {'ok'}
 `;
 
+// Neither time of a document ever goes back.
+const MARK = `
+for i = 3, #ARGV do
+  local known = redis.call('HGET', KEYS[1], ARGV[i])
+  local at, till = tonumber(ARGV[1]), tonumber(ARGV[2])
+  if known then
+    local a, u = known:match('^(%d+) (%d+)$')
+    if not a then return redis.error_reply('FORGET_CLUSTER invalid document erasure') end
+    at, till = math.max(at, tonumber(a)), math.max(till, tonumber(u))
+  end
+  redis.call('HSET', KEYS[1], ARGV[i], string.format('%.0f %.0f', at, till))
+end
+return 1
+`;
+const DIGEST = /^[A-Za-z0-9_-]{43}$/;
+
 const SLOT = /^[A-Za-z0-9_-]{1,64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const name = value => typeof value === 'string' && SLOT.test(value);
@@ -154,6 +170,7 @@ function outcome(value, incarnation) {
  * Coordinate cluster erasure through one Redis Cluster hash slot. Configure
  * Redis persistence and no eviction. Completed receipts expire, but the ID
  * set retains a UUID per request so a late retry cannot resurrect the payload.
+ * Another hash keeps a digest and two times for each erased document.
  */
 export function createRedisForgetClusterStore(redis, { namespace, workers, maxPending = 1000, receiptTtlSeconds = 86400 } = {}) {
 	check(typeof redis?.eval === 'function', 'expected a Redis client with eval');
@@ -166,6 +183,7 @@ export function createRedisForgetClusterStore(redis, { namespace, workers, maxPe
 	const prefix = 'svelte-realtime:{forget:' + namespace + '}:';
 	const queues = slots.map(slot => prefix + 'pending:' + slot);
 	const keys = [prefix + 'workers', prefix + 'ids', prefix + 'intents'];
+	const documents = prefix + 'documents';
 	function slot(worker) {
 		const index = slots.indexOf(worker);
 		check(index >= 0, 'unknown worker');
@@ -240,6 +258,19 @@ export function createRedisForgetClusterStore(redis, { namespace, workers, maxPe
 				return [slot, outcome(receipt, receipt?.incarnation)];
 			}));
 			return { id, origin: reply[1], workers };
+		},
+		async markErased(digests, { at, until }) {
+			check(Array.isArray(digests) && digests.every(key => DIGEST.test(key)) && count(at) && count(until), 'invalid document erasure');
+			for (let i = 0; i < digests.length; i += 500) check(await redis.eval(MARK, 1, documents, at, until, ...digests.slice(i, i + 500)) === 1);
+			return true;
+		},
+		async erasure(digest) {
+			check(DIGEST.test(digest), 'invalid document digest');
+			const reply = await redis.eval("return redis.call('HGET', KEYS[1], ARGV[1]) or ''", 1, documents, digest);
+			if (reply === '') return null;
+			const [at, until] = String(reply).split(' ').map(Number);
+			check(count(at) && count(until));
+			return { at, until };
 		}
 	});
 }
