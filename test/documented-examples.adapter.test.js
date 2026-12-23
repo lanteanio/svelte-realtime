@@ -17,7 +17,7 @@ const example = (text) => findExample('src/server.d.ts', text);
 it.each([
 	['heavyWork(input)', 'buildReport'],
 	['log.info({ connectionId', 'createOrder'],
-	['ctx.now()', 'serverTime'],
+	['ctx.now()', 'invite'],
 	['ctx.random.uuid()', 'newId'],
 	['ctx.hlc()', 'stampEvent']
 ])('gives the client a function for the example with %s', async (text, name) => {
@@ -38,7 +38,7 @@ it.each([
 	expect(answer).toEqual({
 		buildReport: { built: 'input' },
 		createOrder: 'input',
-		serverTime: { at: expect.any(Number) },
+		invite: { expiresAt: expect.any(Number) },
 		newId: { id: expect.stringMatching(/^[\da-f-]{36}$/) },
 		stampEvent: { stamp: { wall: expect.any(Number), logical: expect.any(Number), nodeId: expect.any(String) } }
 	}[name]);

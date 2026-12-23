@@ -632,15 +632,17 @@ export interface LiveContext<UserData = RegisteredUser> {
 	trace: OperationTrace | null;
 
 	/**
-	 * Current wall-clock time in epoch milliseconds, read through the
-	 * injectable runtime clock the adapter platform exposes (falling back to
-	 * the framework's own runtime clock on older adapters / mock platforms).
-	 * Prefer this over `Date.now()` inside a handler/loader so a seeded
-	 * simulation harness can replay time-dependent behavior exactly.
+	 * Wall-clock time in epoch milliseconds, refreshed about once a second:
+	 * everything in that second gets the same value, and it can be up to a
+	 * second behind. Use `Date.now()` for an exact time, the difference of two
+	 * `ctx.platform.monotonic()` readings for a duration and `ctx.hlc()` for an
+	 * order. Where a second does not matter, this value lets a simulation with
+	 * a seeded clock repeat the run exactly. It is read through the adapter
+	 * platform, or from the framework's own clock when that has none.
 	 *
 	 * @example
 	 * ```js
-	 * export const serverTime = live((ctx) => ({ at: ctx.now() }));
+	 * export const invite = live((ctx) => ({ expiresAt: ctx.now() + 86_400_000 }));
 	 * ```
 	 */
 	now: () => number;

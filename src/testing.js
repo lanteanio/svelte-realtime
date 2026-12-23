@@ -1,6 +1,6 @@
 // @ts-check
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { now as runtimeNow } from './shared/runtime.js';
+import { now as runtimeNow, monotonicNow } from './shared/runtime.js';
 import { _makeBatch, _snapshotCollectorEntries, _alarmUnavailable, _alarmGetUnavailable, _unwrapBatchPublish } from './server/ctx.js';
 import { _runtimeRandom, _localHlc } from './server/runtime-fallbacks.js';
 import { _compensateUnavailable } from './server/history-compensation.js';
@@ -762,6 +762,8 @@ export function createTestEnv(options) {
 	let wireSubscribeMode = 'legacy';
 	const platform = {
 		connections: 0,
+		now: runtimeNow,
+		monotonic: monotonicNow,
 		[WS_RELEASE_MEMBERSHIP](ws, ud, topic) {
 			try { ws.unsubscribe(topic); } catch { return null; }
 			const carrier = (ud !== null && typeof ud === 'object') ? ud : wsSlots.get(ws);

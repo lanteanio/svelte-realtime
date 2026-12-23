@@ -24,6 +24,14 @@ describe('createTestEnv registers the exports the built app serves', () => {
 		expect(await client.call('health/ping', 'Ada')).toBe('hi Ada');
 	});
 
+	it('gives a handler the clocks of the real platform', async () => {
+		env.register('clock', { read: live(async (ctx) => [ctx.now(), ctx.platform.now(), ctx.platform.monotonic(), ctx.platform.monotonic()]) });
+		const [now, platformNow, first, second] = await client.call('clock/read');
+		expect(platformNow - now).toBeLessThanOrEqual(1000);
+		expect(second).toBeGreaterThanOrEqual(first);
+		expect(Math.abs(first - Date.now())).toBeLessThan(60_000);
+	});
+
 	it('live.public keeps a stream a stream and preserves its identity', async () => {
 		const streamDef = live.stream('feed', async () => [{ id: 1 }]);
 		const wrapped = live.public(streamDef);
