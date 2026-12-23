@@ -85,9 +85,12 @@ it('distinguishes a hooks module missing its subscribe export from omitted harne
 it.each([
 	['single false', { subscribe: () => false }, 'FORBIDDEN'],
 	['single rejection', { subscribe: async () => { throw new Error('test'); } }, 'INTERNAL_ERROR'],
+	['single null', { subscribe: () => null }, null],
+	['single number', { subscribe: () => 403 }, 'INTERNAL_ERROR'],
+	['batch entry of an unreadable type', { subscribeBatch: () => ({ room: { allowed: false } }) }, 'INTERNAL_ERROR'],
 	['batch absent entry', { subscribe: () => false, subscribeBatch: () => ({}) }, null],
 	['batch own denial', { subscribeBatch: () => ({ room: false }) }, 'FORBIDDEN'],
-	['batch inherited entry', { subscribeBatch: () => Object.create({ room: false }) }, null],
+	['batch inherited entry', { subscribeBatch: () => Object.create({ room: false }) }, 'INTERNAL_ERROR'],
 	['batch unreadable result', { subscribeBatch: () => ({ room: true, get other() { throw new Error('test'); } }) }, 'INTERNAL_ERROR']
 ])('matches adapter hook results for %s on a preflight', async (_label, hooks, expected) => {
 	env = createTestEnv({ hooks });

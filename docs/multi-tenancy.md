@@ -12,7 +12,7 @@ export const { open, message, close, subscribe, subscribeBatch, unsubscribe, ini
   // Map the authenticated user (ws.getUserData()) to a tenant id, or null. Server-trusted: never read off the wire.
   tenant: (user) => user?.orgId ?? null,
   // Your own subscribe gate, if any: it sees the logical topic, with the tenant on ctx.tenantId.
-  subscribe: (ws, topic, ctx) => !topic.startsWith('audit:') || ws.getUserData().isAuditor
+  subscribe: (ws, topic, ctx) => !topic.startsWith('audit:') || ws.getUserData().isAuditor === true
 });
 ```
 
@@ -35,6 +35,12 @@ If you pass a subscription policy to `realtime()`, export the returned
 
 - Your policy sees logical names, including inside document and Smooth
   channels. Read `ctx.tenantId` and `ctx.scope` to check the scope.
+- Return `false` or a reason string to refuse a topic, and `true`, `null` or
+  nothing to allow it. Any other answer, such as `403` or `{ allowed: false }`,
+  refuses with `INTERNAL_ERROR` and [is reported](errors.md#diagnostic-subscribe.answer.unreadable).
+- `subscribeBatch` returns a plain object with a verdict for each topic, or
+  nothing to allow them all. Topics you leave out are allowed. Any other
+  answer refuses the whole call, `false` included.
 - For plugin state such as presence, use the wire names in `ctx.wireTopic`
   or `ctx.wireTopics`.
 - The wrappers split mixed tenant and shared batches by scope. If Realtime

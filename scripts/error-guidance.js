@@ -356,6 +356,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None. The server reports this once per worker.',
 		nextAction: 'Use a tenant stream for private data or a shared surface (@s/) for shared data. For legacy names enable `allowUnscopedTopics: true` and authorize requests with `ctx.scope === "unscoped"`.'
 	}),
+	'subscribe.answer.unreadable': Object.freeze({
+		cause: 'A `subscribe` hook answered with something other than `true`, `false`, `null`, `undefined` or a string, such as `403` or `{ allowed: false }`, or a `subscribeBatch` hook with something other than a plain object of such verdicts, `null` or `undefined`.',
+		consequence: 'The subscribe is refused with INTERNAL_ERROR, for every topic of the call when the whole batch answer cannot be read.',
+		automaticRecovery: 'None. The hook is asked again on the next subscribe. The report repeats at most once a minute for each hook.',
+		nextAction: 'Return `false` or a reason string to refuse, and `true`, `null` or nothing to allow. From `subscribeBatch` return a plain object with a verdict for each refused topic. A missing `await` inside that object also ends here.'
+	}),
 	'wire-subscribe.late-init': Object.freeze({
 		cause: 'Clients connected while the application `init` was still waiting, before Realtime `init` enabled strict subscription checks.',
 		consequence: 'The adapter may have accepted subscriptions sent in that interval without the strict check.',

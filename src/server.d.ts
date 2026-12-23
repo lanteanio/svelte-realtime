@@ -7492,9 +7492,10 @@ export interface RealtimeConfig {
 	 * socket fail closed (`FORBIDDEN`) unless `allowUnscopedTopics: true` is set, in
 	 * which case they arrive with `ctx.scope === 'unscoped'`. A plugin hook it calls
 	 * that keys state by topic, such as presence or cursors, gets `ctx.wireTopic`.
-	 * Return `false` or a reason string to refuse.
+	 * Return `false` or a reason string to refuse, and `true`, `null` or nothing
+	 * to allow. Any other answer refuses with `INTERNAL_ERROR`.
 	 */
-	subscribe?: (ws: WebSocket<RegisteredUser>, topic: string, ctx: { platform: Platform; tenantId: string | null; wireTopic: string; scope: SurfaceScope | 'unscoped' }) => boolean | string | void | Promise<boolean | string | void>;
+	subscribe?: (ws: WebSocket<RegisteredUser>, topic: string, ctx: { platform: Platform; tenantId: string | null; wireTopic: string; scope: SurfaceScope | 'unscoped' }) => boolean | string | null | void | Promise<boolean | string | null | void>;
 	/**
 	 * Batch form of `subscribe`, answered by logical topic (or by `ctx.wireTopics[i]`
 	 * when distinguishing an unprefixed and tenant-prefixed topic with the same
@@ -7502,8 +7503,11 @@ export interface RealtimeConfig {
 	 * `topics[i]`. When given, `realtime()` also returns a `subscribeBatch`
 	 * hook, which the adapter then uses for single subscribes too.
 	 * Mixed tenant, shared, and unscoped batches are partitioned by `ctx.scope`.
+	 * A topic the answer leaves out is allowed, and so is every topic when the
+	 * hook returns nothing. Anything but a plain object, `null` or `undefined`
+	 * refuses them all with `INTERNAL_ERROR`, `false` included.
 	 */
-	subscribeBatch?: (ws: WebSocket<RegisteredUser>, topics: string[], ctx: { platform: Platform; tenantId: string | null; wireTopics: string[]; scope: SurfaceScope | 'unscoped' }) => Record<string, boolean | string> | void | Promise<Record<string, boolean | string> | void>;
+	subscribeBatch?: (ws: WebSocket<RegisteredUser>, topics: string[], ctx: { platform: Platform; tenantId: string | null; wireTopics: string[]; scope: SurfaceScope | 'unscoped' }) => Record<string, boolean | string | null | undefined> | null | void | Promise<Record<string, boolean | string | null | undefined> | null | void>;
 	/**
 	 * Opt-in escape hatch allowing tenanted connections to reach application
 	 * `subscribe` / `subscribeBatch` hooks for unscoped wire topics (topics

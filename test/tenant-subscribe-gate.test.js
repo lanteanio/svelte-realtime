@@ -488,7 +488,7 @@ describe('a tenant-scoped stream subscribe the hooks never saw', () => {
 		expect(ws.isSubscribed('@t/acme/audit:acme')).toBe(true);
 	});
 
-	it('hooks.subscribe delegating to subscribeBatch honors wire-topic denials and ignores inherited keys', async () => {
+	it('hooks.subscribe delegating to subscribeBatch honors wire-topic denials and refuses an answer with inherited keys', async () => {
 		const acme = mockWs({ id: 'a', org: 'acme' });
 		const wireDenyHooks = realtime({
 			tenant: (user) => user.org ?? null,
@@ -508,13 +508,13 @@ describe('a tenant-scoped stream subscribe the hooks never saw', () => {
 		});
 		expect(await wireOverrideLogicalHooks.subscribe(acme, '@t/acme/audit:acme', ctx)).toBe(undefined);
 
-		// Inherited prototype properties on a returned answer object must not deny subscriptions.
+		// Inherited entries are no verdicts, so such an answer cannot be read.
 		const protoAnswer = Object.create({ 'audit:acme': 'PROTO_DENY', '@t/acme/audit:acme': 'PROTO_WIRE' });
 		const protoHooks = realtime({
 			tenant: (user) => user.org ?? null,
 			subscribeBatch: () => protoAnswer
 		});
-		expect(await protoHooks.subscribe(acme, '@t/acme/audit:acme', ctx)).toBe(undefined);
-		expect({ ...await protoHooks.subscribeBatch(acme, ['@t/acme/audit:acme'], ctx) }).toEqual({});
+		expect(await protoHooks.subscribe(acme, '@t/acme/audit:acme', ctx)).toBe('INTERNAL_ERROR');
+		expect({ ...await protoHooks.subscribeBatch(acme, ['@t/acme/audit:acme'], ctx) }).toEqual({ '@t/acme/audit:acme': 'INTERNAL_ERROR' });
 	});
 });

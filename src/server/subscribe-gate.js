@@ -6,6 +6,7 @@ import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _isTenancyEnabled, _resolveTenant, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS } from './tenant.js';
 import { _armWireSubscribeStatus } from './reactive.js';
 import { hasPlatformCapability } from './platform-contract.js';
+import { _isReadableBatchAnswer, _readSubscribeAnswer } from './subscribe-answer.js';
 
 /**
  * The adapter's marker for a hook that never takes the topic decision away from
@@ -551,11 +552,12 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch, allowUnsc
 	/** @param {any} ctx @param {string | null} tenantId @param {object} wire */
 	const gateCtx = (ctx, tenantId, wire) => Object.assign({}, ctx, { tenantId }, wire);
 
-	/** @param {any} result @param {string} wire @param {string} logical */
-	function batchVerdict(result, wire, logical) {
-		if (!result || typeof result !== 'object') return;
-		if (Object.hasOwn(result, wire)) return result[wire];
-		if (Object.hasOwn(result, logical)) return result[logical];
+	/** @param {any} result @param {boolean} readable @param {string} wire @param {string} logical */
+	function batchVerdict(result, readable, wire, logical) {
+		if (!readable) return 'INTERNAL_ERROR';
+		if (result === undefined || result === null) return;
+		const key = Object.hasOwn(result, wire) ? wire : logical;
+		if (Object.hasOwn(result, key)) return _readSubscribeAnswer(result[key], 'subscribeBatch', /** @type {Function} */ (appSubscribeBatch));
 	}
 
 	/**
@@ -576,14 +578,14 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch, allowUnsc
 		const captured = _capturePendingAdapterSubscribe(ws, wire);
 		if (appSubscribe) {
 			const raw = appSubscribe(ws, logical, gateCtx(ctx, scoped.tenantId, { wireTopic: wire, scope: scoped.scope }));
-			const answer = raw && typeof raw.then === 'function' ? await raw : raw;
+			const answer = _readSubscribeAnswer(raw && typeof raw.then === 'function' ? await raw : raw, 'subscribe', appSubscribe);
 			if (answer !== false && typeof answer !== 'string') _markGuarded(ws, wire, captured);
 			return answer;
 		}
 		if (appSubscribeBatch) {
 			const raw = appSubscribeBatch(ws, [logical], gateCtx(ctx, scoped.tenantId, { wireTopics: [wire], scope: scoped.scope }));
 			const result = raw && typeof raw.then === 'function' ? await raw : raw;
-			const value = batchVerdict(result, wire, logical);
+			const value = batchVerdict(result, _isReadableBatchAnswer(result, appSubscribeBatch), wire, logical);
 			if (value === false || typeof value === 'string') return value;
 			_markGuarded(ws, wire, captured);
 			return undefined;
@@ -627,8 +629,9 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch, allowUnsc
 			const raw = /** @type {Function} */ (appSubscribeBatch)(ws, batch.map(item => item.logical),
 				gateCtx(ctx, connectionTenant ?? null, { wireTopics: batch.map(item => item.wire), scope }));
 			const answer = raw && typeof raw.then === 'function' ? await raw : raw;
+			const readable = _isReadableBatchAnswer(answer, /** @type {Function} */ (appSubscribeBatch));
 			for (const { topic, wire, logical } of batch) {
-				const value = batchVerdict(answer, wire, logical);
+				const value = batchVerdict(answer, readable, wire, logical);
 				// The adapter keys denials by the rewritten name. When several
 				// wires share it an allowance must not undo an earlier denial.
 				if (value === false || typeof value === 'string') result[topic] = value;

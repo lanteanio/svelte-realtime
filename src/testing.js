@@ -16,6 +16,7 @@ import { sanitizeRowData } from './shared/safe-assign.js';
 import { _noteTopicPublish } from './server/publish-helpers.js';
 import { _assertAdapterWireName } from './server/publish-guard.js';
 import { _scopeSubscribe } from './server/subscribe-gate.js';
+import { _isReadableBatchAnswer, _readSubscribeAnswer } from './server/subscribe-answer.js';
 import { trackedUnsubscribe } from './server/membership.js';
 import { emitOperationalEvent } from './shared/diagnostic.js';
 import { NEVER_ABORTED, _openRpcConnection } from './server/rpc-admission.js';
@@ -655,13 +656,14 @@ export function createTestEnv(options) {
 				// The adapter normalizes all enumerable own entries and rejects
 				// the batch if reading any decision throws.
 				phase = 'read-result';
-				if (result && typeof result === 'object') {
-					for (const [wire, value] of Object.entries(result)) {
-						if (wire === topic) decision = value;
-					}
+				if (!_isReadableBatchAnswer(result, subscribeBatchHook)) return 'INTERNAL_ERROR';
+				for (const [wire, value] of Object.entries(result ?? {})) {
+					const verdict = _readSubscribeAnswer(value, 'subscribeBatch', subscribeBatchHook);
+					if (wire === topic) decision = verdict;
 				}
-			} else {
-				decision = await _hookPlatform.run(platform, () => subscribeHook?.call(hooks, ws, topic, { platform: testPlatform }));
+			} else if (subscribeHook) {
+				const answer = await _hookPlatform.run(platform, () => subscribeHook.call(hooks, ws, topic, { platform: testPlatform }));
+				decision = _readSubscribeAnswer(answer, 'subscribe', subscribeHook);
 			}
 			return decision === false ? 'FORBIDDEN' : typeof decision === 'string' ? decision : null;
 		} catch (err) {

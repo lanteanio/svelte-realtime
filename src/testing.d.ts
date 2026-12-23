@@ -29,8 +29,8 @@ export function createTestEnv(options?: {
 	/** Subscribe exports from hooks.ws or realtime(). An explicit empty object models missing exports. */
 	hooks?: Partial<Record<keyof RealtimeHooks, unknown>> & {
 		unsubscribe?: RealtimeHooks['unsubscribe'];
-		subscribe?: (...args: Parameters<RealtimeHooks['subscribe']>) => boolean | string | void | Promise<boolean | string | void>;
-		subscribeBatch?: (...args: Parameters<NonNullable<RealtimeHooks['subscribeBatch']>>) => Record<string, boolean | string> | void | Promise<Record<string, boolean | string> | void>;
+		subscribe?: (...args: Parameters<RealtimeHooks['subscribe']>) => boolean | string | null | void | Promise<boolean | string | null | void>;
+		subscribeBatch?: (...args: Parameters<NonNullable<RealtimeHooks['subscribeBatch']>>) => Record<string, boolean | string | null | undefined> | null | void | Promise<Record<string, boolean | string | null | undefined> | null | void>;
 	};
 	chaos?: { dropRate?: number; seed?: string } | null;
 }): TestEnv;

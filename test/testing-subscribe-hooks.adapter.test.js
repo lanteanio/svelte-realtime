@@ -9,6 +9,7 @@ import { live, realtime, __register, _prepareHmr, _resetLifecycle } from '../src
 import { _resetTenantResolver } from '../src/server/tenant.js';
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
 import { createTestEnv } from '../src/testing.js';
+import { adapterNewerThan } from './helpers/adapter-features.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(check, what) {
@@ -22,6 +23,7 @@ async function until(check, what) {
 const tenant = (user) => user.organization;
 const { trackedSubscribe } = subscriptions;
 const nativeTenantGate = typeof Reflect.get(subscriptions, 'hasPrefixSubscribeGate') === 'function';
+const refusedAnswer = { res: { ok: false, code: 'INTERNAL_ERROR' }, subscribers: 0 };
 const missingWrapper = { res: { ok: false, code: 'TENANT_GUARD_REQUIRED' }, subscribers: 0 };
 const wire = '@t/acme/board';
 let seq = 0;
@@ -170,10 +172,11 @@ describe('createTestEnv({ hooks }) parity with svelte-adapter-uws createTestServ
 		['batch precedence allow', true, () => realtime({ tenant, subscribe: () => false, subscribeBatch: () => ({}) }), { res: { ok: true, data: 'snapshot' }, subscribers: 1 }, false],
 		['batch own deny', true, () => realtime({ tenant, subscribeBatch: () => ({ board: false }) }), { res: { ok: false, code: 'FORBIDDEN' }, subscribers: 0 }, false],
 		['batch string deny', true, () => realtime({ tenant, subscribeBatch: () => ({ board: 'PLAN_REQUIRED' }) }), { res: { ok: false, code: 'PLAN_REQUIRED' }, subscribers: 0 }, false],
-		['raw batch inherited entry ignored', false, () => {
+		// The published adapter still admits an answer it cannot read.
+		['raw batch inherited entry refused', false, () => {
 			const base = realtime();
 			return { ...base, subscribe: undefined, subscribeBatch: () => Object.create({ board: false }) };
-		}, { res: { ok: true, data: 'snapshot' }, subscribers: 1 }, false],
+		}, adapterNewerThan('0.6.0-next.99') ? refusedAnswer : { res: { ok: true, data: 'snapshot' }, subscribers: 1 }, false, refusedAnswer],
 		['raw batch unreadable getter throws', false, () => {
 			const base = realtime();
 			return { ...base, subscribe: undefined, subscribeBatch: () => ({ board: true, get extra() { throw new Error('getter'); } }) };
