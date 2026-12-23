@@ -28,6 +28,12 @@ describe.skipIf(!url)('the in-memory room scripts against real Redis', () => {
 		await client.quit();
 	});
 
+	const redisNow = async () => {
+		const [seconds, micros] = await client.redis.time();
+		return Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
+	};
+	const clockPast = async (time) => { while (await redisNow() <= time); };
+
 	it.each(['presence', 'owner', 'rooms'])('gives the same replies and leaves the same %s hash', async (kind) => {
 		for (let seed = 1; seed <= 25; seed++) {
 			const next = random(seed * 7919);
@@ -83,9 +89,11 @@ describe.skipIf(!url)('the in-memory room scripts against real Redis', () => {
 						...fields.filter((field) => field.startsWith('v:')).slice(0, 1)];
 				}
 				log.push(args);
+				// The copy reads the clock after Redis. In the millisecond of the erasure
+				// itself they would see this time on different sides.
+				if (args[1] === 'set' && args[8] === lastErasure + 1) await clockPast(lastErasure);
 				const real = await client.redis.eval(ROOM_MEMBERSHIP, 1, key, ...args);
-				const [seconds, micros] = await client.redis.time();
-				const now = Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
+				const now = await redisNow();
 				// The time in an answer is near, not the same.
 				const timeOf = (reply) => (args[1] === 'set' || args[1] === 'purge') && reply.length > 4 ? reply.splice(4, 1)[0] : 0;
 				const at = timeOf(real);
