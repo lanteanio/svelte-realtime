@@ -33,4 +33,48 @@ export async function POST({ request, platform }) {
 }
 ```
 
+## What `verify` returns
+
+Return the verified event. `transform` receives it. Return `true` when `transform` does not need it.
+
+Throw to reject the request. `false`, `null` and `undefined` reject it too: the sender gets 400, `transform` does not run and nothing is published. Any other value counts as verified, also `0` and an empty string.
+
+`verifyWebhookSignature` checks deliveries that [`live.webhooks.outbound`](outbound-webhooks.md) signed. It returns a boolean:
+
+```js
+import { live } from 'svelte-realtime/server';
+import { verifyWebhookSignature } from 'svelte-adapter-uws/plugins/webhooks';
+
+export const partnerOrders = live.webhook('orders', {
+  verify({ body, headers }) {
+    if (!verifyWebhookSignature(headers, body, { secret: process.env.WEBHOOK_SECRET })) {
+      throw new Error('bad signature');
+    }
+    return JSON.parse(body);
+  },
+  transform: (order) => ({ event: 'created', data: order })
+});
+```
+
+Write the check as an `if` that throws. A chain such as `headers['x-signature'] && check(...) && JSON.parse(body)` returns an empty string when the header is empty, and that counts as verified.
+
+Some verifiers return nothing on success, such as `svix` since version 2.2.0. Return the event yourself after the call. This works with every version of `svix`:
+
+```js
+import { live } from 'svelte-realtime/server';
+import { Webhook } from 'svix';
+
+const wh = new Webhook(process.env.SVIX_SECRET);
+
+export const accounts = live.webhook('accounts', {
+  verify({ body, headers }) {
+    wh.verify(body, headers);
+    return JSON.parse(body);
+  },
+  transform: (event) => ({ event: 'updated', data: event.data })
+});
+```
+
+The first time a `verify` returns nothing, the server reports [`webhook.verify.no-event`](errors.md#diagnostic-webhook.verify.no-event).
+
 The flat `live.webhook(...)` above is an alias for `live.webhooks.inbound(...)`; both keep working.

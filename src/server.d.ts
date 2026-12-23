@@ -5653,7 +5653,11 @@ export interface DocExport {
 export interface WebhookConfig {
 	/** Surface addressing scope (`'shared'` publishes to `@s/<topic>`). @default 'tenant' */
 	scope?: SurfaceScope;
-	/** Verify the incoming request. Throw to reject. */
+	/**
+	 * Verify the incoming request and return the verified event, or `true` when
+	 * `transform` does not need it. Throw, or return `false`, `null` or
+	 * `undefined`, to reject with 400 without running `transform`.
+	 */
 	verify(req: { body: string; headers: Record<string, string> }): any;
 	/** Transform the verified event. Return null to ignore. */
 	transform(event: any): { event: string; data: any } | null;

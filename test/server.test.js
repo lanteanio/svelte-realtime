@@ -6489,6 +6489,28 @@ describe('live.webhook()', () => {
 		expect(result.status).toBe(400);
 	});
 
+	it.each([false, null, undefined])('handle() returns 400 when verify returns %s', async verdict => {
+		const platform = mockPlatform();
+		const transform = vi.fn(() => ({ event: 'created', data: 1 }));
+		const report = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const wh = live.webhook('events', { verify: async () => verdict, transform });
+		for (let i = 0; i < 2; i++) {
+			expect(await wh.handle({ body: '{}', headers: {}, platform })).toEqual({ status: 400, body: 'Verification failed' });
+		}
+		expect(transform).not.toHaveBeenCalled();
+		expect(platform.published).toEqual([]);
+		// Only a missing return is a likely mistake, and one line is enough.
+		expect(report.mock.calls.filter(([line]) => line.includes('webhook.verify.no-event'))).toHaveLength(verdict === undefined ? 1 : 0);
+		report.mockRestore();
+	});
+
+	it.each([[true], [0], [''], [{ id: 1 }]])('handle() hands %j from verify to transform', async event => {
+		const platform = mockPlatform();
+		const wh = live.webhook('events', { verify: () => event, transform: data => ({ event: 'created', data }) });
+		expect(await wh.handle({ body: '', headers: {}, platform })).toEqual({ status: 200, body: 'OK' });
+		expect(platform.published.map(p => p.data)).toEqual([event]);
+	});
+
 	it('handle() returns 200 with Ignored when transform returns null', async () => {
 		const platform = mockPlatform();
 		const wh = live.webhook('events', {

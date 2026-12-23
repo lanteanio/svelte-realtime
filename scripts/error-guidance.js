@@ -865,6 +865,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None needed. The late `next()` is refused so the handler cannot run after the answer.',
 		nextAction: 'Fix the middleware at the logged path so it calls `next()` once, before deciding the answer, and does not defer it.'
 	}),
+	'webhook.verify.no-event': Object.freeze({
+		cause: 'The `verify` function of a `live.webhook` returned `undefined`. Either it only checks and returns nothing, or it returns early for a request it does not accept.',
+		consequence: 'The request is answered with 400. `transform` does not run and nothing is published.',
+		automaticRecovery: 'None. Every such request is refused. The report appears once for each webhook.',
+		nextAction: 'Return the verified event, or `true` when `transform` does not need it. After a verifier that returns nothing, such as `svix` 2.2.0 and later, add `return JSON.parse(body)`. Throw to reject.'
+	}),
 	'webhook.admission.denied': Object.freeze({
 		cause: 'The configured webhook admission gate refused a first attempt for a destination address. The webhookId attribute identifies the registration.',
 		consequence: 'The receiver saw no request. The webhook reports zero attempts, and svelte_realtime_webhook_admission_denied_total counts the refusal. A configured dead-letter store retains the event. Without a store the event is dropped.',

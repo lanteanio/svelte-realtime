@@ -13,11 +13,25 @@ import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _validateLaneLimit } from './work-lane.js';
 import { _bgClock, _bgCount, _bgDone, _bgInflight, _bgDeadLetterChanged } from './background-metrics.js';
 
+/** Webhook configs whose `verify` was reported for returning nothing. @type {WeakSet<object>} */
+const _reportedSilentVerify = new WeakSet();
+
 async function _handleInboundWebhook(req, config, topic) {
 	let event;
 	try {
 		event = await config.verify({ body: req.body, headers: req.headers });
 	} catch {
+		return { status: 400, body: 'Verification failed' };
+	}
+	// A failed check in the form of a value. '' and 0 can be a verified body.
+	if (event === false || event === null || event === undefined) {
+		if (event === undefined && !_reportedSilentVerify.has(config)) {
+			_reportedSilentVerify.add(config);
+			emitOperationalEvent({
+				source: 'svelte-realtime', component: 'server.webhook', event: 'webhook.verify.no-event', severity: 'warn', dataClass: 'operational',
+				message: 'live.webhook verify returned nothing, so the request was refused with 400. Return the verified event, or true when transform does not need it.'
+			});
+		}
 		return { status: 400, body: 'Verification failed' };
 	}
 
