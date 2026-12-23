@@ -1036,7 +1036,8 @@ export interface StreamOptions<
 	 *
 	 * `remainingSubscribers` is the count of OTHER WebSockets still
 	 * holding a realtime-stream subscription to this topic after the
-	 * current one drops. Use it to tear down upstream resources when
+	 * current one drops, when the hook runs. When several leave at once,
+	 * only the last hook gets zero. Use it to tear down upstream resources when
 	 * the last subscriber leaves:
 	 *
 	 * ```js

@@ -54,7 +54,7 @@ The same applies to a custom `close` hook. Call `pushHooks.close(ws, ctx)` or th
 
 ## Count remaining subscribers
 
-The third argument, `remainingSubscribers`, counts the other WebSockets still subscribed to the stream topic on this worker. When the count reaches zero you can stop upstream work such as CDC, polling or external pub/sub feeds, subject to the attachment rules above.
+The third argument, `remainingSubscribers`, counts the other WebSockets still subscribed to the stream topic on this worker at the moment the hook runs. When several sockets leave at once, only the last hook gets zero. The hook of a socket that leaves before its `onSubscribe` has ended runs after that and can get zero once more, so stopping has to tolerate a second call. When the count reaches zero you can stop upstream work such as CDC, polling or external pub/sub feeds, subject to the attachment rules above.
 
 Existing `(ctx, topic) => ...` handlers ignore the extra argument.
 

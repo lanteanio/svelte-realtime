@@ -1469,7 +1469,32 @@ function _isRollingBack(ws, topic) {
 	return topics !== undefined && topics.has(topic);
 }
 
-function _afterSubscribeHooks(ws, topic, drain) {
+/**
+ * One socket giving up one topic. `stays` when it keeps the topic through
+ * another stream. `hooks` counts its hooks that run in the next turn.
+ * @typedef {{ ws: any, topic: string, stays: boolean, hooks: number }} Leave
+ */
+/** Leaves whose hooks run in the next turn. @type {Map<string, Set<Leave>>} */
+const _leaving = new Map();
+
+/** @param {any} ws @param {string} topic @param {boolean} [stays] @returns {Leave} */
+const _leaveOf = (ws, topic, stays = false) => ({ ws, topic, stays, hooks: 0 });
+
+/**
+ * Run an unsubscribe hook of a leave, after the subscribe hooks it belongs to.
+ * The hook gets the number of sockets that still have the topic when it runs:
+ * another socket can join between the leave and the hook. Of several sockets that
+ * leave in one turn only the last sees zero, so the others count too. A leave
+ * that waits for a subscribe hook does not: that hook may never end.
+ * @param {Leave} leave @param {(remaining: number) => any} hook
+ */
+function _runLeaveHook(leave, hook) {
+	const { ws, topic, stays } = leave;
+	const drain = () => {
+		const sockets = _topicWsCounts.get(topic), leaves = _leaving.get(topic);
+		const others = leaves ? leaves.size - (leaves.has(leave) ? 1 : 0) : 0;
+		return hook((sockets ? sockets.size : 0) + others - (stays && sockets?.has(ws) ? 1 : 0));
+	};
 	// Capture only hooks already running for this lifetime. A later rejoin
 	// must not delay or become part of an earlier subscription's drain.
 	let pending;
@@ -1478,9 +1503,19 @@ function _afterSubscribeHooks(ws, topic, drain) {
 		const record = hook;
 		(pending ||= []).push(record.promise ||= new Promise(resolve => { record.complete = resolve; }));
 	}
-	return pending
-		? Promise.all(pending).then(() => drain(_topicWsCounts.get(topic)?.size || 0))
-		: Promise.resolve().then(() => drain(undefined));
+	if (pending) return Promise.all(pending).then(drain);
+	if (stays) return Promise.resolve().then(drain);
+	let leaves = _leaving.get(topic);
+	if (!leaves) _leaving.set(topic, leaves = new Set());
+	leaves.add(leave);
+	leave.hooks++;
+	return Promise.resolve().then(() => {
+		try { return drain(); }
+		finally {
+			if (--leave.hooks === 0) leaves.delete(leave);
+			if (leaves.size === 0 && _leaving.get(topic) === leaves) _leaving.delete(topic);
+		}
+	});
 }
 
 /**
@@ -1516,11 +1551,12 @@ function _releaseStreamMembership(ws, topic) {
 	}
 }
 
-function _releasePublicObserver(ws, topic, entry, ctx, remainingSubscribers) {
+/** @param {Leave} leave @param {any} entry @param {any} ctx */
+function _releasePublicObserver(leave, entry, ctx) {
 	if (!(entry?.publicAttached > 0) || !entry.fn.__onUnsubscribePublic) return;
 	entry.publicAttached--;
-	_afterSubscribeHooks(ws, topic, (current) => entry.fn.__onUnsubscribePublic(ctx, topic, current ?? remainingSubscribers))
-		.catch(error => reportObserverFailure('onUnsubscribe', topic, error));
+	_runLeaveHook(leave, (remaining) => entry.fn.__onUnsubscribePublic(ctx, leave.topic, remaining))
+		.catch(error => reportObserverFailure('onUnsubscribe', leave.topic, error));
 }
 
 function _rollbackStreamSubscribe(ws, topic, fn, ctx, isActive) {
@@ -1554,7 +1590,6 @@ function _rollbackStreamSubscribe(ws, topic, fn, ctx, isActive) {
 			}
 		}
 	}
-	let remainingSubscribers = 0;
 	if (removedFromTopic) {
 		forgetDeliverySubscription(ws, topic);
 		const wsSet = _topicWsCounts.get(topic);
@@ -1570,7 +1605,6 @@ function _rollbackStreamSubscribe(ws, topic, fn, ctx, isActive) {
 			// silently mis-routing publishes.
 			fatal(wsSet.has(ws), 'realtime/subscription.bookkeeping.ws-was-tracked', { topic, wsSetSize: wsSet.size });
 			wsSet.delete(ws);
-			remainingSubscribers = wsSet.size;
 			if (wsSet.size === 0) {
 				_topicWsCounts.delete(topic);
 				_unregisterStaleWatch(topic);
@@ -1580,28 +1614,25 @@ function _rollbackStreamSubscribe(ws, topic, fn, ctx, isActive) {
 				_releaseReloadBindings(topic, ws, [{ fn }]);
 			}
 		}
-	} else {
-		const wsSet = _topicWsCounts.get(topic);
-		// This ws still owns other subs to this topic; count OTHER ws.
-		remainingSubscribers = wsSet ? wsSet.size - (wsSet.has(ws) ? 1 : 0) : 0;
 	}
 	// Membership on the socket is shared by every stream owning this topic, so
 	// only the last owner's failure gives it up. A surviving owner keeps it.
 	if (removedFromTopic) _releaseStreamMembership(ws, topic);
+	const leave = _leaveOf(ws, topic, !removedFromTopic);
 	if (/** @type {any} */ (fn).__onUnsubscribe && ctx) {
-		_afterSubscribeHooks(ws, topic, (current) => {
+		_runLeaveHook(leave, (remaining) => {
 			let topics = _rollingBack.get(ws);
 			if (!topics) { topics = new Set(); _rollingBack.set(ws, topics); }
 			topics.add(topic);
 			return Promise.resolve()
-				.then(() => /** @type {any} */ (fn).__onUnsubscribe(ctx, topic, current ?? remainingSubscribers))
+				.then(() => /** @type {any} */ (fn).__onUnsubscribe(ctx, topic, remaining))
 				.finally(() => {
 					const set = _rollingBack.get(ws);
 					if (set) { set.delete(topic); if (set.size === 0) _rollingBack.delete(ws); }
 				});
 		}).catch(() => {});
 	}
-	if (isActive?.publicAttached && ctx) _releasePublicObserver(ws, topic, isActive.owner, ctx, remainingSubscribers);
+	if (isActive?.publicAttached && ctx) _releasePublicObserver(leave, isActive.owner, ctx);
 }
 
 /**
@@ -3446,6 +3477,7 @@ export function _resetCoalesceRegistry() {
  */
 export function _resetTopicWsCounts() {
 	_topicWsCounts.clear();
+	_leaving.clear();
 	_topicWsCountsWarnFired = false;
 }
 
@@ -6294,15 +6326,9 @@ function _unsubscribeStream(ws, topic, platform, releasedDerived, releasedTenant
 	// for topics that already carry the admitted tenant prefix.
 	const _helpers = _getCtxHelpers(platform);
 
-	// Compute remaining subscribers AFTER this ws fully drops the topic. The
-	// hook fires N times (one per logical sub on this ws) and every firing
-	// sees the same `remainingSubscribers` count - the count of OTHER
-	// WebSockets still subscribed to this topic via realtime streams.
 	const wsSet = _topicWsCounts.get(topic);
-	let remainingSubscribers = 0;
 	if (wsSet) {
 		wsSet.delete(ws);
-		remainingSubscribers = wsSet.size;
 		if (wsSet.size === 0) {
 			_topicWsCounts.delete(topic);
 			_unregisterStaleWatch(topic);
@@ -6313,15 +6339,17 @@ function _unsubscribeStream(ws, topic, platform, releasedDerived, releasedTenant
 		}
 	}
 
-	// Drain every logical subscriber for this topic
+	// Drain every logical subscriber for this topic. The hook runs once for
+	// each, always with the same number of remaining sockets.
+	const leave = _leaveOf(ws, topic);
 	for (const entry of owners) {
 		const unsubCtx = Object.assign(_buildCtx(entry.user, ws, platform, _helpers, null, undefined, undefined, entry.tenantId), { _releasedDerived: releasedDerived, [CALL_PATH]: _leavePath(entry.fn) });
 		for (let i = 0; i < entry.count; i++) {
 			if (state.metricsInstruments) state.metricsInstruments.streamGauge.dec();
 			if (/** @type {any} */ (entry.fn).__onUnsubscribe) {
-				_afterSubscribeHooks(ws, topic, (current) => /** @type {any} */ (entry.fn).__onUnsubscribe(unsubCtx, topic, current ?? remainingSubscribers)).catch(() => {});
+				_runLeaveHook(leave, (remaining) => /** @type {any} */ (entry.fn).__onUnsubscribe(unsubCtx, topic, remaining)).catch(() => {});
 			}
-			_releasePublicObserver(ws, topic, entry, unsubCtx, remainingSubscribers);
+			_releasePublicObserver(leave, entry, unsubCtx);
 		}
 	}
 	topicMap.delete(topic);
@@ -6429,13 +6457,9 @@ function _drainConnectionState(ws, ctx, forTest) {
 			_unregisterTransform(ws, topic);
 			_unregisterRedact(ws, topic);
 			_unregisterVolatile(ws, topic);
-			// Account for this ws leaving the topic's ws-set so the
-			// remainingSubscribers count handed to user hooks is accurate.
 			const wsSet = _topicWsCounts.get(topic);
-			let remainingSubscribers = 0;
 			if (wsSet) {
 				wsSet.delete(ws);
-				remainingSubscribers = wsSet.size;
 				if (wsSet.size === 0) {
 					_topicWsCounts.delete(topic);
 					_unregisterStaleWatch(topic);
@@ -6446,6 +6470,7 @@ function _drainConnectionState(ws, ctx, forTest) {
 				}
 			}
 			if (alreadyFired && alreadyFired.has(topic)) continue;
+			const leave = _leaveOf(ws, topic);
 			for (const entry of owners) {
 				// A drain releases admitted ownership. Re-running the resolver here
 				// can fail or select another tenant after the subscription was made.
@@ -6454,9 +6479,9 @@ function _drainConnectionState(ws, ctx, forTest) {
 				for (let i = 0; i < entry.count; i++) {
 					if (state.metricsInstruments) state.metricsInstruments.streamGauge.dec();
 					if (/** @type {any} */ (entry.fn).__onUnsubscribe) {
-						_afterSubscribeHooks(ws, topic, (current) => /** @type {any} */ (entry.fn).__onUnsubscribe(closeCtx, topic, current ?? remainingSubscribers)).catch(() => {});
+						_runLeaveHook(leave, (remaining) => /** @type {any} */ (entry.fn).__onUnsubscribe(closeCtx, topic, remaining)).catch(() => {});
 					}
-					_releasePublicObserver(ws, topic, entry, closeCtx, remainingSubscribers);
+					_releasePublicObserver(leave, entry, closeCtx);
 				}
 				entry.count = 0;
 			}
@@ -6497,11 +6522,8 @@ function _drainConnectionState(ws, ctx, forTest) {
 				} catch {}
 				break;
 			}
-			// Static-topic streams that fell outside the tracked-RPC path:
-			// the ws-set may not include them, so remaining defaults to 0.
-			const staticWsSet = _topicWsCounts.get(wireTopic);
-			const staticRemaining = staticWsSet ? staticWsSet.size : 0;
-			_afterSubscribeHooks(ws, wireTopic, (current) => /** @type {any} */ (fn).__onUnsubscribe(closeCtx, wireTopic, current ?? staticRemaining)).catch(() => {});
+			// Subscribed by hand, so the ws-set does not count such sockets.
+			_runLeaveHook(_leaveOf(ws, wireTopic), (remaining) => /** @type {any} */ (fn).__onUnsubscribe(closeCtx, wireTopic, remaining)).catch(() => {});
 		}
 	}
 
