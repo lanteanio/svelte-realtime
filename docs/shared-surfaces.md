@@ -76,7 +76,21 @@ Shared participant keys distinguish equal user IDs from different tenants. A sha
 
 - Use `getIdentityKey(ctxOrSocket, { scope: 'shared' })` when server code needs to compute the same participant key used on shared surfaces.
 - `MultiplayerRoom` reads the server-assigned `self` key reported on shared room streams so `me`, `others`, `typing`, `selections`, and `isOwner` work without client-side key formatting, even when client code calls `identify(user.id)`.
-- `live.forget(userId, { tenantId, cascade })` uses that tenant's participant key for shared presence, ownership, cursor publishers, smooth viewer records and supported webhook dead letters. Erase application-owned entity catalogs and persisted documents separately. Passing a logical document name in `cascade.sharedCrdt` drops the entire shared document from memory for everyone. Use `cascade.crdt` for tenant documents.
+- `live.forget(userId, { tenantId, cascade })` uses that tenant's participant key for shared presence, ownership, cursor publishers, smooth viewer records, supported webhook dead letters and [replay buffers](#shared-replay-buffers). Erase application-owned entity catalogs and persisted documents separately. Passing a logical document name in `cascade.sharedCrdt` drops the entire shared document from memory for everyone. Use `cascade.crdt` for tenant documents.
+
+### Shared replay buffers
+
+A buffer of a shared stream holds events of every tenant, and two tenants can have a user with the same ID. With tenants, a store that erases users therefore needs both extractors. Stamp the author's tenant and plain user ID on the server before publishing.
+
+<!-- doc-code: ambient names="createReplay,platform,redis" -->
+```js
+platform.replay = createReplay(redis, {
+  forgetUserId: ({ data }) => data.authorId,
+  forgetTenantId: ({ data }) => data.authorTenant // null for an author without a tenant
+});
+```
+
+`forgetTenantId` needs `svelte-adapter-uws-extensions` after `0.6.0-next.66`. Without it the server does not start with `replay` on a shared stream, and later subscriptions and publishes get `VALIDATION`. A store without `purgeUser`, such as the buffer of the adapter, is accepted. Hand the store to [`createForgetStore`](right-to-erasure.md#configure-durable-storage).
 
 ### Shared webhook failures
 

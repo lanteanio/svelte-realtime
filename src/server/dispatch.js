@@ -33,7 +33,7 @@ import { _shouldShed } from './admission.js';
 import { _getIdentityKey, _getSurfaceIdentityKey, _getAuthenticatedId } from './identity.js';
 import { _bindAlarmCtx } from './alarm.js';
 import { topicFamily, beginTopicAdmission, endTopicAdmission } from './topic-reservations.js';
-import { _reserveReplayTopic } from './replay-routing.js';
+import { _reserveReplayTopic, _sharedReplayRefusal } from './replay-routing.js';
 import { _checkProjectionOwner, _reserveRedactTopic, _resolveRedactor, _transformRow, _projectBusWrapper, _projectWrapper } from './publish-helpers.js';
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
 import { _stripAnyTenantTopic, _resolveSurfaceTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
@@ -1993,6 +1993,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	}
 	// Access already passed. Reserve capacity before the async adapter check,
 	// but only keep the exact policy for a successful, current admission.
+	const refusal = replayOpts ? _sharedReplayRefusal(fn, platform) : null;
+	if (refusal) return { id, ok: false, code: 'VALIDATION', error: refusal.message };
 	const dynamic = typeof rawTopic === 'function';
 	const redact = /** @type {any} */ (fn).__streamPiiRedact;
 	const family = dynamic && typeof topic === 'string' && topicFamily(ctx.tenantId ? _stripAnyTenantTopic(topic) : topic);

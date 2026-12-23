@@ -6,7 +6,9 @@ import { UNSEQUENCED, _noteTopicPublish, _platformPublish, _replayTarget, _resol
 import { workerData } from 'node:worker_threads';
 import { _getBus } from './bus.js';
 import { _declaredStreamTopic, registry } from './state.js';
-import { _stripAnyTenantTopic, _SHARED_TOPIC_NS, _TENANT_TOPIC_NS } from './tenant.js';
+import { _isSharedTopic, _isTenancyEnabled, _stripAnyTenantTopic, _SHARED_TOPIC_NS, _TENANT_TOPIC_NS } from './tenant.js';
+import { LiveError } from './live-error.js';
+import { reportDeploymentFault } from './deployment-error.js';
 import { _ownerReplays, _takeUnknownOwners } from './topic-owners.js';
 import { createTopicReservations, hasReplayFamilies, topicFamily } from './topic-reservations.js';
 
@@ -156,12 +158,43 @@ export function _registerReplayTopic(topic) {
  * @returns {T}
  */
 export function _withReplayTopic(topic, publish) {
-	if (_replayWireTopics.has(topic)) return publish();
-	_addReplayWireTopic(topic);
+	const outer = _ownedTopic;
+	_ownedTopic = topic;
+	const known = _replayWireTopics.has(topic);
+	if (!known) _addReplayWireTopic(topic);
 	try { return publish(); }
 	finally {
-		if (!_replayReservations.retained(topic)) _replayWireTopics.delete(topic);
+		_ownedTopic = outer;
+		if (!known && !_replayReservations.retained(topic)) _replayWireTopics.delete(topic);
 	}
+}
+
+/**
+ * The topic `_withReplayTopic` publishes to. A replay store knows these events by itself.
+ * @type {string | null}
+ */
+let _ownedTopic = null;
+
+/**
+ * Two tenants can have a user with the same id, and a shared topic names no
+ * tenant. A store that erases by plain id would then keep the events of one
+ * user and delete those of another.
+ * @param {any} replay
+ */
+function _mixesTenants(replay) {
+	return typeof replay?.purgeUser === 'function' && replay.sharedParticipantKeys !== true && _isTenancyEnabled();
+}
+
+function _refuseSharedReplay() {
+	return reportDeploymentFault('shared-replay-store', new LiveError('VALIDATION', 'Shared streams with replay need a replay store that erases by tenant. Set forgetUserId and forgetTenantId on the replay store, or turn replay off.'));
+}
+
+/** Whether a stream shares a buffer between tenants because the app asked for replay. @param {any} fn */
+const _sharesReplay = (fn) => fn?.__streamScope === 'shared' && fn.__replay && !fn.__implicitReplay;
+
+/** The refusal of a shared stream with replay whose store cannot erase its users, or null. @param {any} fn @param {any} platform */
+export function _sharedReplayRefusal(fn, platform) {
+	return _sharesReplay(fn) && _mixesTenants(platform?.replay) ? _refuseSharedReplay() : null;
 }
 
 const _multiWorker = Number.isInteger(workerData?.totalWorkers) && workerData.totalWorkers > 1;
@@ -191,11 +224,17 @@ function _observeReplayBuffer(replay) {
 
 /**
  * Tell at startup which replay streams can miss events in a process without a
- * subscriber, instead of at the first publish.
+ * subscriber, instead of at the first publish. A store that cannot erase the
+ * users of shared streams stops the start.
  * @param {any} platform
  */
 export function _inspectReplayOwners(platform) {
 	const replay = platform?.replay;
+	if (_mixesTenants(replay)) {
+		for (const entry of registry.values()) {
+			if (_sharesReplay(/** @type {any} */ (entry)?.__lazy ? /** @type {any} */ (entry).__loaded : entry)) throw _refuseSharedReplay();
+		}
+	}
 	if (!_hasNameRules || typeof replay?.publish !== 'function' || platform[WRAPPED_FOR_REPLAY]) return;
 	_observeReplayBuffer(replay);
 	_noteUnknownOwners();
@@ -456,6 +495,7 @@ function _publishReplayCandidate(platform, topic, event, data, logical, register
 	_observeReplayBuffer(replay);
 	_noteUnknownOwners();
 	if (!stored || /** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
+	if (_isSharedTopic(topic) && topic !== _ownedTopic && !_implicitReplayTopics.has(logical) && _mixesTenants(replay)) throw _refuseSharedReplay();
 	return _dispatchReplay(platform, replay, topic, event, data, options);
 }
 
