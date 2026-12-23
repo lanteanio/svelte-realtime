@@ -88,6 +88,7 @@ describe('erasure jobs', () => {
 		const onForget = vi.fn();
 		const res = await resumeForgetJobs({ onForget });
 		expect(res).toEqual({ total: 1, completed: 1, failed: 0, results: [{ id: pending[0].id, steps: 'shared', status: 'completed' }] });
+		expect(onForget).toHaveBeenCalledTimes(1);
 		expect(rows.has('alice')).toBe(false);
 		expect(rows.get('bob')).toBe(2);
 		expect(onForget).toHaveBeenCalledWith(expect.objectContaining({ userIdHash: sha('alice'), tenantId: null, rowsAffected: 2 }));
@@ -583,10 +584,14 @@ describe('in-memory steps stay with their process', () => {
 		});
 		const purge = flakyMemoryDeadLetter(1);
 		configureForget({ jobs: true });
-		await live.forget('alice', { tenantId: null }).catch(() => {});
+		const onForget = vi.fn();
+		await live.forget('alice', { tenantId: null, onForget }).catch(() => {});
+		events.length = 0;
 		offset = 2000; // the retry is due when the armed timer fires
 		await vi.waitFor(() => expect(purge).toHaveBeenCalledTimes(2));
 		expect((await listForgetJobs())[0].local).toBeNull();
+		expect(onForget).not.toHaveBeenCalled();
+		expect(events).toEqual([]);
 	});
 
 	it('reports in-memory steps that keep failing and stops retrying them', async () => {
