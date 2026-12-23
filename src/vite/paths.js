@@ -2,6 +2,9 @@
 import { readdirSync } from 'node:fs';
 import { join, sep } from 'node:path';
 
+/** Tests can lie next to what they test. They are never a live module. @param {string} file */
+export const _isTestFile = (file) => /\.(?:test|spec)\.[jt]s$/.test(file);
+
 /**
  * Return `file` spelled under `dir` when it lies inside `dir`, otherwise null.
  * Windows paths compare case-insensitively, so a path Vite reports with a

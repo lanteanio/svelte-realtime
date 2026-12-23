@@ -2,7 +2,7 @@
 import { existsSync, readdirSync, statSync, readFileSync } from 'node:fs';
 import { resolve, relative, sep, posix } from 'node:path';
 import { _readCached } from './source-cache.js';
-import { _canonicalLiveFile, _respellUnder } from './paths.js';
+import { _canonicalLiveFile, _isTestFile, _respellUnder } from './paths.js';
 import { _runtimeExports } from './hooks-exports.js';
 import { _checkDeclarationOptions } from './check-options.js';
 import { _readStringLiteral, _skipStringContent, _findMatchingBrace, _extractTemplatePattern, _parseArrowReturnTemplate, _warnUnsafeExports, _locate, _findInCode } from './scanner.js';
@@ -144,7 +144,7 @@ export function _findTopicsFiles(srcDir, liveDir) {
 				try { isDir = statSync(full).isDirectory(); } catch { continue; }
 			}
 			if (isDir) { walk(full); continue; }
-			if (!/\.[jt]s$/.test(name) || name.endsWith('.d.ts') || name.endsWith('.test.js') || name.endsWith('.test.ts')) continue;
+			if (!/\.[jt]s$/.test(name) || name.endsWith('.d.ts') || _isTestFile(name)) continue;
 			let content;
 			try { content = readFileSync(full, 'utf-8'); } catch { continue; }
 			if (content.includes('defineTopics(')) results.push(full);
@@ -740,7 +740,7 @@ export function _findLiveFiles(dir) {
 		const full = resolve(dir, entry);
 		if (item.isDirectory() || (item.isSymbolicLink() && statSync(full).isDirectory())) {
 			results.push(..._findLiveFiles(full));
-		} else if (/\.[jt]s$/.test(entry) && !entry.endsWith('.d.ts') && !entry.endsWith('.test.js') && !entry.endsWith('.test.ts') && !/\.shared\.[jt]s$/.test(entry)) {
+		} else if (/\.[jt]s$/.test(entry) && !entry.endsWith('.d.ts') && !_isTestFile(entry) && !/\.shared\.[jt]s$/.test(entry)) {
 			results.push(full);
 		}
 	}

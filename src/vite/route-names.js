@@ -2,7 +2,7 @@
 import { realpathSync } from 'node:fs';
 import { relative, sep } from 'node:path';
 import { _liveSource } from './extract-options.js';
-import { _canonicalLiveFile } from './paths.js';
+import { _canonicalLiveFile, _isTestFile } from './paths.js';
 import { BINARY_EXPORT_RE, DERIVED_EXPORT_RE, MULTIPLAYER_EXPORT_RE, ROOM_EXPORT_RE, RPC_EXPORT_PATTERNS, STREAM_EXPORT_RE, UPLOAD_EXPORT_RE } from './patterns.js';
 
 /** What can have a wrapper inside, in the order in which their routes get registered. */
@@ -24,7 +24,7 @@ const _NAMES = "globalThis[Symbol.for('svelte-realtime.name-routes')]";
  */
 export function _routeNames(code, id, liveDir, dir) {
 	const file = id.split('?')[0].split('/').join(sep);
-	if (!/\.[jt]s$/.test(file) || /\.(?:shared|test|d)\.[jt]s$/.test(file)) return null;
+	if (!/\.[jt]s$/.test(file) || /\.(?:shared|d)\.[jt]s$/.test(file) || _isTestFile(file)) return null;
 	let base = liveDir, filePath = _canonicalLiveFile(base, file);
 	if (!filePath) {
 		// Vite names a module by its real path when src/live is a link.

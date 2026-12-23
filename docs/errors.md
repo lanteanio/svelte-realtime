@@ -240,7 +240,7 @@ Message patterns show the literal text the runtime prints. `<name>` stands for a
 - Runtime code: none
 - Event: `vite.live.resolve-failed`
 - Message prefix: `[svelte-realtime] Could not resolve $live/`
-- Cause: A $live/<module> virtual import has no matching JavaScript or TypeScript file under the configured live directory.
+- Cause: A $live/<module> virtual import has no matching JavaScript or TypeScript file under the configured live directory, or it names a test (*.test or *.spec).
 - Consequence: The requested virtual module cannot load, so development or the build stops at that import.
 - Automatic recovery: Vite resolves the import again after the module graph changes or the command is rerun.
 - Next action: Correct the import path, add the matching live module, or configure the live directory.

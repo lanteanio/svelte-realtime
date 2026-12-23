@@ -37,6 +37,8 @@ describe('chat module', () => {
 });
 ```
 
+The test can lie next to the module in `src/live`. A file named `*.test.js`, `*.test.ts`, `*.spec.js` or `*.spec.ts` is never loaded as a live module, and a page cannot import it through `$live`.
+
 ## Replace a live file
 
 To test a `load` function, an endpoint, a hook or a component without its live file, mock the import from `$live/...`. The mock reaches every file that imports it.

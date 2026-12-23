@@ -18,7 +18,7 @@ import { _guardStoreCalls } from './store-calls.js';
 import { _routeNames } from './route-names.js';
 import { _injectSvelte5ClientInOptimizer, _isCurrentModule, _writeSvelte5Client } from './svelte5-client.js';
 import { _loadRegistryDirect, _hmrReloadRegistry, _loadServerModule, _serverModuleGraph, _serverEnvironment, _scopeHookReloads } from './hmr.js';
-import { _respellUnder, _canonicalLiveFile, _externalizeRealtime } from './paths.js';
+import { _respellUnder, _canonicalLiveFile, _externalizeRealtime, _isTestFile } from './paths.js';
 import { _injectDevtools } from './devtools-inject.js';
 import { _createRegistryQueue } from './registry-queue.js';
 import { _includeGeneratedDeps, _generatedClientImports, CLIENT_DEPS, DEVTOOLS_DEPS, ADAPTER_CLIENT_DEPS } from './optimize-deps.js';
@@ -573,10 +573,10 @@ export default function svelteRealtime(options) {
 				let [modulePath, from = testing ? 'test' : ''] = id.slice(VIRTUAL_PREFIX.length).split('?');
 				const filePath = _resolveFile(liveDir, modulePath);
 
-				if (!filePath) {
+				if (!filePath || _isTestFile(filePath)) {
 					this.error(realtimeErrorMessage(
 						REALTIME_ERROR_IDS.LIVE_RESOLVE,
-						modulePath + ' - file not found in ' + dir + '/'
+						modulePath + (filePath ? ' - a file named *.test or *.spec is a test and never a live module. Rename it, or import from another module' : ' - file not found in ' + dir + '/')
 					));
 					return null;
 				}
@@ -840,7 +840,7 @@ export default function svelteRealtime(options) {
 				server.watcher.on(event, (reported) => {
 					const file = ownedLiveFile(reported);
 					if (!file) return;
-					if (!/\.[jt]s$/.test(file) || file.endsWith('.d.ts') || file.endsWith('.test.js') || file.endsWith('.test.ts') || unusedSharedFile(server, file, reported)) return;
+					if (!/\.[jt]s$/.test(file) || file.endsWith('.d.ts') || _isTestFile(file) || unusedSharedFile(server, file, reported)) return;
 					// Startup enumeration sees additions made before the listener runs.
 					if (registryStarting) return;
 					// A rejected watcher listener would end the dev server, so log
@@ -895,7 +895,7 @@ export default function svelteRealtime(options) {
 			// affected, so it does not fall back to a full reload.
 			if (file.endsWith('.d.ts')) return [];
 			// Same non-module filter as the add/unlink watcher.
-			if (!/\.[jt]s$/.test(file) || file.endsWith('.test.js') || file.endsWith('.test.ts') || unusedSharedFile(server, file, reported)) return;
+			if (!/\.[jt]s$/.test(file) || _isTestFile(file) || unusedSharedFile(server, file, reported)) return;
 			if (registryStarting) return [];
 			return enqueueRegistry(async () => {
 				// A repeated event for an already handled write skips the server

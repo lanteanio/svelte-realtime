@@ -219,7 +219,7 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		code: null,
 		event: 'vite.live.resolve-failed',
 		messagePrefix: '[svelte-realtime] Could not resolve $live/',
-		cause: 'A $live/<module> virtual import has no matching JavaScript or TypeScript file under the configured live directory.',
+		cause: 'A $live/<module> virtual import has no matching JavaScript or TypeScript file under the configured live directory, or it names a test (*.test or *.spec).',
 		consequence: 'The requested virtual module cannot load, so development or the build stops at that import.',
 		automaticRecovery: 'Vite resolves the import again after the module graph changes or the command is rerun.',
 		nextAction: 'Correct the import path, add the matching live module, or configure the live directory.',
