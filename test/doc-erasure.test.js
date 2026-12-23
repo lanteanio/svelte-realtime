@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
-import { live, abandonForgetJob, configureForget, createForgetJobStore, resumeForgetJobs, setOperationalEventSink, _prepareHmr, _resetCrdt } from '../src/server.js';
+import { live, abandonForgetJob, configureForget, createForgetJobStore, listForgetJobs, resumeForgetJobs, setOperationalEventSink, _prepareHmr, _resetCrdt } from '../src/server.js';
 import { _crdtDecls, _drainCrdtOnClose, _purgeCrdtDocs } from '../src/server/crdt.js';
 import { closeDuringErasure, isBeforeErasure, isErasing, lastErasure, learnDocErasure, markDocsErased, distrustFor, newErasureTime, shareDocErasures, syncTime } from '../src/server/doc-erasure.js';
 import { _closedWs } from '../src/server/state.js';
@@ -209,6 +209,26 @@ it('gives up on a sync whose erasure takes too long', async () => {
 	await board.__docSync(visitor(mockPlatform(), 'ann'), EMPTY, 1);
 });
 
+it('keeps nothing of a document that the store lost when its pages are gone', async () => {
+	const data = new Map();
+	const board = live.doc({ topic: 'board', guard: () => true, admissionStore: {
+		load: name => data.get(name) ?? null,
+		commit(name, { revision, snapshot }) { data.set(name, { revision, updates: [snapshot()], complete: true }); return true; }
+	} });
+	const doc = new Y.Doc(), platform = mockPlatform();
+	doc.getMap('root').set('from', 'ann');
+	const [ann, bob] = ['ann', 'bob'].map(id => visitor(platform, id));
+	for (const who of [ann, bob]) await board.__docSync(who, EMPTY, 1);
+	await board.__docUpdate(ann, Array.from(Y.encodeStateAsUpdate(doc)), 1);
+	data.clear();
+	await expect(board.__docSync(visitor(platform, 'eve'), EMPTY, 1)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+	const [rec] = _crdtDecls.values();
+	expect(rec.lost.get('board').size).toBe(2);
+	await board.__docClose(ann, 1);
+	_drainCrdtOnClose(bob.ws);
+	expect(rec.lost.size).toBe(0);
+});
+
 describe('a stored copy that could not be deleted', () => {
 	/** An erasure whose `purgeUser` failed, and a page that wants to open the document. */
 	async function failed() {
@@ -259,6 +279,53 @@ describe('a stored copy that could not be deleted', () => {
 		expect((await erasure.tried()).state).toBe('closed');
 		await end(erasure);
 		expect((await erasure.tried()).state).toEqual({ from: 'ann' });
+	});
+
+	it('stays closed while the job goes on because it could not be abandoned', async () => {
+		const { job, jobs, tried } = await failed();
+		vi.spyOn(jobs, 'abandon').mockRejectedValueOnce(new Error('down'));
+		await expect(abandonForgetJob(job)).rejects.toMatchObject({ code: 'FORGET_JOB_FAILED' });
+		expect((await tried()).state).toBe('closed');
+	});
+
+	it('is opened when a new erasure has deleted it, although nobody resumed the first one', async () => {
+		const { job, tried, back } = await failed();
+		const other = closeDuringErasure(['other']);
+		back();
+		await erase('other');
+		expect((await tried()).state).toBe('closed');
+		await erase('board', 'other');
+		expect((await tried()).state).toEqual({});
+		expect(await listForgetJobs({ status: 'failed' })).toMatchObject([{ id: job }]);
+		other();
+	});
+
+	it('is not opened while a save that brings it back is still running', async () => {
+		let copy = null, land, away = true;
+		configureForget({ jobs: true, timeoutMs: 40, store: { async purgeUser() { if (away) throw new Error('away'); copy = null; return 1; } } });
+		const saving = Promise.withResolvers();
+		const board = live.doc({ topic: 'board', guard: () => true, debounceWait: 1, debounceMaxWait: 2, persist: {
+			load: () => copy,
+			store: (_name, bytes) => { saving.resolve(); return new Promise((done) => { land = () => { copy = Uint8Array.from(bytes); done(); }; }); }
+		} });
+		const ann = visitor(mockPlatform(), 'ann'), doc = new Y.Doc();
+		doc.getMap('root').set('from', 'ann');
+		await board.__docSync(ann, EMPTY, 1);
+		await board.__docUpdate(ann, Array.from(Y.encodeStateAsUpdate(doc)), 1);
+		await saving.promise;
+		const { job } = await erase('board').catch(error => error);
+		away = false;
+		const [{ local }] = await listForgetJobs();
+		expect(local.open).toEqual(['crdtDocs', 'durable']);
+		now += 1000;
+		// The stored copy is deleted, but the save goes on.
+		expect(await resumeForgetJobs({ id: job })).toMatchObject({ results: [{ steps: 'local', status: 'failed' }, { steps: 'shared', status: 'completed' }] });
+		expect(isErasing('board')).toBe(true);
+		land();
+		later();
+		expect(await resumeForgetJobs({ id: job })).toMatchObject({ results: [{ steps: 'local', status: 'completed' }, { status: 'skipped' }] });
+		expect(copy).toBeNull();
+		await expect.poll(() => isErasing('board')).toBe(false);
 	});
 
 	it('is opened when another process has finished the job', async () => {

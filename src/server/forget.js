@@ -331,7 +331,7 @@ export function configureForget(config) {
  * By job, what opens the documents again that it erases. They stay closed on
  * this worker until the job is over: pages sync again as soon as a document is
  * dropped, and would load a stored copy that a failed `purgeUser` left behind.
- * @type {Map<string, { open: () => void, jobs: any }>}
+ * @type {Map<string, Map<string, () => void>>}
  */
 const _closedDocuments = new Map();
 /** @type {any} */
@@ -339,10 +339,14 @@ let _closedTimer = null;
 /** Another process can finish the job, and tells nobody. */
 const _CLOSED_CHECK_MS = 30_000;
 
-/** @param {string} id */
-function _openDocuments(id) {
-	_closedDocuments.get(id)?.open();
-	_closedDocuments.delete(id);
+/** @param {string} id @param {Iterable<string>} [names] those of them whose stored copy is gone, or all */
+function _openDocuments(id, names) {
+	const closed = _closedDocuments.get(id);
+	for (const name of names ?? closed?.keys() ?? []) {
+		closed?.get(name)?.();
+		closed?.delete(name);
+	}
+	if (closed?.size === 0) _closedDocuments.delete(id);
 	if (_closedDocuments.size > 0) return;
 	if (_closedTimer !== null) clearIntervalTimer(_closedTimer);
 	_closedTimer = null;
@@ -359,13 +363,10 @@ async function _openIfOver(id) {
 	const closed = _closedDocuments.get(id);
 	const local = _localJobs.get(id);
 	if (!closed || _running.has(id) || ['crdtDocs', 'durable'].some((step) => local?.open.has(step) || local?.blocked.has(step))) return;
-	// Nobody finishes the jobs of a store that is not configured any more.
-	if (closed.jobs === _forgetJobs) {
-		try {
-			const job = await _bounded(closed.jobs.get({ id }));
-			if (job && job.status !== 'completed' && job.status !== 'abandoned') return;
-		} catch { return; }
-	}
+	try {
+		const job = await _bounded(_forgetJobs?.get({ id }) ?? null);
+		if (job && job.status !== 'completed' && job.status !== 'abandoned') return;
+	} catch { return; }
 	if (_closedDocuments.get(id) === closed && !_running.has(id)) _openDocuments(id);
 }
 
@@ -863,7 +864,7 @@ async function _runErasure(jobs, job, run, onForget) {
 		/** @type {any} */
 		let error = null;
 		if (job?.local.includes('crdtDocs') && job.shared.includes('durable')) {
-			_closedDocuments.set(job.id, { open: closeDuringErasure(_documentNames(tenantId, cascade)), jobs });
+			_closedDocuments.set(job.id, new Map(_documentNames(tenantId, cascade).map((name) => [name, closeDuringErasure([name])])));
 			_armClosedTimer();
 		}
 		try {
@@ -929,7 +930,10 @@ async function _runErasure(jobs, job, run, onForget) {
 			}
 		}
 		if (error !== null) throw _withJob(error, jobId);
-		if (jobId !== null) _openDocuments(jobId);
+		// The copies are gone, also those that an earlier job could not delete.
+		if (failure.doneSurfaces.includes('durable') && (job === null || job.local.includes('crdtDocs'))) {
+			for (const id of _closedDocuments.keys()) if (id !== jobId) _openDocuments(id, _documentNames(tenantId, cascade));
+		}
 		const { surfaces, rowsAffected } = /** @type {{ surfaces: Record<string, number>, rowsAffected: number }} */ (erased);
 		const at = wallEpoch();
 
@@ -1240,6 +1244,7 @@ async function _retryLocalDue(id, includeExhausted = false) {
 			results.push({ id: jobId, status: 'failed', code: code ?? 'FORGET_INCOMPLETE' });
 		} finally {
 			if (_running.get(jobId)?.controller === controller) _running.delete(jobId);
+			void _openIfOver(jobId);
 			_exitInFlight();
 		}
 	}
@@ -1813,14 +1818,16 @@ export async function abandonForgetJob(id) {
 	const local = _localJobs.delete(id);
 	if (local) _armLocalTimer();
 	const jobs = _forgetJobs;
-	// A run that is cancelled opens them when it ends.
-	if (running === undefined) _openDocuments(id);
-	if (jobs === null) return local || running !== undefined;
+	if (jobs === null) {
+		void _openIfOver(id);
+		return local || running !== undefined;
+	}
 	try {
 		// Without the run id, so a job a run of this process holds is
 		// cancelled in the store like one held elsewhere: the run abandons it,
 		// or completes it had it finished every step.
 		const result = await _bounded(jobs.abandon({ id }));
+		void _openIfOver(id);
 		return result === true || result === 'cancelled' || local || running !== undefined;
 	} catch {
 		throw new LiveError('FORGET_JOB_FAILED', 'abandonForgetJob: the erasure job store could not be written');
