@@ -1146,7 +1146,6 @@ async function _retryLocalDue(id, includeExhausted = false) {
 				continue;
 			}
 			for (const step of _confirmed(entry.open, failure.doneSurfaces)) entry.open.delete(step);
-			if (_forgetStore === null) entry.open.delete('durable');
 			for (const step of failure.blockedSurfaces) {
 				entry.open.delete(step);
 				entry.blocked.add(step);

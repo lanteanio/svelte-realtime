@@ -361,6 +361,42 @@ describe('an erasure while a save is running', () => {
 		expect(held.bytes).toBeNull();
 	});
 
+	it('keeps the second purge open while the durable store is not configured', async () => {
+		const held = storage(200);
+		const purgeUser = vi.fn(async () => { held.bytes = null; return 1; });
+		configureForget({ store: { purgeUser }, jobs: true, timeoutMs: 50 });
+		await typed({ persist: held.persist, ...running });
+		await expect.poll(() => held.stores).toBe(1);
+		const { job } = await erase().catch(error => error);
+		await expect.poll(() => held.bytes).not.toBeNull();
+		configureForget({ store: null });
+		await resumeForgetJobs({ id: job });
+		expect((await listForgetJobs())[0].local.open).toEqual(['durable']);
+		configureForget({ store: { purgeUser } });
+		await resumeForgetJobs({ id: job });
+		expect((await listForgetJobs())[0].local).toBeNull();
+		expect(held.bytes).toBeNull();
+	});
+
+	it('drops an idle document of the same erasure again too', async () => {
+		const held = storage(300);
+		const other = { bytes: typing('old secret') };
+		const idle = live.doc({ topic: 'idle', guard: () => true, ...running, persist: {
+			load: async () => other.bytes, store: async (_topic, bytes) => { other.bytes = Array.from(bytes); }
+		} });
+		configureForget({ store: { purgeUser: async () => { held.bytes = other.bytes = null; return 2; } } });
+		await typed({ persist: held.persist, ...running });
+		await expect.poll(() => held.stores).toBe(1);
+		const erased = live.forget('ann', { tenantId: null, cascade: { crdt: ['page', 'idle'] } });
+		await sleep(50);
+		const bob = { platform: mockPlatform(), ws: mockWs({ id: 'bob' }), user: { id: 'bob' }, abortSignal: new AbortController().signal };
+		expect(text(Buffer.from((await idle.__docSync(bob, [], 1)).diff, 'base64'))).toBe('old secret');
+		await erased;
+		await idle.__docUpdate(bob, typing('bob '), 1);
+		await sleep(50);
+		expect(text(other.bytes)).toBe('');
+	});
+
 	it('drops the document again when somebody opened it meanwhile', async () => {
 		const held = storage(300);
 		held.bytes = typing('old secret');

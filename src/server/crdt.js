@@ -491,67 +491,66 @@ function _crdtRelease(rec, ws, name) {
  * @returns {Promise<number>}
  */
 export async function _purgeCrdtDocs(names, holders, wait = writes => writes) {
-	let count = 0;
-	/** @type {{ key: string, rec: any, name: string }[]} */
-	const running = [];
-	let failed = false;
-	/** @type {Set<string>} */
-	const present = new Set();
-	for (const [declKey, rec] of _crdtDecls) {
-		if (!rec.authority) continue;
-		for (const name of names) {
-			const key = declKey + '\0' + name;
-			present.add(key);
-			if (holders && !holders.scoped) holders.known.add(key);
-			if (holders && holders.scoped && !holders.known.has(key)) continue;
-			if (holders && (holders.done.has(key) || holders.never.has(key))) continue;
-			if (typeof rec.authority.drop !== 'function') {
-				failed = true;
-				holders?.never.add(key);
-				continue;
-			}
-			// A document joined again after erasure starts from what the
-			// durable store holds then, with no merge left over from before.
-			if (rec.mergePending) rec.mergePending.delete(name);
-			try {
-				_clearDocSyncSnapshots(rec, name);
-				closeDocAdmissions(rec, name);
-				rec.generations?.delete(name);
-				if (rec.authority.drop(name)) count++;
-				if (rec.writes?.has(name)) running.push({ key, rec, name });
-				else {
-					holders?.done.add(key);
-					holders?.failed.delete(key);
-				}
-			} catch {
-				failed = true;
-				holders?.failed.add(key);
+	const retry = holders?.scoped === true;
+	/** Every holder this run may drop. A declaration can get its first document during a wait. */
+	function* open() {
+		for (const [declKey, rec] of _crdtDecls) {
+			if (!rec.authority) continue;
+			for (const name of names) {
+				const key = declKey + '\0' + name;
+				if (retry && !holders.known.has(key)) continue;
+				if (holders?.done.has(key) || holders?.never.has(key)) continue;
+				yield { key, rec, name };
 			}
 		}
 	}
-	await Promise.all(running.map(async ({ key, rec, name }) => {
-		try {
-			// Whoever opens the document during the wait loads the old copy.
-			do {
-				await wait(Promise.allSettled([...rec.writes.get(name)]));
-				rec.retire(rec, name);
-			} while (rec.writes.has(name));
-			holders?.done.add(key);
-			holders?.failed.delete(key);
-		} catch {
-			failed = true;
-			holders?.failed.add(key);
+	let count = 0;
+	/** @type {Set<string>} */
+	const failed = new Set();
+	for (const { key, rec, name } of open()) {
+		holders?.known.add(key);
+		if (typeof rec.authority.drop !== 'function') {
+			failed.add(key);
+			holders?.never.add(key);
+			continue;
 		}
-	}));
+		// A document joined again after erasure starts from what the
+		// durable store holds then, with no merge left over from before.
+		if (rec.mergePending) rec.mergePending.delete(name);
+		try {
+			_clearDocSyncSnapshots(rec, name);
+			closeDocAdmissions(rec, name);
+			rec.generations?.delete(name);
+			if (rec.authority.drop(name)) count++;
+		} catch { failed.add(key); }
+	}
+	const left = () => [...open()].filter(({ key }) => !failed.has(key));
+	for (;;) {
+		const running = left().filter(({ rec, name }) => rec.writes?.has(name));
+		if (running.length === 0) break;
+		await Promise.all(running.map(async ({ key, rec, name }) => {
+			try { await wait(Promise.allSettled([...rec.writes.get(name)])); }
+			catch { failed.add(key); }
+		}));
+		// Whoever opened one of the documents during the wait loaded its old
+		// copy. Drop them all again, and let nothing come before the caller
+		// goes on to the stored copies.
+		for (const { rec, name } of left()) rec.retire(rec, name);
+	}
 	if (holders) {
+		for (const { key } of left()) {
+			holders.done.add(key);
+			holders.failed.delete(key);
+		}
+		for (const key of failed) if (!holders.never.has(key)) holders.failed.add(key);
 		for (const key of holders.failed) {
-			if (present.has(key)) continue;
+			if (_crdtDecls.get(key.slice(0, key.indexOf('\0')))?.authority) continue;
 			holders.failed.delete(key);
 			holders.never.add(key);
 		}
 		holders.scoped = true;
 	}
-	if (failed || (holders && (holders.never.size > 0 || holders.failed.size > 0))) throw new Error('Some loaded document replicas could not be erased');
+	if (failed.size > 0 || (holders && (holders.never.size > 0 || holders.failed.size > 0))) throw new Error('Some loaded document replicas could not be erased');
 	return count;
 }
 
