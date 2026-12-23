@@ -676,3 +676,44 @@ it('clears _transportReady on async subscribe failure so a later init retries', 
 	expect(ws.ended).toEqual([{ code: 4403, reason: 'session_revoked' }]);
 	await hooks.shutdown({ platform: p2 });
 });
+
+describe('live.revoke - sockets that closed without the close hook', () => {
+	it('counts the socket it closed and not the one that had left', async () => {
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const hooks = realtime();
+		const sockets = [];
+		const left = Promise.withResolvers();
+		// An app that does not pass its close hook on to Realtime.
+		const server = await createTestServer({ handler: {
+			upgrade: () => ({ userId: 'u-left' }),
+			open(ws, ctx) {
+				sockets.push(ws);
+				hooks.open(ws, ctx);
+			},
+			message: hooks.message,
+			close: () => left.resolve()
+		} });
+		const connect = async () => {
+			const client = new WebSocket(server.wsUrl);
+			await new Promise((resolve, reject) => { client.onopen = resolve; client.onerror = reject; });
+			return client;
+		};
+		try {
+			const gone = await connect();
+			gone.close();
+			await left.promise;
+			// Newer adapters return from end() here instead of throwing.
+			let ends = 0;
+			sockets[0].end = () => { ends++; };
+			const staying = await connect();
+			const closed = new Promise(resolve => { staying.onclose = resolve; });
+			expect(socketCount(_revocationByUserId.get('u-left'))).toBe(2);
+			expect(await live.revoke({ userId: 'u-left' })).toMatchObject({ closed: 1 });
+			expect(ends).toBe(1);
+			expect(await closed).toMatchObject({ code: 4403, reason: 'session_revoked' });
+			expect(await live.revoke({ userId: 'u-left' })).toMatchObject({ closed: 0 });
+		} finally {
+			await server.close();
+		}
+	});
+});

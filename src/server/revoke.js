@@ -652,6 +652,10 @@ function _applyLocalRevoke(target, reason, excludeSessionId) {
 		if (_wsToRevocationRecord.get(rec.ws) !== rec && !_erasedHandles.has(rec.ws)) continue;
 		_deregisterRevocationConnection(rec.ws);
 		let didClose = false;
+		let live = true;
+		// Ending a socket that is already closed can be a no-op. Reading its
+		// buffer throws on every adapter, so that tells the two apart.
+		try { rec.ws.getBufferedAmount?.(); } catch { live = false; }
 		try {
 			if (typeof rec.ws.end === 'function') {
 				rec.ws.end(REVOCATION_CLOSE_CODE, reason);
@@ -663,7 +667,7 @@ function _applyLocalRevoke(target, reason, excludeSessionId) {
 		} catch {
 			// Native socket already gone; count only live closes.
 		}
-		if (didClose) closed++;
+		if (didClose && live) closed++;
 	}
 	return closed;
 }
