@@ -8,7 +8,7 @@ import { _aggregateByTopic } from './state.js';
 import { _normalizeAggregatePrivacy } from './differential-privacy.js';
 import { _awaitAggregateGeneration } from './aggregate-generation.js';
 import { _setResponseFence } from './response-fence.js';
-import { _declareReplayTopic } from './replay-routing.js';
+import { _declareReplayTopic, _noteReplayStream } from './replay-routing.js';
 import { UNSEQUENCED } from './publish-helpers.js';
 import { _assertMergeStrategy, _assertStreamLoaderTransport, _markLayer } from './stream-declaration.js';
 import { _validateLaneLimit, _validateLaneTimeout, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
@@ -302,6 +302,7 @@ export const _derivedRegister = function derived(sources, fn, options) {
 	/** @type {any} */ (derivedFn).__derivedDebounce = debounce;
 	if (options?.replay) {
 		/** @type {any} */ (derivedFn).__replay = typeof options.replay === 'object' ? options.replay : {};
+		_noteReplayStream(derivedFn);
 	}
 	if (scopedChecks.length > 0) {
 		/** @type {any} */ (derivedFn).__streamFilter = _scopedStreamFilter(null, scopedChecks);
@@ -556,6 +557,7 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 			/** @type {any} */ (perWindowInit).__streamOptions = { merge: 'set' };
 			if (replayOpt) {
 				/** @type {any} */ (perWindowInit).__replay = typeof replayOpt === 'object' ? replayOpt : {};
+				_noteReplayStream(perWindowInit);
 				_declareReplayTopic(wireOutputTopic);
 			}
 			/** @type {any} */ (perWindowInit).__aggregateRoot = root;
@@ -595,6 +597,7 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 	/** @type {any} */ (initFn).__streamOptions = { merge: 'set' };
 	if (replayOpt) {
 		/** @type {any} */ (initFn).__replay = typeof replayOpt === 'object' ? replayOpt : {};
+		_noteReplayStream(initFn);
 		_declareReplayTopic(wireBaseTopic);
 	}
 	/** @type {any} */ (initFn).__aggregateSource = wireSource;

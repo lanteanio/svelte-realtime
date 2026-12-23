@@ -87,7 +87,7 @@ import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore, _dropGenerationWait, _dropGenerationWaits } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
 import { createTopicInference } from './server/topic-inference.js';
-import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _enableOwnerReplay, _inspectReplayOwners, _checkReplayFamilies, _installReplayFamilies, _forgetUnresolvedReplay } from './server/replay-routing.js';
+import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _enableOwnerReplay, _inspectReplayOwners, _noteReplayStream, _checkReplayFamilies, _installReplayFamilies, _forgetUnresolvedReplay } from './server/replay-routing.js';
 import { _configureTopicMetadata, topicFamily } from './server/topic-reservations.js';
 import { _createTopicOwner, _addTopicOwner, _removeTopicOwner, _clearTopicOwners, _retireTopicOwners, _finishTopicOwners, _restoreTopicOwners, _ownerCoverage } from './server/topic-owners.js';
 import { _recordRpcMetrics, _rpcClosedSockets, installMetrics } from './server/metrics.js';
@@ -2828,6 +2828,7 @@ live.stream = function stream(topic, initFn, options) {
 	}
 	if (replay) {
 		/** @type {any} */ (initFn).__replay = typeof replay === 'object' ? replay : {};
+		_noteReplayStream(initFn);
 		// Auto-routing registry: static topics register at declaration time so
 		// any publisher (RPC handler, cron tick, derived watcher, etc.) gets
 		// auto-routed through `platform.replay.publish` on first publish.
@@ -7055,11 +7056,15 @@ export function realtime(config) {
 				activateRevocation();
 				const policies = _loadPolicies(), revoked = _resumeRevocationChannels(ctx.platform);
 				const ready = policies ? Promise.all([policies, revoked]) : revoked;
-				const activate = () => { _inspectReplayOwners(ctx.platform); return typeof bus?.activate === 'function' ? startSubscriber(ctx.platform) : undefined; };
-				const started = ready ? ready.then(activate, (error) => {
+				const failed = (error) => {
 					if (deliveryPolicy !== null) abandonDeliveryAuthorization(ctx.platform);
 					throw error;
-				}) : activate();
+				};
+				const activate = () => {
+					try { _inspectReplayOwners(ctx.platform); } catch (error) { failed(error); }
+					return typeof bus?.activate === 'function' ? startSubscriber(ctx.platform) : undefined;
+				};
+				const started = ready ? ready.then(activate, failed) : activate();
 				if (started) return started.then(() => _startTopicBroadcast(ctx.platform));
 				_startTopicBroadcast(ctx.platform);
 			} catch (error) {

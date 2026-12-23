@@ -245,6 +245,22 @@ describe('a built server nobody has called yet', () => {
 		} finally { vi.restoreAllMocks(); vi.resetModules(); }
 	});
 
+	it.each([
+		['string topic', "live.stream('gallery', () => [], { scope: 'shared', replay: true })", true],
+		['topic function', "live.stream((ctx, id) => 'gallery:' + id, () => [], { scope: 'shared', replay: true })", true],
+		['room with an owner', "live.room({ scope: 'shared', topic: (ctx, id) => 'stage:' + id, init: () => [], presence: ctx => ({ id: ctx.user.id }), owner: true })", false],
+		['tenant stream', "live.stream('notes', () => [], { replay: true })", false]
+	])('does not start with shared replay on a store that erases by plain user id: %s', async (_name, declaration, refused) => {
+		const { stdout } = await runBuilt({ 'g.js': 'export const g = ' + declaration + ';' }, `
+			replay.purgeUser = async () => 0;
+			const hooks = realtime({ tenant: user => user?.tenant ?? null });
+			const started = createTestServer({ handler: { ...hooks, async init(ctx) { ctx.platform.replay = replay; await hooks.init(ctx); } } });
+			console.log(await started.then(() => 'started', error => error.code));
+			process.exit(0);
+		`);
+		expect(stdout.trim().split('\n').at(-1)).toBe(refused ? 'VALIDATION' : 'started');
+	}, 30_000);
+
 	it('does not start without a module that redacts, and starts without one that only replays', async () => {
 		const files = {
 			'broken.js': "throw new Error('Broken module');\nexport const broken = live.stream('broken', () => [], { OPTION: true });",

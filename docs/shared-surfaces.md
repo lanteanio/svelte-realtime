@@ -90,7 +90,7 @@ platform.replay = createReplay(redis, {
 });
 ```
 
-`forgetTenantId` needs `svelte-adapter-uws-extensions` after `0.6.0-next.66`. Without it the server does not start with `replay` on a shared stream, and later subscriptions and publishes get `VALIDATION`. A store without `purgeUser`, such as the buffer of the adapter, is accepted. Hand the store to [`createForgetStore`](right-to-erasure.md#configure-durable-storage).
+`forgetTenantId` needs `svelte-adapter-uws-extensions` after `0.6.0-next.66`. Without it the server does not start with `replay` on a shared stream. A build loads derived streams and aggregates later, and a store can be set later: then subscriptions and publishes get `VALIDATION`, and a derived stream or aggregate publishes nothing. The buffer of a shared `live.flag` is always accepted, so set both extractors when its value names a person. A store without `purgeUser`, such as the buffer of the adapter, is accepted. Hand the store to [`createForgetStore`](right-to-erasure.md#configure-durable-storage).
 
 ### Shared webhook failures
 

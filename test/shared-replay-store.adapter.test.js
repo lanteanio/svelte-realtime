@@ -106,12 +106,11 @@ it.each([
 	['there are no tenants', { replay: () => store(), tenants: false }]
 ])('stores shared events when %s', async (_why, { replay: make, tenants }) => {
 	kinds.stream();
-	__register('shared/post', live.public(ctx => { (tenants === false ? ctx : ctx.shared).publish(tenants === false ? '@s/gallery' : 'gallery', 'created', { id: 1 }); }));
+	__register('shared/post', live.public(ctx => { ctx.shared.publish('gallery', 'created', { id: 1 }); }));
 	const replay = make();
 	const stored = vi.spyOn(replay, 'publishOutcome');
 	const call = await start({ replay, tenants });
 	expect(await call('shared/read', [], true)).toMatchObject({ ok: true });
-	if (tenants === false) return;
 	expect(await call('shared/post')).toMatchObject({ ok: true });
 	expect(stored.mock.calls.map(([, topic]) => topic)).toEqual(['@s/gallery']);
 });
@@ -131,4 +130,8 @@ it('keeps the buffers that Realtime itself uses in shared rooms and flags', asyn
 	expect(await call('shared/room/__data', ['1'], true)).toMatchObject({ ok: true });
 	expect(await call('shared/room/__owner', ['1'], true)).toMatchObject({ ok: true });
 	await expect.poll(() => stored.mock.calls.map(([, topic]) => topic).sort()).toEqual(['@s/banner', '@s/stage:1:owner']);
+	// Only Realtime writes there.
+	__register('shared/fake', live.public(live.stream((_ctx, id) => 'stage:' + id + ':owner', () => [], { scope: 'shared', replay: true })));
+	__register('shared/claim', live.public(ctx => { ctx.shared.publish('stage:1:owner', 'set', { key: 'bob' }); }));
+	expect(await call('shared/claim')).toMatchObject({ ok: false, code: 'VALIDATION' });
 });

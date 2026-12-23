@@ -170,7 +170,7 @@ export function _withReplayTopic(topic, publish) {
 }
 
 /**
- * The topic `_withReplayTopic` publishes to. A replay store knows these events by itself.
+ * The topic `_withReplayTopic` publishes to, a room's owner. A replay store erases these events by itself.
  * @type {string | null}
  */
 let _ownedTopic = null;
@@ -187,6 +187,18 @@ function _mixesTenants(replay) {
 
 function _refuseSharedReplay() {
 	return reportDeploymentFault('shared-replay-store', new LiveError('VALIDATION', 'Shared streams with replay need a replay store that erases by tenant. Set forgetUserId and forgetTenantId on the replay store, or turn replay off.'));
+}
+
+/**
+ * Streams declared with replay until the server starts. A build registers only
+ * loaders, although the modules of these streams are loaded by then.
+ * @type {Set<any> | null}
+ */
+let _declaredReplay = _IS_DEV ? null : new Set();
+
+/** @param {any} fn */
+export function _noteReplayStream(fn) {
+	_declaredReplay?.add(fn);
 }
 
 /** Whether a stream shares a buffer between tenants because the app asked for replay. @param {any} fn */
@@ -230,10 +242,10 @@ function _observeReplayBuffer(replay) {
  */
 export function _inspectReplayOwners(platform) {
 	const replay = platform?.replay;
+	const declared = _declaredReplay;
+	_declaredReplay = null;
 	if (_mixesTenants(replay)) {
-		for (const entry of registry.values()) {
-			if (_sharesReplay(/** @type {any} */ (entry)?.__lazy ? /** @type {any} */ (entry).__loaded : entry)) throw _refuseSharedReplay();
-		}
+		for (const fn of declared ?? registry.values()) if (_sharesReplay(fn)) throw _refuseSharedReplay();
 	}
 	if (!_hasNameRules || typeof replay?.publish !== 'function' || platform[WRAPPED_FOR_REPLAY]) return;
 	_observeReplayBuffer(replay);
@@ -494,8 +506,9 @@ function _publishReplayCandidate(platform, topic, event, data, logical, register
 	const stored = registered || _isReplayName(logical);
 	_observeReplayBuffer(replay);
 	_noteUnknownOwners();
-	if (!stored || /** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
-	if (_isSharedTopic(topic) && topic !== _ownedTopic && !_implicitReplayTopics.has(logical) && _mixesTenants(replay)) throw _refuseSharedReplay();
+	if (!stored) return false;
+	if (topic.charCodeAt(0) === 64 && _mixesTenants(replay) && _isSharedTopic(topic) && topic !== _ownedTopic && !_implicitReplayTopics.has(logical)) throw _refuseSharedReplay();
+	if (/** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
 	return _dispatchReplay(platform, replay, topic, event, data, options);
 }
 
