@@ -19,7 +19,7 @@ const room = live.room({
 	topic: (ctx, id) => 'room:' + id,
 	topicArgs: 1,
 	init: async () => [],
-	presence: (ctx) => ({ name: ctx.user.id, worker: slot }),
+	presence: (ctx) => ({ name: ctx.user.name ?? ctx.user.id, worker: slot }),
 	owner: true,
 	onOwnerChange: change => ownerChanges.push(change),
 	enumerable: true,
@@ -42,7 +42,7 @@ const rt = realtime({ bus });
 const server = await createTestServer({
 	handler: {
 		...rt,
-		upgrade: (req) => ({ id: new URL(req.url, 'http://localhost').searchParams.get('id') }),
+		upgrade: (req) => Object.fromEntries(new URL(req.url, 'http://localhost').searchParams),
 		async init(ctx) {
 			ctx.platform.redis = redis;
 			return rt.init(ctx);

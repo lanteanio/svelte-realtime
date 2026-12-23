@@ -10,7 +10,7 @@ import { emitRuntimeFailure } from './runtime-failure.js';
 import { _validSegmentRe } from './validate.js';
 import { _IS_DEV } from './env.js';
 import { state, _presenceRef } from './state.js';
-import { _clusterPresenceAcquire, _removeCursorIfDeparted, _retireCursorPublisher, _clusterPresenceRelease, _clusterPresenceRead, _presenceRosterEntry, _retirePresenceRef, _isImmediatePresenceClose } from './presence.js';
+import { _clusterPresenceAcquire, _clusterPresenceReplace, _carrySticky, _removeCursorIfDeparted, _retireCursorPublisher, _clusterPresenceRelease, _clusterPresenceRead, _presenceRosterEntry, _retirePresenceRef, _isImmediatePresenceClose } from './presence.js';
 import { _clusterRoomsRead, _stableEnumId, _ENUM_TOPIC_PREFIX } from './rooms-cluster.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot } from './history-compensation.js';
 import { _getSurfaceIdentityKey } from './identity.js';
@@ -22,6 +22,7 @@ import {
 	_isRoomInstanceShuttingDown, _markDegradedSnapshot, _reloadLater
 } from './room-instances.js';
 import { _withReplayTopic } from './replay-routing.js';
+import { _findUnserializableLocation } from './response-serialize.js';
 import { _bindAlarmCtx } from './alarm.js';
 import { _assertPlainOption, _plainValue } from './plain-value.js';
 import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport } from './stream-declaration.js';
@@ -486,6 +487,48 @@ export const _roomRegister = function room(config) {
 		? (ctx, args) => _runGuard(guardFn, ctx, args)
 		: null;
 
+	/** @type {string | null} */
+	let roomPath = null;
+	/** What the presence function returns for this connection, and its JSON. @param {any} ctx */
+	const _memberData = (ctx) => {
+		if (!presenceFn) return { data: null, row: 'null' };
+		let data, error, row;
+		try {
+			data = _plainValue(presenceFn(ctx), 'live.room: presence');
+			row = data === undefined ? 'null' : JSON.stringify(data);
+		} catch (thrown) { error = thrown; }
+		if (typeof row === 'string') return { data, row };
+		// Every later visitor gets this data in one answer with all the others,
+		// so a value that cannot be sent would leave them without the whole list.
+		const location = data === undefined ? null : _findUnserializableLocation({ data });
+		emitRuntimeFailure({
+			component: 'server.room', event: 'room.presence.failed', severity: 'error',
+			message: 'The presence function of a room failed or returned a value without a JSON form. The connection is not listed as a member.',
+			attributes: { ...(roomPath !== null && { path: roomPath }), ...(location !== null && { location }) }
+		}, error === undefined ? {} : { error });
+		throw new LiveError('VALIDATION', 'The presence data of a room has no JSON form');
+	};
+
+	/**
+	 * A member who opens the room once more shows the data of the newest
+	 * connection. Selection, locks and typing stay as they are.
+	 * @param {any} ctx @param {string} topic @param {string} userId @param {any} member @param {{ data: any, row: string }} next
+	 */
+	const _replaceMemberData = async (ctx, topic, userId, member, next) => {
+		const isSticky = /** @type {any} */ (roomExport).__isStickyKey;
+		const current = () => !member.gone && !member.erasure && _presenceRef.get(topic + '\0' + userId) === member;
+		member.newest = next;
+		let change;
+		try { change = await _clusterPresenceReplace(ctx.platform, topic, userId, next, isSticky); }
+		catch {
+			// Redis is away. Nobody waits for it: try again until it answers.
+			setTimer(() => { if (member.newest === next && current()) _replaceMemberData(ctx, topic, userId, member, next); }, 5000)?.unref?.();
+			return;
+		}
+		if (!change || !current()) return;
+		ctx._publishWire(topic + ':presence', 'update', _versioned(ctx.platform, { key: userId, data: _presenceRosterEntry(userId, next.data, isSticky).data }, change.version), UNSEQUENCED);
+	};
+
 	// Take the member into the room, or count one more connection of a member who
 	// is already in it.
 	const _joinMember = async (/** @type {any} */ ctx, /** @type {string} */ topic) => {
@@ -505,7 +548,14 @@ export const _roomRegister = function room(config) {
 				rememberMember(ctx, ref);
 				_presenceRef.delete(refKey);
 				_presenceRef.set(refKey, ref);
-				if (presenceFn) _presenceClaimResolve(ctx.ws, topic, { key: userId, data: ref.data });
+				if (!presenceFn) return;
+				// A failure leaves the data of the other connections.
+				const next = _memberData(ctx);
+				const replaces = next.data && ref.data;
+				const isSticky = /** @type {any} */ (roomExport).__isStickyKey;
+				_presenceClaimResolve(ctx.ws, topic, { key: userId, data: replaces ? _carrySticky(ref.data, next.data, isSticky) : ref.data });
+				// The subscribe does not wait for the roster.
+				if (replaces) Promise.resolve(ref.joining).then(() => _replaceMemberData(ctx, topic, userId, ref, next)).catch(() => {});
 				return;
 			}
 			if (_presenceRef.size < state.maxPresenceRef) break;
@@ -564,7 +614,7 @@ export const _roomRegister = function room(config) {
 		// to the :presence topic. An owner-only room stores a null payload:
 		// the entry drives membership transitions but never appears in a
 		// roster (the presence list skips null data).
-		const presenceData = presenceFn ? _plainValue(presenceFn(ctx), 'live.room: presence') : null;
+		const { data: presenceData, row } = _memberData(ctx);
 		// The member's sends wait on `joining` until the join below is
 		// published (see __isMember): a field update published ahead of it
 		// reaches every client before the entry it belongs to.
@@ -592,14 +642,16 @@ export const _roomRegister = function room(config) {
 			// matching the in-memory path. Both writes leave together; the owner
 			// change is announced first.
 			const present = presenceData || cursorConfig ? _clusterPresenceAcquire(ctx.platform, topic, userId, presenceData, {
-				isSticky,
+				row, isSticky,
 				announce: ({ version }) => {
 					if (!presenceData || member.erasure) return;
 					// `topic` is the wire data topic; publish raw (no second prefix).
 					// Shaped like a snapshot entry, so a member reads a joiner's
 					// fields in the same place whichever way the entry arrived.
 					ctx._publishWire(topic + ':presence', 'join', _versioned(ctx.platform, _presenceRosterEntry(userId, member.data ?? presenceData, isSticky), version), UNSEQUENCED);
-				}
+				},
+				// Another server has the member already, perhaps with older data.
+				differs: () => { if (presenceData) _replaceMemberData(ctx, topic, userId, member, member.newest ?? { data: presenceData, row }).catch(() => {}); }
 			}) : null;
 			// Sequence the joiner's OWN roster entry into the paired :presence
 			// subscribe response. Its roster read can beat the cluster acquire,
@@ -891,16 +943,15 @@ export const _roomRegister = function room(config) {
 		};
 	}
 
-	// Registration-path base-module-path capture for durable alarm recovery: an
-	// action-armed alarm binds to the data stream's registry key (<base>/__data)
+	// Registration-path base-module-path capture. Reports name the room by it, and
+	// an action-armed alarm binds to the data stream's registry key (<base>/__data)
 	// so a cross-restart poll re-resolves onAlarm. Chains an enumerable room's
 	// __setEnumId so both the enum re-bind and the capture run. Registration
 	// (codegen / test harness / HMR) calls it once before the first subscribe.
-	let roomBasePath = null;
-	if (alarmCfg) {
+	if (alarmCfg || presenceFn) {
 		const _prevSetEnumId = /** @type {any} */ (roomExport).__setEnumId;
 		/** @type {any} */ (roomExport).__setEnumId = (id) => {
-			if (typeof id === 'string' && id.length > 0) roomBasePath = id;
+			if (typeof id === 'string' && id.length > 0) roomPath = id;
 			if (_prevSetEnumId) _prevSetEnumId(id);
 		};
 	}
@@ -937,10 +988,14 @@ export const _roomRegister = function room(config) {
 				// before the client registers this store. A lone presence viewer
 				// (no paired data-join) resolves undefined and is never injected.
 				const self = await _presenceClaimAwait(ctx.ws, dataTopic);
-				if (!failed && self && self.data != null && !roster.some((e) => e.key === self.key)) {
+				if (!failed && self && self.data != null) {
 					// Shaped like every other entry (a reconnect's payload can carry
-					// sticky fields).
-					roster.push(_presenceRosterEntry(self.key, self.data, isSticky));
+					// sticky fields). One that is there already can hold the data of
+					// an older connection.
+					const own = _presenceRosterEntry(self.key, self.data, isSticky);
+					const at = roster.findIndex((e) => e.key === self.key);
+					if (at < 0) roster.push(own);
+					else roster[at] = { ...roster[at], data: own.data };
 				}
 				return roster;
 			},
@@ -1047,7 +1102,7 @@ export const _roomRegister = function room(config) {
 						wireTopic: wireRoomTopic,
 						onAlarm: alarmCfg.onAlarm,
 						alarmId: alarmCfg.id,
-						path: roomBasePath ? roomBasePath + '/__data' : undefined,
+						path: roomPath ? roomPath + '/__data' : undefined,
 						tenantId: isShared ? null : ctx.tenantId,
 						misfireMs: alarmCfg.misfireMs
 					});

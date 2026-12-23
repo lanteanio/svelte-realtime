@@ -430,6 +430,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 	}),
 	'doc.persist.failed': registryGuidance(REALTIME_ERROR_IDS.DOC_PERSIST),
 	'room.history.capture-failed': registryGuidance(REALTIME_ERROR_IDS.ROOM_HISTORY_CAPTURE),
+	'room.presence.failed': Object.freeze({
+		cause: 'The `presence` function of a room threw, or returned a value that JSON cannot hold: a BigInt, a cycle, a function or a symbol. `path` names the room and `location` the first such value.',
+		consequence: 'The connection keeps the data stream of the room, but is not listed as a member and cannot become its host. If another tab of the same user is in the room, the user stays listed with the data of that tab.',
+		automaticRecovery: 'The function runs again when the client subscribes again.',
+		nextAction: 'Return plain JSON values from `presence`, for example `String(id)` for a BigInt id.'
+	}),
 	'room.store.failed': Object.freeze({
 		cause: 'Redis is not reachable, or refuses the commands of the room lists. A mock client can lack a Lua runtime. The `code` attribute holds the first word of the Redis error.',
 		consequence: 'Other servers do not see the members, hosts and room counts of this server until Redis answers.',

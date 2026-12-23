@@ -4571,7 +4571,12 @@ export interface RoomConfig {
 	topic: (ctx: LiveContext, ...args: any[]) => string | ResolvedTopicName;
 	/** Function that returns initial data for the room. */
 	init: (ctx: LiveContext, ...args: any[]) => any;
-	/** Synchronous function that returns presence data for the connecting user. */
+	/**
+	 * Synchronous function that returns presence data for the connecting user. It runs for
+	 * every connection that opens the room, and the members see the data of the
+	 * newest one. The value needs a JSON form: without one, or when the function
+	 * throws, the connection is not listed and `room.presence.failed` is reported.
+	 */
 	presence?: (ctx: LiveContext) => any;
 	/** Enable cursor tracking. Pass `true` or `{ throttle: ms }`. */
 	cursors?: boolean | { throttle?: number };

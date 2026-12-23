@@ -1099,6 +1099,7 @@ function _withLater(kind, value, later) {
 	const rows = new Map(value.map((/** @type {any} */ row) => [row[field], row]));
 	for (const { event, data } of later) {
 		if (event === 'leave' || event === 'deleted') rows.delete(data[field]);
+		else if (event === 'update') rows.set(data[field], { ...rows.get(data[field]), ...data });
 		else rows.set(data[field], data);
 	}
 	return [...rows.values()];

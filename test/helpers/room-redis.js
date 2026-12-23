@@ -345,12 +345,16 @@ export function createRoomRedis({ keyPrefix = '' } = {}) {
 			}
 			if (script === _PRESENCE_MERGE_SCRIPT) {
 				const h = hash(key);
-				const [count, field, expected, next, ttl] = args.map(String);
+				const [count, field, expected, next, ttl, counted] = args.map(String);
 				if (!h.has(count)) return 0;
 				if (h.get(field) !== expected) return h.has(field) ? [2, h.get(field)] : [2];
 				h.set(field, next);
 				expire(key, Number(ttl) * 1000);
-				return 1;
+				if (counted === undefined) return 1;
+				const version = Math.max(Date.now(), Number(h.get('#') ?? 0) + 1);
+				h.set('#', String(version));
+				h.set('+', String(Number(h.get('+') ?? 0) + 1));
+				return [1, version];
 			}
 			throw new Error('ERR unknown script');
 		}

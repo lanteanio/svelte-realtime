@@ -70,7 +70,9 @@ The generated client exposes the streams and actions declared on the room. When 
 <button onclick={() => board.addCard(boardId, 'New card')}>Add</button>
 ```
 
-A presence entry is `{ key, data }`. `key` identifies the user and `data` is what the room's `presence` function returned.
+A presence entry is `{ key, data }`. `key` identifies the user and `data` is what the room's `presence` function returned for the user's newest connection. When a member reloads the page or opens a second tab after a change of name, everybody sees the new name. Selection, locks and typing stay as they are.
+
+The data needs a JSON form. If the function throws or returns a BigInt, a cycle or a function, the connection gets the room's data but is not listed as a member, and the server reports [`room.presence.failed`](errors.md).
 
 Derive each store from `boardId` so they all follow the same board when the parent changes the prop.
 

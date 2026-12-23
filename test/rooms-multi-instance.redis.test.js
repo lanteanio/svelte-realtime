@@ -57,8 +57,8 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 		keyPrefix = 'rt-rooms-test:' + randomUUID() + ':';
 	});
 
-	async function connect(wsUrl, userId) {
-		const socket = new WebSocket(wsUrl + '?id=' + encodeURIComponent(userId));
+	async function connect(wsUrl, userId, name) {
+		const socket = new WebSocket(wsUrl + '?id=' + encodeURIComponent(userId) + (name ? '&name=' + encodeURIComponent(name) : ''));
 		sockets.push(socket);
 		const frames = [];
 		received.push(frames);
@@ -509,6 +509,26 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 			[{ topic: 'room:tabs', previous: null, owner: 'alice', reason: 'claimed' }],
 			[{ topic: 'room:tabs', previous: 'alice', owner: 'bob', reason: 'succeeded' }]
 		]);
+	}, 30_000);
+
+	it('shows the name of the newest tab, whichever server it is on', async () => {
+		const workerA = await spawnWorker('a');
+		const workerB = await spawnWorker('b');
+		const bob = await connect(workerA.wsUrl, 'bob');
+		await bob.subscribe('room/__data', ['name']);
+		await bob.subscribe('room/__presence', ['name']);
+		const ann = await connect(workerA.wsUrl, 'ann', 'Ann');
+		await ann.subscribe('room/__data', ['name']);
+		const newest = () => bob.frames.filter(f => f.topic === 'room:name:presence' && f.data.key === 'ann').at(-1);
+		await expect.poll(newest).toMatchObject({ event: 'join', data: { data: { name: 'Ann' } } });
+		const listed = async (visitor) => (await visitor.subscribe('room/__presence', ['name'])).find(e => e.key === 'ann').data.name;
+		for (const [worker, name] of [[workerB, 'Anna'], [workerA, 'Ann'], [workerB, 'Annette']]) {
+			const tab = await connect(worker.wsUrl, 'ann', name);
+			await tab.subscribe('room/__data', ['name']);
+			await expect.poll(newest, { timeout: 1000 }).toMatchObject({ event: 'update', data: { data: { name } } });
+			expect(await listed(tab)).toBe(name);
+			for (const { wsUrl } of [workerA, workerB]) expect(await listed(await connect(wsUrl, 'late'))).toBe(name);
+		}
 	}, 30_000);
 
 	it('does not bring an erased user back from a server where a tab is still open', async ({ onTestFinished }) => {
