@@ -2036,8 +2036,8 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Delivered to: console only (never sent to the operational event sink)
 - Message patterns: <code>Clients connected before Realtime init enabled strict subscriptions. Call hooks.init(ctx) before awaiting setup or export open from the same hook set.</code>
 - Cause: Clients connected while the application `init` was still waiting, before Realtime `init` enabled strict subscription checks.
-- Consequence: Subscriptions sent in that interval were accepted without the strict check.
-- Automatic recovery: Realtime asks the adapter to reconnect those clients. They return under the strict policy.
+- Consequence: The adapter may have accepted subscriptions sent in that interval without the strict check.
+- Automatic recovery: Realtime asks the adapter to reconnect the clients that hold a topic no stream call accounts for. They return under the strict policy. The others stay connected.
 - Next action: Call `hooks.init(ctx)` before awaiting other setup, or export `open` from the same hook set.
 - Owning sources: [src/server/reactive.js](../src/server/reactive.js)
 
@@ -2050,7 +2050,7 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Cause: A hook other than `realtime().init` (`open`, `subscribe`, `subscribeBatch`, a `message` hook, `handleRpc`, or a cron or derived capture) asked a platform object for strict wire-subscribe authorization, and `platform.authorizeWireSubscribe` threw, answered something other than `strict`, or is missing (for example on an older adapter or a wrapper that lost the inherited method without an armed `open` or `subscribe` hook). Reported once per platform owner or socket.
 - Consequence: On connection hooks (`open`, `subscribe`, `subscribeBatch`, `message`, `createMessage`, `handleRpc`), the connection is closed with WebSocket code 1011 and the frame or subscribe is refused. An app that exports `open` or `subscribe` from `realtime()` records each armed socket there, so a custom seam passed to `handleRpc` afterwards is not closed. On a cron or derived capture there is no socket to close, and connections without an armed hook will close.
 - Automatic recovery: None for the closed connection. Every later connection or frame asks its platform again until a platform confirms `strict`.
-- Next action: Upgrade svelte-adapter-uws to a release whose `platform.authorizeWireSubscribe` answers `strict`, and export `init` (and `open`) from `realtime()` so startup fails closed. A hybrid app that relies on raw client subscribes opts out with `realtime({ authorizeWireSubscribe: false })`; hand-written test mocks answer `authorizeWireSubscribe: () => 'strict'`, use `createTestEnv`, or opt out. Check the `answer`, `closeCode` and `error` attributes.
+- Next action: Upgrade svelte-adapter-uws to a release whose `platform.authorizeWireSubscribe` answers `strict`, and export `init` (and `open`) from `realtime()` so startup fails closed. A hybrid app that relies on raw client subscribes [opts out](multi-tenancy.md#allow-raw-client-subscriptions) with `realtime({ authorizeWireSubscribe: false })`; hand-written test mocks answer `authorizeWireSubscribe: () => 'strict'`, use `createTestEnv`, or opt out. Check the `answer`, `closeCode` and `error` attributes.
 - Owning sources: [src/server/reactive.js](../src/server/reactive.js)
 
 <a id="informational-events"></a>

@@ -186,7 +186,7 @@ the connection already holds.
 
 Export `init` from `realtime()` or a room's `.hooks`. Startup fails when the adapter cannot confirm strict support. A worker can already accept connections while a custom `init` awaits setup. Call `await hooks.init(ctx)` before any other await, or export `open` from the same hook set.
 
-If `init` runs with clients already connected and neither `init`, `open`, nor `subscribe` had enabled strict mode yet, Realtime reports `wire-subscribe.late-init` once for that worker and asks the adapter to reconnect those clients. Supported adapters send a reconnect notice and close the connections with code `1001`. Clients can then reconnect under the new policy.
+If `init` runs with clients already connected and neither `init`, `open`, nor `subscribe` had enabled strict mode yet, Realtime reports `wire-subscribe.late-init` once for that worker. It also asks the adapter to reconnect the clients that hold a topic no stream call accounts for. Supported adapters send a reconnect notice and close the connections with code `1001`. Clients can then reconnect under the new policy. A topic your own code granted with `platform.subscribe` counts as unaccounted, because the adapter does not record who made a subscription. Clients without any such topic stay connected.
 
 | Without `init` | When strict mode starts |
 | --- | --- |
@@ -194,11 +194,27 @@ If `init` runs with clients already connected and neither `init`, `open`, nor `s
 | `subscribe`, `subscribeBatch` | On the first attempt. That attempt also needs a grant, even for an app's own `platform.subscribe`. |
 | `message`, `handleRpc` | When invoked. |
 
-Until then a custom resume hook can receive topics without filtering, and a raw subscriber can receive room updates. `svelte-adapter-uws` releases after `0.6.0-next.99` recheck early subscriptions when the first message enables strict mode. They revoke any without a server grant and send `subscribe-denied` for requests with a `ref`. Earlier releases keep those subscriptions until the client disconnects or unsubscribes. Neither behavior can undo an earlier delivery.
+Until then a custom resume hook can receive topics without filtering, and a raw subscriber can receive room updates. `svelte-adapter-uws` releases after `0.6.0-next.99` close this gap for connections that passed your `upgrade` hook: without a subscribe hook of your own, they need a server grant from the start. Those releases also recheck early subscriptions when strict mode starts. They revoke any without a server grant and send `subscribe-denied` for requests with a `ref`. Earlier releases keep those subscriptions until the client disconnects or unsubscribes. Neither behavior can undo an earlier delivery.
 
 If a hook cannot confirm strict mode on an unarmed socket, it closes with `1011` and emits `wire-subscribe.unavailable` once per platform owner or socket.
 
-Only use `realtime({ authorizeWireSubscribe: false })` if your application authorizes every raw adapter subscription initiated by a client.
+### Allow raw client subscriptions
+
+Only opt out if your application authorizes every raw adapter subscription initiated by a client. There are two switches:
+
+- `realtime({ authorizeWireSubscribe: false })` keeps Realtime from turning strict mode on.
+- `websocket: { authorizeWireSubscribe: false }` in the adapter options lets clients subscribe without a server grant behind an `upgrade` hook. `svelte-adapter-uws` releases after `0.6.0-next.99` need it when the app has no subscribe hook of its own, exported or passed to `realtime()`.
+
+```js
+// svelte.config.js
+import adapter from 'svelte-adapter-uws';
+
+export default {
+  kit: { adapter: adapter({ websocket: { authorizeWireSubscribe: false } }) }
+};
+```
+
+The adapter option alone changes nothing while Realtime turns strict mode on.
 
 ## Hook detection in development
 

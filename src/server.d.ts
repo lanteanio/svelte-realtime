@@ -7552,7 +7552,10 @@ export interface RealtimeConfig {
 	 * `subscribeBatch`, `message`, `createMessage` and `handleRpc` close an
 	 * unarmed connection with code 1011. Set `false` only for a hybrid app
 	 * that deliberately uses raw client-initiated adapter subscriptions and
-	 * accepts responsibility for authorizing them another way. @default true
+	 * accepts responsibility for authorizing them another way. Behind an
+	 * `upgrade` hook without a subscribe hook of the app, the adapter may
+	 * require a grant by itself: set `websocket.authorizeWireSubscribe: false`
+	 * in its options as well. @default true
 	 */
 	authorizeWireSubscribe?: boolean;
 	/**

@@ -1,26 +1,14 @@
 // A guarded room wired through its `.hooks` export, on the adapter's test
-// server with the adapter's default configuration (wire-subscribe
-// authorization off until realtime arms it). A connection the room guard
+// server with the adapter's default configuration. A connection the room guard
 // refuses sends a raw subscribe frame for the room's data topic: it must be
 // denied, so the guard cannot be skipped by naming the topic directly. The
 // same holds for an app that routes RPC frames through `handleRpc` itself.
 
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import semver from 'semver';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
-import { installedCut } from '../scripts/realtime-siblings.js';
+import { adapterNewerThan } from './helpers/adapter-features.js';
 import { mockContractPlatform } from './helpers/mock-platform.js';
 import { _scopedFrameworkPrefixes } from '../src/server/subscribe-gate.js';
-
-// The adapter rechecks early wire subscriptions in releases after
-// 0.6.0-next.99. Its dev head still carries that version, so a local cut
-// counts as newer.
-function adapterRechecksEarlyWireSubscribes() {
-	const { version } = JSON.parse(readFileSync(fileURLToPath(import.meta.resolve('svelte-adapter-uws/package.json')), 'utf8'));
-	return semver.gt(version, '0.6.0-next.99') || installedCut(fileURLToPath(new URL('..', import.meta.url))) !== null;
-}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(check, what) {
@@ -62,9 +50,9 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 });
 
-/** @param {Record<string, any>} handler */
-async function start(handler) {
-	server = await createTestServer({ handler: { ...handler, upgrade() { return users.shift(); } } });
+/** @param {Record<string, any>} handler @param {Record<string, any>} [options] */
+async function start(handler, options) {
+	server = await createTestServer({ ...options, handler: { ...handler, upgrade() { return users.shift(); } } });
 }
 
 async function connect(user) {
@@ -190,7 +178,8 @@ describe('room .hooks wiring', () => {
 
 	it('without init, open, or subscribe, delivers before the first message arms the gate and revokes early subscriptions afterwards on adapters with startup recheck', async () => {
 		const { message, close, unsubscribe } = board.hooks;
-		await start({ message, close, unsubscribe });
+		// Open until realtime turns strict mode on, which overrides this option.
+		await start({ message, close, unsubscribe }, { authorizeWireSubscribe: false });
 		const intruder = await connect({ id: 'mallory' });
 		// Before any message hook handles a frame on this worker, the gate is not yet armed.
 		const early = await intruder.wire('board:secret');
@@ -203,7 +192,7 @@ describe('room .hooks wiring', () => {
 		expect(await intruder.call('collab/ping')).toMatchObject({ ok: true, data: 'pong' });
 		expect(await intruder.wire('board:other')).toMatchObject({ type: 'subscribe-denied', topic: 'board:other', reason: 'FORBIDDEN' });
 
-		if (adapterRechecksEarlyWireSubscribes()) {
+		if (adapterNewerThan('0.6.0-next.99')) {
 			// Adapters with startup recheck revoke the early wire subscription and notify the client.
 			await until(
 				() => intruder.frames.some((f) => f.type === 'subscribe-denied' && f.topic === 'board:secret' && f.ref === early.ref),
@@ -345,13 +334,13 @@ describe('an RPC hook that calls handleRpc itself', () => {
 		expect(await leaks(intruder)).toBe(false);
 	});
 
-	it('leaves the gate alone when the app opted out, and the raw subscriber then gets the fan-out', async () => {
+	it('leaves the gate alone when the app opted out here and on the adapter, and the raw subscriber then gets the fan-out', async () => {
 		api.realtime({ authorizeWireSubscribe: false });
 		await start({
 			message(ws, { data, platform }) { api.handleRpc(ws, data, platform); },
 			close: api.close,
 			unsubscribe: api.unsubscribe
-		});
+		}, { authorizeWireSubscribe: false });
 		const client = await connect({ id: 'mallory' });
 		expect(await client.call('collab/ping')).toMatchObject({ ok: true });
 		expect(await client.wire('board:secret')).toMatchObject({ type: 'subscribed', topic: 'board:secret' });
@@ -366,9 +355,17 @@ describe('room .hooks object', () => {
 		const other = api.live.room({ topic: (ctx, id) => 'other:' + id, init: async () => [] });
 		expect(other.hooks).toBe(board.hooks);
 		expect(Object.isFrozen(board.hooks)).toBe(true);
-		await start(board.hooks);
+		await start(board.hooks, { authorizeWireSubscribe: false });
 		const client = await connect({ id: 'mallory' });
 		expect(await client.wire('board:open')).toMatchObject({ type: 'subscribed', topic: 'board:open' });
+	});
+
+	it('leaves the default of the adapter behind an upgrade hook in place when only realtime opted out', async () => {
+		await start(api.realtime({ authorizeWireSubscribe: false }));
+		const client = await connect({ id: 'mallory' });
+		expect(await client.wire('board:open')).toMatchObject(adapterNewerThan('0.6.0-next.99')
+			? { type: 'subscribe-denied', topic: 'board:open', reason: 'FORBIDDEN' }
+			: { type: 'subscribed', topic: 'board:open' });
 	});
 
 	it('denies a raw subscribe-batch frame for the room topic', async () => {

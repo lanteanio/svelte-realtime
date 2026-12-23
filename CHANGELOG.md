@@ -61,6 +61,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- With `svelte-adapter-uws` later than 0.6.0-next.99, `realtime({ authorizeWireSubscribe: false })` alone does not let clients subscribe on their own behind an `upgrade` hook. Without a subscribe hook of the app, set `websocket.authorizeWireSubscribe: false` on the adapter too. See [raw client subscriptions](docs/multi-tenancy.md#allow-raw-client-subscriptions).
 - The README marks `svelte-adapter-ws` and `svelte-adapter-bunserve` as early versions that are not recommended before their 0.6.0.
 - [Manual setup](docs/manual-setup.md) says how to replace `@sveltejs/adapter-node`, and that plain WebSockets need only the adapter.
 - The [upgrade guide](docs/0.6-upgrade.md#promotion-and-rollback) says that pages opened on 0.6 have to be loaded again after a rollback to an older server.
@@ -354,7 +355,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `realtime({ bus })` now starts the cluster subscriber during initialization and stops it after the shutdown drain. Return or await `init(ctx)` in custom hooks. A failed activation rejects startup. Manual `setBus` users still manage activation and teardown.
 - Shutdown, lazy registration, document persistence, scheduling, dynamic source and smooth callback failures now reach the operational event sink with private references. Existing error callbacks still run.
 - `live.breaker` counts a stalled RPC once at its server deadline, even when the handler ignores `ctx.abortSignal`. A late result cannot reset the breaker or record another failure.
-- Vite warns when a custom startup hook awaits setup before Realtime can enable strict subscriptions. Call `await hooks.init(ctx)` first or export `open` from the same hook set. If `init` runs after connections have opened without an earlier `init`, `open` or `subscribe` arm, Realtime logs `wire-subscribe.late-init` and asks the adapter to reconnect those clients once with close code `1001`.
+- Vite warns when a custom startup hook awaits setup before Realtime can enable strict subscriptions. Call `await hooks.init(ctx)` first or export `open` from the same hook set. If `init` runs after connections have opened without an earlier `init`, `open` or `subscribe` arm, Realtime logs `wire-subscribe.late-init` and asks the adapter to reconnect those that hold a topic no stream call accounts for, once, with close code `1001`.
 - The Vite plugin recognizes unconditional `open` delegation after unpacking the context in the demo template. Conditional or delayed connection setup can still warn.
 - Generated stream types check both topic and loader parameters, including extra loader arguments passed to `.load()`. A stream's `args` schema still determines the client input when present.
 - Generated `$live` RPC and stream types now follow inferred returns, local and imported aliases, typed schema inputs and JSDoc. A stream value is typed as the client reads it, after paging, `transform` and `pipe.join`, and stays `any` where JSON or later events decide the shape. TypeScript can flag incorrect calls and property reads previously accepted as `any`.

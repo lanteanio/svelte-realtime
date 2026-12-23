@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { once } from 'node:events';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { adapterNewerThan } from './helpers/adapter-features.js';
 import { mockContractPlatform } from './helpers/mock-platform.js';
 
 const enc = new TextEncoder();
@@ -37,55 +38,71 @@ describe('wire-subscribe arming window and armed-frame fast path', () => {
 			const [options] = platform.adviseReconnect.mock.calls[0];
 			expect(options.close).toBe(true);
 			expect(options.windowMs).toBeGreaterThan(0);
+			const held = Symbol.for('adapter-uws.ws.subscriptions');
+			expect(options.filter({ [held]: new Set() })).toBe(false);
+			expect(options.filter({ [held]: new Set(['chat']) })).toBe(true);
+			expect(options.filter({})).toBe(true);
 			expect(report).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('wire-subscribe.late-init'));
 		} finally { report.mockRestore(); }
 	});
 
-	it('reconnects an early client on the adapter and serves an ordinary RPC after startup', async () => {
+	it('keeps an early client whose only topics come from stream calls when init is late', async () => {
 		const hooks = api.realtime();
+		for (const name of ['notes', 'tasks']) api.__register('collab/' + name, api.live.stream(name, async () => ['first'], {}), 'collab');
 		const server = await createTestServer({ handler: {
 			upgrade: () => ({ id: 'alice' }),
 			message: hooks.message,
-			close: hooks.close
+			close: hooks.close,
+			unsubscribe: hooks.unsubscribe
 		} });
 		const report = vi.spyOn(console, 'error').mockImplementation(() => {});
-		const early = new WebSocket(server.wsUrl);
-		let ready;
+		const idle = new WebSocket(server.wsUrl);
+		const reader = new WebSocket(server.wsUrl);
+		const closed = [];
 		try {
-			await once(early, 'open');
-			const closed = once(early, 'close');
-			const notices = [];
-			early.addEventListener('message', ({ data }) => {
-				if (typeof data === 'string') notices.push(JSON.parse(data).type);
-			});
+			const inbox = new Map([[idle, []], [reader, []]]);
+			for (const [client, messages] of inbox) {
+				client.addEventListener('close', () => closed.push(client === idle ? 'idle' : 'reader'));
+				client.addEventListener('message', ({ data }) => {
+					if (typeof data !== 'string') return;
+					const frame = JSON.parse(data);
+					messages.push(...(frame.type === 'batch' ? frame.events : [frame]));
+				});
+			}
+			await Promise.all([once(idle, 'open'), once(reader, 'open')]);
+			for (const name of ['notes', 'tasks']) {
+				reader.send(JSON.stringify({ rpc: 'collab/' + name, id: name, args: [], stream: true }));
+				await vi.waitFor(() => expect(inbox.get(reader)).toContainEqual(expect.objectContaining({ event: name, data: expect.objectContaining({ ok: true }) })));
+			}
+
 			await hooks.init({ platform: server.platform });
-			expect((await closed)[0].code).toBe(1001);
-			expect(notices).toContain('reconnect');
-			ready = new WebSocket(server.wsUrl);
-			await once(ready, 'open');
-			const received = vi.fn();
-			ready.addEventListener('message', ({ data }) => {
-				if (typeof data !== 'string') return;
-				const message = JSON.parse(data);
-				if (message.event === 'c1') received(message.data);
+			expect(report).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('wire-subscribe.late-init'));
+
+			server.platform.publish('notes', 'created', { id: 'n2' });
+			idle.send(JSON.stringify({ rpc: 'collab/ping', id: 'c1', args: [] }));
+			await vi.waitFor(() => {
+				expect(inbox.get(reader)).toContainEqual(expect.objectContaining({ topic: 'notes', event: 'created' }));
+				expect(inbox.get(idle)).toContainEqual(expect.objectContaining({ event: 'c1', data: expect.objectContaining({ ok: true, data: 'pong' }) }));
 			});
-			ready.send(JSON.stringify({ rpc: 'collab/ping', id: 'c1', args: [] }));
-			await vi.waitFor(() => expect(received).toHaveBeenCalledWith(expect.objectContaining({ ok: true, data: 'pong' })));
+			expect(closed).toEqual([]);
+			expect([...inbox.values()].flat().some(m => m.type === 'reconnect')).toBe(false);
 		} finally {
 			report.mockRestore();
-			early.close();
-			ready?.close();
+			idle.close();
+			reader.close();
 			await server.close();
 		}
 	});
 
-	it('evicts an early raw subscribe on a guarded topic and rejects subsequent raw subscribes', async () => {
+	it.each(['nothing', 'an RPC', 'a stream'])('takes a guarded topic from an early raw subscriber that also sent %s, and refuses later raw subscribes', async sent => {
 		const hooks = api.realtime();
 		api.__register('collab/secret', api.live.stream('secret-topic', async () => ['classified'], {
 			access: () => false
 		}), 'collab');
+		api.__register('collab/notes', api.live.stream('notes', async () => ['first'], {}), 'collab');
 		const gate = Promise.withResolvers();
-		const server = await createTestServer({ handler: {
+		// The adapter admits the early subscribe only while the app declares its topics public.
+		const server = await createTestServer({ authorizeWireSubscribe: false, handler: {
 			upgrade: () => ({ id: 'alice' }),
 			message: hooks.message,
 			close: hooks.close,
@@ -104,17 +121,30 @@ describe('wire-subscribe arming window and armed-frame fast path', () => {
 			early.send(JSON.stringify({ type: 'subscribe', topic: 'secret-topic', ref: 1 }));
 			await vi.waitFor(() => expect(earlyMessages).toContainEqual(expect.objectContaining({ type: 'subscribed', topic: 'secret-topic', ref: 1 })));
 
+			if (sent !== 'nothing') {
+				// This frame turns strict mode on, which must not hide the early
+				// subscription from the init that follows. Nor must a granted topic.
+				early.send(JSON.stringify(sent === 'an RPC' ? { rpc: 'collab/ping', id: 'c1', args: [] } : { rpc: 'collab/notes', id: 'c1', args: [], stream: true }));
+				await vi.waitFor(() => expect(earlyMessages).toContainEqual(expect.objectContaining({ event: 'c1', data: expect.objectContaining({ ok: true }) })));
+			}
+
 			const closed = once(early, 'close');
 			gate.resolve();
 			await startup;
-			expect((await closed)[0].code).toBe(1001);
-			expect(earlyMessages).toContainEqual(expect.objectContaining({ type: 'reconnect' }));
+			if (adapterNewerThan('0.6.0-next.99')) {
+				// The adapter took the topic back itself, so the connection stays.
+				await vi.waitFor(() => expect(earlyMessages).toContainEqual(expect.objectContaining({ type: 'subscribe-denied', topic: 'secret-topic', reason: 'FORBIDDEN', ref: 1 })));
+			} else {
+				expect((await closed)[0].code).toBe(1001);
+				expect(earlyMessages).toContainEqual(expect.objectContaining({ type: 'reconnect' }));
+			}
 			expect(report).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('wire-subscribe.late-init'));
 
-			// Publishing after init must never reach the evicted early connection.
+			// Publishing after init must never reach the early connection.
 			server.platform.publish('secret-topic', 'created', { secret: true });
 			await new Promise(resolve => setTimeout(resolve, 25));
 			expect(earlyMessages.filter(m => m.topic === 'secret-topic' && m.event === 'created')).toEqual([]);
+			if (adapterNewerThan('0.6.0-next.99')) expect(early.readyState).toBe(WebSocket.OPEN);
 
 			// A fresh connection sending a raw subscribe after init is refused with FORBIDDEN.
 			late = new WebSocket(server.wsUrl);
@@ -129,52 +159,6 @@ describe('wire-subscribe arming window and armed-frame fast path', () => {
 			report.mockRestore();
 			early.close();
 			late?.close();
-			await server.close();
-		}
-	});
-
-	it('still evicts an early raw subscribe even if an RPC frame reached message before delayed init', async () => {
-		const hooks = api.realtime();
-		api.__register('collab/secret', api.live.stream('secret-topic', async () => ['classified'], {
-			access: () => false
-		}), 'collab');
-		const gate = Promise.withResolvers();
-		const server = await createTestServer({ handler: {
-			upgrade: () => ({ id: 'alice' }),
-			message: hooks.message,
-			close: hooks.close,
-			unsubscribe: hooks.unsubscribe
-		} });
-		const report = vi.spyOn(console, 'error').mockImplementation(() => {});
-		const startup = gate.promise.then(() => hooks.init({ platform: server.platform }));
-		const early = new WebSocket(server.wsUrl);
-		try {
-			await once(early, 'open');
-			const earlyMessages = [];
-			early.addEventListener('message', ({ data }) => {
-				if (typeof data === 'string') earlyMessages.push(JSON.parse(data));
-			});
-			early.send(JSON.stringify({ type: 'subscribe', topic: 'secret-topic', ref: 1 }));
-			await vi.waitFor(() => expect(earlyMessages).toContainEqual(expect.objectContaining({ type: 'subscribed', topic: 'secret-topic', ref: 1 })));
-
-			// A message/RPC frame before delayed init arms the hot path on message,
-			// but must not prevent delayed init from evicting the early raw subscribe.
-			early.send(JSON.stringify({ rpc: 'collab/ping', id: 'c1', args: [] }));
-			await vi.waitFor(() => expect(earlyMessages).toContainEqual(expect.objectContaining({ event: 'c1', data: expect.objectContaining({ ok: true, data: 'pong' }) })));
-
-			const closed = once(early, 'close');
-			gate.resolve();
-			await startup;
-			expect((await closed)[0].code).toBe(1001);
-			expect(earlyMessages).toContainEqual(expect.objectContaining({ type: 'reconnect' }));
-			expect(report).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('wire-subscribe.late-init'));
-
-			server.platform.publish('secret-topic', 'created', { secret: true });
-			await new Promise(resolve => setTimeout(resolve, 25));
-			expect(earlyMessages.filter(m => m.topic === 'secret-topic' && m.event === 'created')).toEqual([]);
-		} finally {
-			report.mockRestore();
-			early.close();
 			await server.close();
 		}
 	});
@@ -214,7 +198,10 @@ describe('wire-subscribe arming window and armed-frame fast path', () => {
 			await new Promise(resolve => setTimeout(resolve, 25));
 			expect(closed).toBe(false);
 			expect(messages.some(m => m.type === 'reconnect')).toBe(false);
-			expect(report).not.toHaveBeenCalled();
+			// Behind an upgrade hook a newer adapter refuses the topic without
+			// asking the subscribe hook, so that hook has not turned strict mode on.
+			if (mode === 'subscribe' && adapterNewerThan('0.6.0-next.99')) expect(report).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('wire-subscribe.late-init'));
+			else expect(report).not.toHaveBeenCalled();
 		} finally {
 			report.mockRestore();
 			client.close();

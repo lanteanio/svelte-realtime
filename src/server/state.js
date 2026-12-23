@@ -422,7 +422,8 @@ export const state = {
 	 * wire subscribe). The client export that does is `onDerived`. Set
 	 * `realtime({ authorizeWireSubscribe: false })` only for a hybrid app that
 	 * deliberately uses raw client-initiated adapter subscriptions and gates
-	 * them another way. @type {boolean}
+	 * them another way. The adapter's own `websocket.authorizeWireSubscribe`
+	 * is a second switch. @type {boolean}
 	 */
 	authorizeWireSubscribe: true,
 

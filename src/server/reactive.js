@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { now as runtimeNow, wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
 import { SOURCE_GAP_EVENT, isPlainObject, isValidSourceGapPayload } from '../shared/source-gap.js';
-import { state, _derivedBySource, _effectBySource, _webhookOutBySource, _aggregateBySource, _aggregateByTopic, _watchedTopics, _dynamicDerivedByFn, _silentTopicWatch, _lazyWatchers, effectRegistry, webhookOutRegistry, aggregateRegistry, derivedRegistry } from './state.js';
+import { state, _derivedBySource, _effectBySource, _webhookOutBySource, _aggregateBySource, _aggregateByTopic, _watchedTopics, _dynamicDerivedByFn, _silentTopicWatch, _lazyWatchers, effectRegistry, webhookOutRegistry, aggregateRegistry, derivedRegistry, _topicWsCounts } from './state.js';
 import { WATCHERS, _earlyReceivers, _erasedUntil, _eraseEarly, _keepEarly, _keepUntilGeneration, _reportLostEvents, _stopGenerationWait, _takeEarly } from './early-events.js';
 import { _loadForEvents } from './lazy.js';
 import { _getBus, _registerBusRelaySync, COALESCED_RELAY_AVAILABLE } from './bus.js';
@@ -628,6 +628,37 @@ function _wireSubscribeReportBase(platform) {
 	return null;
 }
 
+/** The adapter's per-connection subscription registry, a registered slot. */
+const WS_SUBSCRIPTIONS = Symbol.for('adapter-uws.ws.subscriptions');
+
+/**
+ * The connections a late `init` has to close, as a filter over their user data.
+ * An adapter up to 0.6.0-next.99 keeps a subscription the client made before
+ * strict mode was on, so every topic held now needs a stream call behind it.
+ * The registry does not say who made a subscription: one from the app's own
+ * `platform.subscribe` counts as unproven and closes the connection too.
+ */
+function _holdsUnprovenTopic() {
+	/** @type {Map<any, Set<string>>} */
+	const streams = new Map();
+	for (const [topic, sockets] of _topicWsCounts) {
+		for (const ws of sockets) {
+			let ud;
+			try { ud = /** @type {any} */ (ws).getUserData(); } catch { continue; }
+			const topics = streams.get(ud);
+			if (topics) topics.add(topic);
+			else streams.set(ud, new Set([topic]));
+		}
+	}
+	return (/** @type {any} */ userData) => {
+		const held = userData?.[WS_SUBSCRIPTIONS];
+		if (!(held instanceof Set)) return true;
+		const topics = streams.get(userData);
+		for (const topic of held) if (!topics?.has(topic)) return true;
+		return false;
+	};
+}
+
 /**
  * Record that `realtime().init` confirmed strict wire-subscribe authorization
  * on `platform`, so later hooks on the same platform owner skip re-arming.
@@ -640,13 +671,14 @@ export function _noteInitWireArmed(platform) {
 	if (_wireEarlyArmedVia.has(owner)) return;
 	_wireEarlyArmedVia.add(owner);
 	// Listening starts before an asynchronous init finishes. If init is the
-	// first hook to arm this worker, reconnect any clients from that interval.
+	// first hook to arm this worker, reconnect the clients from that interval
+	// that may hold a topic nobody granted.
 	// An adapter needs a positive window to send a reconnect advisory.
 	let connections;
 	try { connections = platform.connections; } catch { return; }
 	if (!(connections > 0)) return;
 	let advised = 0;
-	try { advised = platform.adviseReconnect?.({ windowMs: 1000, close: true }) ?? 0; }
+	try { advised = platform.adviseReconnect?.({ windowMs: 1000, close: true, filter: _holdsUnprovenTopic() }) ?? 0; }
 	catch { /* An alternate platform may not support reconnects. */ }
 	try {
 		console.error(formatDiagnostic({
