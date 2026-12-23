@@ -30,10 +30,20 @@ describe.skipIf(!url)('the servers of the cluster erasure guide', () => {
 			env: { ...process.env, WORKER_SLOT: slot, ERASURE_NAMESPACE: namespace, ...env }
 		});
 		const exit = once(child, 'exit').then(([code]) => { running.delete(server); return code; });
-		const next = async () => (await once(child, 'message', { signal: AbortSignal.timeout(20000) }))[0];
+		/** The next message, or the next one with `key`. The others tell how far a stop is. */
+		const until = (key) => new Promise((resolve, reject) => {
+			const limit = setTimeout(reject, 20000, new Error('No answer of ' + slot));
+			child.on('message', function listen(message) {
+				if (key ? !(key in message) : 'saving' in message || 'stopping' in message) return;
+				clearTimeout(limit);
+				child.off('message', listen);
+				resolve(message);
+			});
+		});
+		const next = () => until();
 		const ask = (action, id) => { const reply = next(); child.send({ action, id }); return reply; };
 		const server = {
-			ask, exit,
+			ask, exit, until,
 			async stop() { child.send({ action: 'stop' }); return exit; },
 			kill() { child.kill('SIGKILL'); return exit; }
 		};
@@ -53,6 +63,32 @@ describe.skipIf(!url)('the servers of the cluster erasure guide', () => {
 		expect(again.answer).toEqual({ ready: true });
 		const { status } = await again.ask('status', job);
 		expect(Object.values(status.workers).map((worker) => worker.status)).toEqual(['completed', 'completed']);
+	}, 60000);
+
+	it.each([
+		['while its handlers run', { HANDLER_MS: '1500' }, 'stopping'],
+		['while it saves the document', { STORE_MS: '1500' }, 'saving']
+	])('confirm the erasure of a document only when a stopping server cannot store it any more, %s', async (_when, env, moment) => {
+		const stopping = await start('east_1', env);
+		const other = await start('east_2');
+		await stopping.ask('type', 'secret of ann');
+		const reached = stopping.until(moment);
+		const stopped = stopping.stop();
+		await reached;
+		const erased = other.ask('forget');
+		await stopped;
+		const next = await start('east_1');
+		expect(next.answer).toEqual({ ready: true });
+		const { workers } = await erased;
+		expect(Object.values(workers).map(({ status }) => status)).toEqual(['completed', 'completed']);
+		expect(await other.ask('read')).toEqual({ text: '' });
+	}, 60000);
+
+	it('save a document before they stop', async () => {
+		const first = await start('east_1', { STORE_MS: '300' });
+		await first.ask('type', 'last words');
+		expect(await first.stop()).toBe(0);
+		expect(await (await start('east_1')).ask('read')).toEqual({ text: 'last words' });
 	}, 60000);
 
 	it('are refused after a crash with the way out, which also works on a free slot', async () => {

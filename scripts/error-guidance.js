@@ -398,6 +398,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'A later sync applies the peer state once the combined document fits within the document size and root-type limits, for example after content is deleted or reduced on both sides.',
 		nextAction: 'Raise maxDocumentBytes or keep documents well below size and root-type limits (store rows in one shared root map instead of a root container per row), and use the same limits on every worker. Use admissionStore when all workers have to agree on one limit. svelte_realtime_doc_peer_refusals_total counts these refusals by source.'
 	}),
+	'doc.shutdown.unsaved': Object.freeze({
+		cause: 'A stopping server could not save every loaded shared document within 10 seconds. The `persist.store` hook failed or did not answer, or another worker held the lease of the document all the time. `documents` says how many are left.',
+		consequence: 'Edits since the last save are lost, unless an editor with an open page comes back and uploads them or another worker saves them.',
+		automaticRecovery: 'Open pages send their edits again when they reconnect. A last write is tried when the sockets close, but nothing waits for it.',
+		nextAction: 'Check `doc.persist.failed` events from the same stop and the storage behind `persist.store`. Close it only in an `onShutdown` handler, which runs after the documents are saved.'
+	}),
 	'doc.persist.failed': registryGuidance(REALTIME_ERROR_IDS.DOC_PERSIST),
 	'room.history.capture-failed': registryGuidance(REALTIME_ERROR_IDS.ROOM_HISTORY_CAPTURE),
 	'smooth.tick.callback-failed': registryGuidance(REALTIME_ERROR_IDS.SMOOTH_DRAIN),
@@ -572,7 +578,7 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'Fix the error reported in the `error` attribute for `path`. Make sure the fallback value renders sensibly. Use `onError` if you need the raw error.'
 	}),
 	'forget-cluster.slot-kept': Object.freeze({
-		cause: 'A server that takes part in cluster erasure stopped, or ended a refused start, and its erasure store did not take the slot back within 5 seconds. Often Redis or PostgreSQL was away, or an erasure step was still running. The slot is in the `slot` attribute.',
+		cause: 'A server that takes part in cluster erasure stopped, or ended a refused start, and its erasure store did not take the slot back within 5 seconds, or a loaded shared document could not be saved. Often Redis or PostgreSQL was away, or an erasure step was still running. The slot is in the `slot` attribute.',
 		consequence: 'The slot stays held by the process that is stopping. A start without `replace` is refused with the name of the slot and its holder. Erasures wait for the slot.',
 		automaticRecovery: 'None. A slot never expires, because nobody else can know whether its process is gone.',
 		nextAction: 'Make sure that the old process is gone and the store answers. Then start with `replace: await store.owner(slot)`.'

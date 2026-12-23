@@ -422,7 +422,7 @@ it('never commits to admissionStore after document erasure interrupts staging', 
 	});
 	const a = await editor(board, platform, 1);
 	expect(await outcome(a.set('erased-write'))).toBe('UNAVAILABLE');
-	expect(erased).toBe(1);
+	expect(await erased).toBe(1);
 	expect(commits).toEqual([]);
 	// Verify a fresh mount works cleanly and does not hang on any aborted signal.
 	const b = await editor(board, platform, 2);

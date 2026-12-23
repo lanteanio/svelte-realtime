@@ -5,9 +5,10 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { inventoryMarkdown } from '../../scripts/check-doc-code.js';
-import { configureForget, live } from '../../src/server.js';
+import * as Y from 'yjs';
+import { __register, configureForget, live, onShutdown } from '../../src/server.js';
 
-const { ERASURE_NAMESPACE, AFTER_CRASH, FAILING_STORE } = process.env;
+const { ERASURE_NAMESPACE, AFTER_CRASH, FAILING_STORE, STORE_MS = 0, HANDLER_MS = 0 } = process.env;
 const guide = inventoryMarkdown(await readFile(new URL('../../docs/erasure-jobs.md', import.meta.url), 'utf8'), 'docs/erasure-jobs.md');
 const folder = await mkdtemp(join(tmpdir(), 'rt-erasure-'));
 
@@ -29,12 +30,42 @@ await place('hooks.mjs', 'await startErasure();', (code) => AFTER_CRASH ? code.r
 await writeFile(join(folder, 'start.mjs'), "export const startErasure = () => import('./crashed.mjs');");
 await place('crashed.mjs', 'replace: await store.owner(worker)', (code) => "import { store } from './erasure.mjs';\n" + code);
 
-let server, client, store;
+let server, client, store, read;
+/** Somebody types into the document of this server and keeps the page open. */
+async function type(body) {
+	const socket = new WebSocket(server.wsUrl);
+	await new Promise((resolve) => socket.addEventListener('open', resolve, { once: true }));
+	const doc = new Y.Doc();
+	doc.getText('body').insert(0, body);
+	for (const [rpc, args] of [['sync', [[], 1]], ['update', [Array.from(Y.encodeStateAsUpdate(doc)), 1]]]) {
+		const answered = new Promise((resolve) => socket.addEventListener('message', ({ data }) => { if (JSON.parse(data).event === rpc) resolve(JSON.parse(data).data); }));
+		socket.send(JSON.stringify({ rpc: 'page/page/__doc/' + rpc, id: rpc, args }));
+		if (!(await answered).ok) throw new Error(rpc + ' refused');
+	}
+}
 try {
 	const load = (name) => import(pathToFileURL(join(folder, name)).href);
 	({ client } = await load('redis.mjs'));
 	({ store } = await load('erasure.mjs'));
-	configureForget({ store: { purgeUser: async () => { if (FAILING_STORE) throw new Error('store is away'); return 1; } } });
+	const saved = 'svelte-realtime:{forget:' + ERASURE_NAMESPACE + '}:page';
+	const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, Number(ms)); });
+	configureForget({ store: { purgeUser: async () => { if (FAILING_STORE) throw new Error('store is away'); return client.redis.del(saved); } } });
+	const page = live.doc({
+		topic: 'page', guard: () => true, debounceWait: 60000, debounceMaxWait: 60000,
+		persist: {
+			load: () => client.redis.getBuffer(saved),
+			store: async (_topic, bytes) => { process.send({ saving: true }); await wait(STORE_MS); await client.redis.set(saved, Buffer.from(bytes)); }
+		}
+	});
+	__register('page/page/__doc/sync', page.__docSync, 'page');
+	__register('page/page/__doc/update', page.__docUpdate, 'page');
+	onShutdown(async () => { process.send({ stopping: true }); await wait(HANDLER_MS); });
+	read = async () => {
+		const doc = new Y.Doc();
+		const bytes = await client.redis.getBuffer(saved);
+		if (bytes) Y.applyUpdate(doc, bytes);
+		return doc.getText('body').toString();
+	};
 	const { upgrade = () => ({}), ...hooks } = await load('hooks.mjs');
 	server = await createTestServer({ handler: { ...hooks, upgrade } });
 	process.send({ ready: true });
@@ -46,10 +77,12 @@ try {
 }
 
 process.on('message', async ({ action, id }) => {
+	if (action === 'type') return type(id).then(() => process.send({ typed: true }));
+	if (action === 'read') return process.send({ text: await read() });
 	if (action === 'owner') return process.send({ owner: await store.owner(process.env.WORKER_SLOT) });
 	if (action === 'status') return process.send({ status: await store.get(id) });
 	if (action === 'forget') {
-		return live.forget('ann', { tenantId: null }).then(
+		return live.forget('ann', { tenantId: null, cascade: { crdt: ['page'] } }).then(
 			({ job, workers }) => process.send({ job, workers }), ({ code, job, workers }) => process.send({ code, job, workers }));
 	}
 	await server.close();

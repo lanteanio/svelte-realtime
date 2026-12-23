@@ -1,7 +1,7 @@
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { afterEach, expect, it } from 'vitest';
 import * as Y from 'yjs';
-import { live, _prepareHmr, _restoreHmr, _resetCrdt } from '../src/server.js';
+import { live, configureForget, _prepareHmr, _restoreHmr, _resetCrdt } from '../src/server.js';
 import { _drainCrdtOnClose } from '../src/server/crdt.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { mockPlatform } from './helpers/mock-platform.js';
@@ -9,7 +9,7 @@ import { mockPlatform } from './helpers/mock-platform.js';
 const topic = 'board';
 const erase = () => live.forget('former', { tenantId: null, cascade: { crdt: [topic] } });
 
-afterEach(() => _resetCrdt());
+afterEach(() => { _resetCrdt(); configureForget(null); });
 
 function client(id, platform = mockPlatform()) {
 	return { platform, ws: mockWs({ id }), user: { id }, abortSignal: new AbortController().signal };
@@ -66,7 +66,8 @@ it.each(['mount', 'socket'])('an erased writer cannot commit or release a new re
 	expect(await read(board, next, 22)).toEqual({ current: true });
 });
 
-it('cannot report successful erasure while an already issued document commit is pending', async () => {
+it.each([true, false])('cannot report successful erasure while an already issued document commit is pending (time limit: %s)', async limited => {
+	configureForget({ timeoutMs: limited ? 20 : null });
 	const ctx = client('former');
 	const issued = Promise.withResolvers();
 	const drain = Promise.withResolvers();
@@ -86,15 +87,15 @@ it('cannot report successful erasure while an already issued document commit is 
 	await read(board, ctx, 21);
 	const write = board.__docUpdate(ctx, edit('pending'), 21).catch(error => error);
 	await issued.promise;
+	const erased = erase().then(({ surfaces }) => ({ surfaces, stored: admissionStore.state }), ({ code }) => code);
 	try {
-		await expect(erase()).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+		await expect(write).resolves.toMatchObject({ code: 'UNAVAILABLE' });
+		if (limited) expect(await erased).toBe('FORGET_INCOMPLETE');
 		expect(admissionStore.state).toBeNull();
 	} finally { drain.resolve(); }
-	await expect(write).resolves.toMatchObject({ code: 'UNAVAILABLE' });
-	await nextTurn();
-	expect(admissionStore.state).not.toBeNull();
-	admissionStore.state = null; // The application removes the durable snapshot after draining.
-	await expect(erase()).resolves.toMatchObject({ ok: true, surfaces: { crdtDocs: 1 } });
+	if (limited) await expect(erase()).resolves.toMatchObject({ ok: true });
+	else expect(await erased).toMatchObject({ surfaces: { crdtDocs: 1 }, stored: { bytes: expect.anything() } });
+	admissionStore.state = null; // The application removes the durable snapshot afterwards.
 	expect(await read(board, client('next', ctx.platform), 22)).toEqual({});
 });
 

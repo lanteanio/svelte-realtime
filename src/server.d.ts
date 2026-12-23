@@ -6484,6 +6484,7 @@ export interface ForgetCluster {
 	/**
 	 * Stop polling and release the slot after any active pass settles. The
 	 * `shutdown` hook of `realtime()` does this before your `onShutdown` handlers run.
+	 * During a shutdown it rejects and keeps the slot while a document cannot be saved.
 	 */
 	close(): Promise<void>;
 }

@@ -39,7 +39,11 @@ const result = await live.forget(userId, { tenantId });
 console.log(result.job, result.workers);
 ```
 
-Export the `shutdown` hook of `realtime()`. On a normal stop it gives the slot back, before your own `onShutdown` handlers run, so the next start gets it. Start the successor of a slot only when the old process is gone. If the store does not answer within 5 seconds, the stop goes on and the slot stays held.
+Export the `shutdown` hook of `realtime()`. On a normal stop it saves the loaded [shared documents](shared-documents.md) and gives the slot back, before your own `onShutdown` handlers run, so the next start gets it. After that this server stores no document any more. Start the successor of a slot only when the old process is gone. If a document cannot be saved or the store does not answer within 5 seconds, the stop goes on and the slot stays held, because this server could still write erased data.
+
+An erasure no longer reaches this server when your `onShutdown` handlers run. Do not save user data there, such as the totals of an aggregate. Save it before you call the `shutdown` hook of `realtime()`.
+
+`vite dev` ends on Ctrl+C without the `shutdown` hook. So a development server always takes its slot over.
 
 ### After a crash
 
@@ -84,7 +88,7 @@ Create the store with these `workers` and start with this `worker`. A thread tha
 
 The Redis client must support the ioredis `eval` convention. Use private, access-controlled storage with durable writes, no eviction and backups managed under your retention policy. Configure persistence and failover to preserve acknowledged writes. The keys share one Redis Cluster hash slot. A pending intent contains the raw identity, tenant, JSON cascade, shared step names and optional generation token. Keep this namespace separate from application data and client-accessible topics. Never send its contents over the bus. The final confirmation removes that payload. Completed receipts expire after `receiptTtlSeconds` (default 86400). A permanent set retains one opaque UUID per request for deduplication. Budget for its growth. Admission stops at `maxPending` unfinished requests (default 1000).
 
-The origin commits the intent before any purge. Every slot has a durable queue. Workers catch up on startup and poll every `pollIntervalMs` (default 250). Call `await cluster.drain()` for an immediate pass after reconnect. The origin slot also handles the shared steps. A worker records completion only after all of its steps confirm. Failed steps remain queued. Use idempotent shared stores because a process can die between purging and recording its receipt. Keep the same store object if pausing and resuming a consumer in a live process so it retains per-document and per-window progress.
+The origin commits the intent before any purge. Every slot has a durable queue. Workers catch up on startup and poll every `pollIntervalMs` (default 250). Call `await cluster.drain()` for an immediate pass after reconnect. The origin slot also handles the shared steps. With documents in the cascade, every worker drops its replicas, waits for a save that is still running and then calls `purgeUser` too, so a copy that another worker saved in the meantime is deleted as well. A worker records completion only after all of its steps confirm. Failed steps remain queued. Use idempotent shared stores because a process can die between purging and recording its receipt. Keep the same store object if pausing and resuming a consumer in a live process so it retains per-document and per-window progress.
 
 Success includes `job`, combined counts and a `workers` object keyed by slot. Each completed receipt includes the incarnation UUID, counts and surface breakdown. The optional audit hook runs once on confirmed return. Missing coordination, an unavailable store, a failed step or a missing confirmation gives `FORGET_INCOMPLETE`. On the server, inspect `error.job` and `error.workers` when present. Receipts can be `pending`, `failed` or `completed`. A timeout limits the caller's wait and leaves outstanding operations running. The default `timeoutMs` is 10000 for startup, explicit drains, status and coordinated calls. Set transport deadlines for the underlying stores too.
 

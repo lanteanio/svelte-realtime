@@ -113,6 +113,25 @@ export function renewDocAdmissions(rec) {
 	}
 }
 
+/**
+ * Call the storage of the app and remember the call until it settles. It can
+ * land after everybody gave up on it, and nothing can recall it then.
+ * @template T
+ * @param {any} rec @param {string} name @param {() => T | Promise<T>} write
+ * @returns {Promise<T>}
+ */
+export function issueDocWrite(rec, name, write) {
+	const issued = new Promise(resolve => resolve(write()));
+	const running = rec.writes.get(name) ?? new Set();
+	rec.writes.set(name, running.add(issued));
+	const done = () => {
+		running.delete(issued);
+		if (running.size === 0 && rec.writes.get(name) === running) rec.writes.delete(name);
+	};
+	issued.then(done, done);
+	return issued;
+}
+
 /** @param {any} config @param {unknown} error @param {string} topic @param {'load' | 'store' | 'validate'} op */
 export function reportDocFailure(config, error, topic, op) {
 	emitRuntimeFailure({
@@ -578,19 +597,9 @@ async function commit(rec, name, state, config, updates, limit) {
 	};
 	const { signal, interrupted } = limit.start();
 	if (signal.aborted) throw retry('UNAVAILABLE', 'Document admission interrupted');
-	// An issued write can land after it was given up. Erasure waits for it.
-	rec.committing.set(name, (rec.committing.get(name) ?? 0) + 1);
-	const done = () => {
-		const left = rec.committing.get(name) - 1;
-		if (left === 0) rec.committing.delete(name); else rec.committing.set(name, left);
-	};
 	let committed;
 	try {
-		committed = await within(() => {
-			const write = new Promise(resolve => resolve(config.admissionStore.commit(name, change, { signal })));
-			write.then(done, done);
-			return write;
-		}, interrupted);
+		committed = await within(() => issueDocWrite(rec, name, () => config.admissionStore.commit(name, change, { signal })), interrupted);
 		if (typeof committed !== 'boolean') throw new TypeError('Document commit must return a boolean');
 	} catch (error) {
 		if (!state.closed) reportDocFailure(config, error, name, 'store');

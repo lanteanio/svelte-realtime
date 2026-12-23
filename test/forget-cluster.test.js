@@ -203,6 +203,29 @@ it.each(['shutdown', 'dispose'])('gives the slot back in %s before the first han
 	await open(store);
 });
 
+it('says why an erasure is refused on a server that gave its slot back', async () => {
+	const store = owned();
+	let refused;
+	onShutdown(async () => { refused = await live.forget('target').catch(error => error); });
+	const hooks = realtime();
+	await open(store);
+	await hooks.shutdown({ platform: mockContractPlatform() });
+	expect(refused).toMatchObject({ code: 'FORGET_INCOMPLETE' });
+	expect(refused.message).toBe('live.forget: nothing was erased. This server gave its cluster erasure slot back, because it is stopping or close() was called. Call live.forget on a running server.');
+	expect(store.begin).not.toHaveBeenCalled();
+});
+
+it('takes its slot over in development, where Vite ends without the shutdown hook', async () => {
+	const store = owned();
+	await open(store);
+	await client.close();
+	await store.join('local', 'previous run');
+	await expect(open(store)).rejects.toThrow('still held by previous run');
+	vi.stubGlobal('__uws_dev_platform', mockContractPlatform());
+	await open(store);
+	expect(await store.owner()).toBe(client.incarnation);
+});
+
 it('stops within its limit when the store does not answer, and says that the slot is still held', async () => {
 	const store = owned();
 	store.leave = vi.fn(() => new Promise(() => {}));

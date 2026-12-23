@@ -108,7 +108,7 @@ import { _publishTransformedAndRedacted, _getCtxHelpers, _buildCtx, _rerunCtx, i
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
 import { _pruneWatchedTopic, _stopDerivedEntry, _stopEffectEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, _deliverEarly, _deliverRestored, installReactive } from './server/reactive.js';
 import { _validateLaneTimeout } from './server/work-lane.js';
-import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
+import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtCurrentConfigs, _saveDocsOnShutdown, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothDropForReload, _smoothRestoreForReload, _smoothLiteralTopics, installSmooth } from './server/smooth.js';
 import { _reportEarlyLost } from './server/early-events.js';
 import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload as _beginReload, _isHmrReloading, _waitForHmrReload } from './server/lazy.js';
@@ -154,7 +154,7 @@ _installLifecycle(_stopBackgroundWork, platform => {
 	_restartForgetTimers();
 	_resumeAlarms();
 	for (const entry of aggregateRegistry.values()) restartSnapshots(entry);
-}, _invalidateRpcLanes, _shutdownRoomInstances, () => { _reportEarlyLost(); _dropGenerationWaits(); });
+}, _invalidateRpcLanes, _shutdownRoomInstances, () => { _reportEarlyLost(); _dropGenerationWaits(); }, _saveDocsOnShutdown);
 export { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest };
 import { _armSilentTopicWatch, _disarmSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning, installDevWarnings } from './server/dev-warnings.js';
 import { _drainUploadsOnClose, _drainUploadsForTest, _resetUploadAutoDiscovery, installUpload } from './server/upload.js';

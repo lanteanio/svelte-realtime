@@ -404,7 +404,7 @@ describe('live.doc sync', () => {
 		// A fresh sync followed by erasure evicts the snapshot immediately.
 		const second = await call(ws, platform, name + '/board/__doc/sync', ['r1', [], 1]);
 		expect(second.ok).toBe(true);
-		_purgeCrdtDocs([second.data.topic]);
+		await _purgeCrdtDocs([second.data.topic]);
 		expect(await call(ws, platform, name + '/board/__doc/sync', ['r1', null, 1, { token: second.data.sync.token, part: 1 }]))
 			.toMatchObject({ ok: false, code: 'UNAVAILABLE' });
 	});
@@ -1288,7 +1288,7 @@ describe('live.doc cluster persistence and sync replies (real replica)', () => {
 		await call(ws, platform, name + '/board/__doc/sync', []);
 		await fire(ws, platform, name + '/board/__doc/update', [Array.from(edit('secret', 1))]);
 		expect(crdt.calls.acquirePersist).toEqual([topic]);
-		expect(_purgeCrdtDocs([topic])).toBe(1);
+		expect(await _purgeCrdtDocs([topic])).toBe(1);
 		grant();
 		await vi.advanceTimersByTimeAsync(1);
 		expect(stores).toEqual([]);
@@ -1434,7 +1434,7 @@ describe('live.doc cluster persistence and sync replies (real replica)', () => {
 		await fire(ws, platform, name + '/board/__doc/update', [Array.from(edit('secret', 2))]);
 		await vi.advanceTimersByTimeAsync(1);
 		expect(state.loads).toBe(2);
-		expect(_purgeCrdtDocs([topic])).toBe(1);
+		expect(await _purgeCrdtDocs([topic])).toBe(1);
 		expect(state.signals[1].aborted).toBe(true);
 		release();
 		await vi.advanceTimersByTimeAsync(60_000);
@@ -1449,7 +1449,7 @@ describe('live.doc cluster persistence and sync replies (real replica)', () => {
 		await call(ws, platform, name + '/board/__doc/sync', []);
 		await fire(ws, platform, name + '/board/__doc/update', [Array.from(edit('y', 2))]);
 		await vi.advanceTimersByTimeAsync(1);
-		expect(_purgeCrdtDocs([topic])).toBe(1);
+		expect(await _purgeCrdtDocs([topic])).toBe(1);
 		state.loadError = null;
 		state.stored = null;
 		const loadsBefore = state.loads;
@@ -1635,11 +1635,15 @@ describe('live.doc cluster persistence and sync replies (real replica)', () => {
 		const store = vi.fn(() => gate.promise);
 		const { name, topic, platform } = await saveOnClose(crdt, { load, store });
 		const signal = phase === 'load' ? load.mock.calls[1][1].signal : store.mock.calls[0][2].signal;
-		expect(_purgeCrdtDocs([topic])).toBe(1);
+		let erased = false;
+		const erasure = _purgeCrdtDocs([topic]).then((count) => { erased = true; return count; });
 		expect(signal.aborted).toBe(true);
 		const ws = mockWs({ id: 'reader' });
 		await call(ws, platform, name + '/board/__doc/sync', []);
+		// A write that was sent can still land, a read cannot.
+		expect(erased).toBe(phase === 'load');
 		gate.resolve(edit('secret', 2));
+		expect(await erasure).toBe(1);
 		await vi.advanceTimersByTimeAsync(60_000);
 		expect(store).toHaveBeenCalledTimes(phase === 'load' ? 0 : 1);
 		const again = await call(ws, platform, name + '/board/__doc/sync', []);

@@ -6,8 +6,9 @@ When the adapter receives `SIGTERM`, it calls the hook before closing the listen
 
 1. New RPC, SSR, upload and cron work is refused with `UNAVAILABLE`.
 2. In-flight work gets time to settle.
-3. The [cluster erasure](erasure-jobs.md#cluster-erasure) slot of this worker is given back.
-4. Your `onShutdown` callbacks run in order.
+3. Loaded [shared documents](shared-documents.md#persistence-and-sync) are saved. A write that fails or waits for another worker is repeated for up to 10 seconds.
+4. The [cluster erasure](erasure-jobs.md#cluster-erasure) slot of this worker is given back.
+5. Your `onShutdown` callbacks run in order.
 
 ```js
 // src/hooks.ws.js
@@ -39,7 +40,7 @@ The count covers RPC, SSR, upload, cron, alarm and erasure handlers, and live mo
 
 `shutdown({ platform })` drains, then tears down: it releases the cluster bus and the erasure slot and runs your `onShutdown` callbacks. WebSocket close hooks that run later find the bus already gone. A custom server or an adapter that wants them to run first can split the call:
 
-1. `shutdown({ platform, deferDispose: true })` refuses new work, waits for in-flight work and resolves with the drain result. The bus stays up and no `onShutdown` callback has run.
+1. `shutdown({ platform, deferDispose: true })` refuses new work, waits for in-flight work, saves shared documents and resolves with the drain result. The bus stays up and no `onShutdown` callback has run.
 2. Close the WebSockets and finish the open HTTP requests.
 3. `dispose({ platform })` releases the bus and the slot, runs the `onShutdown` callbacks and resolves with the same drain result.
 

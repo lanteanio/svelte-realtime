@@ -2,7 +2,8 @@ import { workerData } from 'node:worker_threads';
 import { randomUuid, setTimer, clearTimer, monotonicNow } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { _setForgetClusterActive, _issueAggregateErasure } from './aggregate-generation.js';
-import { _currentEvaluation, _onRelease } from './lifecycle.js';
+import { _currentEvaluation, _isShuttingDown, _isViteDev, _onRelease } from './lifecycle.js';
+import { _endDocWrites } from './crdt.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 
 const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
@@ -14,6 +15,8 @@ const duration = value => count(value) && value > 0 && value <= 2147483647;
 // enough to leave most of the adapter's 30 s for the rest of the shutdown.
 const RELEASE_MS = 5000;
 let current;
+/** Set while this process has no slot because it gave its one back. */
+let left = false;
 // Pausing and rejoining with the same store does not destroy this worker's
 // memory. Keep the progress of unacknowledged holders with that memory.
 const byStore = new WeakMap();
@@ -82,10 +85,11 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 	const byWorker = byStore.get(store);
 	if (!byWorker.has(worker)) byWorker.set(worker, new Map());
 	const progress = byWorker.get(worker);
-	let running, timer, closing, requested, unregister, joined = false;
+	let running, timer, ended, requested, unregister, joined = false, closing = false;
 	const member = { store, worker, incarnation, slots, pollIntervalMs, timeoutMs, drain, release, evaluation, ready: false };
 	_setForgetClusterActive(true);
 	current = member;
+	left = false;
 
 	async function consume() {
 		// Read the whole bounded queue so a failing entry cannot starve later ones.
@@ -145,27 +149,38 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 		timer = setTimer(() => { drain().then(schedule, schedule); }, pollIntervalMs);
 		timer?.unref?.();
 	}
-	function close() {
+	async function leave() {
+		closing = left = true;
 		member.ready = false;
 		clearTimer(timer);
 		unregister?.();
-		return closing ??= (async () => {
-			try {
-				await running?.catch(() => {});
-				await Promise.all(Array.from(progress.values(), state => state.applying));
-				await store.leave(worker, incarnation);
-			} finally {
-				if (current === member) current = undefined;
-				// Keep cluster detection active even while offline.
+		try {
+			await running?.catch(() => {});
+			await Promise.all(Array.from(progress.values(), state => state.applying));
+			await store.leave(worker, incarnation);
+		} finally {
+			if (current === member) current = undefined;
+			// Keep cluster detection active even while offline.
+		}
+	}
+	/** Give the slot back. `limited` waits only so long for a store that does not answer. */
+	function close(limited = _isShuttingDown()) {
+		return ended ??= (async () => {
+			if (_isShuttingDown()) {
+				// Without the slot this process hears of no erasure any more, so it
+				// must not store a document afterwards. It keeps the slot and goes on
+				// erasing when that cannot be ruled out.
+				try { await _endDocWrites(); }
+				catch (error) {
+					ended = undefined;
+					throw error;
+				}
 			}
+			await (limited ? bounded(leave(), RELEASE_MS) : leave());
 		})();
 	}
-	/** Close, but wait only a limited time for a store that does not answer. */
 	async function release() {
-		close();
-		// A later close() of the app gets this result too and does not wait again.
-		closing = bounded(closing, RELEASE_MS);
-		try { await closing; }
+		try { await close(true); }
 		catch (error) {
 			emitRuntimeFailure({
 				component: 'server.forget', event: 'forget-cluster.slot-kept', severity: 'warn',
@@ -173,10 +188,15 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 				attributes: { slot: worker }
 			}, { error });
 		}
-		if (current === member) current = undefined;
+		if (closing && current === member) current = undefined;
+	}
+	/** Vite ends without the shutdown hook, so in development the slot is always taken over. */
+	async function join() {
+		const previous = replace ?? (_isViteDev() && typeof store.owner === 'function' ? await store.owner(worker) : undefined);
+		return store.join(worker, incarnation, previous ?? undefined);
 	}
 	try {
-		running = Promise.resolve(store.join(worker, incarnation, replace ?? undefined)).then(ok => {
+		running = join().then(ok => {
 			if (ok !== true) throw unanswered();
 			joined = true;
 			return consume();
@@ -185,7 +205,7 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 		member.ready = true;
 		unregister = _onRelease(release);
 		schedule();
-		return Object.freeze({ worker, incarnation, close,
+		return Object.freeze({ worker, incarnation, close: () => close(),
 			drain: () => bounded(drain(), timeoutMs),
 			status: async id => {
 				const result = await bounded(store.get(id), timeoutMs);
@@ -205,7 +225,11 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 
 export async function _coordinateForget(run, shared) {
 	const member = current;
-	if (!member?.ready) throw incomplete();
+	if (!member?.ready) {
+		throw incomplete(undefined, undefined, left
+			? 'live.forget: nothing was erased. This server gave its cluster erasure slot back, because it is stopping or close() was called. Call live.forget on a running server.'
+			: undefined);
+	}
 	const { worker, store, slots, incarnation, timeoutMs, pollIntervalMs } = member;
 	const id = randomUuid();
 	let workers = Object.fromEntries(slots.map(slot => [slot, { status: 'pending' }]));

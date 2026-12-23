@@ -203,6 +203,10 @@ const _RETRY_MAX_MS = 60 * 60_000;
 const _JOB_STATUSES = ['pending', 'failed', 'exhausted', 'completed', 'abandoned'];
 const _MAX_JOB_LIMIT = 1000;
 
+// An erasure waits this long for a running save of a document it dropped, unless
+// `timeoutMs` is set. A stuck save must not hold up the caller forever.
+const _DOC_WRITE_LIMIT_MS = 60_000;
+
 /** @param {unknown} key @returns {import('node:crypto').KeyObject | null} */
 function _readHashKey(key) {
 	if (key === null) return null;
@@ -225,10 +229,10 @@ function _readHashKey(key) {
  * @param {T | Promise<T>} value
  * @param {{ resolved?: (v: T) => void, rejected?: (e: unknown) => void }} [late]
  * @param {AbortSignal} [signal]
+ * @param {number | null} [ms]
  * @returns {T | Promise<T>}
  */
-function _bounded(value, late, signal) {
-	const ms = _forgetTimeoutMs;
+function _bounded(value, late, signal, ms = _forgetTimeoutMs) {
 	if (value === null || (typeof value !== 'object' && typeof value !== 'function') || typeof (/** @type {any} */ (value)).then !== 'function') return value;
 	if (ms === null && signal === undefined) return value;
 	return new Promise((resolve, reject) => {
@@ -604,6 +608,9 @@ async function _applyClusterIntent(intent, worker, progress) {
 	if (!progress.steps) {
 		progress.steps = new Set(_localSteps(cascade, shared));
 		if (origin === worker) for (const step of shared) progress.steps.add(step);
+		// Another worker can save a document after the origin deleted the copy.
+		// Each deletes it again once its own replica is gone.
+		else if (progress.steps.has('crdtDocs') && shared.includes('durable')) progress.steps.add('durable');
 		progress.holders = _newHolders();
 		progress.stores = { durable: _forgetStore, webhook: state.webhookDeadLetter };
 	}
@@ -1288,7 +1295,8 @@ async function _erase(userId, tenantId, cascade, jobId, failure, plan, holders =
 			if (sharedCrdtDocs !== null) {
 				for (const name of sharedCrdtDocs) scopedDocs.push(_sharedTopic(name));
 			}
-			dropped = _purgeCrdtDocs(scopedDocs, holders?.get('crdtDocs'));
+			dropped = await _purgeCrdtDocs(scopedDocs, holders?.get('crdtDocs'),
+				writes => clusterStores ? writes : _bounded(writes, undefined, signal, _forgetTimeoutMs ?? _DOC_WRITE_LIMIT_MS));
 			doneSurfaces.push('crdtDocs');
 		} catch {
 			failedSurfaces.push('crdtDocs');

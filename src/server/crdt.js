@@ -5,8 +5,8 @@ import { live } from '../server.js';
 import { _acceptsIngressRpcBinding, _executeIngressRpc, _runGuard } from './dispatch.js';
 import { registry, state, _closedWs as _crdtClosedWs } from './state.js';
 import { _validPathRe } from './validate.js';
-import { wallEpoch, randomBytes as runtimeRandomBytes, setTimer, clearTimer } from '../shared/runtime.js';
-import { closeDocAdmissions, decideDocEdit, queueDocEdit, refreshDoc, renewDocAdmissions, validateLoadedDoc } from './doc-admission.js';
+import { monotonicNow, wallEpoch, randomBytes as runtimeRandomBytes, setTimer, clearTimer } from '../shared/runtime.js';
+import { closeDocAdmissions, decideDocEdit, issueDocWrite, queueDocEdit, refreshDoc, renewDocAdmissions, validateLoadedDoc } from './doc-admission.js';
 import { CALL_ONE_WAY, ON_CALL_REFUSED } from './registration.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
@@ -17,6 +17,7 @@ import { _subscribeTracked, trackedUnsubscribe } from './membership.js';
 import { _resolveSurfaceTopic, _stripTenantTopic, _validateScope, _isTenancyEnabled, _assertLogicalSharedTopic, _SHARED_TOPIC_NS, _TENANT_TOPIC_NS } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _IS_DEV } from './env.js';
+import { _isShuttingDown } from './lifecycle.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import { _platformSource } from './ctx.js';
 import { adapterPackage, getPlatformCapabilities, hasPlatformCapability } from './platform-contract.js';
@@ -161,7 +162,7 @@ export function _setCrdtRuntime(mod) {
  * re-attaches by key. The mutable `current` config is swapped on re-attach so
  * edited persist hooks and knobs take effect against the LIVE replicas (the
  * authority reads its hooks through a facade over `current`).
- * @type {Map<string, { key: string, authority: any, codec: any, prefix: string, platform: any, current: any, generations: Map<string, { refs: number, saved?: string }>, admissions: Map<string, any>, committing: Map<string, number>, accessByWs: WeakMap<any, CrdtAccessMap> }>}
+ * @type {Map<string, { key: string, authority: any, codec: any, prefix: string, platform: any, current: any, generations: Map<string, { refs: number, saved?: string }>, admissions: Map<string, any>, writes: Map<string, Set<Promise<any>>>, waiting: Set<string>, accessByWs: WeakMap<any, CrdtAccessMap> }>}
  */
 export const _crdtDecls = new Map();
 
@@ -373,6 +374,7 @@ function _assertClusterMount(cfg, platform, name) {
  * different document must leave local-only replicas alone.
  * @param {string} key @param {string} topic */
 function _clusterRecord(key, topic) {
+	if (_writesEnded()) return;
 	const rec = _crdtDecls.get(key);
 	if (!rec?.authority?.has(topic) || _localAdmissionOnly(rec.current)) return;
 	const current = _crdtCurrentConfigs.get(key);
@@ -469,7 +471,8 @@ function _crdtRelease(rec, ws, name) {
  *
  * Returns the number of replicas dropped. Missing or failed drop methods
  * reject after all named replicas are attempted, so an incomplete cascade
- * cannot be reported as a completed erasure.
+ * cannot be reported as a completed erasure. A save that is running when the
+ * replica goes can still land, so the erasure waits for it with `wait`.
  *
  * With `holders`, each document of each declaration is one holder, keyed
  * `declaration NUL name`: one dropped before is in `done` and never dropped
@@ -484,10 +487,13 @@ function _crdtRelease(rec, ws, name) {
  * worker (`0` when no matching replica is currently loaded in memory).
  * @param {string[]} names document topic keys (tenant-qualified when scoped)
  * @param {{ done: Set<string>, failed: Set<string>, never: Set<string>, known: Set<string>, scoped: boolean }} [holders]
- * @returns {number}
+ * @param {(writes: Promise<any>) => any} [wait]
+ * @returns {Promise<number>}
  */
-export function _purgeCrdtDocs(names, holders) {
+export async function _purgeCrdtDocs(names, holders, wait = writes => writes) {
 	let count = 0;
+	/** @type {{ key: string, writes: Promise<any> }[]} */
+	const running = [];
 	let failed = false;
 	/** @type {Set<string>} */
 	const present = new Set();
@@ -510,19 +516,30 @@ export function _purgeCrdtDocs(names, holders) {
 			try {
 				_clearDocSyncSnapshots(rec, name);
 				closeDocAdmissions(rec, name);
-				// An issued storage operation cannot be recalled. Do not claim
-				// erasure until the caller can retry after it has settled.
-				if (rec.committing?.has(name)) throw new Error('Document commit in progress');
 				rec.generations?.delete(name);
 				if (rec.authority.drop(name)) count++;
-				holders?.done.add(key);
-				holders?.failed.delete(key);
+				const writes = rec.writes?.get(name);
+				if (writes) running.push({ key, writes: Promise.allSettled([...writes]) });
+				else {
+					holders?.done.add(key);
+					holders?.failed.delete(key);
+				}
 			} catch {
 				failed = true;
 				holders?.failed.add(key);
 			}
 		}
 	}
+	await Promise.all(running.map(async ({ key, writes }) => {
+		try {
+			await wait(writes);
+			holders?.done.add(key);
+			holders?.failed.delete(key);
+		} catch {
+			failed = true;
+			holders?.failed.add(key);
+		}
+	}));
 	if (holders) {
 		for (const key of holders.failed) {
 			if (present.has(key)) continue;
@@ -738,6 +755,95 @@ function _digest(bytes) {
 	return createHash('sha256').update(bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes)).digest('base64');
 }
 
+// How long a stopping server tries to save its documents.
+const SHUTDOWN_SAVE_MS = 10_000;
+// How long the return of an erasure slot waits for storage.
+const END_WRITES_MS = 5_000;
+/** Set when a stopping server gave its erasure slot back. An erasure no longer reaches its documents. */
+let _docsEnded = false;
+const _writesEnded = () => _docsEnded && _isShuttingDown();
+
+/** @param {any} rec @param {string} topic @param {() => any} write */
+function _save(rec, topic, write) {
+	return _writesEnded() ? false : issueDocWrite(rec, topic, write);
+}
+
+/**
+ * Save what the loaded documents hold, once. A storage hook that answers
+ * `false` says that the edits are safe elsewhere, and so are edits that
+ * another worker relays meanwhile.
+ * @param {number} timeout
+ */
+async function _saveDocs(timeout) {
+	let waiting = 0, unsaved = 0;
+	await Promise.all([..._crdtDecls.values()].map(async (rec) => {
+		if (typeof rec.authority?.persistNow !== 'function') return;
+		const { failed, timedOut } = await rec.authority.persistNow({ timeout });
+		for (const name of [...failed, ...timedOut]) {
+			if (rec.waiting.has(name)) waiting++;
+			else unsaved++;
+		}
+	}));
+	return { waiting, unsaved };
+}
+
+const _hasQueuedEdits = () => [..._crdtDecls.values()].some(rec => [...rec.admissions.values()].some(state => state.running || state.edits.length > 0));
+/** @param {number} ms */
+const _pause = (ms) => new Promise(resolve => { setTimer(resolve, ms); });
+
+/**
+ * Save every document of a stopping server while its storage is still open.
+ * The authors may be gone when the next server starts. New edits are refused
+ * by now, the ones already accepted are decided first.
+ * @param {AbortSignal | null} [signal]
+ */
+export async function _saveDocsOnShutdown(signal) {
+	_docsEnded = false;
+	const deadline = monotonicNow() + SHUTDOWN_SAVE_MS;
+	const left = () => signal?.aborted ? 0 : Math.max(0, deadline - monotonicNow());
+	while (_hasQueuedEdits() && left() > 0) await _pause(Math.min(10, left()));
+	for (;;) {
+		const { waiting, unsaved } = await _saveDocs(left());
+		if (waiting + unsaved === 0) return;
+		// Another worker holds a lease only while it writes.
+		const wait = unsaved ? 1000 : 200;
+		if (left() <= wait) {
+			emitRuntimeFailure({
+				component: 'server.crdt', event: 'doc.shutdown.unsaved', severity: 'error',
+				message: 'The server stops with document edits it could not save.',
+				attributes: { documents: waiting + unsaved }
+			}, {});
+			return;
+		}
+		await _pause(wait);
+	}
+}
+
+/**
+ * End every document write of a stopping server for good, so that an erasure
+ * that no longer reaches it cannot be undone by it. Rejects when a write may
+ * still land or a document is not saved. Its writes then go on.
+ */
+export async function _endDocWrites() {
+	const deadline = monotonicNow() + END_WRITES_MS;
+	const { unsaved } = await _saveDocs(END_WRITES_MS);
+	// Edits that wait for the lease of another worker reached it over the relay.
+	if (unsaved) throw new Error('Documents could not be saved');
+	_docsEnded = true;
+	const running = [];
+	for (const rec of _crdtDecls.values()) {
+		for (const name of [...rec.admissions.keys()]) closeDocAdmissions(rec, name);
+		for (const writes of rec.writes.values()) running.push(...writes);
+	}
+	let timer;
+	const late = new Promise((_, reject) => { timer = setTimer(() => reject(new Error('A document write is still running')), Math.max(0, deadline - monotonicNow())); });
+	try { await Promise.race([Promise.allSettled(running), late]); }
+	catch (error) {
+		_docsEnded = false;
+		throw error;
+	} finally { clearTimer(timer); }
+}
+
 async function _storeClusterSnapshot(rec, crdt, topic, p, attemptSignal) {
 	// Use the same signal for both calls so storage can associate a revision
 	// read by load with this write, even if another attempt starts meanwhile.
@@ -791,8 +897,8 @@ async function _storeClusterSnapshot(rec, crdt, topic, p, attemptSignal) {
 			async store(_, current, lease) {
 				bindLease(lease);
 				// The coordinator only reports whether the callback completed.
-				result = await Promise.race([timeUp, p.store(topic, current, { fence: lease.fence, signal })]);
-				if (generation) generation.saved = _digest(current);
+				result = await Promise.race([timeUp, _save(rec, topic, () => p.store(topic, current, { fence: lease.fence, signal }))]);
+				if (generation && result !== false) generation.saved = _digest(current);
 			}
 		}, { merge, getState, alwaysLoad: true }).finally(() => clearTimer(timer));
 		if (!outcome.acquired) throw LEASE_BUSY;
@@ -810,7 +916,7 @@ async function _storeClusterSnapshot(rec, crdt, topic, p, attemptSignal) {
 		if (rec.mergePending.has(topic) && typeof p.load === 'function') merge(await load());
 		const current = getState();
 		if (current === null) return false;
-		result = await p.store(topic, current);
+		result = await _save(rec, topic, () => p.store(topic, current));
 	}
 	if (result !== false && !signal.aborted) rec.mergePending.delete(topic);
 	return result;
@@ -893,8 +999,10 @@ function _queueDocUpdate(ctx, rec, name, bytes, mountId, owner) {
 	};
 	// The caller awaits the decision only after its guard allowed the edit.
 	waiter?.promise.catch(() => {});
-	try { queueDocEdit(rec, name, edit); }
-	catch (error) {
+	try {
+		if (_writesEnded()) throw new LiveError('UNAVAILABLE', 'Server is shutting down');
+		queueDocEdit(rec, name, edit);
+	} catch (error) {
 		_notifyDocRefusal(ws, platform, rec, name, mountId, /** @type {LiveError} */ (error), true);
 		throw error;
 	}
@@ -1042,7 +1150,10 @@ export function _crdtRegister(kind, config) {
 				limits: { maxUpdateBytes, maxDocumentBytes, gc: cfg.gc },
 				refusal: _docRefusalError,
 				generations: new Map(),
-				committing: new Map(),
+				// Calls of the app's storage that have not settled.
+				writes: new Map(),
+				// Documents whose last write met the lease of another worker.
+				waiting: new Set(),
 				admissions: new Map(),
 				syncSnapshots: new Set(),
 				broadcast: _publishUpdate,
@@ -1068,6 +1179,7 @@ export function _crdtRegister(kind, config) {
 					store: async (topic, bytes, options) => {
 						const p = rec.current.persist;
 						if (!p || typeof p.store !== 'function') return;
+						rec.waiting.delete(topic);
 						const crdt = rec.platform?.crdt;
 						if (crdt && _localAdmissionOnly(rec.current)) return false;
 						if (typeof crdt?.persistWithLease === 'function' ||
@@ -1075,7 +1187,7 @@ export function _crdtRegister(kind, config) {
 							typeof crdt?.acquirePersist === 'function') {
 							return _storeClusterSnapshot(rec, crdt, topic, p, options?.signal ?? NEVER_ABORTED);
 						}
-						return p.store(topic, bytes);
+						return _save(rec, topic, () => p.store(topic, bytes));
 					}
 				},
 				debounceWait: cfg.debounceWait,
@@ -1086,7 +1198,10 @@ export function _crdtRegister(kind, config) {
 				maxDocumentBytes,
 				maxUpdateBytes,
 				onError: (err, info) => {
-					if (err === LEASE_BUSY) return;
+					if (err === LEASE_BUSY) {
+						rec.waiting.add(info.topic);
+						return;
+					}
 					const handler = rec.current.onError;
 					// Observe the original failure before the application can mutate info.
 					emitRuntimeFailure({

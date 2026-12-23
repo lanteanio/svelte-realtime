@@ -71,6 +71,8 @@ let _resumeScheduler = null;
 let _onPlatformReplaced = null;
 /** @type {((platform: any) => Promise<void> | void) | null} shorten room instance leases on graceful shutdown. */
 let _shutdownRooms = null;
+/** @type {((signal?: AbortSignal | null) => Promise<void>) | null} */
+let _saveDocuments = null;
 /** @type {(() => void) | null} report events whose watchers never loaded, once the drain is over. */
 let _reportEarlyEvents = null;
 /** @type {Promise<ShutdownDrainResult> | null} latched so concurrent shutdown calls share one run. */
@@ -339,12 +341,13 @@ function _activateDevPlatform(platform) {
  * @param {() => void} stopScheduler
  * @param {(platform: any) => void} resumeScheduler
  */
-export function _installLifecycle(stopScheduler, resumeScheduler, onPlatformReplaced = null, shutdownRooms = null, reportEarlyEvents = null) {
+export function _installLifecycle(stopScheduler, resumeScheduler, onPlatformReplaced = null, shutdownRooms = null, reportEarlyEvents = null, saveDocuments = null) {
 	_stopScheduler = stopScheduler;
 	_resumeScheduler = resumeScheduler;
 	_onPlatformReplaced = onPlatformReplaced;
 	_shutdownRooms = shutdownRooms;
 	_reportEarlyEvents = reportEarlyEvents;
+	_saveDocuments = saveDocuments;
 }
 
 /**
@@ -453,6 +456,9 @@ export function onShutdown(handler, options) {
 export function _onRelease(handler) {
 	return _register(handler, undefined, true);
 }
+
+/** Whether these hooks run in the development server of Vite. */
+export const _isViteDev = () => _IS_DEV && Boolean(globalThis.__uws_dev_platform);
 
 /** Tells one evaluation of the dev hooks from the next. Always 0 in production. */
 export function _currentEvaluation() {
@@ -754,6 +760,10 @@ async function _doDrain(ctx, generation = 0) {
 			attributes: { ...drain }
 		});
 	} catch { /* Telemetry must not prevent teardown. */ }
+	// Before the rooms: a visitor keeps a seat for a few seconds only from there on.
+	if (_saveDocuments) {
+		try { await _saveDocuments(ctx.signal); } catch (err) { reportTeardownFailure(err); }
+	}
 	// Peer requests can still disconnect sockets while handlers drain.
 	if (_shuttingDown) _stopRevocationChannels();
 	// Shorten room instance leases to the 5-second reconnect grace window while
