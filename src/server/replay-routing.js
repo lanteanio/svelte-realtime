@@ -217,6 +217,8 @@ const _AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 // Set by the first shared/asynchronous buffer: it lives outside this
 // process, so other processes read and write it too.
 let _sharedBuffer = false;
+/** The last store that was looked at and is not shared. @type {any} */
+let _localBuffer = null;
 
 /**
  * Mark a shared/external replay backend proactively so unresolved factories
@@ -225,7 +227,7 @@ let _sharedBuffer = false;
  * @param {any} replay
  */
 function _observeReplayBuffer(replay) {
-	if (_sharedBuffer || !replay || typeof replay !== 'object') return;
+	if (_sharedBuffer || replay === _localBuffer || !replay || typeof replay !== 'object') return;
 	const deliver = typeof replay.publishOutcome === 'function' ? replay.publishOutcome : replay.publish;
 	if (
 		replay.shared === true
@@ -234,7 +236,7 @@ function _observeReplayBuffer(replay) {
 	) {
 		_sharedBuffer = true;
 		_reportUnresolved();
-	}
+	} else _localBuffer = replay;
 }
 
 /**
@@ -663,6 +665,7 @@ export function _resetReplayRouting() {
 	_replayUnbufferedTopics.clear();
 	_hasNameRules = _hasProjectedReplay = false;
 	_sharedBuffer = false;
+	_localBuffer = null;
 	_forgetUnresolvedReplay();
 	_replayMissingWarned.clear();
 	_implicitReplayTopics.clear();
