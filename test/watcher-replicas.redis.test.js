@@ -7,7 +7,7 @@ import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
 import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pubsub';
-import { __register, __registerDerived, __registerEffect, _prepareHmr, live, realtime, setBus } from '../src/server.js';
+import { __register, __registerDerived, __registerEffect, _prepareHmr, live, publish, realtime, setBus } from '../src/server.js';
 import { receive, stop, clear } from './helpers/replica-process.mjs';
 
 const replica = new URL('./helpers/watcher-replica.mjs', import.meta.url);
@@ -71,6 +71,48 @@ it.skipIf(!process.env.REDIS_URL)('does not reload a stream while another server
 		await expect.poll(() => received).toBe(30);
 		expect(loads).toBe(1);
 		await expect.poll(() => loads, { timeout: 5000 }).toBe(2);
+	} finally {
+		socket?.close();
+		await stop(publisher);
+		await server?.close();
+		await bus.deactivate();
+		await redis.quit();
+		setBus(null);
+		await clear(name);
+	}
+}, 45000);
+
+it.skipIf(!process.env.REDIS_URL)('keeps a row that another server publishes while a reload reads', async () => {
+	const name = 'watchers_' + randomBytes(10).toString('hex');
+	const publisher = fork(replica, [name, 'pubsub', 'leader'], { execArgv: [] });
+	const redis = createRedisClient({ url: process.env.REDIS_URL, keyPrefix: name + ':', autoShutdown: false });
+	const bus = createPubSubBus(redis, { platformContract: TEST_PLATFORM_CONTRACT });
+	const received = [], refreshed = [];
+	let runs = 0, server, socket;
+	__register('reload/orders', live.public(live.stream(name + ':orders', async ctx => {
+		if (!ctx.rerun) return [];
+		// The write comes after this read, on the other server.
+		const id = ++runs;
+		await call(publisher, 'publish', id);
+		await expect.poll(() => received, { timeout: 5000 }).toContain(id);
+		return id === 1 ? [] : [1];
+	}, { merge: 'latest', invalidateOn: name + ':import' })));
+	try {
+		expect(await receive(publisher)).toBe('ready');
+		server = await createTestServer({ handler: realtime({ bus }) });
+		socket = new WebSocket(server.wsUrl);
+		socket.onmessage = ({ data }) => {
+			const frame = JSON.parse(data);
+			if (frame.event === 'created') received.push(frame.data);
+			if (frame.event === 'refreshed') refreshed.push(frame.data);
+			if (frame.event === 'load') received.push('loaded');
+		};
+		await once(socket, 'open');
+		socket.send(JSON.stringify({ rpc: 'reload/orders', id: 'load', stream: true }));
+		await expect.poll(() => received).toEqual(['loaded']);
+		publish(name + ':import', 'done', {});
+		await expect.poll(() => refreshed, { timeout: 10000 }).toEqual([[1, 2]]);
+		expect(runs).toBe(2);
 	} finally {
 		socket?.close();
 		await stop(publisher);

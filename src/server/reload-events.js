@@ -1,0 +1,103 @@
+// @ts-check
+import { _watchedTopics } from './state.js';
+import { changesRows, mergeEvents } from '../shared/merge.js';
+
+/** The limits of what a client keeps while its first answer is due. */
+const _EVENTS_MAX = 1024;
+const _BYTES_MAX = 4 * 1024 * 1024;
+
+/** @type {Map<string, Set<ReloadEvents>>} */
+const _running = new Map();
+let _isOwnReload = false;
+
+/** The events of a topic from the start of a reload on, as they went out. */
+export class ReloadEvents {
+	#topic;
+	/** @type {{ event: string, json: string }[]} */
+	#kept = [];
+	#bytes = 0;
+	#hasDropped = false;
+	/** The application or another server replaced the whole list meanwhile. */
+	replaced = false;
+
+	/** @param {string} topic */
+	constructor(topic) {
+		this.#topic = topic;
+		let set = _running.get(topic);
+		if (!set) _running.set(topic, set = new Set());
+		set.add(this);
+		_watchedTopics.add(topic);
+	}
+
+	/** Whether the loader can have missed something. @param {string} merge */
+	hasChanges(merge) {
+		return this.replaced || this.#hasDropped || this.#kept.some(({ event }) => changesRows(event, merge));
+	}
+
+	/** @param {string} event @param {string | undefined} json */
+	add(event, json) {
+		if (event === 'refreshed') this.replaced = true;
+		else if (json !== undefined) {
+			this.#kept.push({ event, json });
+			this.#bytes += json.length;
+			while (this.#kept.length > _EVENTS_MAX || this.#bytes > _BYTES_MAX) {
+				this.#bytes -= /** @type {any} */ (this.#kept.shift()).json.length;
+				this.#hasDropped = true;
+			}
+		}
+	}
+
+	/** Start over, and return a function that puts the events so far back in front. */
+	restart() {
+		const { replaced } = this;
+		const kept = this.#kept;
+		this.replaced = false;
+		this.#kept = [];
+		this.#bytes = 0;
+		return () => {
+			const later = this.#kept;
+			this.replaced ||= replaced;
+			this.#kept = [];
+			this.#bytes = 0;
+			for (const { event, json } of kept.concat(later)) this.add(event, json);
+		};
+	}
+
+	/** @param {any} rows @param {any} options The options of the stream @returns {any} */
+	putOn(rows, options) {
+		return mergeEvents(rows, this.#kept, options);
+	}
+
+	/** @param {(topic: string) => void} forget Forgets a topic without other watchers */
+	end(forget) {
+		const set = _running.get(this.#topic);
+		set?.delete(this);
+		if (set?.size === 0) {
+			_running.delete(this.#topic);
+			forget(this.#topic);
+		}
+	}
+}
+
+/** @param {string} topic */
+export const _isReloading = topic => _running.has(topic);
+
+/**
+ * Broadcast the result of a reload. A reload that its publication triggers, or
+ * that runs next to it for another stream, still has its own reason to finish.
+ * @param {() => void} send
+ */
+export function _publishRows(send) {
+	_isOwnReload = true;
+	try { send(); } finally { _isOwnReload = false; }
+}
+
+/** An event went out to the viewers of this server. @param {string} topic @param {string} event @param {any} data */
+export function _noteReloadEvent(topic, event, data) {
+	const reloads = _running.get(topic);
+	if (!reloads || (_isOwnReload && event === 'refreshed')) return;
+	let json;
+	// The adapter could not have sent it either.
+	try { json = JSON.stringify(data); } catch { return; }
+	for (const reload of reloads) reload.add(event, json);
+}

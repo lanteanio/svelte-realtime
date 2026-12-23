@@ -93,6 +93,16 @@ onError: (err, ctx, topic) => {
 }
 ```
 
+### Changes during a reload
+
+A row that is created, changed or deleted while the loader of a reload runs may be missing from what the loader has read. The server notices such events and runs the loader once more. One `staleAfterMs` window or `invalidateOn` trigger therefore costs at most two loader runs.
+
+If the topic is still busy during the second run, the server puts these events on top of the result before it broadcasts `refreshed`. It keeps the newest 1,024 events, up to 4 MiB. On a busy `latest` stream, an event that your loader returns with other fields or values is then listed twice.
+
+With several servers, an event counts when it reaches the server that runs the loader before that server broadcasts the result. A change made on another server in the last moments before the broadcast can still be missing there until the row changes again or the next reload.
+
+When another server or your own `refreshed` event replaces the list during a `staleAfterMs` reload, the result of that reload is not sent.
+
 ## Topic-driven invalidation
 
 For changes such as bulk operations or server-side recomputation, declare an `invalidateOn` pattern to reload live streams after a matching application publication:
@@ -115,7 +125,7 @@ Matching several patterns triggers one reload on the publishing worker, even whe
 
 Reloads use a current subscriber's `ctx` and arguments. As with the staleness watchdog, the server skips subscribers refused with `UNAUTHENTICATED` or `FORBIDDEN`. It applies the configured initial `transform` and publishes `refreshed` on the stream's topic. The client replaces its entire state.
 
-Several matching patterns still count as one publication per stream and topic. Matches during a reload schedule a single extra read, even if the reload fails. The server queues no events and skips the extra read during shutdown or after the last subscriber leaves.
+Several matching patterns still count as one publication per stream and topic. Matches during a reload schedule a single extra reload, even if the first one fails. The server queues no events and skips the extra read during shutdown or after the last subscriber leaves.
 
 A reload cannot trigger itself, directly or through other reloads. A `refreshed` event never triggers invalidation.
 

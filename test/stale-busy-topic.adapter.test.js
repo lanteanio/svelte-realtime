@@ -92,14 +92,16 @@ it('keeps one timer after an event that arrives while the loader of a reload run
 	load.resolve();
 	load = null;
 	await pass(0);
+	// The loader has read before the event went out, so it reads once more.
+	expect(loads).toBe(3);
 	for (let i = 0; i < 50; i++) {
 		ctx.publish(topic, 'created', { id: i });
 		await pass(WINDOW / 10);
 	}
-	expect(loads).toBe(2);
+	expect(loads).toBe(3);
 	expect(watchdogs()).toBe(1);
 	await pass(WINDOW * 3);
-	expect(loads).toBe(5);
+	expect(loads).toBe(6);
 });
 
 it.each([['back', -1], ['forward', 1]])('reloads a silent topic within the window when the clock is set %s', async (_name, sign) => {

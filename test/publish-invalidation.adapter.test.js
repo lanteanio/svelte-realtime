@@ -151,6 +151,29 @@ it.each([false, true])('breaks feedback through a busy watcher on the same topic
 	expect(order).toEqual(independent ? ['b', 'a', 'b', 'a'] : ['b', 'a', 'b']);
 });
 
+it('does not run the loader once more for a change during a reload when the server shuts down', async () => {
+	const hooks = await start();
+	const read = Promise.withResolvers();
+	const gate = Promise.withResolvers();
+	let loads = 0;
+	__register('late/list', live.public(live.stream('late:list', async () => {
+		if (loads++ > 0) {
+			read.resolve();
+			await gate.promise;
+		}
+		return loads;
+	}, { merge: 'set', invalidateOn: 'late:import' })));
+	const feed = subscribe('late/list');
+	await expect.poll(() => get(feed)).toBe(1);
+	publish('late:import', 'done', {});
+	await read.promise;
+	publish('late:list', 'set', 5);
+	await hooks.shutdown({ platform: server.platform });
+	gate.resolve();
+	await new Promise(resolve => setTimeout(resolve, 20));
+	expect(loads).toBe(2);
+});
+
 it.each(['shutdown', 'unsubscribe'])('skips the pending reload after %s', async action => {
 	const { hooks, loads, notify, release } = await gateReload();
 	notify();

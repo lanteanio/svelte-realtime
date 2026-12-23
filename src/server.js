@@ -1,6 +1,7 @@
 // @ts-check
 import { fatal, wireAssertionMetrics } from './shared/assert.js';
 import { isPage } from './shared/merge.js';
+import { ReloadEvents, _publishRows } from './server/reload-events.js';
 import { restartSnapshots, startSnapshots } from './server/aggregate-snapshot.js';
 import {
 	monotonicNow,
@@ -111,7 +112,7 @@ import { _createFlagCell, _storeFlag } from './server/flag-value.js';
 import { startWatcherSources, stopWatcherSources, refreshWatcherSources } from './server/watcher-sources.js';
 import { _publishTransformedAndRedacted, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
-import { _pruneWatchedTopic, _unwatchDerived, _reopenDerived, _stopDerivedEntry, _stopEffectEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, _deliverEarly, _deliverRestored, installReactive, _dropHeld } from './server/reactive.js';
+import { _pruneWatchedTopic, _unwatchDerived, _reopenDerived, _stopDerivedEntry, _stopEffectEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, _deliverEarly, _deliverRestored, installReactive, _dropHeld, _forgetWatchedTopic } from './server/reactive.js';
 import { _validateLaneTimeout } from './server/work-lane.js';
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtCurrentConfigs, _saveDocsOnShutdown, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothDropForReload, _smoothRestoreForReload, _smoothLiteralTopics, installSmooth } from './server/smooth.js';
@@ -1089,6 +1090,43 @@ async function _rerunStreamLoader(topic, bindings, kind) {
 	}
 }
 
+/**
+ * Load the rows of a reload and broadcast them. What goes out on the topic
+ * while the loader runs can be missing from what it read, and `refreshed`
+ * replaces the whole list. So the loader then runs once more, and never more
+ * often than that: events of the second run are put on top of its rows. When
+ * that run fails or is held back, they go on top of the first result.
+ *
+ * @param {string} topic
+ * @param {Map<any, Map<any, any>>} bindings
+ * @param {'invalidateOn' | 'staleAfterMs'} kind
+ * @param {() => boolean} [isFollowed] Whether another reload is due after this one
+ */
+async function _reloadStream(topic, bindings, kind, isFollowed) {
+	const events = new ReloadEvents(topic);
+	// A list that something else has replaced meanwhile is not stale any more.
+	const isDone = () => kind === 'staleAfterMs' && events.replaced;
+	try {
+		let run = await _rerunStreamLoader(topic, bindings, kind);
+		if (!run || run.fallback) return run;
+		if (events.hasChanges(run.fn.__streamOptions.merge) && !isDone() && !isFollowed?.() && !_isShuttingDown()) {
+			const putBack = events.restart();
+			let again = null;
+			try {
+				again = await _rerunStreamLoader(topic, bindings, kind);
+			} catch (failure) {
+				await _reportReloadFailure(failure, null, topic);
+			}
+			if (again && !again.fallback) run = again;
+			else putBack();
+		}
+		if (!isDone()) _publishReload(run.fn, topic, run.platform, run.result, events);
+		return run;
+	} finally {
+		events.end(_forgetWatchedTopic);
+	}
+}
+
 /** Carries a re-run's error together with the ctx and stream it ran under. */
 class _RerunFailure {
 	/** @param {any} err @param {any} ctx @param {any} fn */
@@ -1122,8 +1160,9 @@ function _reportReloadFailure(failure, run, topic) {
  * @param {string} topic
  * @param {any} platform
  * @param {any} result
+ * @param {ReloadEvents} events Published since the loader started, already projected and redacted
  */
-function _publishReload(fn, topic, platform, result) {
+function _publishReload(fn, topic, platform, result, events) {
 	const paginated = isPage(result);
 	let finalData = paginated ? result.data : result;
 	const initTransform = /** @type {any} */ (fn).__streamTransform;
@@ -1138,9 +1177,10 @@ function _publishReload(fn, topic, platform, result) {
 		finalData = _redactOrDrop(topic, finalData);
 		if (finalData === REDACT_DROP) return;
 	}
+	finalData = events.putOn(finalData, fn.__streamOptions);
 	// Copy only the page controls. A loader's toJSON could restore raw rows.
 	if (paginated) finalData = { data: finalData, hasMore: result.hasMore, cursor: result.cursor };
-	try { _platformPublish(platform, topic, 'refreshed', finalData, UNSEQUENCED); } catch {}
+	try { _publishRows(() => _platformPublish(platform, topic, 'refreshed', finalData, UNSEQUENCED)); } catch {}
 }
 
 /**
@@ -1270,9 +1310,11 @@ function _invalidationReload(watcher, pendingOrigin) {
 		let run = null;
 		let heldBack = false;
 		try {
-			run = await _rerunStreamLoader(watcher.topic, watcher.bindings, 'invalidateOn');
-			if (run?.fallback) heldBack = true;
-			else if (run) _publishReload(run.fn, watcher.topic, run.platform, run.result);
+			// What was published up to here leaves in a microtask. It is out before
+			// the loader starts, so it does not count as an event of this reload.
+			await null;
+			run = await _reloadStream(watcher.topic, watcher.bindings, 'invalidateOn', () => watcher.pending !== null);
+			heldBack = run?.fallback === true;
 		} catch (failure) {
 			heldBack = failure instanceof _RerunFailure && _retriesFailure(failure.fn, failure.err);
 			// What the reporter publishes belongs to this reload until the reporter
@@ -1377,8 +1419,7 @@ async function _staleReload(topic) {
 	/** @type {any} */
 	let run = null;
 	try {
-		run = await _rerunStreamLoader(topic, entry.bindings, 'staleAfterMs');
-		if (run && !run.fallback) _publishReload(run.fn, topic, run.platform, run.result);
+		run = await _reloadStream(topic, entry.bindings, 'staleAfterMs');
 	} catch (failure) {
 		_reportReloadFailure(failure, run, topic);
 	} finally {

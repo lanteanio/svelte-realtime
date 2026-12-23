@@ -160,3 +160,85 @@ export function rebuildIndex(value, index, merge, defaultKey) {
 	}
 	return flags;
 }
+
+/** The events that change the rows of a keyed stream. A client ignores any other. @type {Record<string, string[]>} */
+const ROW_EVENTS = {
+	crud: ['created', 'updated', 'deleted'],
+	presence: ['join', 'update', 'leave', 'set'],
+	cursor: ['update', 'remove', 'set']
+};
+
+/** @param {string} event @param {string} merge */
+export const changesRows = (event, merge) => ROW_EVENTS[merge]?.includes(event) ?? true;
+
+/** The JSON of a value, the same for every order of its fields. @param {any} value */
+function sortedJson(value) {
+	return JSON.stringify(value, (_, held) => held === null || typeof held !== 'object' || Array.isArray(held) ? held
+		: Object.fromEntries(Object.keys(held).sort().map(name => [name, held[name]])));
+}
+
+/**
+ * Put published events on top of the rows of a loader, with the result that a
+ * client gets when it merges them one by one into those rows. The client cuts
+ * the list to `max` itself.
+ * @param {any} value
+ * @param {{ event: string, json: string }[]} events The data as it went out
+ * @param {{ merge: string, key?: string, prepend?: boolean, rowVersion?: string | null }} options
+ * @returns {any}
+ */
+export function mergeEvents(value, events, { merge, key = 'id', prepend = false, rowVersion = null }) {
+	if (events.length === 0) return value;
+	if (merge === 'set') return JSON.parse(events[events.length - 1].json);
+	if (merge === 'latest') {
+		// Nothing but its content tells whether the loader has read an event.
+		const read = new Map();
+		const rows = Array.isArray(value) ? value.slice() : [];
+		for (const row of rows) {
+			const content = sortedJson(row);
+			read.set(content, (read.get(content) ?? 0) + 1);
+		}
+		for (const { json } of events) {
+			const data = JSON.parse(json);
+			const content = sortedJson(data);
+			const left = read.get(content);
+			if (left) read.set(content, left - 1);
+			else rows.push(data);
+		}
+		return rows;
+	}
+	const field = mergeKeyField(merge, key);
+	/** @type {Map<any, any>} */
+	const rows = new Map();
+	/** @type {Map<any, any>} */
+	const front = new Map();
+	/** Presence entries that an update made before their join. */
+	const early = new Set();
+	const fill = (/** @type {any} */ list) => {
+		rows.clear();
+		early.clear();
+		if (Array.isArray(list)) for (const row of list) if (row?.[field] !== undefined) rows.set(row[field], row);
+	};
+	fill(value);
+	for (const { event, json } of events) {
+		if (!changesRows(event, merge)) continue;
+		const data = JSON.parse(json);
+		if (event === 'set') { fill(data); continue; }
+		const id = data?.[field];
+		if (id === undefined) continue;
+		const list = front.has(id) ? front : rows;
+		const held = list.get(id);
+		if (event === 'deleted' || event === 'leave' || event === 'remove') {
+			if (merge !== 'crud' || !isStaleRow(rowVersion, data, held, true)) { list.delete(id); early.delete(id); }
+		} else if (merge === 'crud') {
+			if (isStaleRow(rowVersion, data, held)) continue;
+			if (held !== undefined) list.set(id, data);
+			else if (event === 'created') (prepend ? front : rows).set(id, data);
+		} else if (merge === 'presence' && event === 'update') {
+			// The publisher and its count order the updates and are no fields of the entry.
+			const { _p, _n, ...fields } = data;
+			if (held === undefined) early.add(id);
+			rows.set(id, { ...held, ...fields });
+		} else rows.set(id, early.delete(id) ? { ...data, ...held } : data);
+	}
+	return Array.from(front.values()).reverse().concat(Array.from(rows.values()));
+}

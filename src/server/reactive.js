@@ -11,6 +11,7 @@ import { WATCHERS, _earlyReceivers, _erasedUntil, _eraseEarly, _keepEarly, _keep
 import { _loadForEvents } from './lazy.js';
 import { _getBus, _registerBusRelaySync, COALESCED_RELAY_AVAILABLE } from './bus.js';
 import { releaseWatcherSource, refreshWatcherSources } from './watcher-sources.js';
+import { _isReloading, _noteReloadEvent } from './reload-events.js';
 import { _getCtxHelpers, _buildCtx } from './ctx.js';
 import { _carriesLock, _outsideLocks } from './lock-signal.js';
 import { CALL_PATH } from './registration.js';
@@ -1253,6 +1254,7 @@ function _wrapPlatformPublish(platform) {
 		let logical;
 		try { logical = input ? input.data : resolve ? resolve(data) : data; }
 		catch (error) { return _reportWatcherFailure(topic, error); }
+		if (watched && !input && only === null) _noteReloadEvent(topic, event, logical);
 		if (waited) keepForWatchers(topic, event, logical, input?.notice);
 		if (!watched) return;
 
@@ -2479,7 +2481,12 @@ export function _unwatchDerived(instance) {
  */
 export function _pruneWatchedTopic(src) {
 	releaseWatcherSource(src);
-	if (!_derivedBySource.has(src) && !_effectBySource.has(src) && !_webhookOutBySource.has(src) && !_aggregateBySource.has(src)) {
+	_forgetWatchedTopic(src);
+}
+
+/** @param {string} src */
+export function _forgetWatchedTopic(src) {
+	if (!_derivedBySource.has(src) && !_effectBySource.has(src) && !_webhookOutBySource.has(src) && !_aggregateBySource.has(src) && !_isReloading(src)) {
 		_watchedTopics.delete(src);
 	}
 }
