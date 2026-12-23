@@ -2828,7 +2828,6 @@ live.stream = function stream(topic, initFn, options) {
 	}
 	if (replay) {
 		/** @type {any} */ (initFn).__replay = typeof replay === 'object' ? replay : {};
-		_noteReplayStream(initFn);
 		// Auto-routing registry: static topics register at declaration time so
 		// any publisher (RPC handler, cron tick, derived watcher, etc.) gets
 		// auto-routed through `platform.replay.publish` on first publish.
@@ -2847,6 +2846,7 @@ live.stream = function stream(topic, initFn, options) {
 	/** @type {any} */ (initFn).__isStream = true;
 	/** @type {any} */ (initFn).__isLive = true;
 	/** @type {any} */ (initFn).__streamScope = scope;
+	_noteReplayStream(initFn);
 	/** @type {any} */ (initFn).__streamTopic = topic;
 	/** @type {any} */ (initFn).__streamOptions = merged;
 	const note = transform || _piiRedactor

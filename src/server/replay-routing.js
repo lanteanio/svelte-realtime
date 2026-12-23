@@ -190,16 +190,19 @@ function _refuseSharedReplay() {
 }
 
 /**
- * Streams declared with replay until the server starts. A build registers only
- * loaders, although the modules of these streams are loaded by then.
- * @type {Set<any> | null}
+ * Shared streams declared with replay. A build registers only loaders, so the
+ * registry does not show the streams of modules that are loaded.
+ * @type {Set<any>}
  */
-let _declaredReplay = _IS_DEV ? null : new Set();
+const _sharedReplayStreams = new Set();
 
-/** @param {any} fn */
+/** @param {any} fn a declared stream, with its scope */
 export function _noteReplayStream(fn) {
-	_declaredReplay?.add(fn);
+	if (fn.__replay && fn.__streamScope === 'shared') _sharedReplayStreams.add(fn);
 }
+
+/** Whether an event of this topic would go to a buffer that mixes tenants. @param {string} topic @param {any} replay */
+const _isMixed = (topic, replay) => topic.charCodeAt(0) === 64 && _mixesTenants(replay) && _isSharedTopic(topic);
 
 /** Whether a stream shares a buffer between tenants because the app asked for replay. @param {any} fn */
 const _sharesReplay = (fn) => fn?.__streamScope === 'shared' && fn.__replay && !fn.__implicitReplay;
@@ -242,10 +245,8 @@ function _observeReplayBuffer(replay) {
  */
 export function _inspectReplayOwners(platform) {
 	const replay = platform?.replay;
-	const declared = _declaredReplay;
-	_declaredReplay = null;
 	if (_mixesTenants(replay)) {
-		for (const fn of declared ?? registry.values()) if (_sharesReplay(fn)) throw _refuseSharedReplay();
+		for (const streams of [_sharedReplayStreams, registry.values()]) for (const fn of streams) if (_sharesReplay(fn)) throw _refuseSharedReplay();
 	}
 	if (!_hasNameRules || typeof replay?.publish !== 'function' || platform[WRAPPED_FOR_REPLAY]) return;
 	_observeReplayBuffer(replay);
@@ -344,7 +345,9 @@ export function _hasReplayRouting() {
 export function _wouldReplayPublish(platform, topic, logical) {
 	if (!_hasAnyReplay) return false;
 	const replay = platform && /** @type {any} */ (platform).replay;
-	if (!replay || typeof replay.publish !== 'function' || /** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
+	if (!replay || typeof replay.publish !== 'function') return false;
+	// A wrapped platform stores by itself, but the refusal of a mixed buffer is ours.
+	if (/** @type {any} */ (platform)[WRAPPED_FOR_REPLAY] && !_isMixed(topic, replay)) return false;
 	if (logical !== undefined) {
 		return _replayEligibleTopics.has(logical) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic)) || _isReplayName(logical);
 	}
@@ -507,7 +510,7 @@ function _publishReplayCandidate(platform, topic, event, data, logical, register
 	_observeReplayBuffer(replay);
 	_noteUnknownOwners();
 	if (!stored) return false;
-	if (topic.charCodeAt(0) === 64 && _mixesTenants(replay) && _isSharedTopic(topic) && topic !== _ownedTopic && !_implicitReplayTopics.has(logical)) throw _refuseSharedReplay();
+	if (_isMixed(topic, replay) && topic !== _ownedTopic && !_implicitReplayTopics.has(logical)) throw _refuseSharedReplay();
 	if (/** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
 	return _dispatchReplay(platform, replay, topic, event, data, options);
 }
@@ -672,4 +675,5 @@ export function _forgetUnresolvedReplay() {
 	_unresolvedFactories.clear();
 	_unresolvedReported.clear();
 	_notedStreams = new WeakSet();
+	_sharedReplayStreams.clear();
 }

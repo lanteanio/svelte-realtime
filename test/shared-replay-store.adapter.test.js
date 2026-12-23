@@ -7,7 +7,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
 import {
-	__register, __registerAggregate, __registerDerived, _prepareHmr, _resetAggregates, _resetLifecycle, _resetReplayRouting, live, realtime, setBus, setCronPlatform
+	WRAPPED_FOR_REPLAY, __register, __registerAggregate, __registerDerived, _prepareHmr, _resetAggregates, _resetLifecycle, _resetReplayRouting, live, realtime,
+	setBus, setCronPlatform
 } from '../src/server.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
 import { _resetOwnerForTests } from '../src/server/room-owner.js';
@@ -37,12 +38,13 @@ afterEach(async () => {
 /** The buffer of the adapter, with the erasure of a durable store. */
 const store = (extra = { purgeUser: async () => 0 }) => Object.assign(createReplay({ size: 10 }), extra);
 
-async function start({ replay, tenants = true, late = false }) {
+async function start({ replay, tenants = true, late = false, wrapped = false }) {
 	const hooks = realtime(tenants ? { tenant: user => user?.tenant ?? null } : {});
 	server = await createTestServer({ handler: {
 		...hooks,
 		upgrade: () => ({ id: 'ann', tenant: tenants ? 'a' : undefined }),
 		async init(ctx) {
+			if (wrapped) ctx.platform[WRAPPED_FOR_REPLAY] = true;
 			if (!late) ctx.platform.replay = replay;
 			await hooks.init(ctx);
 			ctx.platform.replay = replay;
@@ -98,6 +100,13 @@ it('refuses a publish to a shared stream and stores nothing, while tenant stream
 	expect(await call('shared/post')).toMatchObject({ ok: false, code: 'VALIDATION' });
 	expect(await call('shared/batch')).toMatchObject({ ok: false, code: 'VALIDATION' });
 	expect(stored.mock.calls.map(([, topic]) => topic)).toEqual(['@t/a/notes']);
+});
+
+it('refuses a shared topic behind other entries of a batch when the platform stores by itself', async () => {
+	kinds.stream();
+	__register('shared/batch', live.public((ctx) => { ctx.shared.batch([{ topic: 'free', event: 'created', data: { id: 1 } }, { topic: 'gallery', event: 'created', data: { id: 1 } }]); }));
+	const call = await start({ replay: store(), late: true, wrapped: true });
+	expect(await call('shared/batch')).toMatchObject({ ok: false, code: 'VALIDATION' });
 });
 
 it.each([

@@ -68,7 +68,7 @@ const RUNNER = `
 `;
 
 /** @param {Record<string, string>} files @param {string} body */
-async function runBuilt(files, body) {
+async function runBuilt(files, body, mode = 'production') {
 	const { root } = project(files);
 	writeFileSync(join(root, 'src/hooks.ws.js'), "import { realtime } from 'svelte-realtime/server'; export const { init, open, message, close, unsubscribe } = realtime();");
 	writeFileSync(join(root, 'entry.js'), "export { publish, realtime, setCronPlatform, _activateDerived } from 'svelte-realtime/server';");
@@ -77,7 +77,7 @@ async function runBuilt(files, body) {
 		build: { ssr: true, rollupOptions: { input: { index: join(root, 'entry.js') } } }
 	});
 	writeFileSync(join(root, 'run.mjs'), RUNNER + body);
-	return run(process.execPath, [join(root, 'run.mjs')], { cwd: process.cwd(), env: { ...process.env, NODE_ENV: 'production' } });
+	return run(process.execPath, [join(root, 'run.mjs')], { cwd: process.cwd(), env: { ...process.env, NODE_ENV: mode } });
 }
 
 describe('a built server nobody has called yet', () => {
@@ -248,6 +248,8 @@ describe('a built server nobody has called yet', () => {
 	it.each([
 		['string topic', "live.stream('gallery', () => [], { scope: 'shared', replay: true })", true],
 		['topic function', "live.stream((ctx, id) => 'gallery:' + id, () => [], { scope: 'shared', replay: true })", true],
+		['derived stream beside another stream', "live.derived(['source'], () => 1, { topic: 'gallery', scope: 'shared', replay: true }); export const notes = live.stream('notes', () => [], { replay: true })", true],
+		['aggregate beside another stream', "live.aggregate('source', { n: { init: () => 0, reduce: n => n + 1 } }, { topic: 'gallery', scope: 'shared', replay: true, forget: 'retain' }); export const notes = live.stream('notes', () => [], { replay: true })", true],
 		['room with an owner', "live.room({ scope: 'shared', topic: (ctx, id) => 'stage:' + id, init: () => [], presence: ctx => ({ id: ctx.user.id }), owner: true })", false],
 		['tenant stream', "live.stream('notes', () => [], { replay: true })", false]
 	])('does not start with shared replay on a store that erases by plain user id: %s', async (_name, declaration, refused) => {
@@ -259,6 +261,32 @@ describe('a built server nobody has called yet', () => {
 			process.exit(0);
 		`);
 		expect(stdout.trim().split('\n').at(-1)).toBe(refused ? 'VALIDATION' : 'started');
+	}, 30_000);
+
+	it('refuses such a store at every start, also without NODE_ENV', async () => {
+		const { stdout } = await runBuilt({ 'g.js': "export const g = live.stream('gallery', () => [], { scope: 'shared', replay: true });" }, `
+			replay.purgeUser = async () => 0;
+			const outcomes = [], authorizeDelivery = () => true;
+			let installed = 0;
+			const attempt = async (platform) => {
+				const hooks = realtime({ tenant: user => user?.tenant ?? null, authorizeDelivery });
+				try { await hooks.init({ platform }); outcomes.push('started'); } catch (error) { outcomes.push(error.code ?? error.message); }
+			};
+			const server = await createTestServer({ handler: { async init({ platform }) {
+				platform.authorizeDelivery = () => { installed++; };
+				platform.replay = replay;
+				await attempt(platform);
+				await attempt(platform);
+				replay.sharedParticipantKeys = true;
+				await attempt(platform);
+				replay.sharedParticipantKeys = false;
+				await attempt(platform);
+			} } });
+			// The adapter forgets the delivery policy of a start that failed.
+			console.log(outcomes.join(), installed);
+			process.exit(0);
+		`, '');
+		expect(stdout.trim().split('\n').at(-1)).toBe('VALIDATION,VALIDATION,started,VALIDATION 3');
 	}, 30_000);
 
 	it('does not start without a module that redacts, and starts without one that only replays', async () => {
