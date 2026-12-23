@@ -76,7 +76,7 @@ Shared participant keys distinguish equal user IDs from different tenants. A sha
 
 - Use `getIdentityKey(ctxOrSocket, { scope: 'shared' })` when server code needs to compute the same participant key used on shared surfaces.
 - `MultiplayerRoom` reads the server-assigned `self` key reported on shared room streams so `me`, `others`, `typing`, `selections`, and `isOwner` work without client-side key formatting, even when client code calls `identify(user.id)`.
-- `live.forget(userId, { tenantId, cascade })` uses that tenant's participant key for shared presence, ownership, cursor publishers, smooth viewer records, supported webhook dead letters and [replay buffers](#shared-replay-buffers). Erase application-owned entity catalogs and persisted documents separately. A replay store keeps earlier owners of shared rooms [until its limits drop them](right-to-erasure.md#configure-durable-storage). Passing a logical document name in `cascade.sharedCrdt` drops the entire shared document from memory for everyone. Use `cascade.crdt` for tenant documents.
+- `live.forget(userId, { tenantId, cascade })` uses that tenant's participant key for shared presence, ownership, cursor publishers, smooth viewer records, supported webhook dead letters and [replay buffers](#shared-replay-buffers). Erase application-owned entity catalogs and persisted documents separately. Earlier owners in the replay store go too, [if it is part of the erasure](right-to-erasure.md#configure-durable-storage). Passing a logical document name in `cascade.sharedCrdt` drops the entire shared document from memory for everyone. Use `cascade.crdt` for tenant documents.
 
 ### Shared replay buffers
 

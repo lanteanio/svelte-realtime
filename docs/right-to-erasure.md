@@ -86,17 +86,19 @@ configureForget({
 
 Stores whose payloads are app-defined (sessions, dead-letter, replay buffers, task inputs) take a `forgetUserId(payload)` extractor so they can find the user; without it they are a documented no-op. Return the id as text, for example `String(row.authorId)` for a number. `null`, `undefined` and an empty string mean that the record belongs to nobody. The built-in dead-letter store also takes a finite number or a bigint as its text, so `live.forget('42')` finds a record whose extractor returned `42`. It reports any other value once as [`erasure.forget-user-id.invalid`](errors.md#diagnostic-erasure.forget-user-id.invalid) and keeps the record without a user.
 
-A room with `owner: true` puts every change of its owner into the replay store as well, as `{ key: <user id>, reason }` on the topic `<room>:owner`. Hand the store you put on `platform.replay` to `createForgetStore` as well, even if your own events hold no user ids, and let its extractor read both:
+A room with `owner: true` puts every change of its owner into the replay store as well, as `{ key: <user id>, reason }` on the topic `<room>:owner`. Hand the store you put on `platform.replay` to `createForgetStore` as well, even if your own events hold no user ids. `svelte-adapter-uws-extensions` after `0.6.0-next.66` erases these entries without an extractor, also in shared rooms and from before the update. Your extractor reads only your own events:
 
 <!-- doc-code: ambient names="configureForget,createForgetStore,createReplay,cursor,idempotency,platform,presence,redis,registry" -->
 ```js
 const replay = createReplay(redis, {
-  forgetUserId: ({ topic, data }) => (topic.endsWith(':owner') && data?.key) || data?.authorId
+  forgetUserId: ({ data }) => data?.authorId
 });
 configureForget({ store: createForgetStore({ registry, idempotency, presence, cursor, replay }, { redis }), platform });
 ```
 
-PostgreSQL asks the extractor when it stores an event, so events from before you set it stay. With a tenant, the purge reads the topics of that tenant. Owner changes of its users in [shared rooms](shared-surfaces.md#participant-identity-and-erasure) stay in the store until its `size` or `ttl` drops them, so keep both small there.
+With `0.6.0-next.66` or earlier the extractor has to read the owners too: `({ topic, data }) => (topic.endsWith(':owner') && data?.key) || data?.authorId`. Owners of [shared rooms](shared-surfaces.md#participant-identity-and-erasure) who belong to a tenant then stay until `size` or `ttl` drops them.
+
+PostgreSQL asks the extractor when it stores an event, so events of your own from before you set it stay.
 
 The in-memory webhook dead-letter store follows the same contract: `configureWebhooks({ deadLetter: createDeadLetterStore({ forgetUserId: ({ data }) => data.authorId }) })` stamps each retained event with its authoring user at capture time so forget can drop them; the purge matches only records whose topic is in the forgotten tenant's scope.
 
