@@ -64,6 +64,13 @@ it('asks the shared store for what it forgot or never saw', async () => {
 	expect([...store.known.keys()].every(digest => /^[\w-]{43}$/.test(digest))).toBe(true);
 	store.erasure.mockResolvedValueOnce({ at: START });
 	await expect(learnDocErasure('doc1')).rejects.toThrow('no valid answer');
+	vi.useFakeTimers();
+	try {
+		store.erasure.mockReturnValueOnce(new Promise(() => {}));
+		const asked = expect(learnDocErasure('doc1')).rejects.toThrow('no valid answer');
+		await vi.advanceTimersByTimeAsync(5000);
+		await asked;
+	} finally { vi.useRealTimers(); }
 	store.markErased.mockResolvedValueOnce(false);
 	await expect(markDocsErased(['x'], START)).rejects.toThrow('not recorded');
 });

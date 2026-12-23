@@ -18,7 +18,7 @@ import { setTimer, clearTimer, wallEpoch } from '../shared/runtime.js';
 /** Clocks of servers differ, and a page can sync just before the replica is dropped. */
 const MARGIN_MS = 60_000;
 const MAX_ERASURES = 50_000;
-/** How long a sync waits for an erasure of its document that is running here. */
+/** How long a sync waits for an erasure of its document or for the shared store. */
 const WAIT_MS = 5_000;
 
 /** By digest of the document name, the oldest first. @type {Map<string, DocErasure>} */
@@ -69,10 +69,18 @@ export async function markDocsErased(names, requested) {
 	if (shared && requested !== undefined && keys.length > 0 && await shared.markErased(keys, { at, until }) !== true) throw new Error('Document erasure was not recorded');
 }
 
+/** Resolves with undefined when `work` takes too long. @template T @param {Promise<T>} work @returns {Promise<T | undefined>} */
+async function inTime(work) {
+	let timer;
+	const late = new Promise(resolve => { timer = setTimer(resolve, WAIT_MS); });
+	try { return await Promise.race([work, late]); }
+	finally { clearTimer(timer); }
+}
+
 /** Ask the shared store. This worker may have started after the erasure. @param {string} name */
 export async function learnDocErasure(name) {
 	const key = digest(name);
-	const erasure = await shared.erasure(key);
+	const erasure = await inTime(shared.erasure(key));
 	if (erasure === null) return;
 	if (!Number.isSafeInteger(erasure?.at) || !Number.isSafeInteger(erasure.until)) throw new Error('Document erasure store gave no valid answer');
 	remember(key, { ...erasure, all: erasure.at });
@@ -123,10 +131,7 @@ export const isErasing = (name) => running.has(name);
 
 /** Wait for the erasure that is running on a document. False when it takes too long. @param {string} name */
 export async function erasureDone(name) {
-	let timer;
-	const late = new Promise(resolve => { timer = setTimer(resolve, WAIT_MS); });
-	await Promise.race([Promise.all(running.get(name) ?? []), late]);
-	clearTimer(timer);
+	await inTime(Promise.all(running.get(name) ?? []));
 	return !running.has(name);
 }
 
