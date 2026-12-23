@@ -26,6 +26,7 @@ import { _buildCtx, _getCtxHelpers } from '../src/server/ctx.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { enforceClusterPublishPolicy } from './helpers/cluster-publish-policy.js';
+import { createRoomRedis } from './helpers/room-redis.js';
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 30));
 let env;
@@ -284,30 +285,13 @@ describe('framework-owned publishes declare no sequence', () => {
 	});
 });
 
-function fakeRedis() {
-	const hashes = new Map();
-	const hash = key => { if (!hashes.has(key)) hashes.set(key, new Map()); return hashes.get(key); };
-	return {
-		hget: async (key, field) => hashes.get(key)?.get(field) ?? null,
-		hgetall: async key => Object.fromEntries(hashes.get(key) || []),
-		hset: async (key, field, value) => { hash(key).set(field, String(value)); return 1; },
-		hincrby: async (key, field, delta) => {
-			const value = Number(hash(key).get(field) || 0) + delta;
-			hash(key).set(field, String(value));
-			return value;
-		},
-		hdel: async (key, ...fields) => fields.reduce((n, field) => n + Number(hashes.get(key)?.delete(field) || false), 0),
-		expire: async () => 1
-	};
-}
-
 describe('room frames on a multi-worker adapter', () => {
 	afterEach(() => vi.useRealTimers());
 
 	for (const redis of [false, true]) {
 		it('delivers rooms list created, updated and deleted deltas (' + (redis ? 'redis' : 'single replica') + ')', async () => {
 			env = createTestEnv();
-			if (redis) env.platform.redis = fakeRedis();
+			if (redis) env.platform.redis = createRoomRedis();
 			enforceClusterPublishPolicy(env.platform);
 			env.register('lobby', { room: live.room({ topic: (ctx, id) => 'seq-room:' + id, topicArgs: 1, init: async () => [], enumerable: true }) });
 			const lobby = env.connect({ id: 'viewer' }).subscribe('lobby/room/__rooms');

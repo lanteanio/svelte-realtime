@@ -6,19 +6,7 @@ import { _presenceRef } from '../src/server/state.js';
 import { _resetOwnerForTests } from '../src/server/room-owner.js';
 import { _setTenantResolver, _resetTenantResolver, _tenantTopic } from '../src/server/tenant.js';
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
-
-function fakeRedis() {
-	const hashes = new Map();
-	const hash = key => { if (!hashes.has(key)) hashes.set(key, new Map()); return hashes.get(key); };
-	return {
-		hget: vi.fn(async (key, field) => hashes.get(key)?.get(field) ?? null),
-		hgetall: vi.fn(async key => Object.fromEntries(hashes.get(key) || [])),
-		hset: vi.fn(async (key, field, value) => { hash(key).set(field, String(value)); return 1; }),
-		hincrby: vi.fn(async (key, field, delta) => { const next = Number(hash(key).get(field) || 0) + delta; hash(key).set(field, String(next)); return next; }),
-		hdel: vi.fn(async (key, ...fields) => fields.reduce((n, field) => n + Number(hashes.get(key)?.delete(field) || false), 0)),
-		expire: vi.fn(async () => 1)
-	};
-}
+import { createRoomRedis } from './helpers/room-redis.js';
 
 describe('forget updates connected room peers', () => {
 	let env, clients, published, originalPublish;
@@ -54,7 +42,7 @@ describe('forget updates connected room peers', () => {
 	}
 
 	it.each([false, true])('uses the captured platform for roster and owner erasure with Redis=%s', async cluster => {
-		if (cluster) env.platform.redis = fakeRedis();
+		if (cluster) env.platform.redis = createRoomRedis();
 		await connect('alice'); const bob = await connect('bob');
 		const { roster, owner } = await watch(bob);
 		expect(roster.value.map(row => row.key).sort()).toEqual(['alice', 'bob']);
@@ -114,7 +102,7 @@ describe('forget updates connected room peers', () => {
 	});
 
 	it('uses the captured Redis even when an explicit publication platform has none', async () => {
-		env.platform.redis = fakeRedis();
+		env.platform.redis = createRoomRedis();
 		await connect('alice'); const bob = await connect('bob'); const { roster, owner } = await watch(bob);
 		configureForget({ platform: { publish: (...args) => env.platform.publish(...args) } });
 		await live.forget('alice');
@@ -124,7 +112,7 @@ describe('forget updates connected room peers', () => {
 	});
 
 	it('erases subscription-free cursor publishers through their captured Redis and publish handle', async () => {
-		env.platform.redis = fakeRedis();
+		env.platform.redis = createRoomRedis();
 		env.register('drawing', { room: live.multiplayer({ topic: () => 'drawing-board', cursors: true }) });
 		const alice = env.connect({ id: 'alice' }), bob = env.connect({ id: 'bob' }); clients.push(alice, bob);
 		const cursors = bob.subscribe('drawing/room/__cursors'); await vi.advanceTimersByTimeAsync(0);
@@ -168,7 +156,7 @@ describe('forget updates connected room peers', () => {
 		['indeterminate', false, false],
 		['committed', false, true]
 	])('confirms owner erasure for %s with broadcasted=%s only when storage and fan-out settled', async (outcome, broadcasted, complete) => {
-		env.platform.redis = fakeRedis();
+		env.platform.redis = createRoomRedis();
 		await connect('alice');
 		const bob = await connect('bob');
 		await connect('carol');
@@ -205,7 +193,7 @@ describe('forget updates connected room peers', () => {
 	});
 
 	it.each(['bob', 'carol'])('reconciles an unknown commit on retry when the current owner is %s', async currentOwner => {
-		env.platform.redis = fakeRedis();
+		env.platform.redis = createRoomRedis();
 		await connect('alice');
 		await connect('bob');
 		await connect('carol');
@@ -248,7 +236,7 @@ describe('forget updates connected room peers', () => {
 	});
 
 	it('retries strict erasure after a concurrently retiring publisher rejects', async () => {
-		env.platform.redis = fakeRedis();
+		env.platform.redis = createRoomRedis();
 		env.register('drawing', { room: live.multiplayer({ topic: () => 'drawing-board', cursors: true }) });
 		const alice = env.connect({ id: 'alice' }), bob = env.connect({ id: 'bob' }); clients.push(alice, bob);
 		const cursors = bob.subscribe('drawing/room/__cursors'); await vi.advanceTimersByTimeAsync(0);
@@ -256,11 +244,9 @@ describe('forget updates connected room peers', () => {
 		let release, entered, blocked = true;
 		const gate = new Promise(resolve => { release = resolve; });
 		const started = new Promise(resolve => { entered = resolve; });
-		const read = env.platform.redis.hget.getMockImplementation();
-		env.platform.redis.hget.mockImplementation(async (key, field) => {
-			if (blocked && key === '__live-presence:drawing-board') { entered(); await gate; }
-			return read(key, field);
-		});
+		env.platform.redis.state.before = async (_name, args) => {
+			if (blocked && args.includes('__live-presence:drawing-board')) { entered(); await gate; }
+		};
 		published.mockImplementation((topic, event, data, options) => {
 			if (event === 'remove') throw new Error('departure publication unavailable');
 			return originalPublish(topic, event, data, options);

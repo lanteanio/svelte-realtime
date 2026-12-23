@@ -7,33 +7,27 @@ import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
 import { __register, live, realtime } from '../../src/server.js';
 import { _setRoomInstanceTimingForTests } from '../../src/server/room-instances.js';
 
-const [slot, keyPrefix, leaseMsArg, heartbeatMsArg, reconcileMsArg] = process.argv.slice(2);
-const leaseTtlMs = Number(leaseMsArg) || 45_000;
-const heartbeatMs = Number(heartbeatMsArg) || 15_000;
-const reconcileMs = Number(reconcileMsArg) || 500;
-
-_setRoomInstanceTimingForTests({
-	leaseTtlMs,
-	heartbeatMs,
-	reconcileMs,
-	shutdownTtlMs: 5_000
-});
+const [slot, keyPrefix, timing] = process.argv.slice(2);
+_setRoomInstanceTimingForTests({ tickMs: 500, repairMs: 5_000, ...JSON.parse(timing) });
 
 const redis = createRedisClient({ url: process.env.REDIS_URL, keyPrefix, autoShutdown: false });
 await redis.redis.ping();
 const bus = createPubSubBus(redis, { channel: keyPrefix + 'pubsub', platformContract: TEST_PLATFORM_CONTRACT });
 
+const ownerChanges = [];
 const room = live.room({
 	topic: (ctx, id) => 'room:' + id,
 	topicArgs: 1,
 	init: async () => [],
 	presence: (ctx) => ({ name: ctx.user.id, worker: slot }),
 	owner: true,
+	onOwnerChange: change => ownerChanges.push(change),
 	enumerable: true,
 	meta: (id) => ({ title: 'Room ' + id }),
 	ownerOnly: ['start'],
 	actions: {
-		start: async (ctx, id) => ({ started: id, by: ctx.user.id })
+		start: async (ctx, id) => ({ started: id, by: ctx.user.id }),
+		give: async (ctx, id, to) => ctx.transferOwner(to)
 	}
 });
 room.__setEnumId('multi/room');
@@ -42,6 +36,7 @@ __register('room/__presence', room.__presenceStream, 'room');
 __register('room/__owner', room.__ownerStream, 'room');
 __register('room/__rooms', room.__roomsStream, 'room');
 __register('room/start', room.__actions.start, 'room');
+__register('room/give', room.__actions.give, 'room');
 
 const rt = realtime({ bus });
 const server = await createTestServer({
@@ -55,7 +50,7 @@ const server = await createTestServer({
 	}
 });
 
-process.on('message', async ({ op }) => {
+process.on('message', async ({ op, value }) => {
 	try {
 		if (op === 'stop') {
 			await server.close();
@@ -66,6 +61,15 @@ process.on('message', async ({ op }) => {
 		if (op === 'crash') {
 			// Hard process death without running shutdown hooks or closing Redis.
 			process.exit(99);
+		}
+		if (op === 'forget') {
+			await live.forget(value, { scope: 'worker' });
+			process.send({ result: 'forgotten' });
+			return;
+		}
+		if (op === 'ownerChanges') {
+			process.send({ result: ownerChanges });
+			return;
 		}
 		process.send({ result: null });
 	} catch (err) {

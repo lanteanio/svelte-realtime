@@ -1,13 +1,12 @@
 // @ts-check
 import { workerData } from 'node:worker_threads';
-import { _roomHashStore, _OWNER_KEY_PREFIX } from './room-redis.js';
+import { _roomStore } from './room-redis.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
 import { _stripTenantTopic, _isSharedTopic, _stripSharedTopic } from './tenant.js';
 import {
-	_registerRoomInstanceOps, _instTrackMemberAcquire, _instTrackMemberRelease,
-	_instFenceMemberRelease, _instCompleteFencedMemberRelease, _instRestoreFencedMemberRelease,
-	_reconcileRoomInstances, _resetRoomInstancesForTests, _INST_FLAG_OWNER
+	_setMembership, _purgeMembership, _transferMembership, _readRoom, _roomHook, _ownerChangeOf, _versioned, _ownerAnnounced,
+	_registerRoomSurfaces, _resetRoomInstancesForTests
 } from './room-instances.js';
 
 // Per-room owner role with deterministic succession.
@@ -18,8 +17,7 @@ import {
 // remaining member; when the room empties, the role clears. Join order is
 // the succession order: every member gets a monotonically increasing join
 // sequence when it enters the room, and the successor is always the live
-// member with the lowest sequence (ties are impossible - the allocator is
-// atomic - but a lexicographic key comparison backstops the JS fallback).
+// member with the lowest sequence.
 //
 // Ownership is a property of the room, not of the cluster: it is distinct
 // from cluster leadership (configureCron's leader), which elects one
@@ -36,28 +34,15 @@ import {
 //     'o'       -> current owner identity key
 //     'q'       -> join-sequence allocator
 //     'j:{key}' -> the member's join sequence
-//     'n:{key}' -> cluster-wide connection count for the identity
-//   The hash carries the same idle TTL as the presence roster and refreshes
-//   on join/leave activity. All decisions run in a single Lua script per
-//   transition, so concurrent joins and leaves on different replicas
-//   serialize on Redis and exactly ONE replica observes each ownership
-//   change - that replica publishes the handoff event and fires the
-//   onOwnerChange hook, so the change is decided and announced once
-//   cluster-wide. A redis client without scripting falls back to plain
-//   hash commands with the same shape (races narrowed, not eliminated).
-//
-// Failure philosophy: fail CLOSED. A Redis blip during a transition makes
-// that transition a no-op (no false claim, no double owner); the next join
-// self-heals a stale or missing owner (the join script re-claims when the
-// recorded owner has no live membership). Counts orphaned by a crashed
-// replica are TTL-bounded, exactly like the presence roster's accepted
-// residual.
+//     'n:{key}' -> number of replicas holding the identity
+//   and the bookkeeping room-membership-script.js describes. One script
+//   decides every transition, so exactly ONE replica gets each ownership
+//   change as its reply. That replica publishes the handoff event and fires
+//   the onOwnerChange hook, also when the reply came only on a repeated write.
 //
 // Determinism: no clock, no RNG, no timers. Sequences come from the local
 // counter or Redis HINCRBY; the grace window is presence's (room.js owns
 // the timer).
-
-const _OWNER_TTL_SEC = 3600;
 
 // First-joiner owner delivery, sequenced (not timed).
 //
@@ -318,13 +303,9 @@ export function _resetOwnerClaimsForTests() {
 }
 
 /**
- * Local per-topic owner state. In single-instance mode it is authoritative:
- * `members` maps each identity to its join sequence and `owner`/`seq` carry
- * the role and the allocator. In cluster mode Redis is authoritative and
- * `members` maps each identity to the number of join transitions THIS
- * process performed - the gate that keeps eviction/purge sweeps from
- * touching topics this room never joined (and from creating garbage hashes
- * on Redis) while every real transition still reaches the shared script.
+ * Local per-topic owner state of a server without `platform.redis`. `members`
+ * maps each identity to its join sequence; `owner` and `seq` carry the role and
+ * the allocator.
  * @type {Map<string, { owner: string | null, seq: number, members: Map<string, number>, hook: Function | null }>}
  */
 const _ownerRooms = new Map();
@@ -342,188 +323,41 @@ export function _resetOwnerForTests() {
 	_resetRoomInstancesForTests();
 }
 
-// Join transition. Bumps the identity's cluster count, records the join
-// sequence when the identity has none (kept across reconnect-within-grace
-// because leave never ran; re-allocated on a true rejoin), and claims the
-// owner role when the room has none - or when the recorded owner has no
-// live membership (the self-heal for a stale owner left behind by a blip
-// or TTL edge). Membership and owner liveness are verified on EVERY join,
-// never inferred from the count: a stray count orphaned by a crashed
-// replica must not suppress the sequence allocation or the claim.
-// Returns {owner, reason, previous} - reason '' means no ownership change.
-const _OWNER_JOIN_SCRIPT =
-	"local k = ARGV[1]\n" +
-	"redis.call('HINCRBY', KEYS[1], 'n:' .. k, 1)\n" +
-	"redis.call('EXPIRE', KEYS[1], ARGV[2])\n" +
-	"if redis.call('HGET', KEYS[1], 'j:' .. k) == false then\n" +
-	"  local s = redis.call('HINCRBY', KEYS[1], 'q', 1)\n" +
-	"  redis.call('HSET', KEYS[1], 'j:' .. k, s)\n" +
-	"end\n" +
-	"local o = redis.call('HGET', KEYS[1], 'o')\n" +
-	"if o and redis.call('HGET', KEYS[1], 'j:' .. o) ~= false then return {o, '', ''} end\n" +
-	"redis.call('HSET', KEYS[1], 'o', k)\n" +
-	"return {k, 'claimed', o or ''}";
-
-// Leave transition. Drops the identity's cluster count; on its 1->0 removes
-// the membership and, when the departing member held the owner role, picks
-// the successor: the remaining member with the lowest join sequence (key
-// comparison as a pure backstop). An emptied room clears the role and the
-// allocator so a future room starts fresh.
-const _OWNER_SUCCESSION_SCRIPT =
-	"redis.call('HDEL', KEYS[1], 'n:' .. k, 'j:' .. k)\n" +
-	"local o = redis.call('HGET', KEYS[1], 'o')\n" +
-	"if not o or o ~= k then\n" +
-	"  redis.call('EXPIRE', KEYS[1], ARGV[2])\n" +
-	"  return {o or '', '', ''}\n" +
-	"end\n" +
-	"local all = redis.call('HGETALL', KEYS[1])\n" +
-	"local best = nil\n" +
-	"local bestSeq = nil\n" +
-	"for i = 1, #all, 2 do\n" +
-	"  local f = all[i]\n" +
-	"  if string.sub(f, 1, 2) == 'j:' then\n" +
-	"    local cand = string.sub(f, 3)\n" +
-	"    local s = tonumber(all[i + 1])\n" +
-	"    if bestSeq == nil or s < bestSeq or (s == bestSeq and cand < best) then\n" +
-	"      best = cand\n" +
-	"      bestSeq = s\n" +
-	"    end\n" +
-	"  end\n" +
-	"end\n" +
-	"if best then\n" +
-	"  redis.call('HSET', KEYS[1], 'o', best)\n" +
-	"  redis.call('EXPIRE', KEYS[1], ARGV[2])\n" +
-	"  return {best, 'succeeded', k}\n" +
-	"end\n" +
-	"redis.call('HDEL', KEYS[1], 'o', 'q')\n" +
-	"return {'', 'vacated', k}";
-
-const _OWNER_LEAVE_SCRIPT =
-	"local k = ARGV[1]\n" +
-	"local n = redis.call('HINCRBY', KEYS[1], 'n:' .. k, -1)\n" +
-	"if n > 0 then\n" +
-	"  redis.call('EXPIRE', KEYS[1], ARGV[2])\n" +
-	"  return {redis.call('HGET', KEYS[1], 'o') or '', '', ''}\n" +
-	"end\n" +
-	_OWNER_SUCCESSION_SCRIPT;
-
-// Erasure removes the whole identity, not one replica count. Repeating after an
-// uncertain Redis reply is safe and cannot decrement another membership.
-const _OWNER_PURGE_SCRIPT = "local k = ARGV[1]\n" + _OWNER_SUCCESSION_SCRIPT;
-
-// Explicit transfer: a compare-and-set from the current owner to a live
-// member. Refused (no change) when the caller no longer holds the role or
-// the target is not in the room.
-const _OWNER_TRANSFER_SCRIPT =
-	"local from = ARGV[1]\n" +
-	"local to = ARGV[2]\n" +
-	"local o = redis.call('HGET', KEYS[1], 'o')\n" +
-	"if not o or o ~= from then return {o or '', '', ''} end\n" +
-	"if redis.call('HGET', KEYS[1], 'j:' .. to) == false then return {o, '', ''} end\n" +
-	"redis.call('HSET', KEYS[1], 'o', to)\n" +
-	"redis.call('EXPIRE', KEYS[1], ARGV[3])\n" +
-	"return {to, 'transferred', from}";
+/** @typedef {{ owner: string | null, previous: string | null, reason: string, version?: number, _hook: Function | null }} OwnerTransition */
 
 /**
- * Normalize a script/fallback result triple into a change record, or null
- * when the transition changed nothing (reason empty) or blipped.
- * @param {any} res
- * @returns {{ owner: string | null, previous: string | null, reason: string } | null}
+ * @param {any} platform @param {string} topic @param {string} key @param {0 | 1} count
+ * @param {Function | null | undefined} hook @param {((change: OwnerTransition) => void) | undefined} announce
  */
-const _asChange = (res) => {
-	if (!res || !Array.isArray(res) || !res[1]) return null;
-	return {
-		owner: res[0] === '' || res[0] == null ? null : String(res[0]),
-		previous: res[2] === '' || res[2] == null ? null : String(res[2]),
-		reason: String(res[1])
-	};
-};
-
-/**
- * Run one of the owner scripts, preferring atomic server-side scripting and
- * falling back to plain hash commands for a redis without `eval`. The
- * fallback mirrors the script's reads and writes in order, so the shape is
- * identical; only the atomicity narrows (matching the presence-merge
- * fallback's contract). Any redis error returns null - fail closed.
- * @param {any} redis
- * @param {string} script
- * @param {string} hKey
- * @param {string[]} argv
- * @param {boolean} [strict] propagate storage failures during erasure
- * @returns {Promise<any>}
- */
-async function _runOwnerScript(redis, script, hKey, argv, strict = false) {
-	if (typeof redis.eval === 'function') {
-		try { return await redis.eval(script, 1, hKey, ...argv); } catch (error) { if (strict) throw error; return null; }
-	}
-	try {
-		const ttl = script === _OWNER_TRANSFER_SCRIPT ? argv[2] : argv[1];
-		const expire = async () => { if (typeof redis.expire === 'function') { try { await redis.expire(hKey, ttl); } catch { /* best-effort */ } } };
-		if (script === _OWNER_JOIN_SCRIPT) {
-			const k = argv[0];
-			await redis.hincrby(hKey, 'n:' + k, 1);
-			await expire();
-			if ((await redis.hget(hKey, 'j:' + k)) == null) {
-				const s = await redis.hincrby(hKey, 'q', 1);
-				await redis.hset(hKey, 'j:' + k, String(s));
-			}
-			const o = await redis.hget(hKey, 'o');
-			if (o != null && o !== '' && (await redis.hget(hKey, 'j:' + o)) != null) return [o, '', ''];
-			await redis.hset(hKey, 'o', k);
-			return [k, 'claimed', o == null ? '' : o];
-		}
-		if (script === _OWNER_LEAVE_SCRIPT || script === _OWNER_PURGE_SCRIPT) {
-			const k = argv[0];
-			const n = script === _OWNER_PURGE_SCRIPT ? 0 : await redis.hincrby(hKey, 'n:' + k, -1);
-			if (n > 0) { await expire(); return [(await redis.hget(hKey, 'o')) || '', '', '']; }
-			await redis.hdel(hKey, 'n:' + k, 'j:' + k);
-			const o = await redis.hget(hKey, 'o');
-			if (o == null || o === '' || o !== k) { await expire(); return [o == null ? '' : o, '', '']; }
-			const all = await redis.hgetall(hKey);
-			let best = null;
-			let bestSeq = Infinity;
-			for (const field of Object.keys(all)) {
-				if (field.length < 3 || field[0] !== 'j' || field[1] !== ':') continue;
-				const cand = field.slice(2);
-				const s = parseInt(all[field], 10);
-				if (s < bestSeq || (s === bestSeq && (best === null || cand < best))) { best = cand; bestSeq = s; }
-			}
-			if (best !== null) { await redis.hset(hKey, 'o', best); await expire(); return [best, 'succeeded', k]; }
-			await redis.hdel(hKey, 'o', 'q');
-			return ['', 'vacated', k];
-		}
-		// transfer
-		const from = argv[0];
-		const to = argv[1];
-		const o = await redis.hget(hKey, 'o');
-		if (o == null || o === '' || o !== from) return [o == null ? '' : o, '', ''];
-		if ((await redis.hget(hKey, 'j:' + to)) == null) return [o, '', ''];
-		await redis.hset(hKey, 'o', to);
-		await expire();
-		return [to, 'transferred', from];
-	} catch (error) {
-		if (strict) throw error;
-		return null;
-	}
+async function _writeOwner(platform, topic, key, count, hook, announce) {
+	const reply = await _setMembership(platform, 'owner', topic, key, count, {
+		hook,
+		announce: announce && ((reply) => {
+			const change = _ownerChangeOf(reply, key, hook ?? _roomHook(platform, topic));
+			if (change) announce(change);
+		})
+	});
+	return _ownerChangeOf(reply, key, hook ?? _roomHook(platform, topic));
 }
 
 /**
  * Membership join for an owner-tracking room. Called by the room's
  * subscribe hook at the identity's local 0->1 transition (the same point
  * presence acquires). Returns the ownership change this join caused, or
- * null when nothing changed.
+ * null when nothing changed or Redis did not answer.
  * @param {any} platform
  * @param {string} topic wire data topic
  * @param {string} key identity key
  * @param {Function | null | undefined} hook the room's onOwnerChange
- * @returns {Promise<{ owner: string | null, previous: string | null, reason: string, _hook: Function | null } | null>}
+ * @param {(change: OwnerTransition) => void} [announce] runs once for the change, also when Redis confirms it only later
+ * @returns {Promise<OwnerTransition | null>}
  */
-export async function _ownerOnJoin(platform, topic, key, hook) {
-	const store = _roomHashStore(platform);
+export async function _ownerOnJoin(platform, topic, key, hook, announce) {
+	if (_roomStore(platform)) return _writeOwner(platform, topic, key, 1, hook, announce);
 	// Without a store that all workers share, no worker can know the one host
 	// of a room. Nobody becomes host then, so an owner-only action is refused
 	// for everybody instead of running for one member per worker.
-	if (!store && _severalIoWorkers) {
+	if (_severalIoWorkers) {
 		reportDeploymentFault('room-owner-workers', new LiveError('UNAVAILABLE', 'live.room({ owner: true }) needs platform.redis when the server runs several I/O workers (CLUSTER_WORKERS). Each worker would otherwise name a host of its own. Until platform.redis is set no room has a host and ownerOnly actions answer FORBIDDEN.'));
 		return null;
 	}
@@ -534,127 +368,61 @@ export async function _ownerOnJoin(platform, topic, key, hook) {
 	} else if (hook && !entry.hook) {
 		entry.hook = hook;
 	}
-	if (store) {
-		entry.members.set(key, (entry.members.get(key) || 0) + 1);
-		const raw = await _runOwnerScript(store.redis, _OWNER_JOIN_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [key, String(_OWNER_TTL_SEC)]);
-		await _instTrackMemberAcquire(platform, topic, key, _INST_FLAG_OWNER, { failed: raw === null });
-		const change = _asChange(raw);
-		return change ? { ...change, _hook: entry.hook } : null;
-	}
 	if (entry.members.has(key)) return null;
 	entry.members.set(key, ++entry.seq);
 	if (entry.owner !== null && entry.members.has(entry.owner)) return null;
-	const previous = entry.owner;
+	const change = { owner: key, previous: entry.owner, reason: 'claimed', _hook: entry.hook };
 	entry.owner = key;
-	return { owner: key, previous, reason: 'claimed', _hook: entry.hook };
+	announce?.(change);
+	return change;
 }
 
 /**
  * Membership leave for an owner-tracking room. Called at the identity's
  * final release (grace expiry, rollback, eviction, or forget-purge). A
- * topic or key this replica never joined is a no-op, which is what makes
- * the global eviction/purge sweeps safe to route through here. Returns the
+ * topic or key nobody joined is a no-op, which is what makes the global
+ * eviction/purge sweeps safe to route through here. Returns the
  * ownership change this leave caused (succession or vacation), or null.
  * @param {any} platform
  * @param {string} topic wire data topic
  * @param {string} key identity key
- * @returns {Promise<{ owner: string | null, previous: string | null, reason: string, _hook: Function | null } | null>}
+ * @param {Function | null} [hook] the room's onOwnerChange, when the caller has it
+ * @param {(change: OwnerTransition) => void} [announce]
+ * @returns {Promise<OwnerTransition | null>}
  */
-export async function _ownerOnLeave(platform, topic, key) {
+export async function _ownerOnLeave(platform, topic, key, hook, announce) {
+	if (_roomStore(platform)) return _writeOwner(platform, topic, key, 0, hook ?? _roomHook(platform, topic), announce);
 	const entry = _ownerRooms.get(topic);
-	if (!entry || !entry.members.has(key)) return null;
-	const hook = entry.hook;
-	const store = _roomHashStore(platform);
-	if (store) {
-		const local = entry.members.get(key) || 0;
-		if (local <= 1) {
-			entry.members.delete(key);
-			if (entry.members.size === 0) _ownerRooms.delete(topic);
-		} else {
-			entry.members.set(key, local - 1);
-		}
-		const fence = await _instFenceMemberRelease(platform, topic, key, _INST_FLAG_OWNER);
-		if (fence.status === 'fenced') return null;
-		if (fence.status === 'error') {
-			await _instTrackMemberRelease(platform, topic, key, _INST_FLAG_OWNER, { failed: true });
-			return null;
-		}
-		const raw = await _runOwnerScript(store.redis, _OWNER_LEAVE_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [key, String(_OWNER_TTL_SEC)]);
-		if (raw === null) {
-			if (fence.status === 'claimed') {
-				await _instRestoreFencedMemberRelease(platform, topic, key, _INST_FLAG_OWNER, /** @type {string} */ (fence.instId));
-			}
-			await _instTrackMemberRelease(platform, topic, key, _INST_FLAG_OWNER, { failed: true });
-			return null;
-		}
-		if (fence.status === 'claimed') {
-			await _instCompleteFencedMemberRelease(platform, topic, key, _INST_FLAG_OWNER, /** @type {string} */ (fence.instId));
-		} else {
-			await _instTrackMemberRelease(platform, topic, key, _INST_FLAG_OWNER);
-		}
-		const change = _asChange(raw);
-		return change ? { ...change, _hook: hook } : null;
-	}
-	entry.members.delete(key);
-	if (entry.owner !== key) {
-		if (entry.members.size === 0) _ownerRooms.delete(topic);
-		return null;
-	}
+	if (!entry || !entry.members.delete(key)) return null;
+	if (entry.members.size === 0) _ownerRooms.delete(topic);
+	if (entry.owner !== key) return null;
 	let best = null;
 	let bestSeq = Infinity;
 	for (const [k, s] of entry.members) {
 		if (s < bestSeq || (s === bestSeq && (best === null || k < best))) { best = k; bestSeq = s; }
 	}
-	if (best !== null) {
-		entry.owner = best;
-		return { owner: best, previous: key, reason: 'succeeded', _hook: hook };
-	}
-	_ownerRooms.delete(topic);
-	return { owner: null, previous: key, reason: 'vacated', _hook: hook };
+	entry.owner = best;
+	const change = { owner: best, previous: key, reason: best === null ? 'vacated' : 'succeeded', _hook: entry.hook };
+	announce?.(change);
+	return change;
 }
 
 /**
- * Strict, idempotent erasure for a known room. Local membership is retained until
- * Redis confirms deletion. The returned snapshot also lets a retry repair the
- * replay value when a previous attempt committed but its reply was lost, without
- * firing the authoritative succession hook twice.
+ * Strict, idempotent erasure for a known room. The returned snapshot also lets a
+ * retry repair the replay value when a previous attempt committed but its reply
+ * was lost, without firing the authoritative succession hook twice.
  * @internal
+ * @param {any} platform @param {string} topic @param {string} key
+ * @returns {Promise<{ owner: string | null, change: OwnerTransition | null }>}
  */
 export async function _ownerPurge(platform, topic, key) {
-	const store = _roomHashStore(platform);
-	if (!store) {
+	if (!_roomStore(platform)) {
 		const change = await _ownerOnLeave(platform, topic, key);
 		return { owner: change ? change.owner : await _ownerGet(platform, topic), change };
 	}
-	const entry = _ownerRooms.get(topic);
-	const result = await _runOwnerScript(store.redis, _OWNER_PURGE_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [key, String(_OWNER_TTL_SEC)], true);
-	if (!Array.isArray(result) || result.length !== 3 || result.some(v => typeof v !== 'string')
-		|| !['', 'succeeded', 'vacated'].includes(result[1])) throw new Error('Owner erasure was not confirmed');
-	if (entry) {
-		entry.members.delete(key);
-		if (entry.members.size === 0) _ownerRooms.delete(topic);
-	}
-	await _instTrackMemberRelease(platform, topic, key, _INST_FLAG_OWNER, { strict: true });
-	const change = _asChange(result);
-	return { owner: result[0] || null, change: change ? { ...change, _hook: entry ? entry.hook : null } : null };
-}
-
-/**
- * Drop this process's local `_ownerRooms` entry during graceful shutdown without
- * releasing Redis ownership (the 5-second instance lease governs Redis expiry).
- * @param {string} topic
- * @param {string} key
- */
-export function _ownerReleaseLocalOnly(topic, key) {
-	const entry = _ownerRooms.get(topic);
-	if (!entry || !entry.members.has(key)) return;
-	const local = entry.members.get(key) || 0;
-	if (local <= 1) {
-		entry.members.delete(key);
-		if (entry.members.size === 0) _ownerRooms.delete(topic);
-	} else {
-		entry.members.set(key, local - 1);
-	}
+	const hook = _roomHook(platform, topic);
+	const reply = await _purgeMembership(platform, 'owner', topic, key);
+	return { owner: reply[0] || null, change: _ownerChangeOf(reply, key, hook) };
 }
 
 /**
@@ -665,52 +433,20 @@ export function _ownerReleaseLocalOnly(topic, key) {
  * @param {string} topic wire data topic
  * @param {string} from the caller's identity key (must hold the role)
  * @param {string} to the target identity key (must be a member)
- * @returns {Promise<{ owner: string | null, previous: string | null, reason: string, _hook: Function | null } | null>}
+ * @param {Function | null} [hook] the room's onOwnerChange
+ * @returns {Promise<OwnerTransition | null>}
  */
-export async function _ownerTransfer(platform, topic, from, to) {
+export async function _ownerTransfer(platform, topic, from, to, hook = null) {
 	if (from === to) return null;
-	const entry = _ownerRooms.get(topic);
-	const hook = entry ? entry.hook : null;
-	const store = _roomHashStore(platform);
-	if (store) {
-		const change = _asChange(await _runOwnerScript(store.redis, _OWNER_TRANSFER_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [from, to, String(_OWNER_TTL_SEC)]));
-		return change ? { ...change, _hook: hook } : null;
+	if (_roomStore(platform)) {
+		const heard = hook ?? _roomHook(platform, topic);
+		try { return _ownerChangeOf(await _transferMembership(platform, topic, from, to, heard), from, heard); }
+		catch { return null; }
 	}
+	const entry = _ownerRooms.get(topic);
 	if (!entry || entry.owner !== from || !entry.members.has(to)) return null;
 	entry.owner = to;
-	return { owner: to, previous: from, reason: 'transferred', _hook: hook };
-}
-
-/**
- * Re-apply an owner join directly to Redis without mutating local `_ownerRooms`
- * refcounts (used by per-instance recovery after a Redis outage or restart).
- * @param {any} platform
- * @param {string} topic
- * @param {string} key
- * @param {{ strict?: boolean }} [opts]
- */
-async function _ownerJoinRemoteInstance(platform, topic, key, opts = {}) {
-	const store = _roomHashStore(platform);
-	if (!store) return null;
-	const change = _asChange(await _runOwnerScript(store.redis, _OWNER_JOIN_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [key, String(_OWNER_TTL_SEC)], Boolean(opts.strict)));
-	const hook = _ownerRooms.get(topic)?.hook || null;
-	return change ? { ...change, _hook: hook } : null;
-}
-
-/**
- * Release a dead peer instance's owner membership in Redis without mutating
- * this surviving instance's local `_ownerRooms` refcounts.
- * @param {any} platform
- * @param {string} topic
- * @param {string} key
- * @param {{ strict?: boolean }} [opts]
- */
-async function _ownerReleaseRemoteInstance(platform, topic, key, opts = {}) {
-	const store = _roomHashStore(platform);
-	if (!store) return null;
-	const change = _asChange(await _runOwnerScript(store.redis, _OWNER_LEAVE_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [key, String(_OWNER_TTL_SEC)], Boolean(opts.strict)));
-	const hook = _ownerRooms.get(topic)?.hook || null;
-	return change ? { ...change, _hook: hook } : null;
+	return { owner: to, previous: from, reason: 'transferred', _hook: hook ?? entry.hook };
 }
 
 /**
@@ -719,21 +455,23 @@ async function _ownerReleaseRemoteInstance(platform, topic, key, opts = {}) {
  * retry on recovery instead of serving `null` as authoritative).
  * @param {any} platform
  * @param {string} topic wire data topic
- * @returns {Promise<{ owner: string | null, failed: boolean }>}
+ * @param {Function | null} [hook] the room's onOwnerChange: the read can find that the owner's server is gone
+ * @returns {Promise<{ owner: string | null, version: number, failed: boolean }>}
  */
-export async function _ownerRead(platform, topic) {
-	const store = _roomHashStore(platform);
-	if (store) {
+export async function _ownerRead(platform, topic, hook) {
+	if (_roomStore(platform)) {
 		try {
-			await _reconcileRoomInstances(platform, topic);
-			const o = await store.redis.hget(store.key(_OWNER_KEY_PREFIX + topic), 'o');
-			return { owner: o == null || o === '' ? null : String(o), failed: false };
+			const [owner, version] = await _readRoom(platform, 'owner', topic, async (redis, hash) => {
+				const [o, index, v, changes] = await redis.hmget(hash, 'o', '@', '#', '+');
+				return { index, changes, value: v ? [o, v] : [] };
+			}, { hook });
+			return { owner: owner || null, version: Number(version) || 0, failed: false };
 		} catch {
-			return { owner: null, failed: true };
+			return { owner: null, version: 0, failed: true };
 		}
 	}
 	const entry = _ownerRooms.get(topic);
-	return { owner: entry ? entry.owner : null, failed: false };
+	return { owner: entry ? entry.owner : null, version: 0, failed: false };
 }
 
 /**
@@ -742,10 +480,11 @@ export async function _ownerRead(platform, topic) {
  * stale guess).
  * @param {any} platform
  * @param {string} topic wire data topic
+ * @param {Function | null} [hook]
  * @returns {Promise<string | null>}
  */
-export async function _ownerGet(platform, topic) {
-	return (await _ownerRead(platform, topic)).owner;
+export async function _ownerGet(platform, topic, hook) {
+	return (await _ownerRead(platform, topic, hook)).owner;
 }
 
 /**
@@ -758,11 +497,15 @@ export async function _ownerGet(platform, topic) {
  * subscribers.
  * @param {string} topic wire data topic
  * @param {string | null | undefined} tenantId
- * @param {{ owner: string | null, previous: string | null, reason: string, _hook: Function | null }} change
+ * @param {OwnerTransition} change
  * @param {(topic: string, event: string, data: any, options?: any) => void} publishFn raw wire publish
+ * @param {any} platform
  */
-export function _ownerEmit(topic, tenantId, change, publishFn) {
-	try { publishFn(topic + ':owner', 'set', { key: change.owner, reason: change.reason }, { seq: false }); } catch { /* publish best-effort */ }
+export function _ownerEmit(topic, tenantId, change, publishFn, platform) {
+	const value = { key: change.owner, reason: change.reason };
+	// Resuming clients get what the replay buffer holds, so no version goes there.
+	try { publishFn(topic + ':owner', 'set', platform?.replay ? value : _versioned(platform, value, change.version), { seq: false }); } catch { /* publish best-effort */ }
+	_ownerAnnounced(platform, topic, change.owner);
 	const hook = change._hook;
 	if (typeof hook === 'function') {
 		const logical = _isSharedTopic(topic) ? _stripSharedTopic(topic) : _stripTenantTopic(tenantId, topic);
@@ -770,10 +513,9 @@ export function _ownerEmit(topic, tenantId, change, publishFn) {
 	}
 }
 
-_registerRoomInstanceOps({
-	ownerJoinRemote: _ownerJoinRemoteInstance,
-	ownerReleaseRemote: _ownerReleaseRemoteInstance,
-	ownerReleaseLocalOnly: _ownerReleaseLocalOnly,
-	ownerRead: _ownerRead,
-	ownerEmit: _ownerEmit
+_registerRoomSurfaces({
+	readOwner: async (/** @type {any} */ platform, /** @type {string} */ topic) => {
+		const { owner, version, failed } = await _ownerRead(platform, topic);
+		return { value: { key: owner, reason: null }, version, failed };
+	}
 });

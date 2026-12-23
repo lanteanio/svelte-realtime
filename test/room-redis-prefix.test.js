@@ -1,11 +1,11 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { mockRedisClient } from 'svelte-adapter-uws-extensions/testing';
 import { live, _presenceRefForTest } from '../src/server.js';
 import {
 	_clusterPresenceAcquire, _clusterPresenceMerge, _clusterPresenceRelease,
 	_cursorPublisherActive, _purgePresenceUser, _removeCursorIfDeparted
 } from '../src/server/presence.js';
 import { _ownerGet, _ownerOnJoin, _ownerOnLeave, _ownerTransfer, _resetOwnerForTests } from '../src/server/room-owner.js';
+import { createRoomRedis, roomFields } from './helpers/room-redis.js';
 
 const topic = 'board:general';
 const roster = '__live-presence:' + topic;
@@ -13,10 +13,8 @@ const owner = '__live-room-owner:' + topic;
 const directory = '__live-rooms:board';
 
 function harness() {
-	const client = mockRedisClient('tb:');
+	const client = createRoomRedis({ keyPrefix: 'tb:' });
 	const raw = client.redis;
-	// Exercise the scriptless command path without requiring an optional Lua runtime.
-	raw.eval = undefined;
 	const room = live.room({
 		topic: (ctx, id) => 'board:' + id, topicArgs: 1,
 		init: async () => [], meta: id => ({ id }),
@@ -59,7 +57,7 @@ it('isolates room hashes by the client key builder while raw clients keep their 
 	// Erasure follows the platform that acquired this member, even if a different one initiates it.
 	await _purgePresenceUser(bob.platform, null, 'alice', () => {});
 	await leave(alice);
-	for (const name of [roster, owner, directory]) expect(await raw.hgetall('tb:' + name)).toEqual({});
+	for (const name of [roster, owner, directory]) expect(await roomFields(raw, 'tb:' + name)).toEqual({});
 	expect(await _ownerGet(bob.platform, topic)).toBe('bob');
 	expect(await room.__roomsStream(carol)).toHaveLength(1);
 });

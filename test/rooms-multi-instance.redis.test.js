@@ -1,13 +1,56 @@
 import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import net from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const url = process.env.REDIS_URL;
+const crashTiming = { leaseMs: 2500, tickMs: 300 };
+
+// Keep forwarding writes while withholding their replies from one worker.
+async function redisProxy(onTestFinished) {
+	const endpoint = new URL(url);
+	const target = { host: endpoint.hostname.replace(/^\[|\]$/g, ''), port: Number(endpoint.port || 6379) };
+	const upstreams = new Set();
+	let paused = false;
+	const server = net.createServer(client => {
+		const upstream = net.connect(target);
+		upstreams.add(upstream);
+		const close = () => {
+			upstreams.delete(upstream);
+			client.destroy();
+			upstream.destroy();
+		};
+		for (const socket of [client, upstream]) socket.once('error', close).once('close', close);
+		client.pipe(upstream);
+		upstream.pipe(client);
+		if (paused) upstream.pause();
+	});
+	server.listen(0, '127.0.0.1');
+	await once(server, 'listening');
+	onTestFinished(() => {
+		server.close();
+		for (const upstream of upstreams) upstream.destroy();
+	});
+	endpoint.hostname = '127.0.0.1';
+	endpoint.port = String(server.address().port);
+	return {
+		redisUrl: endpoint.href,
+		pauseReplies() {
+			paused = true;
+			for (const upstream of upstreams) upstream.pause();
+		},
+		resumeReplies() {
+			paused = false;
+			for (const upstream of upstreams) upstream.resume();
+		}
+	};
+}
 
 describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes', () => {
 	let keyPrefix;
 	const sockets = [];
+	const received = [];
 	const workers = [];
 
 	beforeEach(() => {
@@ -18,6 +61,7 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 		const socket = new WebSocket(wsUrl + '?id=' + encodeURIComponent(userId));
 		sockets.push(socket);
 		const frames = [];
+		received.push(frames);
 		socket.onmessage = ({ data }) => frames.push(JSON.parse(data));
 		await once(socket, 'open', { signal: AbortSignal.timeout(5000) });
 		let seq = 0;
@@ -46,18 +90,18 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 		};
 	}
 
-	async function spawnWorker(slot, { leaseTtlMs = 45_000, heartbeatMs = 15_000, reconcileMs = 250 } = {}) {
+	async function spawnWorker(slot, { redisUrl = url, ...timing } = {}) {
 		const child = fork(
 			new URL('./helpers/rooms-multi-instance-worker.mjs', import.meta.url),
-			[slot, keyPrefix, String(leaseTtlMs), String(heartbeatMs), String(reconcileMs)],
-			{ execArgv: [], windowsHide: true, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] }
+			[slot, keyPrefix, JSON.stringify(timing)],
+			{ execArgv: [], windowsHide: true, stdio: ['ignore', 'ignore', 'inherit', 'ipc'], env: { ...process.env, REDIS_URL: redisUrl } }
 		);
 		const gone = new AbortController();
 		child.once('exit', code => gone.abort(new Error('Worker ' + slot + ' exited with code ' + code)));
 		const receive = () => once(child, 'message', { signal: AbortSignal.any([gone.signal, AbortSignal.timeout(10_000)]) });
-		async function request(op) {
+		async function request(op, value) {
 			const response = receive();
-			child.send({ op });
+			child.send({ op, value });
 			const [message] = await response;
 			if (message.error) throw new Error(message.error.message);
 			return message.result;
@@ -69,7 +113,47 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 		return handle;
 	}
 
+	async function killWorker({ child }) {
+		const exit = once(child, 'exit', { signal: AbortSignal.timeout(5000) });
+		child.kill('SIGKILL');
+		await exit;
+	}
+
+	async function observeRedis(onTestFinished) {
+		const { createRedisClient } = await import('svelte-adapter-uws-extensions/redis');
+		const client = createRedisClient({ url, autoShutdown: false });
+		onTestFinished(() => client.quit());
+		await client.redis.ping();
+		return client.redis;
+	}
+
+	async function storedRoom(redis, id) {
+		const topic = 'room:' + id;
+		const [presence, owner, count] = await Promise.all([
+			redis.hgetall(keyPrefix + '__live-presence:' + topic),
+			redis.hgetall(keyPrefix + '__live-room-owner:' + topic),
+			redis.hget(keyPrefix + '__live-rooms:multi/room', 'c:' + topic)
+		]);
+		const counts = (hash, prefix) => Object.fromEntries(Object.entries(hash).filter(([field]) => field.startsWith(prefix)));
+		return { presence: counts(presence, 'c:'), members: counts(owner, 'n:'), owner: owner.o, count };
+	}
+
+	async function waitForReap(redis, id) {
+		await expect.poll(() => storedRoom(redis, id), { timeout: 10_000, interval: 100 }).toEqual({
+			presence: { 'c:bob': '1' }, members: { 'n:bob': '1' }, owner: 'bob', count: '1'
+		});
+	}
+
+	async function expectBobAlone(bob, id) {
+		expect(await bob.subscribe('room/__owner', [id])).toMatchObject({ key: 'bob' });
+		expect((await bob.subscribe('room/__presence', [id])).map(e => e.key)).toEqual(['bob']);
+		expect(await bob.subscribe('room/__rooms')).toMatchObject([{ topic: 'room:' + id, count: 1 }]);
+		expect(await bob.call('room/start', [id])).toMatchObject({ ok: true, data: { started: id, by: 'bob' } });
+	}
+
 	afterEach(async () => {
+		// What the servers tell each other stays between them.
+		for (const frames of received.splice(0)) expect(JSON.stringify(frames)).not.toMatch(/__roomVersion|resync/);
 		for (const s of sockets.splice(0)) {
 			try { s.close(); } catch {}
 		}
@@ -147,8 +231,8 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 	}, 30_000);
 
 	it('reaps a hard-crashed instance (SIGKILL) and passes host role to the surviving member', async () => {
-		const workerA = await spawnWorker('a', { leaseTtlMs: 2500, heartbeatMs: 800, reconcileMs: 250 });
-		const workerB = await spawnWorker('b', { leaseTtlMs: 2500, heartbeatMs: 800, reconcileMs: 250 });
+		const workerA = await spawnWorker('a', crashTiming);
+		const workerB = await spawnWorker('b', crashTiming);
 
 		const aliceA = await connect(workerA.wsUrl, 'alice');
 		await aliceA.subscribe('room/__data', ['g2']);
@@ -173,85 +257,301 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 		expect(await bobB.call('room/start', ['g2'])).toMatchObject({ ok: true, data: { started: 'g2', by: 'bob' } });
 	}, 20_000);
 
-	it('executes real Redis Lua fencing scripts to prevent post-reap double-decrement across presence, owner, and room directory', async () => {
-		const { createRedisClient } = await import('svelte-adapter-uws-extensions/redis');
-		const { live } = await import('../src/server.js');
-		const { _clusterPresenceList, _presenceRefForTest } = await import('../src/server/presence.js');
-		const { _ownerGet, _resetOwnerForTests } = await import('../src/server/room-owner.js');
-		const { _clusterRoomsList } = await import('../src/server/rooms-cluster.js');
-		const {
-			_getRoomInstanceIdForTests, _reconcileRoomInstanceNowForTests,
-			_resetRoomInstancesForTests, _setRoomInstanceTimingForTests
-		} = await import('../src/server/room-instances.js');
-
-		const client = createRedisClient({ url, keyPrefix, autoShutdown: false });
-		const noopPublish = () => true;
-		const makePlatform = () => ({ redis: client, publish: noopPublish });
-		const makeCtx = (userId, platform) => ({
-			user: { id: userId },
-			ws: { getUserData: () => ({ id: userId }), subscribe: () => true, unsubscribe: () => true },
-			platform,
-			tenantId: null,
-			publish: noopPublish,
-			_publishWire: noopPublish
-		});
-		const room = live.room({
-			topic: (_ctx, id) => 'lua-room:' + id,
-			init: async () => [],
-			presence: ctx => ({ id: ctx.user.id }),
-			owner: true,
-			enumerable: true
-		});
-		room.__setEnumId('test/lua-room');
-		const ds = room.__dataStream;
-		const platformA = makePlatform();
-		const platformB = makePlatform();
-		try {
-			await client.redis.ping();
-			_setRoomInstanceTimingForTests({ leaseTtlMs: 45_000, heartbeatMs: 15_000, reconcileMs: 5_000 });
-			const ctxA = makeCtx('alice', platformA);
-			const ctxB = makeCtx('alice', platformB);
-			await ds.__onSubscribe(ctxA, 'lua-room:f1', ['f1']);
-			const refA = _presenceRefForTest().get('lua-room:f1\0alice');
-			_presenceRefForTest().delete('lua-room:f1\0alice');
-			await ds.__onSubscribe(ctxB, 'lua-room:f1', ['f1']);
-			_presenceRefForTest().set('lua-room:f1\0alice', refA);
-
-			const idA = _getRoomInstanceIdForTests(platformA);
-			expect(idA).toBeTruthy();
-			// Verify same-slot `{idA}` keys exist in real Redis and both processes acquired.
-			expect(await client.redis.get(keyPrefix + '__live-inst:alive:{' + idA + '}')).toBe('1');
-			expect(Object.keys(await client.redis.hgetall(keyPrefix + '__live-inst:held:{' + idA + '}'))).not.toEqual([]);
-			expect((await client.redis.hgetall(keyPrefix + '__live-presence:lua-room:f1'))['c:alice']).toBe('2');
-			expect((await client.redis.hgetall(keyPrefix + '__live-room-owner:lua-room:f1'))['n:alice']).toBe('2');
-			expect((await _clusterRoomsList(platformB, 'test/lua-room'))[0]?.count).toBe(2);
-
-			// Expire A's lease and let B reap A using real Redis Lua `_CLAIM_REAP_LUA`.
-			await client.redis.del(keyPrefix + '__live-inst:alive:{' + idA + '}');
-			await _reconcileRoomInstanceNowForTests(platformB);
-
-			expect((await _clusterPresenceList(platformB, 'lua-room:f1')).map(e => e.key)).toEqual(['alice']);
-			expect(await _ownerGet(platformB, 'lua-room:f1')).toBe('alice');
-			expect((await _clusterRoomsList(platformB, 'test/lua-room'))[0]?.count).toBe(1);
-
-			// Now Alice disconnects on A. The room-directory release is fenced at once
-			// and rotates A's lease; A's recovery then re-registers Alice, who is still
-			// inside her grace window, and the grace release takes that count back.
-			// Wait for the release to settle instead of a fixed sleep: a stalled event
-			// loop fires the grace timer and a 5.3 s sleep in the same tick.
-			await ds.__onUnsubscribe(ctxA, 'lua-room:f1', 0);
-			await expect.poll(() => _presenceRefForTest().has('lua-room:f1\0alice'), { timeout: 10_000, interval: 50 }).toBe(false);
-
-			expect((await client.redis.hgetall(keyPrefix + '__live-presence:lua-room:f1'))['c:alice']).toBe('1');
-			expect((await client.redis.hgetall(keyPrefix + '__live-room-owner:lua-room:f1'))['n:alice']).toBe('1');
-			expect(await _ownerGet(platformB, 'lua-room:f1')).toBe('alice');
-			expect((await _clusterRoomsList(platformB, 'test/lua-room'))[0]?.count).toBe(1);
-		} finally {
-			_presenceRefForTest().clear();
-			_setRoomInstanceTimingForTests(null);
-			_resetRoomInstancesForTests();
-			_resetOwnerForTests();
-			await client.quit();
+	it('hands ownership directly to the survivor once when 200 members crash together', async ({ onTestFinished }) => {
+		const redis = await observeRedis(onTestFinished);
+		const workerA = await spawnWorker('a', crashTiming);
+		// All 200 members precede Bob in the succession order.
+		for (let i = 0; i < 200; i++) {
+			const member = await connect(workerA.wsUrl, 'member' + i);
+			await member.subscribe('room/__data', ['large']);
 		}
+		const workerB = await spawnWorker('b', crashTiming);
+		const bob = await connect(workerB.wsUrl, 'bob');
+		await bob.subscribe('room/__data', ['large']);
+		expect(await bob.subscribe('room/__owner', ['large'])).toMatchObject({ key: 'member0' });
+		expect(await bob.subscribe('room/__presence', ['large'])).toHaveLength(201);
+		expect(await bob.subscribe('room/__rooms')).toMatchObject([{ topic: 'room:large', count: 201 }]);
+
+		await killWorker(workerA);
+		await waitForReap(redis, 'large');
+		await expectBobAlone(bob, 'large');
+		expect(await workerB.request('ownerChanges')).toEqual([
+			{ topic: 'room:large', previous: 'member0', owner: 'bob', reason: 'succeeded' }
+		]);
+		expect(bob.frames.filter(f => f.topic === 'room:large:owner')).toMatchObject([
+			{ event: 'set', data: { key: 'bob', reason: 'succeeded' } }
+		]);
+	}, 30_000);
+
+	it.each([
+		['shows the host', async (eve) => { await eve.subscribe('room/__owner', ['view']); }],
+		['asks for it later', null]
+	])('calls onOwnerChange once on a server without a member that %s', async (_what, watch) => {
+		const workerA = await spawnWorker('a', crashTiming);
+		const workerB = await spawnWorker('b', crashTiming);
+		const alice = await connect(workerA.wsUrl, 'alice');
+		await alice.subscribe('room/__data', ['view']);
+		const eve = await connect(workerB.wsUrl, 'eve');
+		if (watch) await watch(eve);
+		await killWorker(workerA);
+		if (!watch) await new Promise(resolve => setTimeout(resolve, crashTiming.leaseMs + 500));
+		await expect.poll(async () => {
+			if (!watch) expect(await eve.call('room/start', ['view'])).toMatchObject({ code: 'FORBIDDEN' });
+			return workerB.request('ownerChanges');
+		}, { timeout: 10_000 }).toEqual([{ topic: 'room:view', previous: 'alice', owner: null, reason: 'vacated' }]);
+		await new Promise(resolve => setTimeout(resolve, 1500));
+		expect(await workerB.request('ownerChanges')).toHaveLength(1);
+	}, 30_000);
+
+	it('calls onOwnerChange once for a transfer from a tab that never joined, on a server without members', async () => {
+		const workerA = await spawnWorker('a');
+		const workerB = await spawnWorker('b');
+		for (const name of ['alice', 'bob']) await (await connect(workerA.wsUrl, name)).subscribe('room/__data', ['give']);
+		const second = await connect(workerB.wsUrl, 'alice');
+		expect(await second.call('room/give', ['give', 'bob'])).toMatchObject({ ok: true, data: true });
+		expect(await workerB.request('ownerChanges')).toEqual([{ topic: 'room:give', previous: 'alice', owner: 'bob', reason: 'transferred' }]);
+		expect(await workerA.request('ownerChanges')).toEqual([{ topic: 'room:give', previous: null, owner: 'alice', reason: 'claimed' }]);
+	}, 30_000);
+
+	it('calls onOwnerChange once for a host whose last tab here closed while Redis did not answer', async ({ onTestFinished }) => {
+		const proxy = await redisProxy(onTestFinished);
+		const workerA = await spawnWorker('a', { redisUrl: proxy.redisUrl });
+		const workerB = await spawnWorker('b');
+		const alice = await connect(workerA.wsUrl, 'alice');
+		await alice.subscribe('room/__data', ['away']);
+		const bob = await connect(workerB.wsUrl, 'bob');
+		await bob.subscribe('room/__data', ['away']);
+		await bob.subscribe('room/__owner', ['away']);
+		proxy.pauseReplies();
+		try {
+			await alice.close();
+			// The grace, and then the time the client waits for an answer.
+			await new Promise(resolve => setTimeout(resolve, 11_000));
+		} finally {
+			proxy.resumeReplies();
+		}
+		await expect.poll(() => workerA.request('ownerChanges'), { timeout: 15_000 }).toEqual([
+			{ topic: 'room:away', previous: null, owner: 'alice', reason: 'claimed' },
+			{ topic: 'room:away', previous: 'alice', owner: 'bob', reason: 'succeeded' }
+		]);
+		await new Promise(resolve => setTimeout(resolve, 1500));
+		expect(await workerA.request('ownerChanges')).toHaveLength(2);
+		expect(await workerB.request('ownerChanges')).toEqual([]);
+		expect(bob.frames.filter(f => f.topic === 'room:away:owner').at(-1)).toMatchObject({ data: { key: 'bob', reason: 'succeeded' } });
+	}, 45_000);
+
+	it('shows the right number in every lobby after people came and left on both servers at once', async () => {
+		const servers = [await spawnWorker('a'), await spawnWorker('b')];
+		const eyes = [];
+		for (const { wsUrl } of servers) {
+			const eye = await connect(wsUrl, 'eye' + eyes.length);
+			await eye.subscribe('room/__rooms');
+			eyes.push(eye);
+		}
+		// What the client's list holds: it takes no update of a room it does not know.
+		const shown = (eye, topic) => {
+			let count = 0;
+			for (const { topic: channel, event, data } of eye.frames) {
+				if (channel !== 'rooms-enum:multi/room' || data.topic !== topic) continue;
+				if (event === 'created' || (event === 'updated' && count > 0)) count = data.count;
+				else if (event === 'deleted') count = 0;
+			}
+			return count;
+		};
+		const people = await Promise.all(Array.from({ length: 12 }, (_, i) => connect(servers[i % 2].wsUrl, 'p' + i)));
+		for (let round = 0; round < 25; round++) {
+			const id = 'lobby' + round;
+			await Promise.all(people.map(person => person.subscribe('room/__data', [id])));
+			await expect.poll(() => eyes.map(eye => shown(eye, 'room:' + id)), { timeout: 1000, message: id }).toEqual([12, 12]);
+		}
+		const [stays, ...others] = people;
+		await Promise.all(others.map(person => person.close()));
+		for (let round = 0; round < 25; round++) {
+			await expect.poll(() => eyes.map(eye => shown(eye, 'room:lobby' + round)), { timeout: 2000 }).toEqual([1, 1]);
+		}
+		await stays.close();
+	}, 60_000);
+
+	it('opens a closed room with a clean first snapshot whose server died long ago', async ({ onTestFinished }) => {
+		const redis = await observeRedis(onTestFinished);
+		const workerA = await spawnWorker('a');
+		for (const name of ['alice', 'eve']) {
+			const member = await connect(workerA.wsUrl, name);
+			await member.subscribe('room/__data', ['idle']);
+		}
+		await killWorker(workerA);
+
+		// The leases are gone too: nobody was alive to clean the room up.
+		expect(await redis.del(keyPrefix + '__live-inst:leases')).toBe(1);
+		expect(await storedRoom(redis, 'idle')).toEqual({
+			presence: { 'c:alice': '1', 'c:eve': '1' }, members: { 'n:alice': '1', 'n:eve': '1' }, owner: 'alice', count: '2'
+		});
+
+		const workerB = await spawnWorker('b');
+		const bob = await connect(workerB.wsUrl, 'bob');
+		await bob.subscribe('room/__data', ['idle']);
+		await expectBobAlone(bob, 'idle');
+		await waitForReap(redis, 'idle');
+	}, 20_000);
+
+	it('expires the old host and payload before admitting the same user outside grace', async ({ onTestFinished }) => {
+		const redis = await observeRedis(onTestFinished);
+		const workerA = await spawnWorker('a');
+		const workerB = await spawnWorker('b', { tickMs: 60_000 });
+		const alice = await connect(workerA.wsUrl, 'alice');
+		await alice.subscribe('room/__data', ['late']);
+		const leases = await redis.zrange(keyPrefix + '__live-inst:leases', 0, -1);
+		expect(leases).toHaveLength(1);
+		const bob = await connect(workerB.wsUrl, 'bob');
+		await bob.subscribe('room/__data', ['late']);
+		expect(await bob.subscribe('room/__owner', ['late'])).toMatchObject({ key: 'alice' });
+		await killWorker(workerA);
+		await redis.zadd(keyPrefix + '__live-inst:leases', Date.now() - 1_000, leases[0]);
+
+		const returning = await connect(workerB.wsUrl, 'alice');
+		await returning.subscribe('room/__data', ['late']);
+		expect(await bob.subscribe('room/__owner', ['late'])).toMatchObject({ key: 'bob' });
+		const users = await bob.subscribe('room/__presence', ['late']);
+		expect(users.find(e => e.key === 'alice').data.worker).toBe('b');
+		expect(await bob.call('room/start', ['late'])).toMatchObject({ ok: true });
+		expect(await returning.call('room/start', ['late'])).toMatchObject({ ok: false });
+	}, 15_000);
+
+	it('retries a committed join after the Redis reply times out without adding the socket twice', async ({ onTestFinished }) => {
+		const redis = await observeRedis(onTestFinished);
+		const proxy = await redisProxy(onTestFinished);
+		const workerA = await spawnWorker('a', { redisUrl: proxy.redisUrl });
+		const workerB = await spawnWorker('b');
+		const alice = await connect(workerA.wsUrl, 'alice');
+		await alice.subscribe('room/__data', ['slow']);
+		const bob = await connect(workerB.wsUrl, 'bob');
+		await bob.subscribe('room/__data', ['slow']);
+		expect(await bob.subscribe('room/__rooms')).toMatchObject([{ count: 2 }]);
+		const eve = await connect(workerA.wsUrl, 'eve');
+		proxy.pauseReplies();
+		try {
+			eve.socket.send(JSON.stringify({ rpc: 'room/__data', args: ['slow'], stream: true, id: 'slow' }));
+			await expect.poll(() => redis.hget(keyPrefix + '__live-rooms:multi/room', 'c:room:slow')).toBe('3');
+			// The command has landed, but the client has a five-second deadline.
+			await new Promise(resolve => setTimeout(resolve, 5500));
+		} finally {
+			proxy.resumeReplies();
+		}
+		await expect.poll(() => eve.frames.find(f => f.topic === '__rpc' && f.event === 'slow')?.data.ok,
+			{ timeout: 10_000 }).toBe(true);
+		await expect.poll(() => bob.frames.filter(f => f.topic === 'rooms-enum:multi/room').at(-1),
+			{ timeout: 10_000 }).toMatchObject({ event: 'updated', data: { topic: 'room:slow', count: 3 } });
+		expect(await storedRoom(redis, 'slow')).toEqual({
+			presence: { 'c:alice': '1', 'c:bob': '1', 'c:eve': '1' },
+			members: { 'n:alice': '1', 'n:bob': '1', 'n:eve': '1' }, owner: 'alice', count: '3'
+		});
+		await alice.close();
+		await eve.close();
+		await waitForReap(redis, 'slow');
+	}, 35_000);
+
+	it('cleans up a burst of joins that Redis took before the worker died without an answer', async ({ onTestFinished }) => {
+		const redis = await observeRedis(onTestFinished);
+		const proxy = await redisProxy(onTestFinished);
+		const workerB = await spawnWorker('b', crashTiming);
+		const bob = await connect(workerB.wsUrl, 'bob');
+		await bob.subscribe('room/__data', ['burst']);
+		const workerA = await spawnWorker('a', { ...crashTiming, redisUrl: proxy.redisUrl });
+		const alice = await connect(workerA.wsUrl, 'alice');
+		await alice.subscribe('room/__data', ['burst']);
+		expect(await bob.subscribe('room/__rooms')).toMatchObject([{ topic: 'room:burst', count: 2 }]);
+		const joiners = await Promise.all(Array.from({ length: 32 }, (_, i) => connect(workerA.wsUrl, 'member' + i)));
+
+		proxy.pauseReplies();
+		try {
+			const join = JSON.stringify({ rpc: 'room/__data', args: ['burst'], stream: true, id: 'join' });
+			for (const { socket } of joiners) socket.send(join);
+			await expect.poll(async () => Object.keys((await storedRoom(redis, 'burst')).presence).length, {
+				timeout: 2000, interval: 20
+			}).toBe(2 + joiners.length);
+			// The count waits for its first answer, then goes up to the total.
+			expect((await storedRoom(redis, 'burst')).count).toBe('3');
+			expect(joiners.some(({ frames }) => frames.some(f => f.topic === '__rpc' && f.event === 'join'))).toBe(false);
+		} finally {
+			await killWorker(workerA);
+		}
+		await waitForReap(redis, 'burst');
+		await expectBobAlone(bob, 'burst');
 	}, 25_000);
+
+	it('keeps a user with a tab on each server until the second tab closes', async ({ onTestFinished }) => {
+		const redis = await observeRedis(onTestFinished);
+		const workerA = await spawnWorker('a');
+		const workerB = await spawnWorker('b');
+		const tabA = await connect(workerA.wsUrl, 'alice');
+		await tabA.subscribe('room/__data', ['tabs']);
+		const tabB = await connect(workerB.wsUrl, 'alice');
+		await tabB.subscribe('room/__data', ['tabs']);
+		const bob = await connect(workerB.wsUrl, 'bob');
+		await bob.subscribe('room/__data', ['tabs']);
+		expect(await bob.subscribe('room/__presence', ['tabs'])).toHaveLength(2);
+		expect(await bob.subscribe('room/__owner', ['tabs'])).toMatchObject({ key: 'alice' });
+		expect(await bob.subscribe('room/__rooms')).toMatchObject([{ count: 3 }]);
+
+		// The tab that made the user host closes. The other one keeps both.
+		await tabA.close();
+		await expect.poll(() => redis.hget(keyPrefix + '__live-presence:room:tabs', 'c:alice'), { timeout: 8_000 }).toBe('1');
+		expect(bob.frames.filter(f => f.topic === 'room:tabs:presence' && f.event === 'leave')).toEqual([]);
+		expect(bob.frames.filter(f => f.topic === 'room:tabs:owner')).toEqual([]);
+		expect(await tabB.call('room/start', ['tabs'])).toMatchObject({ ok: true });
+		expect(await bob.subscribe('room/__rooms')).toMatchObject([{ count: 2 }]);
+
+		await tabB.close();
+		await waitForReap(redis, 'tabs');
+		await expect.poll(() => bob.frames.filter(f => f.event === 'leave').map(f => f.data)).toEqual([{ key: 'alice' }]);
+		expect(bob.frames.filter(f => f.topic === 'room:tabs:owner').map(f => f.data)).toEqual([{ key: 'bob', reason: 'succeeded' }]);
+		expect([await workerA.request('ownerChanges'), await workerB.request('ownerChanges')]).toEqual([
+			[{ topic: 'room:tabs', previous: null, owner: 'alice', reason: 'claimed' }],
+			[{ topic: 'room:tabs', previous: 'alice', owner: 'bob', reason: 'succeeded' }]
+		]);
+	}, 30_000);
+
+	it('does not bring an erased user back from a server where a tab is still open', async ({ onTestFinished }) => {
+		const redis = await observeRedis(onTestFinished);
+		const workerA = await spawnWorker('a', { repairMs: 500 });
+		const workerB = await spawnWorker('b', { repairMs: 500 });
+		const tabA = await connect(workerA.wsUrl, 'alice');
+		await tabA.subscribe('room/__data', ['erase']);
+		const tabB = await connect(workerB.wsUrl, 'alice');
+		await tabB.subscribe('room/__data', ['erase']);
+		const bob = await connect(workerB.wsUrl, 'bob');
+		await bob.subscribe('room/__data', ['erase']);
+		await bob.subscribe('room/__presence', ['erase']);
+		await workerB.request('forget', 'alice');
+		await expect.poll(() => bob.frames.filter(f => f.event === 'leave').map(f => f.data), { timeout: 5_000 }).toEqual([{ key: 'alice' }]);
+		// Two rounds in which each server compares what it holds with Redis.
+		await new Promise(resolve => setTimeout(resolve, 1_500));
+		await tabA.close();
+		await tabB.close();
+		await waitForReap(redis, 'erase');
+		for (const hash of ['__live-presence:room:erase', '__live-room-owner:room:erase']) {
+			expect(JSON.stringify(await redis.hgetall(keyPrefix + hash))).not.toContain('alice');
+		}
+		expect(bob.frames.filter(f => f.topic === 'room:erase:presence' && f.event === 'join')).toEqual([]);
+	}, 30_000);
+
+	it('writes a room again that one part of Redis lost', async ({ onTestFinished }) => {
+		const redis = await observeRedis(onTestFinished);
+		const workerA = await spawnWorker('a', { repairMs: 500 });
+		const workerB = await spawnWorker('b', { repairMs: 500 });
+		for (const [worker, user] of [[workerA, 'alice'], [workerA, 'dora'], [workerB, 'bob']]) {
+			await (await connect(worker.wsUrl, user)).subscribe('room/__data', ['lost']);
+		}
+		const watcher = await connect(workerB.wsUrl, 'eve');
+		expect(await watcher.subscribe('room/__presence', ['lost'])).toHaveLength(3);
+		const before = await storedRoom(redis, 'lost');
+		await redis.del(...['__live-presence:room:lost', '__live-room-owner:room:lost', '__live-rooms:multi/room'].map(key => keyPrefix + key));
+		// The scripts are gone as well after a restart.
+		await redis.script('FLUSH');
+		await expect.poll(async () => {
+			const { owner, ...room } = await storedRoom(redis, 'lost');
+			return { ...room, owner: typeof owner };
+		}, { timeout: 8_000 }).toEqual({ ...before, owner: 'string' });
+		await expect.poll(() => watcher.frames.filter(f => f.topic === 'room:lost:presence' && f.event === 'set').at(-1)?.data.length).toBe(3);
+	}, 30_000);
 });

@@ -5,29 +5,12 @@ import { _ownerGet } from '../src/server/room-owner.js';
 import { createTestEnv } from '../src/testing.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
+import { createRoomRedis, roomFields } from './helpers/room-redis.js';
 
 function deferred() {
 	let resolve;
 	const promise = new Promise(r => { resolve = r; });
 	return { promise, resolve };
-}
-
-function fakeRedis(beforeIncrement) {
-	const hashes = new Map();
-	const hash = key => { if (!hashes.has(key)) hashes.set(key, new Map()); return hashes.get(key); };
-	return {
-		hget: async (key, field) => hashes.get(key)?.get(field) ?? null,
-		hgetall: async key => Object.fromEntries(hashes.get(key) || []),
-		hset: async (key, field, value) => { hash(key).set(field, String(value)); return 1; },
-		hincrby: async (key, field, delta) => {
-			await beforeIncrement(key, field, delta);
-			const value = Number(hash(key).get(field) || 0) + delta;
-			hash(key).set(field, String(value));
-			return value;
-		},
-		hdel: async (key, ...fields) => fields.reduce((n, field) => n + Number(hashes.get(key)?.delete(field) || false), 0),
-		expire: async () => 1
-	};
 }
 
 describe('room drains wait for pending subscribe hooks', () => {
@@ -39,9 +22,11 @@ describe('room drains wait for pending subscribe hooks', () => {
 		gate = deferred();
 		entered = deferred();
 		block = () => false;
-		env.platform.redis = fakeRedis(async (key, field, delta) => {
-			if (block(key, field, delta)) { entered.resolve(); await gate.promise; }
-		});
+		env.platform.redis = createRoomRedis();
+		env.platform.redis.state.onRoom = async (op, run) => {
+			if (block(op)) { entered.resolve(); await gate.promise; }
+			return run();
+		};
 		room = live.room({
 			topic: () => 'pending-room',
 			init: async () => [],
@@ -75,8 +60,7 @@ describe('room drains wait for pending subscribe hooks', () => {
 	for (const mode of ['unsubscribe', 'close']) {
 		for (const phase of ['enumeration', 'ownership']) {
 			it(mode + ' drains a join awaiting ' + phase, async () => {
-				block = (key, field, delta) => delta === 1 && (phase === 'enumeration'
-					? key.startsWith('__live-rooms:') : key.startsWith('__live-room-owner:') && field === 'n:alice');
+				block = ({ kind, key, count }) => count === 1 && (phase === 'enumeration' ? kind === 'rooms' : kind === 'owner' && key === 'alice');
 				const alice = join('alice');
 				await entered.promise;
 				leave(alice, mode);
@@ -87,14 +71,14 @@ describe('room drains wait for pending subscribe hooks', () => {
 				await vi.advanceTimersByTimeAsync(5001);
 				expect(_presenceRef.has('pending-room\0alice')).toBe(false);
 				expect(await _ownerGet(env.platform, 'pending-room')).toBeNull();
-				expect(await env.platform.redis.hgetall('__live-presence:pending-room')).toEqual({});
+				expect(await roomFields(env.platform.redis, '__live-presence:pending-room')).toEqual({});
 				expect(await room.__roomsStream({ platform: env.platform, tenantId: null })).toEqual([]);
 			});
 		}
 	}
 
 	it('passes ownership to a remaining peer after the pending owner departs', async () => {
-		block = (key, field, delta) => key.startsWith('__live-presence:') && field === 'c:alice' && delta === 1;
+		block = ({ kind, key, count }) => kind === 'presence' && key === 'alice' && count === 1;
 		const alice = join('alice');
 		await entered.promise;
 		join('bob');

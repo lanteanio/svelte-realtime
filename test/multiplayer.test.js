@@ -21,7 +21,8 @@ import { createCrdtChannel } from 'svelte-adapter-uws/plugins/crdt/channel';
 import { _presenceClaimBegin, _presenceClaimResolve } from '../src/server/room-owner.js';
 import { _resetStickyDropWarnings } from '../src/server/multiplayer.js';
 import { _getIdentityKey } from '../src/server/identity.js';
-import { _clusterRoomsAcquire, _clusterRoomsRelease, _clusterRoomsList, _stableEnumId } from '../src/server/rooms-cluster.js';
+import { _clusterRoomsList, _stableEnumId } from '../src/server/rooms-cluster.js';
+import { createRoomRedis } from './helpers/room-redis.js';
 import { _clearEnumGatesForTests } from '../src/server/rooms-gate.js';
 import { _ensureWrap } from '../src/server/reactive.js';
 import { colorForKey, hueForKey } from '../src/shared/color.js';
@@ -881,7 +882,7 @@ describe('live.multiplayer()', () => {
 		// Two calls from one socket whose guards settle out of order: the roster
 		// keeps whichever write lands last, so the frame a receiver keeps (the
 		// highest sequence) must be that same write.
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		const platform = { redis };
 		let release;
 		const slow = new Promise((r) => { release = r; });
@@ -1011,80 +1012,10 @@ describe('live.multiplayer()', () => {
 // Sticky presence fields: a selection or a lock must persist on the caller's
 // roster entry after the forward update publish, so a late joiner who loads the
 // roster still sees it. typing (and any other field) stays ephemeral. Null
-// clears the field (release). These run on a Map-backed fake-redis stub shared
-// across two platform objects to model two cluster instances, plus an in-memory
-// (no platform.redis) variant. No Docker, no real Redis.
+// clears the field (release). These run on an in-memory Redis shared across two
+// platform objects to model two cluster instances, plus a variant without
+// platform.redis.
 // ---------------------------------------------------------------------------
-
-// Minimal Map-backed stand-in for the raw ioredis hash commands the cluster
-// presence helpers call. A single shared instance models one cluster-shared
-// Redis that two platform objects (two instances) both point at.
-function makeFakeRedis() {
-	/** @type {Map<string, Map<string, string>>} */
-	const hashes = new Map();
-	const get = (h) => {
-		let m = hashes.get(h);
-		if (!m) { m = new Map(); hashes.set(h, m); }
-		return m;
-	};
-	return {
-		async hget(h, field) {
-			const m = hashes.get(h);
-			const v = m && m.get(field);
-			return v === undefined ? null : v;
-		},
-		async hset(h, field, value) {
-			const m = get(h);
-			const isNew = m.has(field) ? 0 : 1;
-			m.set(field, String(value));
-			return isNew;
-		},
-		async hsetnx(h, field, value) {
-			const m = get(h);
-			if (m.has(field)) return 0;
-			m.set(field, String(value));
-			return 1;
-		},
-		async hgetall(h) {
-			const m = hashes.get(h);
-			if (!m) return {};
-			const out = {};
-			for (const [k, v] of m) out[k] = v;
-			return out;
-		},
-		async hincrby(h, field, by) {
-			const m = get(h);
-			const cur = m.has(field) ? parseInt(m.get(field), 10) : 0;
-			const next = cur + by;
-			m.set(field, String(next));
-			return next;
-		},
-		async hdel(h, ...fields) {
-			const m = hashes.get(h);
-			if (!m) return 0;
-			let n = 0;
-			for (const f of fields) { if (m.delete(f)) n++; }
-			return n;
-		},
-		async hexists(h, field) {
-			const m = hashes.get(h);
-			return m && m.has(field) ? 1 : 0;
-		},
-		async eval(_script, _numKeys, hKey, countField, dataField, expected, next) {
-			// Emulates the compare-and-set merge script: gated on the count field
-			// still existing, write the merged row only when the stored row is
-			// still the one it was computed from, otherwise hand back the current
-			// row; the TTL refresh is a no-op here.
-			const m = hashes.get(hKey);
-			if (!m || !m.has(countField)) return 0;
-			const raw = m.has(dataField) ? m.get(dataField) : null;
-			if (raw !== expected) return raw == null ? [2] : [2, raw];
-			m.set(dataField, String(next));
-			return 1;
-		},
-		async expire() { return 1; }
-	};
-}
 
 // ---------------------------------------------------------------------------
 // A cursor sample, a field update or a reaction is published under the
@@ -1153,11 +1084,10 @@ describe('live.multiplayer() sends from members only', () => {
 
 	it('a send racing the sender\'s own join goes out after the join, not before or instead of it', async () => {
 		// The join awaits the shared roster; hold that write open.
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		let open;
 		const gate = new Promise((r) => { open = r; });
-		const hincrby = redis.hincrby;
-		redis.hincrby = async (...a) => { await gate; return hincrby(...a); };
+		redis.state.onRoom = async (op, run) => { await gate; return run(); };
 		const platform = { redis };
 		const room = makeBoard();
 		const order = [];
@@ -1190,7 +1120,9 @@ describe('live.multiplayer() sends from members only', () => {
 		// failed init rolls the subscribe back).
 		let open;
 		const gate = new Promise((r) => { open = r; });
-		const joined = room.__dataStream.__onSubscribe({ ...ctx, platform: { redis: { ...makeFakeRedis(), hincrby: async () => { await gate; return 1; } } } }, 'board:r2', ['r2']);
+		const redis = createRoomRedis();
+		redis.state.onRoom = async (op, run) => { await gate; return run(); };
+		const joined = room.__dataStream.__onSubscribe({ ...ctx, platform: { redis } }, 'board:r2', ['r2']);
 		const move = room.__cursorMove(ctx, 'r2', { x: 1 });
 		_presenceRefForTest().delete('board:r2\0alice');
 		open();
@@ -1202,9 +1134,8 @@ describe('live.multiplayer() sends from members only', () => {
 		const gated = () => {
 			let open;
 			const gate = new Promise((r) => { open = r; });
-			const redis = makeFakeRedis();
-			const hincrby = redis.hincrby;
-			redis.hincrby = async (...a) => { await gate; return hincrby(...a); };
+			const redis = createRoomRedis();
+			redis.state.onRoom = async (op, run) => { await gate; return run(); };
 			return { platform: { redis }, open };
 		};
 		const room = makeBoard();
@@ -1351,7 +1282,7 @@ describe('live.multiplayer() sticky presence fields', () => {
 	};
 
 	it.each(['offset', 'crdt'])('carries a lock and a %s selection across instances for a late joiner, and clears on release', async (mode) => {
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		const platformA = { redis };
 		const platformB = { redis };
 		const selection = selectionFor(mode);
@@ -1412,7 +1343,7 @@ describe('live.multiplayer() sticky presence fields', () => {
 	});
 
 	it('keeps typing ephemeral: it never persists to the roster but the forward update still publishes', async () => {
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		const platformA = { redis };
 		const platformB = { redis };
 
@@ -1496,7 +1427,7 @@ describe('live.multiplayer() sticky presence fields', () => {
 	});
 
 	it('neither persists nor broadcasts a field gated off by config (lock without locks, selection without selections)', async () => {
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		const platform = { redis };
 
 		// typing enabled (so the runtime guard is satisfied via presence), but
@@ -1532,7 +1463,7 @@ describe('live.multiplayer() sticky presence fields', () => {
 	});
 
 	it('forwards and persists any lock key when locks are declared without an allowlist', async () => {
-		const platform = { redis: makeFakeRedis() };
+		const platform = { redis: createRoomRedis() };
 		const room = live.multiplayer({
 			topic: (ctx, boardId) => 'board:' + boardId,
 			init: async () => [],
@@ -1572,7 +1503,7 @@ describe('live.multiplayer() sticky presence fields', () => {
 	});
 
 	it('sends exactly the lock keys the roster keeps from one delta, and releases them all at once', async () => {
-		const platform = { redis: makeFakeRedis() };
+		const platform = { redis: createRoomRedis() };
 		const room = live.multiplayer({
 			topic: (ctx, boardId) => 'board:' + boardId,
 			init: async () => [],
@@ -1604,7 +1535,7 @@ describe('live.multiplayer() sticky presence fields', () => {
 	});
 
 	it('a second replica acquiring the same member keeps its sticky fields, and the last release drops them', async () => {
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		const platformA = { redis };
 		const platformB = { redis };
 		const room = live.multiplayer({
@@ -1634,7 +1565,7 @@ describe('live.multiplayer() sticky presence fields', () => {
 	});
 
 	it('a fresh join replaces a row left over from an earlier membership, sticky fields and all', async () => {
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		const platform = { redis };
 		// A release whose delete failed: the count is gone, the row is not.
 		await redis.hset('__live-presence:board:b1', 'd:alice', JSON.stringify({ name: 'Old', 'lock:title': true }));
@@ -1645,7 +1576,7 @@ describe('live.multiplayer() sticky presence fields', () => {
 	});
 
 	it('serves a multiplayer room\'s declared sticky fields beside the payload, and leaves every other payload alone', async () => {
-		const platform = { redis: makeFakeRedis() };
+		const platform = { redis: createRoomRedis() };
 		const board = live.multiplayer({
 			topic: (ctx, boardId) => 'board:' + boardId,
 			init: async () => [],
@@ -1724,7 +1655,7 @@ describe('live.multiplayer() sticky presence fields', () => {
 	});
 
 	it('merge is a no-op when no roster entry exists yet (no live presence)', async () => {
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		const platform = { redis };
 		// No acquire: the hash has no 'd:alice' field.
 		await _clusterPresenceMerge(platform, 'board:b1', 'alice', { 'lock:title': true });
@@ -1733,7 +1664,7 @@ describe('live.multiplayer() sticky presence fields', () => {
 	});
 
 	it('does not resurrect a phantom roster row when the entry was released mid-flight', async () => {
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		const platform = { redis };
 		await _clusterPresenceAcquire(platform, 'board:b1', 'alice', { name: 'Alice' });
 		// Simulate a release landing first: the count and data fields are gone.
@@ -1755,7 +1686,7 @@ describe('live.multiplayer() sticky presence fields', () => {
 
 describe('live.multiplayer() sticky lock bounds', () => {
 	it.each([false, true])('bounds lock names in UTF-8 bytes before publish and roster merge (redis=%s)', async (clustered) => {
-		const platform = clustered ? { redis: makeFakeRedis() } : {};
+		const platform = clustered ? { redis: createRoomRedis() } : {};
 		const room = live.multiplayer({ topic: () => 'bounded', presence: () => ({}), locks: true, topicArgs: 0 });
 		await _clusterPresenceAcquire(platform, 'bounded', 'alice', {});
 		joinAs('bounded', 'alice');
@@ -1774,7 +1705,7 @@ describe('live.multiplayer() sticky lock bounds', () => {
 	});
 
 	it.each([false, true])('counts four-byte characters in lock names at the byte boundary (redis=%s)', async (clustered) => {
-		const platform = clustered ? { redis: makeFakeRedis() } : {};
+		const platform = clustered ? { redis: createRoomRedis() } : {};
 		const room = live.multiplayer({ topic: () => 'bounded', presence: () => ({}), locks: true, topicArgs: 0 });
 		await _clusterPresenceAcquire(platform, 'bounded', 'alice', {});
 		joinAs('bounded', 'alice');
@@ -1789,7 +1720,7 @@ describe('live.multiplayer() sticky lock bounds', () => {
 	});
 
 	it.each([false, true])('keeps a value the roster entry cap refuses off the live frame (redis=%s)', async (clustered) => {
-		const platform = clustered ? { redis: makeFakeRedis() } : {};
+		const platform = clustered ? { redis: createRoomRedis() } : {};
 		const room = live.multiplayer({ topic: () => 'capped', presence: () => ({}), locks: true, typing: true, topicArgs: 0 });
 		await _clusterPresenceAcquire(platform, 'capped', 'alice', {});
 		joinAs('capped', 'alice');
@@ -1819,7 +1750,7 @@ describe('live.multiplayer() sticky lock bounds', () => {
 	});
 
 	it.each([false, true])('bounds releases separately from stamps and preserves overflow locks (redis=%s)', async (clustered) => {
-		const platform = clustered ? { redis: makeFakeRedis() } : {};
+		const platform = clustered ? { redis: createRoomRedis() } : {};
 		const room = live.multiplayer({ topic: () => 'bounded', presence: () => ({}), locks: true, topicArgs: 0 });
 		await _clusterPresenceAcquire(platform, 'bounded', 'alice', { 'lock:k2047': true, 'lock:k2048': true });
 		joinAs('bounded', 'alice');
@@ -1877,7 +1808,7 @@ describe('live.multiplayer() sticky lock bounds', () => {
 	});
 
 	it('drops undeclared lock keys - only the declared locks allowlist persists', async () => {
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		const platform = { redis };
 		const room = makeRoom();
 		await _clusterPresenceAcquire(platform, 'board:b1', 'alice', { name: 'Alice' });
@@ -1900,7 +1831,7 @@ describe('live.multiplayer() sticky lock bounds', () => {
 	});
 
 	it('many frames of undeclared keys leave the roster entry untouched', async () => {
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		const platform = { redis };
 		const room = live.multiplayer({
 			topic: (ctx, roomId) => 'doc:' + roomId,
@@ -1927,7 +1858,7 @@ describe('live.multiplayer() sticky lock bounds', () => {
 	});
 
 	it('drops oversized sticky values but keeps the release (null) path', async () => {
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		const platform = { redis };
 		const room = makeRoom();
 		await _clusterPresenceAcquire(platform, 'board:b1', 'alice', { name: 'Alice' });
@@ -1955,7 +1886,7 @@ describe('live.multiplayer() sticky lock bounds', () => {
 	});
 
 	it('caps the accumulated roster entry size even for an unrestricted (non-array) locks declaration', async () => {
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		const platform = { redis };
 		// `locks: true` accepts any lock key, so the entry byte cap is what
 		// bounds cross-frame accumulation.
@@ -2024,7 +1955,7 @@ describe('live.multiplayer() sticky lock bounds', () => {
 			expect(memBytes).toBeLessThanOrEqual(16384);
 
 			// Cluster path, same delta, through the script twin.
-			const platform = { redis: makeFakeRedis() };
+			const platform = { redis: createRoomRedis() };
 			await _clusterPresenceAcquire(platform, 'board:b8', 'alice', { name: 'Alice' });
 			await _clusterPresenceMerge(platform, 'board:b8', 'alice', { 'lock:a': wide, 'lock:b': wide });
 			const roster = await _clusterPresenceList(platform, 'board:b8');
@@ -2064,7 +1995,7 @@ describe('live.multiplayer() sticky fields and the presence payload', () => {
 	const payload = { name: 'Alice', tags: [], nested: { list: [] }, n: 0.1 + 0.2, big: 12345678901234567, url: 'a/b', '2': 'two' };
 
 	async function joined(clustered, presence, extra = {}) {
-		const platform = clustered ? { redis: makeFakeRedis() } : {};
+		const platform = clustered ? { redis: createRoomRedis() } : {};
 		const room = live.multiplayer({ topic: (ctx, id) => 'board:' + id, init: async () => [], presence, locks: true, selections: true, typing: true, topicArgs: 1, ...extra });
 		const published = [];
 		const ctx = { user: { id: 'alice' }, ws: {}, platform, publish: (t, e, d) => { if (e === 'update') published.push(d); }, _publishWire: () => {} };
@@ -2178,10 +2109,10 @@ describe('live.multiplayer() sticky fields and the presence payload', () => {
 			await room.__presenceUpdate(ctx, 'p1', { 'lock:title': true });
 			const member = _presenceRefForTest().get('board:p1\0alice');
 			expect(member.row).toContain('Alice');
-			const evalOriginal = platform.redis.eval.bind(platform.redis);
-			vi.spyOn(platform.redis, 'eval').mockImplementation((...args) => args[2].startsWith('__live-room-owner:')
-				? Promise.resolve(['', '', '']) : evalOriginal(...args));
-			vi.spyOn(platform.redis, 'hdel').mockRejectedValueOnce(new Error('storage unavailable'));
+			platform.redis.state.onRoom = (op, run) => {
+				if (op.mode === 'purge') throw new Error('storage unavailable');
+				return run();
+			};
 			await expect(_purgePresenceUser(platform, null, 'alice', ctx._publishWire)).rejects.toThrow('Presence erasure');
 			expect(_presenceRefForTest().get('board:p1\0alice')).toBe(member);
 			expect(member).toMatchObject({ gone: true, data: null, row: null });
@@ -3295,7 +3226,7 @@ describe('MultiplayerRoom roster aggregation', () => {
 
 	it.each(['offset', 'crdt'])('a late joiner sees held locks and %s selections from the real roster snapshot', async (mode) => {
 		await loadShippedRuneModule();
-		const platform = { redis: makeFakeRedis() };
+		const platform = { redis: createRoomRedis() };
 		const room = live.multiplayer({
 			topic: (ctx, boardId) => 'board:' + boardId,
 			init: async () => [],
@@ -5415,7 +5346,7 @@ describe('live.room enumeration (game.rooms())', () => {
 		game.__setEnumId('lobby/game');
 		expect(game.__roomsStream.__streamTopic).toBe('rooms-enum:lobby/game');
 
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		const platformA = { redis };
 		const platformB = { redis };
 		const ds = game.__dataStream;
@@ -5435,14 +5366,18 @@ describe('live.room enumeration (game.rooms())', () => {
 		expect(pubA[0].data).toMatchObject({ topic: 'game:7', args: [7], count: 1, meta: { name: 'g7', cap: 32 } });
 
 		// A second subscriber lands on instance B: the count rises CLUSTER-WIDE to
-		// 2 and B reads the opener's card back rather than recomputing it.
+		// 2 and the opener's card stands.
 		await ds.__onSubscribe(ctxB, 'game:7', [7]);
 		expect(pubB).toHaveLength(1);
 		expect(pubB[0].event).toBe('updated');
 		expect(pubB[0].topic).toBe('rooms-enum:lobby/game');
 		expect(pubB[0].data).toMatchObject({ topic: 'game:7', args: [7], count: 2, meta: { name: 'g7', cap: 32 } });
-		// meta(args) ran exactly once across the cluster (the opener), not per replica.
-		expect(metaCalls).toBe(1);
+		// Each server computes the card once, for its first subscriber of a room.
+		expect(metaCalls).toBe(2);
+		await ds.__onSubscribe(ctxB, 'game:7', [7]);
+		await ds.__onUnsubscribe(ctxB, 'game:7', 1);
+		expect(metaCalls).toBe(2);
+		expect(pubB.splice(1).map(({ event, data }) => [event, data.count, data.meta.name])).toEqual([['updated', 3, 'g7'], ['updated', 2, 'g7']]);
 
 		// A late lobby viewer on instance B loads the cluster snapshot: it sees the
 		// room with the cluster-wide count, not just B's local subscribers.
@@ -5469,40 +5404,32 @@ describe('live.room enumeration (game.rooms())', () => {
 		expect(await _clusterRoomsList(platformA, 'lobby/game')).toEqual([]);
 	});
 
-	it('cluster acquire/release: running count, isFirst/isLast, and a card captured once', async () => {
-		const redis = makeFakeRedis();
-		const platformA = { redis };
-		const platformB = { redis };
-		const getMetaA = () => ({ name: 'A-card' });
-		const getMetaB = () => ({ name: 'B-card' });
-
-		// The opener (0->1) sets isFirst and captures its card.
-		const a1 = await _clusterRoomsAcquire(platformA, 'lobby/game', 'game:9', [9], getMetaA);
-		expect(a1).toMatchObject({ isFirst: true, count: 1, args: [9], meta: { name: 'A-card' } });
-
-		// A later acquire from another replica reads the opener's card back; its own
-		// getMeta is never consulted.
-		const b1 = await _clusterRoomsAcquire(platformB, 'lobby/game', 'game:9', [9], getMetaB);
-		expect(b1).toMatchObject({ isFirst: false, count: 2, args: [9], meta: { name: 'A-card' } });
-
-		// Release decrements the shared count; not last yet.
-		const r1 = await _clusterRoomsRelease(platformA, 'lobby/game', 'game:9');
-		expect(r1).toMatchObject({ isLast: false, count: 1, meta: { name: 'A-card' } });
-
-		// The cluster-last release reports isLast and clears the fields.
-		const r2 = await _clusterRoomsRelease(platformB, 'lobby/game', 'game:9');
-		expect(r2.isLast).toBe(true);
-		expect(await _clusterRoomsList(platformA, 'lobby/game')).toEqual([]);
+	it('keeps the card of the server that opened the room', async () => {
+		const redis = createRoomRedis();
+		const card = (name) => {
+			const game = live.room({ topic: (ctx, id) => 'game:' + id, topicArgs: 1, init: async () => [], meta: () => ({ name }) });
+			game.__setEnumId('lobby/game');
+			const published = [];
+			const publish = (topic, event, data) => published.push([event, data.count, data.meta?.name]);
+			return { data: game.__dataStream, published, ctx: { platform: { redis }, publish, _publishWire: publish } };
+		};
+		const a = card('A-card'), b = card('B-card');
+		await a.data.__onSubscribe(a.ctx, 'game:9', [9]);
+		await b.data.__onSubscribe(b.ctx, 'game:9', [9]);
+		await a.data.__onUnsubscribe(a.ctx, 'game:9', 0);
+		expect(await _clusterRoomsList(b.ctx.platform, 'lobby/game')).toEqual([{ topic: 'game:9', args: [9], count: 1, meta: { name: 'A-card' } }]);
+		await b.data.__onUnsubscribe(b.ctx, 'game:9', 0);
+		expect(a.published).toEqual([['created', 1, 'A-card'], ['updated', 1, 'A-card']]);
+		expect(b.published).toEqual([['updated', 2, 'A-card'], ['deleted', undefined, undefined]]);
+		expect(await _clusterRoomsList(a.ctx.platform, 'lobby/game')).toEqual([]);
 	});
 
-	it('cluster helpers no-op without platform.redis so the in-memory path stays in control', async () => {
-		expect(await _clusterRoomsAcquire({}, 'lobby/game', 'game:1', [1], () => ({}))).toBeNull();
-		expect(await _clusterRoomsRelease({}, 'lobby/game', 'game:1')).toBeNull();
+	it('has no shared list without platform.redis, so the in-memory path stays in control', async () => {
 		expect(await _clusterRoomsList({}, 'lobby/game')).toBeNull();
 	});
 
 	it('keeps two enumerable exports on distinct cluster rosters keyed by their module path', async () => {
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		const platform = { redis };
 		const games = live.room({ topic: (ctx, id) => 'game:' + id, topicArgs: 1, init: async () => [], meta: (id) => ({ kind: 'game' }) });
 		const rooms = live.room({ topic: (ctx, id) => 'room:' + id, topicArgs: 1, init: async () => [], meta: (id) => ({ kind: 'room' }) });
@@ -5522,37 +5449,30 @@ describe('live.room enumeration (game.rooms())', () => {
 		expect(await _clusterRoomsList(platform, 'lobby/rooms')).toEqual([{ topic: 'room:1', args: [1], count: 1, meta: { kind: 'room' } }]);
 	});
 
-	it('cluster helpers fail CLOSED on a redis error (no phantom delta with a wrong count)', async () => {
-		// A redis whose ops reject mid-call (a transient blip). The helpers must
-		// return null so the caller publishes nothing, rather than a count the
-		// shared hash never recorded.
-		const blip = {
-			hincrby: async () => { throw new Error('blip'); },
-			hgetall: async () => { throw new Error('blip'); },
-			hdel: async () => 0,
-			hget: async () => null,
-			hset: async () => 1,
-			expire: async () => 1
-		};
-		const platform = { redis: blip };
-		expect(await _clusterRoomsAcquire(platform, 'lobby/game', 'game:1', [1], () => ({ n: 1 }))).toBeNull();
-		expect(await _clusterRoomsRelease(platform, 'lobby/game', 'game:1')).toBeNull();
-		expect(await _clusterRoomsList(platform, 'lobby/game')).toEqual([]);
-
-		// And the enum hook publishes nothing when the acquire fails closed.
-		const game = live.room({ topic: (ctx, id) => 'game:' + id, topicArgs: 1, init: async () => [], meta: () => ({}) });
-		game.__setEnumId('lobby/game');
-		const pub = [];
-		const cap = (t, e, d) => pub.push({ t, e, d });
-		await game.__dataStream.__onSubscribe({ platform, publish: cap, _publishWire: cap }, 'game:1', [1]);
-		expect(pub).toEqual([]);
+	it('publishes nothing while Redis does not answer, and the right count once it does', async () => {
+		vi.useFakeTimers();
+		try {
+			const redis = createRoomRedis();
+			const platform = { redis };
+			const game = live.room({ topic: (ctx, id) => 'game:' + id, topicArgs: 1, init: async () => [], meta: () => ({}) });
+			game.__setEnumId('lobby/game');
+			const pub = [];
+			const cap = (t, e, d) => pub.push([e, d.topic, d.count]);
+			const ctx = { platform, publish: cap, _publishWire: cap };
+			redis.state.down = true;
+			await game.__dataStream.__onSubscribe(ctx, 'game:1', [1]);
+			await game.__dataStream.__onSubscribe(ctx, 'game:1', [1]);
+			expect(pub).toEqual([]);
+			redis.state.down = false;
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(pub).toEqual([['created', 'game:1', 2]]);
+			expect(await _clusterRoomsList(platform, 'lobby/game')).toEqual([{ topic: 'game:1', args: [1], count: 2, meta: {} }]);
+		} finally { vi.useRealTimers(); }
 	});
 
-	it('cluster snapshot skips a count whose card has not landed yet (the acquire window)', async () => {
-		const redis = makeFakeRedis();
-		// Simulate the brief window between the opener HINCRBY and its card HSET:
-		// a c: field exists with no matching m: field.
-		await redis.hincrby('__live-rooms:lobby/game', 'c:game:1', 1);
+	it('cluster snapshot skips a count without a card', async () => {
+		const redis = createRoomRedis();
+		await redis.hset('__live-rooms:lobby/game', '#', 1, 'c:game:1', 1);
 		expect(await _clusterRoomsList({ redis }, 'lobby/game')).toEqual([]);
 		// Once the card lands, the room appears.
 		await redis.hset('__live-rooms:lobby/game', 'm:game:1', JSON.stringify({ args: [1], meta: { name: 'g1' } }));
@@ -5591,7 +5511,7 @@ describe('live.room enumeration (game.rooms())', () => {
 		game.__setEnumId(long);
 		expect(game.__roomsStream.__streamTopic.length).toBeLessThanOrEqual(256);
 		expect(game.__roomsStream.__streamTopic.startsWith('rooms-enum:')).toBe(true);
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		const pub = [];
 		const cap = (t, e, d) => pub.push({ t, e, d });
 		await game.__dataStream.__onSubscribe({ platform: { redis }, publish: cap, _publishWire: cap }, 'game:1', [1]);
@@ -5772,7 +5692,7 @@ describe('live.room per-caller enumeration (enumerable predicate)', () => {
 			enumerable: (ctx, room) => room.meta.open || ctx.user?.role === 'admin'
 		});
 		game.__setEnumId('lobby/gated');
-		const redis = makeFakeRedis();
+		const redis = createRoomRedis();
 		const { platform } = makeGatePlatform();
 		/** @type {any} */ (platform).redis = redis;
 		const ctx = joinCtx(platform);

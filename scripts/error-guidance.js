@@ -430,6 +430,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 	}),
 	'doc.persist.failed': registryGuidance(REALTIME_ERROR_IDS.DOC_PERSIST),
 	'room.history.capture-failed': registryGuidance(REALTIME_ERROR_IDS.ROOM_HISTORY_CAPTURE),
+	'room.store.failed': Object.freeze({
+		cause: 'Redis is not reachable, or refuses the commands of the room lists. A mock client can lack a Lua runtime. The `code` attribute holds the first word of the Redis error.',
+		consequence: 'Other servers do not see the members, hosts and room counts of this server until Redis answers.',
+		automaticRecovery: 'The server repeats its writes until Redis takes them and then refreshes the views. The event is reported once per outage.',
+		nextAction: 'Check the connection of `platform.redis`. If your Redis uses an ACL, allow `EVAL`, `EVALSHA` and `SCRIPT`.'
+	}),
 	'smooth.tick.callback-failed': registryGuidance(REALTIME_ERROR_IDS.SMOOTH_DRAIN),
 	'lazy.registration.failed': registryGuidance(REALTIME_ERROR_IDS.LAZY_REGISTRATION),
 	'reactive.chain.stopped': registryGuidance(REALTIME_ERROR_IDS.REACTIVE_CHAIN_STOPPED),

@@ -26,6 +26,7 @@ import { _maybeReplayPublish } from './replay-routing.js';
 import { _gateAggregate, _cohortAdd } from './differential-privacy.js';
 import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advanceAggregateGeneration, _advanceLocalAggregateGeneration, _captureAggregateCoordinator, _missingAggregateGenerationStore } from './aggregate-generation.js';
 import { _enumGates, _enumGateIntercept, _enumGateInterceptBatch } from './rooms-gate.js';
+import { _isRoomTopic, _orderRoomFrame, _orderPlatform, _installLocalRoomPublish } from './room-order.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
 import { emitRuntimeFailure, printDevStack } from './runtime-failure.js';
 import { _isRetiredLifecyclePlatform, _isShuttingDown } from './lifecycle.js';
@@ -399,7 +400,7 @@ function _isReactiveLeader() {
 function _publishAggregateOutput(platform, entry, topic, event, data) {
 	if (!platform) return;
 	if (entry.leaderOnly && !_isReactiveLeader()) return;
-	if (entry.relayOutput === false) return _publishLocalAggregateOutput(platform, topic, event, data);
+	if (entry.relayOutput === false) return _publishOnlyLocal(platform, topic, event, data);
 	// A second stream can register replay on this same name. Only an
 	// aggregate's own opt-in can authorize retaining its computed values.
 	if (entry.replay && _maybeReplayPublish(platform, topic, event, data)) return true;
@@ -407,7 +408,7 @@ function _publishAggregateOutput(platform, entry, topic, event, data) {
 }
 
 /** @param {any} platform @param {string} topic @param {string} event @param {any} data */
-function _publishLocalAggregateOutput(platform, topic, event, data) {
+function _publishOnlyLocal(platform, topic, event, data) {
 	const prevTarget = _localOnlyTarget;
 	const prevTopic = _localOnlyTopic;
 	_localOnlyTarget = _resolveWrapTarget(platform);
@@ -419,6 +420,9 @@ function _publishLocalAggregateOutput(platform, topic, event, data) {
 		_localOnlyTopic = prevTopic;
 	}
 }
+
+// Each server loads a room again for its own viewers.
+_installLocalRoomPublish(_publishOnlyLocal);
 
 /**
  * Compute and publish a window's current state to its output topic. Defaults
@@ -1091,7 +1095,33 @@ function captureBatchGaps(batch) {
 	return result;
 }
 
+/**
+ * Changes of a room reach this server in the order the other servers sent them.
+ * One that a newer change has overtaken goes to the watchers only.
+ * @param {any} platform @param {any[]} batch @param {((data: any) => any) | null} resolve
+ * @returns {{ deliver: any[], watch: any[] } | null} null when the batch has none
+ */
+function _orderRoomBatch(platform, batch, resolve) {
+	let first = 0;
+	while (first < batch.length && !_isRoomTopic(batch[first]?.topic)) first++;
+	if (first === batch.length) return null;
+	let out = null;
+	for (let i = first; i < batch.length; i++) {
+		const item = batch[i];
+		const frame = _isRoomTopic(item?.topic) ? _orderRoomFrame(platform, item.topic, item.event, resolve ? resolve(item.data) : item.data) : null;
+		if (frame === null) {
+			if (out) { out.deliver.push(item); out.watch.push(item); }
+			continue;
+		}
+		out ??= { deliver: batch.slice(0, i), watch: batch.slice(0, i) };
+		if (!frame.stale) out.deliver.push({ ...item, event: frame.event, data: frame.data });
+		if (!frame.reload) out.watch.push({ ...item, data: frame.data });
+	}
+	return out;
+}
+
 function _wrapPlatformPublish(platform) {
+	_orderPlatform(platform);
 	// A NOTIFY row is still raw here. Redis deliveries share the receive
 	// path but already carry the producer's projection.
 	platform[Symbol.for('svelte-realtime.project-notify.v1')] = _projectNotify;
@@ -1459,12 +1489,20 @@ function _wrapPlatformPublish(platform) {
 		// an instance holding only subscribers receives every event this way, so
 		// the silent-topic watchdog must see it here, not only on the publisher.
 		_noteTopicPublish(topic);
+		const frame = _isRoomTopic(topic) ? _orderRoomFrame(platform, topic, event, resolve ? resolve(data) : data) : null;
+		if (frame !== null) {
+			data = frame.data;
+			if (frame.stale) {
+				if (!frame.reload) fireWatchers(topic, event, data, opts);
+				return true;
+			}
+		}
 		const logical = resolve && _enumGates.has(topic) ? resolve(data) : data;
 		if (_enumGates.size !== 0 && _enumGateIntercept(platform, topic, event, logical)) {
 			fireWatchers(topic, event, logical, opts);
 			return true;
 		}
-		const result = originalPublish(topic, event, data, opts);
+		const result = originalPublish(topic, frame === null ? event : frame.event, data, opts);
 		fireWatchers(topic, event, data, opts, resolve);
 		return result;
 	}
@@ -1476,11 +1514,19 @@ function _wrapPlatformPublish(platform) {
 			if (event === SOURCE_GAP_EVENT && mayBeWatched(topic)) opts = captureGap(topic, data, opts);
 			_noteTopicPublish(topic);
 			_noteDelivered();
+			const frame = _isRoomTopic(topic) ? _orderRoomFrame(platform, topic, event, data) : null;
+			if (frame !== null) {
+				data = frame.data;
+				if (frame.stale) {
+					if (!frame.reload) fireWatchers(topic, event, data, opts);
+					return true;
+				}
+			}
 			if (_enumGates.size !== 0 && _enumGateIntercept(platform, topic, event, data)) {
 				fireWatchers(topic, event, data, opts);
 				return true;
 			}
-			const result = originalDeliverReceived(topic, event, data, opts);
+			const result = originalDeliverReceived(topic, frame === null ? event : frame.event, data, opts);
 			fireWatchers(topic, event, data, opts);
 			return result;
 		};
@@ -1511,6 +1557,8 @@ function _wrapPlatformPublish(platform) {
 		if (_watchesSilence() && Array.isArray(batch)) {
 			for (const item of batch) if (item && typeof item.topic === 'string') _noteTopicPublish(item.topic);
 		}
+		const rooms = Array.isArray(batch) ? _orderRoomBatch(platform, batch, resolve) : null;
+		if (rooms) batch = rooms.deliver;
 		let rest = batch;
 		if (_enumGates.size !== 0 && Array.isArray(batch)) {
 			// Divert gated enumeration deltas to the per-subscriber walk; only
@@ -1531,6 +1579,7 @@ function _wrapPlatformPublish(platform) {
 				result = deliver(rest, opts);
 			}
 		}
+		if (rooms) batch = rooms.watch;
 		if (Array.isArray(batch) && (_watchedTopics.size > 0 || _lazyWatchers.size > 0)) {
 			for (const item of batch) {
 				if (!item || typeof item.topic !== 'string') continue;
@@ -2244,7 +2293,7 @@ function _purgeAggregateEntries(contributorId, platform, holders, selected) {
 				const wire = _projectAndRedactOrDrop(topic, clean);
 				if (wire === REDACT_DROP) throw new Error('Aggregate erasure reset was dropped by redaction');
 				if (entry._generation !== generation) throw new Error('Aggregate reset was superseded');
-				if (platform) _publishLocalAggregateOutput(platform, topic, 'set', wire);
+				if (platform) _publishOnlyLocal(platform, topic, 'set', wire);
 				count++;
 				holders?.done.add(keyOf(entry, holder));
 				holders?.failed.delete(keyOf(entry, holder));

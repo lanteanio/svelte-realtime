@@ -6,79 +6,7 @@ import { live, realtime, __register, _prepareHmr, _resetLifecycle } from '../src
 import { _setRoomInstanceTimingForTests, _resetRoomInstancesForTests } from '../src/server/room-instances.js';
 import { _resetOwnerForTests } from '../src/server/room-owner.js';
 import { __stream, _createStreamAtSchemaVersion, simulateOffline, resumeOnline } from '../src/client.js';
-
-function createToggleRedis() {
-	const store = new Map();
-	let down = false;
-	const checkUp = () => { if (down) throw new Error('ECONNREFUSED: mock Redis down'); };
-	const liveEntry = (k) => {
-		const entry = store.get(k);
-		if (!entry) return null;
-		if (entry.expiresAt !== null && Date.now() >= entry.expiresAt) { store.delete(k); return null; }
-		return entry;
-	};
-	return {
-		get down() { return down; },
-		set down(v) { down = Boolean(v); },
-		async get(k) { checkUp(); const e = liveEntry(k); return e?.type === 'string' ? e.value : null; },
-		async set(k, v, ...args) {
-			checkUp();
-			let ttlMs = null;
-			let nx = false;
-			for (let i = 0; i < args.length; i++) {
-				const f = String(args[i]).toUpperCase();
-				if (f === 'PX') ttlMs = Number(args[++i]);
-				else if (f === 'EX') ttlMs = Number(args[++i]) * 1000;
-				else if (f === 'NX') nx = true;
-			}
-			if (nx && liveEntry(k) !== null) return null;
-			store.set(k, { type: 'string', value: String(v), expiresAt: ttlMs !== null ? Date.now() + ttlMs : null });
-			return 'OK';
-		},
-		async del(...keys) { checkUp(); let n = 0; for (const k of keys) if (store.delete(k)) n++; return n; },
-		async pexpire(k, ms) { checkUp(); const e = liveEntry(k); if (!e) return 0; e.expiresAt = Date.now() + Number(ms); return 1; },
-		async expire(k, s) { checkUp(); const e = liveEntry(k); if (!e) return 0; e.expiresAt = Date.now() + Number(s) * 1000; return 1; },
-		async hget(k, f) { checkUp(); const e = liveEntry(k); return e?.type === 'hash' && e.value.has(f) ? e.value.get(f) : null; },
-		async hset(k, f, v) {
-			checkUp();
-			let e = liveEntry(k);
-			if (!e || e.type !== 'hash') { e = { type: 'hash', value: new Map(), expiresAt: null }; store.set(k, e); }
-			e.value.set(f, String(v));
-			return 1;
-		},
-		async hsetnx(k, f, v) {
-			checkUp();
-			let e = liveEntry(k);
-			if (!e || e.type !== 'hash') { e = { type: 'hash', value: new Map(), expiresAt: null }; store.set(k, e); }
-			if (e.value.has(f)) return 0;
-			e.value.set(f, String(v));
-			return 1;
-		},
-		async hdel(k, ...fields) {
-			checkUp();
-			const e = liveEntry(k);
-			if (!e || e.type !== 'hash') return 0;
-			let n = 0;
-			for (const f of fields) if (e.value.delete(f)) n++;
-			if (e.value.size === 0) store.delete(k);
-			return n;
-		},
-		async hincrby(k, f, d) {
-			checkUp();
-			let e = liveEntry(k);
-			if (!e || e.type !== 'hash') { e = { type: 'hash', value: new Map(), expiresAt: null }; store.set(k, e); }
-			const next = (parseInt(e.value.get(f) || '0', 10) || 0) + Number(d);
-			e.value.set(f, String(next));
-			return next;
-		},
-		async hgetall(k) {
-			checkUp();
-			const e = liveEntry(k);
-			if (!e || e.type !== 'hash') return {};
-			return Object.fromEntries(e.value);
-		}
-	};
-}
+import { createRoomRedis } from './helpers/room-redis.js';
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 async function until(check, what, timeout = 3000) {
@@ -96,8 +24,8 @@ describe('multi-instance rooms client stream outage resilience', () => {
 		_resetLifecycle();
 		_resetOwnerForTests();
 		_resetRoomInstancesForTests();
-		_setRoomInstanceTimingForTests({ recoveryBaseMs: 30, recoveryMaxMs: 60 });
-		redis = createToggleRedis();
+		_setRoomInstanceTimingForTests({ retryMs: 30, retryMaxMs: 60 });
+		redis = createRoomRedis();
 		const room = live.room({
 			topic: (ctx, id) => 'outage:' + id,
 			topicArgs: 1,
@@ -128,7 +56,7 @@ describe('multi-instance rooms client stream outage resilience', () => {
 	});
 
 	afterEach(() => {
-		redis.down = false;
+		redis.state.down = false;
 		resumeOnline();
 	});
 
@@ -193,7 +121,7 @@ describe('multi-instance rooms client stream outage resilience', () => {
 			seenRooms.length = 0;
 
 			// Redis outage begins while client reconnects and reloads streams.
-			redis.down = true;
+			redis.state.down = true;
 			simulateOffline();
 			await until(
 				() => get(presence.status) === 'reconnecting'
@@ -244,7 +172,7 @@ describe('multi-instance rooms client stream outage resilience', () => {
 			expect(get(freshOwner)).toEqual({ key: null, reason: null });
 			expect(get(freshRooms)).toEqual([]);
 
-			redis.down = false;
+			redis.state.down = false;
 			await until(() => (get(freshPresence)?.length ?? 0) === 2, 'fresh presence recovers after outage');
 			await until(() => get(freshOwner)?.key === 'bob', 'fresh owner recovers after outage');
 			await until(() => (get(freshRooms)?.length ?? 0) === 1 && get(freshRooms)[0].count === 2, 'fresh rooms recovers after outage');
@@ -277,14 +205,14 @@ describe('multi-instance rooms client stream outage resilience', () => {
 			await until(() => Array.isArray(get(openData)) && Array.isArray(get(vipData)), 'both filtered rooms opened');
 
 			// Subscribe to the predicate-filtered lobby while Redis is down (alice is not vip-user).
-			redis.down = true;
+			redis.state.down = true;
 			const lobby = __stream('outage/filtered/__rooms', { merge: 'crud', key: 'topic' });
 			unsubs.push(lobby.subscribe(() => {}));
 			await until(() => Array.isArray(get(lobby)), 'degraded filtered lobby renders during outage');
 
 			// Redis recovers: _recoverEnumChannel triggers a per-caller refresh; Alice
 			// receives only the open room and never sees the vip room.
-			redis.down = false;
+			redis.state.down = false;
 			await until(() => (get(lobby)?.length ?? 0) === 1, 'filtered lobby recovers');
 			expect(get(lobby).map(r => r.topic)).toEqual(['secret:public-1']);
 		} finally {

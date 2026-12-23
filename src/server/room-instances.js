@@ -1,347 +1,125 @@
 // @ts-check
+import { createHash } from 'node:crypto';
 import {
-	wallEpoch, randomUuid, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer
+	wallEpoch, monotonicNow, randomUuid, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer
 } from '../shared/runtime.js';
-import { _roomRedis } from './room-redis.js';
+import { _roomStore, _PRESENCE_KEY_PREFIX, _OWNER_KEY_PREFIX, _ROOMS_KEY_PREFIX } from './room-redis.js';
+import { ROOM_MEMBERSHIP, ROOM_LEASES } from './room-membership-script.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
+import {
+	_isOrdered, _onRoomReload, _orderLobby, _forgetLobby, _beginRoomSnapshot, _endRoomSnapshot, _takeDelivered, _forgetDelivered, _publishRoomHere, RELOAD_EVENT
+} from './room-order.js';
+import { emitRuntimeFailure } from './runtime-failure.js';
 import { _recoverEnumChannel } from './rooms-gate.js';
-import { _isSharedTopic, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS } from './tenant.js';
+import { _isSharedTopic, _TENANT_TOPIC_NS } from './tenant.js';
 import { _presenceRef, _topicWsCounts } from './state.js';
 
-// Per-instance lease and membership tracking for multi-instance rooms.
+// What this server contributes to the rooms it shares through Redis.
 //
-// Each server instance owns a unique instance id and a short-lived Redis lease
-// key (`__live-inst:alive:<id>`), refreshed on a background heartbeat. Its held
-// room memberships (presence, owner, cursors, and room-directory counts) are
-// mirrored in `__live-inst:held:<id>` and indexed per room/directory under
-// `__live-inst:room:<topic>` and `__live-inst:rooms:<enumId>`.
+// Rosters, owners and lobbies are one Redis hash each (a "bucket" here). For
+// every key this server holds in one, it keeps the count it wants stored and
+// writes it as an absolute value, one write per key at a time. A write that
+// fails is sent again until Redis confirms it, and what it changed is
+// announced then.
 //
-// Keeping these keys outside `__live-presence:` and `__live-room-owner:` keeps
-// durable erasure scans (`createForgetStore`) and per-room hash shapes intact
-// while giving presence, ownership, and `rooms()` one unified liveness source:
+// Each server has a lease. One command every few seconds prolongs it and tells
+// which other servers are alive. When one is gone, the others take its shares
+// off the rooms they use. A room nobody uses is cleaned when it is opened again.
 //
-// - Graceful shutdown sets a 5-second TTL on the instance lease instead of
-//   releasing immediately (preserving host ownership during rolling deploys)
-//   or leaving entries forever after the process exits.
-// - Hard crash (SIGKILL) lets the 45-second lease expire on its own even in
-//   busy rooms where other visitors keep renewing the shared room hash.
-// - Surviving instances reap expired peers once via an atomic `SET NX` claim,
-//   updating the dead ledger per field as each canonical release commits so an
-//   interrupted reap can retry safely without double-decrementing.
-// - After a Redis outage or restart, each instance re-syncs its live local
-//   memberships idempotently and pushes fresh snapshots to subscribers whose
-//   reads failed during the outage.
+// A normal stop shortens the lease to the reconnect grace, so visitors who come
+// back on another server keep their place and the host role.
 
-const _INST_ALIVE_PREFIX = '__live-inst:alive:';
-const _INST_HELD_PREFIX = '__live-inst:held:';
-const _INST_ROOM_PREFIX = '__live-inst:room:';
-const _INST_ROOMS_DIR_PREFIX = '__live-inst:rooms:';
-const _INST_REAP_PREFIX = '__live-inst:reap:';
+const _LEASES_KEY = '__live-inst:leases';
 const _CURSOR_CONTROL_PREFIX = '\0cursors:';
-const _ENUM_TOPIC_PREFIX = 'rooms-enum:';
+const _KEY_PREFIX = { presence: _PRESENCE_KEY_PREFIX, owner: _OWNER_KEY_PREFIX, rooms: _ROOMS_KEY_PREFIX };
+const _REFRESH_TTL_MS = 900_000;
+const _SHUTDOWN_REDIS_BUDGET_MS = 2_000;
+const _PIPELINE_MAX = 512;
+/** Rooms looked at side by side. */
+const _WIDTH = 64;
+/** People who have left, kept for their last write while Redis is away. */
+const _LEFT_MAX = 5_000;
+/** Unanswered writes of one key whose owner change is still looked for. */
+const _ASKED_MAX = 20;
+/** Keys one script call looks at when it removes a dead server. */
+const _REAP_CHUNK = 200;
 
-// Co-locate alive, held, and reap keys for one instance on the same Redis Cluster
-// hash slot via `{<instId>}` so multi-key Lua fencing scripts never hit CROSSSLOT.
-/** @param {string} id */
-function _instAliveKey(id) { return _INST_ALIVE_PREFIX + '{' + id + '}'; }
-/** @param {string} id */
-function _instHeldKey(id) { return _INST_HELD_PREFIX + '{' + id + '}'; }
-/** @param {string} id */
-function _instReapKey(id) { return _INST_REAP_PREFIX + '{' + id + '}'; }
+const _DEFAULT_TIMING = Object.freeze({
+	leaseMs: 45_000, tickMs: 5_000, repairMs: 60_000, shutdownMs: 5_000, retryMs: 1_000, retryMaxMs: 5_000
+});
+let _timing = { ..._DEFAULT_TIMING };
 
-// Same-slot Lua 5.1 scripts (pure arithmetic, no bit library dependency).
-// Never combine per-instance keys with canonical room hashes in one script.
-const _FENCE_MEMBER_RELEASE_LUA = `
-if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[2]) == 1 then
-  return -1
-end
-local raw = redis.call('HGET', KEYS[3], ARGV[1])
-if not raw then
-  return 0
-end
-local p, o, c = 0, 0, 0
-local mp, mo, mc = string.match(raw, '^v2:(%d+):(%d+):(%d+)$')
-if mp then
-  p = tonumber(mp) or 0
-  o = tonumber(mo) or 0
-  c = tonumber(mc) or 0
-else
-  local n = tonumber(raw) or 0
-  p = n % 2
-  o = math.floor(n / 2) % 2
-  c = math.floor(n / 4) % 2
-end
-local flag = tonumber(ARGV[2]) or 0
-if flag == 1 then
-  if p <= 0 then return 0 end
-  p = p - 1
-elseif flag == 2 then
-  if o <= 0 then return 0 end
-  o = o - 1
-elseif flag == 4 then
-  if c <= 0 then return 0 end
-  c = c - 1
-else
-  return 0
-end
-if p <= 0 and o <= 0 and c <= 0 then
-  redis.call('HDEL', KEYS[3], ARGV[1])
-else
-  local enc
-  if p <= 1 and o <= 1 and c <= 1 then
-    enc = tostring(p + o * 2 + c * 4)
-  else
-    enc = 'v2:' .. tostring(p) .. ':' .. tostring(o) .. ':' .. tostring(c)
-  end
-  redis.call('HSET', KEYS[3], ARGV[1], enc)
-  redis.call('EXPIRE', KEYS[3], tonumber(ARGV[3]))
-end
-return 1
-`;
-
-const _RESTORE_MEMBER_LEDGER_LUA = `
-if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[2]) == 1 then
-  return 0
-end
-local raw = redis.call('HGET', KEYS[3], ARGV[1])
-local p, o, c = 0, 0, 0
-if raw then
-  local mp, mo, mc = string.match(raw, '^v2:(%d+):(%d+):(%d+)$')
-  if mp then
-    p = tonumber(mp) or 0
-    o = tonumber(mo) or 0
-    c = tonumber(mc) or 0
-  else
-    local n = tonumber(raw) or 0
-    p = n % 2
-    o = math.floor(n / 2) % 2
-    c = math.floor(n / 4) % 2
-  end
-end
-local flag = tonumber(ARGV[2]) or 0
-if flag == 1 then p = p + 1
-elseif flag == 2 then o = o + 1
-elseif flag == 4 then c = c + 1
-else return 0 end
-local enc
-if p <= 1 and o <= 1 and c <= 1 then
-  enc = tostring(p + o * 2 + c * 4)
-else
-  enc = 'v2:' .. tostring(p) .. ':' .. tostring(o) .. ':' .. tostring(c)
-end
-redis.call('HSET', KEYS[3], ARGV[1], enc)
-redis.call('EXPIRE', KEYS[3], tonumber(ARGV[3]))
-return 1
-`;
-
-const _FENCE_ROOM_RELEASE_LUA = `
-if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[2]) == 1 then
-  return -1
-end
-local raw = redis.call('HGET', KEYS[3], ARGV[1])
-local cur = tonumber(raw) or 0
-if cur <= 0 then
-  return 0
-end
-local step = tonumber(ARGV[2]) or 1
-if step < 1 then step = 1 end
-local claim = cur < step and cur or step
-local nextVal = cur - claim
-if nextVal <= 0 then
-  redis.call('HDEL', KEYS[3], ARGV[1])
-else
-  redis.call('HSET', KEYS[3], ARGV[1], tostring(nextVal))
-  redis.call('EXPIRE', KEYS[3], tonumber(ARGV[3]))
-end
-return claim
-`;
-
-const _WRITE_HELD_IF_ALIVE_LUA = `
-if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[2]) == 1 then
-  return 0
-end
-redis.call('HSET', KEYS[3], ARGV[1], ARGV[2])
-redis.call('EXPIRE', KEYS[3], tonumber(ARGV[3]))
-return 1
-`;
-
-const _RESTORE_ROOM_LEDGER_LUA = `
-if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[2]) == 1 then
-  return 0
-end
-local raw = redis.call('HGET', KEYS[3], ARGV[1])
-local cur = tonumber(raw) or 0
-local add = tonumber(ARGV[2]) or 0
-if add <= 0 then return 0 end
-redis.call('HSET', KEYS[3], ARGV[1], tostring(cur + add))
-redis.call('EXPIRE', KEYS[3], tonumber(ARGV[3]))
-return 1
-`;
-
-const _CHECK_ALIVE_UNREAPED_LUA = `
-if redis.call('EXISTS', KEYS[1]) == 1 and redis.call('EXISTS', KEYS[2]) == 0 then
-  return 1
-end
-return 0
-`;
-
-const _CLAIM_REAP_LUA = `
-if redis.call('EXISTS', KEYS[1]) == 1 then
-  return -1
-end
-local ok = redis.call('SET', KEYS[2], '1', 'PX', tonumber(ARGV[1]), 'NX')
-if ok then
-  return 1
-end
-return 0
-`;
-
-export const _INST_FLAG_PRESENCE = 1;
-export const _INST_FLAG_OWNER = 2;
-export const _INST_FLAG_CURSOR = 4;
+/**
+ * Shorten the timing in tests. Null restores the production values.
+ * @internal
+ * @param {Partial<typeof _DEFAULT_TIMING> | null} opts
+ */
+export function _setRoomInstanceTimingForTests(opts) {
+	_timing = { ..._DEFAULT_TIMING, ...opts };
+}
 
 /** Marker placed on a subscribe ctx when a Redis room read failed during an outage. */
 export const _DEGRADED_SNAPSHOT = Symbol('svelte-realtime.degradedSnapshot');
 
-const _REAP_LOCK_TTL_MS = 300_000;
-const _SHUTDOWN_REDIS_BUDGET_MS = 2_000;
+/** @param {any} ctx */
+export function _markDegradedSnapshot(ctx) {
+	if (ctx && typeof ctx === 'object') ctx[_DEGRADED_SNAPSHOT] = true;
+}
 
-let _ledgerTtlSec = 600;
-let _ledgerRefreshMs = 180_000;
-let _leaseTtlMs = 45_000;
-let _heartbeatMs = 15_000;
-let _shutdownTtlMs = 5_000;
-let _reconcileMs = 5_000;
-let _recoveryBaseMs = 1_000;
-let _recoveryMaxMs = 5_000;
-
+/** @typedef {'presence' | 'owner' | 'rooms'} Kind */
+/** @typedef {[any, string, string, number, number?]} Reply */
 /**
- * Override lease/heartbeat/reconcile/recovery/ledger intervals in tests.
- * Pass null to restore production defaults.
- * @internal
+ * Of the changes Redis counted, `seen` reached our viewers. `counted` is the
+ * number at the last look, `behind` tells that some were missing then.
+ * @typedef {{
+ *   kind: Kind, topic: string, name: string, rows: Map<string, Row>,
+ *   watched: boolean, checkAt: number, expireAt: number,
+ *   isSticky: Function | null, hook: Function | null,
+ *   channel: string, hasPredicate: boolean,
+ *   reaping: { op: number, dead: string[], host: string } | null, running: { dead: string[], done: Promise<void> } | null,
+ *   seen: number | null, counted: number, behind: boolean
+ * }} Bucket
  */
-export function _setRoomInstanceTimingForTests(opts) {
-	if (!opts) {
-		_ledgerTtlSec = 600;
-		_ledgerRefreshMs = 180_000;
-		_leaseTtlMs = 45_000;
-		_heartbeatMs = 15_000;
-		_shutdownTtlMs = 5_000;
-		_reconcileMs = 5_000;
-		_recoveryBaseMs = 1_000;
-		_recoveryMaxMs = 5_000;
-		return;
-	}
-	if (typeof opts.ledgerTtlSec === 'number') _ledgerTtlSec = opts.ledgerTtlSec;
-	if (typeof opts.ledgerRefreshMs === 'number') _ledgerRefreshMs = opts.ledgerRefreshMs;
-	if (typeof opts.leaseTtlMs === 'number') _leaseTtlMs = opts.leaseTtlMs;
-	if (typeof opts.heartbeatMs === 'number') _heartbeatMs = opts.heartbeatMs;
-	if (typeof opts.shutdownTtlMs === 'number') _shutdownTtlMs = opts.shutdownTtlMs;
-	if (typeof opts.reconcileMs === 'number') _reconcileMs = opts.reconcileMs;
-	if (typeof opts.recoveryBaseMs === 'number') _recoveryBaseMs = opts.recoveryBaseMs;
-	if (typeof opts.recoveryMaxMs === 'number') _recoveryMaxMs = opts.recoveryMaxMs;
-}
-
-/** Short-lived positive alive cache window (always strictly below shutdown and lease TTLs). */
-function _aliveCacheMs() {
-	return Math.min(2_500, Math.max(50, Math.floor(Math.min(_leaseTtlMs, _shutdownTtlMs) / 2)));
-}
-
 /**
- * Encode per-flag member counts into a compact ledger string. Single-count
- * memberships keep the plain integer bitmask format ('1'..'7'); counts > 1
- * (e.g. a rejoin before an earlier failed release drained) use 'v2:p:o:c'.
- * @param {number} p
- * @param {number} o
- * @param {number} c
+ * `sentAs` is the lease the last write ran under, `op` names the wanted state,
+ * `asked` the writes without an answer. Redis holds between `low` and `high`.
+ * `began` is when the membership began on our clock, when Redis was already at
+ * `after`. `since` is when Redis took it, on the clock of Redis. `tries` counts
+ * its writes.
+ * @typedef {{
+ *   bucket: Bucket, key: string, count: number, data: string, op: number, sentAs: string,
+ *   asked: number[], low: number, high: number, began: number, after: number, since: number, tries: number, busy: boolean, restore: boolean, confirmed: boolean,
+ *   announce: ((reply: Reply) => void) | null, waiting: Array<(reply: Reply | null) => void>
+ * }} Row
  */
-function _encodeMemberLedger(p, o, c) {
-	if (p <= 1 && o <= 1 && c <= 1) {
-		return String((p ? _INST_FLAG_PRESENCE : 0) | (o ? _INST_FLAG_OWNER : 0) | (c ? _INST_FLAG_CURSOR : 0));
-	}
-	return 'v2:' + p + ':' + o + ':' + c;
-}
-
 /**
- * Decode a member ledger string into per-flag integer counts.
- * @param {string | undefined} raw
- * @returns {{ p: number, o: number, c: number }}
+ * `refusal` is what Redis answered last. The error itself would keep every row
+ * of its write in memory.
+ * @typedef {{
+ *   id: string, root: any, store: { redis: any, key: (name: string) => string },
+ *   leased: boolean, leaseEnds: number, offsets: Array<{ low: number, high: number }>, redisTime: number, alive: Set<string>, aliveAt: number, seenDead: Set<string>, died: boolean, former: Set<string>,
+ *   buckets: Map<string, Bucket>, queue: Array<Row | Purge>, dirty: Set<Row>, transfers: Set<Transfer>, reload: Set<Bucket>, signal: Set<Bucket>, announced: Map<string, string | null | undefined>,
+ *   ops: number, slot: number, attempts: number, refusal: string, closing: boolean, renewing: boolean, working: boolean,
+ *   opening: Promise<void> | null, recovering: Promise<void> | null, timer: any, retryTimer: any
+ * }} Instance
  */
-function _decodeMemberLedger(raw) {
-	if (!raw) return { p: 0, o: 0, c: 0 };
-	if (raw.startsWith('v2:')) {
-		const parts = raw.slice(3).split(':');
-		return {
-			p: Math.max(0, parseInt(parts[0] || '0', 10) || 0),
-			o: Math.max(0, parseInt(parts[1] || '0', 10) || 0),
-			c: Math.max(0, parseInt(parts[2] || '0', 10) || 0)
-		};
-	}
-	const n = parseInt(raw, 10) || 0;
-	return {
-		p: (n & _INST_FLAG_PRESENCE) ? 1 : 0,
-		o: (n & _INST_FLAG_OWNER) ? 1 : 0,
-		c: (n & _INST_FLAG_CURSOR) ? 1 : 0
-	};
-}
+/** @typedef {{ id: string, topic: string, from: string, to: string, op: number, hook: Function | null }} Transfer */
+/** @typedef {{ purge: true, bucket: Bucket, key: string, op: number, sentAs?: string, resolve: (reply: Reply | null) => void }} Purge */
 
-/** @param {HeldMemberEntry | undefined} entry @param {{ p: number, o: number, c: number } | undefined} pend */
-function _memberLedgerCounts(entry, pend) {
-	const cf = entry ? entry.canonicalFlags : 0;
-	return {
-		p: ((cf & _INST_FLAG_PRESENCE) ? 1 : 0) + (pend ? pend.p : 0),
-		o: ((cf & _INST_FLAG_OWNER) ? 1 : 0) + (pend ? pend.o : 0),
-		c: ((cf & _INST_FLAG_CURSOR) ? 1 : 0) + (pend ? pend.c : 0)
-	};
-}
+/** @type {WeakMap<object, Instance>} */
+let _instances = new WeakMap();
+/** @type {Set<Instance>} */
+const _active = new Set();
 
-/** @param {any} redis @param {string} heldKey @param {string} field @param {number} p @param {number} o @param {number} c */
-async function _writeMemberLedger(redis, heldKey, field, p, o, c) {
-	if (p <= 0 && o <= 0 && c <= 0) await redis.hdel(heldKey, field);
-	else await redis.hset(heldKey, field, _encodeMemberLedger(p, o, c));
-}
-
-/** @type {any} */
-const _ops = {
-	presenceAcquire: null,
-	presenceRelease: null,
-	presenceRead: null,
-	presenceRosterEntry: null,
-	removeCursorIfDeparted: null,
-	ownerReplayPublisher: null,
-	ownerJoinRemote: null,
-	ownerReleaseRemote: null,
-	ownerReleaseLocalOnly: null,
-	ownerRead: null,
-	ownerEmit: null,
-	roomsAdjust: null,
-	roomsReleaseBy: null,
-	roomsRead: null
-};
-
-/** @param {Partial<typeof _ops>} patch */
-export function _registerRoomInstanceOps(patch) {
-	Object.assign(_ops, patch);
-}
-
-/** @param {any} redis */
-export function _supportsRoomLeases(redis) {
-	return Boolean(
-		redis
-		&& typeof redis.get === 'function'
-		&& typeof redis.set === 'function'
-		&& typeof redis.del === 'function'
-		&& typeof redis.hgetall === 'function'
-		&& typeof redis.hset === 'function'
-		&& typeof redis.hdel === 'function'
-		&& typeof redis.expire === 'function'
-	);
-}
+/** @type {{ readPresence: any, readOwner: any, readRooms: any, emitOwner: any, removeCursor: any }} */
+const _surfaces = { readPresence: null, readOwner: null, readRooms: null, emitOwner: null, removeCursor: null };
+/** The surfaces import this module, so they hand their half in. @param {Partial<typeof _surfaces>} patch */
+export function _registerRoomSurfaces(patch) { Object.assign(_surfaces, patch); }
 
 /**
  * Walk prototype views (`{ __proto__: serverPlatform, requestId }`, bus wraps)
- * to the base server platform owning `redis`. Separate mock platforms sharing
- * one mock Redis in tests stay distinct roots with distinct instance ids.
+ * to the platform that owns `redis`. Separate mock platforms on one mock Redis
+ * stay separate servers.
  * @param {any} platform
  */
 export function _platformRoot(platform) {
@@ -356,2382 +134,1066 @@ export function _platformRoot(platform) {
 	}
 }
 
-/** @param {string} wireTopic */
-function _tenantFromWireTopic(wireTopic) {
-	if (!wireTopic || _isSharedTopic(wireTopic) || !wireTopic.startsWith(_TENANT_TOPIC_NS)) return null;
-	const end = wireTopic.indexOf('/', _TENANT_TOPIC_NS.length);
-	return end > _TENANT_TOPIC_NS.length ? wireTopic.slice(_TENANT_TOPIC_NS.length, end) : null;
-}
-
-/** @param {string} rosterId */
-function _enumChannelFromRosterId(rosterId) {
-	if (rosterId.startsWith(_SHARED_TOPIC_NS)) {
-		return _SHARED_TOPIC_NS + _ENUM_TOPIC_PREFIX + rosterId.slice(_SHARED_TOPIC_NS.length);
-	}
-	const sep = rosterId.indexOf('\0');
-	if (sep > 0) {
-		return _TENANT_TOPIC_NS + rosterId.slice(0, sep) + '/' + _ENUM_TOPIC_PREFIX + rosterId.slice(sep + 1);
-	}
-	return _ENUM_TOPIC_PREFIX + rosterId;
-}
-
-/** @param {any} redis @param {string} key @param {number} ttlMs */
-async function _setKeyTtl(redis, key, ttlMs) {
-	const ms = Math.max(1, Math.round(ttlMs));
-	if (typeof redis.pexpire === 'function') return redis.pexpire(key, ms);
-	return redis.expire(key, Math.max(1, Math.ceil(ms / 1000)));
-}
-
-/** @param {any} redis @param {string} key @param {string} val @param {number} ttlMs @param {boolean} [nx] */
-async function _setKeyPx(redis, key, val, ttlMs, nx = false) {
-	const ms = Math.max(1, Math.round(ttlMs));
-	if (nx) return redis.set(key, val, 'PX', ms, 'NX');
-	return redis.set(key, val, 'PX', ms);
-}
-
-/** Best-effort live publication that never aborts storage reaping or recovery. */
-function _safePublish(platform, topic, event, data) {
-	if (!platform || typeof platform.publish !== 'function') return;
-	try { _platformPublish(platform, topic, event, data, UNSEQUENCED); } catch { /* best-effort */ }
-}
-
-/** Best-effort owner event publication that never aborts storage reaping or recovery. */
-function _safeOwnerEmit(inst, topic, change) {
-	if (!change || !_ops.ownerEmit || !_ops.ownerReplayPublisher) return;
-	if (!inst.root || (typeof inst.root.publish !== 'function' && !inst.root.replay)) return;
-	try {
-		const ownerPublish = _ops.ownerReplayPublisher(inst.root);
-		if (ownerPublish) _ops.ownerEmit(topic, _tenantFromWireTopic(topic), change, ownerPublish);
-	} catch { /* best-effort */ }
-}
-
-/**
- * @typedef {{
- *   storageTopic: string,
- *   topic: string,
- *   userId: string,
- *   flags: number,
- *   canonicalFlags: number,
- *   data: any,
- *   cursorPublisher: boolean,
- *   isSticky: Function | null,
- *   erased: boolean,
- *   ledgerMissingFlags?: number,
- *   ledgerMissingInstId?: string | null
- * }} HeldMemberEntry
- */
-
-/**
- * @typedef {{
- *   storageTopic: string,
- *   topic: string,
- *   userId: string,
- *   p: number,
- *   o: number,
- *   c: number,
- *   cursorPublisher: boolean
- * }} PendingMemberRelease
- */
-
-/**
- * @typedef {{
- *   enumId: string,
- *   dataTopic: string,
- *   channel: string,
- *   args: any[],
- *   meta: any,
- *   count: number,
- *   canonicalCount: number,
- *   hasPredicate: boolean,
- *   ledgerMissingCount?: number,
- *   ledgerMissingInstId?: string | null
- * }} HeldRoomEntry
- */
-
-/**
- * @typedef {{
- *   id: string,
- *   root: any,
- *   store: { redis: any, key: (name: string) => string },
- *   leases: boolean,
- *   shuttingDown: boolean,
- *   needsResync: boolean,
- *   resyncEpoch: number,
- *   aliveEnsured: boolean,
- *   resyncing: boolean,
- *   resyncPromise: Promise<void> | null,
- *   reconciling: boolean,
- *   ledgerRefreshAt: number,
- *   heldMembers: Map<string, HeldMemberEntry>,
- *   pendingMemberReleases: Map<string, PendingMemberRelease>,
- *   heldRooms: Map<string, HeldRoomEntry>,
- *   pendingRoomReleases: Map<string, { enumId: string, dataTopic: string, channel: string, count: number }>,
- *   inFlightRoomAdjusts: Map<string, number>,
- *   inFlightMemberFences: Map<string, { instId: string, p: number, o: number, c: number }>,
- *   inFlightRoomFences: Map<string, { instId: string, count: number }>,
- *   inFlightLedgerOps: number,
- *   pendingReapIds: Set<string>,
- *   peerAliveUntil: Map<string, number>,
- *   watchedRooms: Map<string, { topic: string, isSticky: Function | null }>,
- *   watchedDirs: Map<string, { enumId: string, channel: string, hasPredicate: boolean }>,
- *   pendingRecovery: Map<string, { kind: 'presence' | 'owner' | 'rooms', topic: string, enumId?: string, channel?: string, isSticky?: Function | null, hasPredicate?: boolean }>,
- *   recoveryAttempts: number,
- *   heartbeatTimer: any,
- *   reconcileTimer: any,
- *   recoveryTimer: any,
- *   reaping: Set<string>,
- *   scriptlessQueue: Promise<any>,
- *   mgetCrossSlot: boolean
- * }} InstanceRecord
- */
-
-/** @type {WeakMap<object, InstanceRecord>} */
-let _instancesByRoot = new WeakMap();
-/** @type {Set<InstanceRecord>} */
-const _activeInstances = new Set();
-
-/**
- * Get or create the per-instance room state for `platform`.
- * @param {any} platform
- * @param {boolean} [create]
- * @returns {InstanceRecord | null}
- */
+/** @param {any} platform @param {boolean} [create] @returns {Instance | null} */
 function _instanceFor(platform, create = true) {
 	const root = _platformRoot(platform);
 	if (!root) return null;
-	const store = _roomRedis(root);
-	if (!store?.redis) return null;
-	let inst = _instancesByRoot.get(root);
+	let inst = _instances.get(root);
+	if (!inst && !create) return null;
+	const store = _roomStore(root);
+	if (!store) return null;
 	if (!inst) {
-		if (!create) return null;
 		inst = {
-			id: randomUuid(),
-			root,
-			store,
-			leases: _supportsRoomLeases(store.redis),
-			shuttingDown: false,
-			needsResync: false,
-			resyncEpoch: 0,
-			aliveEnsured: false,
-			resyncing: false,
-			resyncPromise: null,
-			reconciling: false,
-			ledgerRefreshAt: 0,
-			heldMembers: new Map(),
-			pendingMemberReleases: new Map(),
-			heldRooms: new Map(),
-			pendingRoomReleases: new Map(),
-			inFlightRoomAdjusts: new Map(),
-			inFlightMemberFences: new Map(),
-			inFlightRoomFences: new Map(),
-			inFlightLedgerOps: 0,
-			pendingReapIds: new Set(),
-			peerAliveUntil: new Map(),
-			watchedRooms: new Map(),
-			watchedDirs: new Map(),
-			pendingRecovery: new Map(),
-			recoveryAttempts: 0,
-			heartbeatTimer: null,
-			reconcileTimer: null,
-			recoveryTimer: null,
-			reaping: new Set(),
-			scriptlessQueue: Promise.resolve(),
-			mgetCrossSlot: false
+			id: randomUuid(), root, store, leased: false, leaseEnds: 0, offsets: [], redisTime: 0,
+			alive: new Set(), aliveAt: 0, seenDead: new Set(), died: false, former: new Set(),
+			buckets: new Map(), queue: [], dirty: new Set(), transfers: new Set(), reload: new Set(), signal: new Set(), announced: new Map(),
+			ops: 0, slot: 0, attempts: 0, refusal: '', closing: false, renewing: false, working: false, opening: null, recovering: null, timer: null, retryTimer: null
 		};
-		_instancesByRoot.set(root, inst);
+		_instances.set(root, inst);
 	} else if (inst.store.redis !== store.redis) {
 		inst.store = store;
-		inst.leases = _supportsRoomLeases(store.redis);
-		inst.mgetCrossSlot = false;
-	} else {
-		inst.store = store;
+		_changeLease(inst);
 	}
 	return inst;
 }
 
-/** @param {any} platform */
-export function _getRoomInstanceIdForTests(platform) {
-	return _instanceFor(platform, false)?.id ?? null;
-}
-
-/** @param {any} platform */
-export function _isRoomInstanceShuttingDown(platform) {
-	const inst = _instanceFor(platform, false);
-	return Boolean(inst && inst.leases && inst.shuttingDown);
-}
-
-/** @param {any} ctx */
-export function _markDegradedSnapshot(ctx) {
-	if (ctx && typeof ctx === 'object') ctx[_DEGRADED_SNAPSHOT] = true;
-}
-
-/** @param {InstanceRecord} inst */
-function _stopTimers(inst) {
-	if (inst.heartbeatTimer) { clearIntervalTimer(inst.heartbeatTimer); inst.heartbeatTimer = null; }
-	if (inst.reconcileTimer) { clearIntervalTimer(inst.reconcileTimer); inst.reconcileTimer = null; }
-	if (inst.recoveryTimer) { clearTimer(inst.recoveryTimer); inst.recoveryTimer = null; }
-}
-
-/** @param {InstanceRecord} inst */
-function _markNeedsResync(inst) {
-	inst.resyncEpoch++;
-	inst.needsResync = true;
-}
-
-/** @param {InstanceRecord} inst */
-function _hasHeldOrPending(inst) {
-	return inst.heldMembers.size > 0 || inst.heldRooms.size > 0
-		|| inst.pendingMemberReleases.size > 0 || inst.pendingRoomReleases.size > 0
-		|| inst.pendingReapIds.size > 0;
-}
-
-/** Keep lease alive while we hold state OR still have an uncleaned ledger needing resync. */
-function _needsHeartbeat(inst) {
-	return _hasHeldOrPending(inst) || (inst.needsResync && inst.aliveEnsured);
-}
-
-/** @param {InstanceRecord} inst */
-function _hasActiveState(inst) {
-	return _needsHeartbeat(inst)
-		|| inst.needsResync
-		|| inst.watchedRooms.size > 0 || inst.watchedDirs.size > 0
-		|| inst.pendingRecovery.size > 0;
-}
-
-/** @param {InstanceRecord} inst */
-function _ensureTimers(inst) {
-	if (inst.shuttingDown) return;
-	_activeInstances.add(inst);
-	if (inst.leases && _needsHeartbeat(inst) && !inst.heartbeatTimer) {
-		const timer = setIntervalTimer(() => { _onHeartbeat(inst).catch(() => {}); }, _heartbeatMs);
-		timer?.unref?.();
-		inst.heartbeatTimer = timer;
-	}
-	if (inst.leases && (_hasHeldOrPending(inst) || inst.watchedRooms.size > 0 || inst.watchedDirs.size > 0) && !inst.reconcileTimer) {
-		const timer = setIntervalTimer(() => { _onReconcileTick(inst).catch(() => {}); }, _reconcileMs);
-		timer?.unref?.();
-		inst.reconcileTimer = timer;
-	}
-}
-
-/** @param {InstanceRecord} inst */
-function _maybeIdleStop(inst) {
-	if (!_needsHeartbeat(inst)) {
-		if (inst.heartbeatTimer) {
-			clearIntervalTimer(inst.heartbeatTimer);
-			inst.heartbeatTimer = null;
-		}
-		// Once heartbeat stops, Redis may expire our alive lease before the next join.
-		// Reset aliveEnsured and rotate inst.id when no resync or in-flight fence/adjust
-		// references the old id so wake-up always creates a fresh lease cleanly.
-		if (
-			inst.aliveEnsured
-			&& !inst.resyncPromise
-			&& inst.inFlightLedgerOps === 0
-			&& inst.inFlightMemberFences.size === 0
-			&& inst.inFlightRoomFences.size === 0
-			&& inst.inFlightRoomAdjusts.size === 0
-		) {
-			inst.aliveEnsured = false;
-			inst.id = randomUuid();
-		}
-	}
-	if (!_hasActiveState(inst)) {
-		_stopTimers(inst);
-		_activeInstances.delete(inst);
-	}
-}
-
-/** @param {InstanceRecord} inst */
-async function _ensureAlive(inst) {
-	if (!inst.leases || inst.shuttingDown) return false;
-	if (inst.aliveEnsured) return true;
-	const { redis, key } = inst.store;
-	await _setKeyPx(redis, key(_instAliveKey(inst.id)), '1', _leaseTtlMs);
-	inst.aliveEnsured = true;
-	inst.ledgerRefreshAt = wallEpoch();
-	return true;
-}
-
-/** @param {InstanceRecord} inst @param {string} storageTopic */
-function _hasHeldMemberInTopic(inst, storageTopic) {
-	for (const entry of inst.heldMembers.values()) {
-		if (entry.storageTopic === storageTopic) return true;
-	}
-	for (const pend of inst.pendingMemberReleases.values()) {
-		if (pend.storageTopic === storageTopic) return true;
-	}
-	return false;
-}
-
-/** @param {InstanceRecord} inst @param {string} enumId */
-function _hasHeldRoomInDir(inst, enumId) {
-	for (const entry of inst.heldRooms.values()) {
-		if (entry.enumId === enumId) return true;
-	}
-	for (const pend of inst.pendingRoomReleases.values()) {
-		if (pend.enumId === enumId) return true;
-	}
-	return false;
-}
-
-/** Refresh TTL on this instance's held ledger and all active room/dir participant indices. */
-async function _refreshLedgerTtls(inst) {
-	const { redis, key } = inst.store;
-	const heldKey = key(_instHeldKey(inst.id));
-	const roomTopics = new Set();
-	for (const entry of inst.heldMembers.values()) roomTopics.add(entry.storageTopic);
-	for (const pend of inst.pendingMemberReleases.values()) roomTopics.add(pend.storageTopic);
-	const dirIds = new Set();
-	for (const entry of inst.heldRooms.values()) dirIds.add(entry.enumId);
-	for (const pend of inst.pendingRoomReleases.values()) dirIds.add(pend.enumId);
-	if (roomTopics.size === 0 && dirIds.size === 0) return;
-	await redis.expire(heldKey, _ledgerTtlSec);
-	for (const st of roomTopics) await redis.expire(key(_INST_ROOM_PREFIX + st), _ledgerTtlSec);
-	for (const dir of dirIds) await redis.expire(key(_INST_ROOMS_DIR_PREFIX + dir), _ledgerTtlSec);
-	inst.ledgerRefreshAt = wallEpoch();
-}
-
-/**
- * Synchronously scrub cached payload and mark erased before any async erasure
- * Redis I/O starts so an intervening recovery pass can never resurrect PII.
- * @param {any} platform
- * @param {string} storageTopic
- * @param {string} userId
- */
-export function _instScrubMember(platform, storageTopic, userId) {
-	const inst = _instanceFor(platform, false);
-	if (!inst) return;
-	const mapKey = storageTopic + '\0' + userId;
-	const entry = inst.heldMembers.get(mapKey);
-	if (entry) {
-		entry.data = null;
-		entry.erased = true;
-	}
-}
-
-/**
- * Record a presence, owner, or cursor membership held by this instance.
- * Called after acquiring in the canonical room hash (or when acquire failed
- * during an outage so the membership is re-synced on recovery).
- * @param {any} platform
- * @param {string} storageTopic
- * @param {string} userId
- * @param {number} flag
- * @param {{ data?: any, cursorPublisher?: boolean, isSticky?: Function | null, failed?: boolean }} [meta]
- */
-export async function _instTrackMemberAcquire(platform, storageTopic, userId, flag, meta = {}) {
-	const inst = _instanceFor(platform);
-	if (!inst || inst.shuttingDown) return;
-	const isCursorControl = meta.cursorPublisher || storageTopic.startsWith(_CURSOR_CONTROL_PREFIX);
-	const topic = isCursorControl ? storageTopic.slice(_CURSOR_CONTROL_PREFIX.length) : storageTopic;
-	const mapKey = storageTopic + '\0' + userId;
-	let entry = inst.heldMembers.get(mapKey);
-	if (!entry) {
-		entry = {
-			storageTopic, topic, userId,
-			flags: flag,
-			canonicalFlags: meta.failed ? 0 : flag,
-			data: meta.data ?? null,
-			cursorPublisher: isCursorControl,
-			isSticky: meta.isSticky ?? null,
-			erased: false
+/** @param {Instance} inst @param {Kind} kind @param {string} topic @returns {Bucket} */
+function _bucket(inst, kind, topic) {
+	const name = _KEY_PREFIX[kind] + topic;
+	let bucket = inst.buckets.get(name);
+	if (!bucket) {
+		const now = wallEpoch();
+		bucket = {
+			kind, topic, name, rows: new Map(), watched: false, checkAt: _nextCheck(inst, now), expireAt: now + _REFRESH_TTL_MS,
+			isSticky: null, hook: null, channel: '', hasPredicate: false, reaping: null, running: null,
+			seen: null, counted: 0, behind: false
 		};
-		inst.heldMembers.set(mapKey, entry);
-	} else {
-		entry.flags |= flag;
-		if (!meta.failed) entry.canonicalFlags |= flag;
-		entry.erased = false;
-		if (meta.data !== undefined) entry.data = meta.data;
-		if (meta.isSticky) entry.isSticky = meta.isSticky;
+		inst.buckets.set(name, bucket);
+		_start(inst);
 	}
-	const watched = inst.watchedRooms.get(storageTopic);
-	if (!watched) inst.watchedRooms.set(storageTopic, { topic: storageTopic, isSticky: isCursorControl ? null : entry.isSticky });
-	else if (!isCursorControl && entry.isSticky && !watched.isSticky) watched.isSticky = entry.isSticky;
-	if (!inst.leases) return;
-	_ensureTimers(inst);
-	if (meta.failed) {
-		_markNeedsResync(inst);
-		_scheduleRecoveryTimer(inst);
-		return;
+	return bucket;
+}
+
+/** Spread the checks of many rooms over the ticks of a minute. @param {Instance} inst @param {number} now */
+function _nextCheck(inst, now) {
+	const slots = Math.max(1, Math.floor(_timing.repairMs / _timing.tickMs));
+	return now + _timing.tickMs * (1 + inst.slot++ % slots);
+}
+
+/** @param {Instance} inst @param {Bucket} bucket */
+function _dropBucket(inst, bucket) {
+	inst.buckets.delete(bucket.name);
+	inst.reload.delete(bucket);
+	inst.signal.delete(bucket);
+	if (bucket.channel) _forgetLobby(bucket.channel);
+	_forgetDelivered(inst.root, _frameTopic(bucket));
+}
+
+// Commands ---------------------------------------------------------------
+
+const _MEMBERSHIP = '__liveRoomMembership2';
+const _LEASE = '__liveRoomLeases2';
+/** @type {WeakSet<object>} */
+const _defined = new WeakSet();
+
+// ioredis sends a defined script once per server and its digest afterwards.
+/** @param {any} redis @param {string} name @param {string} lua @param {string} key @param {any[]} args */
+function _script(redis, name, lua, key, args) {
+	if (!_defined.has(redis) && typeof redis.defineCommand === 'function') {
+		redis.defineCommand(_MEMBERSHIP, { numberOfKeys: 1, lua: ROOM_MEMBERSHIP });
+		redis.defineCommand(_LEASE, { numberOfKeys: 1, lua: ROOM_LEASES });
+		_defined.add(redis);
 	}
-	inst.inFlightLedgerOps++;
-	try {
-		await _ensureAlive(inst);
-		const attemptInstId = inst.id;
-		const { redis, key } = inst.store;
-		const roomKey = key(_INST_ROOM_PREFIX + storageTopic);
-		const counts = _memberLedgerCountsFor(inst, mapKey);
-		const wroteAlive = await _writeHeldMemberIfAlive(inst, redis, key, attemptInstId, mapKey, counts.p, counts.o, counts.c);
-		if (!wroteAlive) {
-			_markLeaseDead(inst, attemptInstId);
-			const postEntry = inst.heldMembers.get(mapKey);
-			if (postEntry && (postEntry.flags & flag)) {
-				postEntry.canonicalFlags |= flag;
-			}
-			await _ensureAlive(inst);
-			const nextCounts = _memberLedgerCountsFor(inst, mapKey);
-			const freshHeldKey = key(_instHeldKey(inst.id));
-			await _writeMemberLedger(redis, freshHeldKey, 'm:' + mapKey, nextCounts.p, nextCounts.o, nextCounts.c);
-			if (nextCounts.p > 0 || nextCounts.o > 0 || nextCounts.c > 0) {
-				await redis.expire(freshHeldKey, _ledgerTtlSec);
-			}
-			const liveAfterRotate = inst.heldMembers.get(mapKey);
-			if (liveAfterRotate) {
-				liveAfterRotate.ledgerMissingFlags = 0;
-				liveAfterRotate.ledgerMissingInstId = null;
-			}
-			if (_hasHeldMemberInTopic(inst, storageTopic)) {
-				await redis.hset(roomKey, inst.id, '1');
-				await redis.expire(roomKey, _ledgerTtlSec);
-			}
-		} else {
-			const liveEntry = inst.heldMembers.get(mapKey);
-			if (liveEntry) {
-				liveEntry.ledgerMissingFlags = 0;
-				liveEntry.ledgerMissingInstId = null;
-			}
-			if (inst.id === attemptInstId && _hasHeldMemberInTopic(inst, storageTopic)) {
-				await redis.hset(roomKey, attemptInstId, '1');
-				await redis.expire(roomKey, _ledgerTtlSec);
-			}
+	return _defined.has(redis) ? [name, key, ...args] : ['eval', lua, 1, key, ...args];
+}
+
+/** @param {Instance} inst @param {Bucket} bucket @param {any[]} args */
+function _roomCommand(inst, bucket, ...args) {
+	return _script(inst.store.redis, _MEMBERSHIP, ROOM_MEMBERSHIP, inst.store.key(bucket.name), [bucket.kind, ...args]);
+}
+
+/** @param {any} redis */
+const _isCluster = (redis) => Boolean(redis.isCluster) || typeof redis.nodes === 'function';
+
+/**
+ * Run commands in order. A failed command answers with its Error. A Redis
+ * Cluster has the rooms on different nodes, where a pipeline is not allowed.
+ * @param {any} redis @param {any[][]} commands @returns {Promise<any[]>}
+ */
+async function _run(redis, commands) {
+	const replies = [];
+	for (let start = 0; start < commands.length && replies.length < commands.length; start += _PIPELINE_MAX) {
+		const part = commands.slice(start, start + _PIPELINE_MAX);
+		if (_isCluster(redis)) {
+			replies.push(...await Promise.all(part.map(([name, ...args]) => Promise.resolve(redis[name](...args)).catch(_asError))));
+			continue;
 		}
-	} catch {
-		const liveEntry = inst.heldMembers.get(mapKey);
-		if (liveEntry) {
-			liveEntry.ledgerMissingFlags = (liveEntry.ledgerMissingFlags || 0) | flag;
-			liveEntry.ledgerMissingInstId = inst.id;
+		const pipeline = redis.pipeline();
+		for (const [name, ...args] of part) pipeline[name](...args);
+		try {
+			for (const [error, reply] of await pipeline.exec()) replies.push(error ? _asError(error) : reply);
+		} catch (error) {
+			while (replies.length < start + part.length) replies.push(_asError(error));
 		}
-		_markNeedsResync(inst);
-		_ensureTimers(inst);
-		_scheduleRecoveryTimer(inst);
-	} finally {
-		inst.inFlightLedgerOps--;
-		_maybeIdleStop(inst);
+		// Without a connection every part waits for one, so do not try them all.
+		if (replies.slice(start).every((reply) => reply instanceof Error)) while (replies.length < commands.length) replies.push(replies[start]);
+	}
+	return replies;
+}
+const _asError = (/** @type {unknown} */ error) => error instanceof Error ? error : new Error(String(error));
+
+/** @param {any[]} replies */
+function _throwFirst(replies) {
+	for (const reply of replies) if (reply instanceof Error) throw reply;
+	return replies;
+}
+
+// Leases -----------------------------------------------------------------
+
+/** @param {Instance} inst @param {'open' | 'renew' | 'read' | 'drop'} mode @param {number} [ttl] */
+async function _lease(inst, mode, ttl = _timing.leaseMs) {
+	const { id, store: { redis, key } } = inst;
+	const sentAt = monotonicNow();
+	const [reply] = _throwFirst(await _run(redis, [_script(redis, _LEASE, ROOM_LEASES, key(_LEASES_KEY), [mode, id, Math.max(1, Math.round(ttl))])]));
+	if (mode === 'drop') return;
+	inst.alive = new Set(reply[2]);
+	inst.aliveAt = wallEpoch();
+	inst.redisTime = Number(reply[1]);
+	// Redis read its clock between the two. An older sample that says otherwise is
+	// from before one of the clocks jumped.
+	const sample = { low: inst.redisTime - monotonicNow(), high: inst.redisTime - sentAt };
+	inst.offsets = [...inst.offsets.slice(-2).filter(({ low, high }) => high >= sample.low && low <= sample.high), sample];
+	const dead = reply[3].filter((/** @type {string} */ id) => !inst.former.has(id));
+	if (dead.some((/** @type {string} */ id) => !inst.seenDead.has(id))) inst.died = true;
+	inst.seenDead = new Set(dead);
+	// The answer can be about an id we have given up meanwhile.
+	if (mode === 'read' || id !== inst.id) return;
+	if (Number(reply[0]) !== 1) _changeLease(inst);
+	else {
+		inst.leased = true;
+		inst.leaseEnds = Number(reply[1]) + Math.round(ttl);
 	}
 }
 
-/**
- * Update cached sticky payload for a held member so outage resync keeps sticky fields.
- * @param {any} platform
- * @param {string} storageTopic
- * @param {string} userId
- * @param {any} data
- */
-export function _instUpdateMemberData(platform, storageTopic, userId, data) {
-	const inst = _instanceFor(platform, false);
-	if (!inst) return;
-	const entry = inst.heldMembers.get(storageTopic + '\0' + userId);
-	if (entry && !entry.erased) entry.data = data;
+/** @param {Instance} inst @param {string} id */
+function _isAlive(inst, id) {
+	const age = wallEpoch() - inst.aliveAt;
+	return id === inst.id || (inst.alive.has(id) && age >= 0 && age <= _timing.tickMs * 2);
 }
 
-/**
- * Serialize scriptless per-instance ledger mutations when `redis.eval` is unavailable
- * (e.g. minimal Redis mocks in unit tests) so concurrent owner + presence releases
- * on the same `m:<topic>\0<userId>` field never suffer a lost read-modify-write update.
- * @template T
- * @param {InstanceRecord} inst
- * @param {() => Promise<T>} fn
- * @returns {Promise<T>}
- */
-function _withScriptlessLedgerLock(inst, fn) {
-	const next = inst.scriptlessQueue.then(fn, fn);
-	inst.scriptlessQueue = next.catch(() => {});
-	return next;
+/** @param {Instance} inst */
+async function _openLease(inst) {
+	// The id can change while its lease is being opened.
+	while (!inst.leased && !inst.closing) await (inst.opening ??= _lease(inst, 'open').finally(() => { inst.opening = null; }));
 }
+/** @param {Instance} inst */
+const _ensureLease = (inst) => inst.leased ? null : _openLease(inst);
 
-/** @param {any} redis @param {string} heldKey @param {string} field */
-async function _readHashField(redis, heldKey, field) {
-	if (typeof redis.hget === 'function') return redis.hget(heldKey, field);
-	const all = await redis.hgetall(heldKey);
-	return all && Object.hasOwn(all, field) ? all[field] : null;
-}
-
-/**
- * Effective Redis ledger counts for one member, subtracting any fenced release
- * claims currently in flight for `inst.id` so concurrent ledger writers never
- * restore a count that was already decremented in `held:{inst.id}`.
- * @param {InstanceRecord} inst
- * @param {string} mapKey
- */
-function _memberLedgerCountsFor(inst, mapKey) {
-	const counts = _memberLedgerCounts(inst.heldMembers.get(mapKey), inst.pendingMemberReleases.get(mapKey));
-	const inflight = inst.inFlightMemberFences.get(mapKey);
-	if (inflight && inflight.instId === inst.id) {
-		return {
-			p: Math.max(0, counts.p - inflight.p),
-			o: Math.max(0, counts.o - inflight.o),
-			c: Math.max(0, counts.c - inflight.c)
-		};
-	}
-	return counts;
-}
-
-/**
- * Effective Redis ledger count for one room directory entry, subtracting any
- * fenced release claims currently in flight for `inst.id`.
- * @param {InstanceRecord} inst
- * @param {string} mapKey
- */
-function _roomLedgerCountFor(inst, mapKey) {
-	const raw = (inst.heldRooms.get(mapKey)?.canonicalCount || 0)
-		+ (inst.pendingRoomReleases.get(mapKey)?.count || 0);
-	const inflight = inst.inFlightRoomFences.get(mapKey);
-	if (inflight && inflight.instId === inst.id) {
-		return Math.max(0, raw - inflight.count);
-	}
-	return raw;
-}
-
-/** @param {InstanceRecord} inst @param {string} mapKey @param {string} instId @param {number} flag */
-function _addInFlightMemberFence(inst, mapKey, instId, flag) {
-	let rec = inst.inFlightMemberFences.get(mapKey);
-	if (!rec || rec.instId !== instId) {
-		rec = { instId, p: 0, o: 0, c: 0 };
-		inst.inFlightMemberFences.set(mapKey, rec);
-	}
-	if (flag === _INST_FLAG_PRESENCE) rec.p++;
-	else if (flag === _INST_FLAG_OWNER) rec.o++;
-	else if (flag === _INST_FLAG_CURSOR) rec.c++;
-}
-
-/** @param {InstanceRecord} inst @param {string} mapKey @param {string} instId @param {number} flag */
-function _releaseInFlightMemberFence(inst, mapKey, instId, flag) {
-	const rec = inst.inFlightMemberFences.get(mapKey);
-	if (!rec || rec.instId !== instId) return;
-	if (flag === _INST_FLAG_PRESENCE && rec.p > 0) rec.p--;
-	else if (flag === _INST_FLAG_OWNER && rec.o > 0) rec.o--;
-	else if (flag === _INST_FLAG_CURSOR && rec.c > 0) rec.c--;
-	if (rec.p <= 0 && rec.o <= 0 && rec.c <= 0) inst.inFlightMemberFences.delete(mapKey);
-}
-
-/** @param {InstanceRecord} inst @param {string} mapKey @param {string} instId @param {number} amount */
-function _addInFlightRoomFence(inst, mapKey, instId, amount) {
-	if (amount <= 0) return;
-	let rec = inst.inFlightRoomFences.get(mapKey);
-	if (!rec || rec.instId !== instId) {
-		rec = { instId, count: 0 };
-		inst.inFlightRoomFences.set(mapKey, rec);
-	}
-	rec.count += amount;
-}
-
-/** @param {InstanceRecord} inst @param {string} mapKey @param {string} instId @param {number} amount */
-function _releaseInFlightRoomFence(inst, mapKey, instId, amount) {
-	const rec = inst.inFlightRoomFences.get(mapKey);
-	if (!rec || rec.instId !== instId) return;
-	rec.count = Math.max(0, rec.count - Math.max(0, amount));
-	if (rec.count <= 0) inst.inFlightRoomFences.delete(mapKey);
-}
-
-/**
- * Rotate away from an expired or reaped instance lease immediately so no
- * subsequent acquire writes into a dead `held:{deadId}` ledger.
- * @param {InstanceRecord} inst
- * @param {string} deadInstId
- */
-function _markLeaseDead(inst, deadInstId) {
-	if (inst.id !== deadInstId) return;
-	if (inst.aliveEnsured) inst.pendingReapIds.add(deadInstId);
-	inst.aliveEnsured = false;
-	inst.pendingMemberReleases.clear();
-	inst.pendingRoomReleases.clear();
-	inst.inFlightMemberFences.clear();
-	inst.inFlightRoomFences.clear();
+/** The lease ended, so others may take our shares away: go on under a new id. @param {Instance} inst */
+function _changeLease(inst) {
+	inst.former.add(inst.id);
 	inst.id = randomUuid();
-	for (const entry of inst.heldMembers.values()) {
-		entry.canonicalFlags = 0;
-		entry.ledgerMissingFlags = 0;
-		entry.ledgerMissingInstId = null;
-	}
-	for (const entry of inst.heldRooms.values()) {
-		entry.canonicalCount = 0;
-		entry.ledgerMissingCount = 0;
-		entry.ledgerMissingInstId = null;
-	}
-	_markNeedsResync(inst);
-	_ensureTimers(inst);
-	_scheduleRecoveryTimer(inst);
+	inst.leased = false;
+	for (const bucket of inst.buckets.values()) _restoreRows(inst, bucket);
+	_retrySoon(inst);
 }
 
+/** @param {Instance} inst @param {Bucket} bucket */
+function _restoreRows(inst, bucket) {
+	for (const row of bucket.rows.values()) if (row.count > 0) _restoreRow(inst, row);
+}
+
+/** Write a row again that Redis does not have as we want it. @param {Instance} inst @param {Row} row */
+function _restoreRow(inst, row) {
+	if (row.confirmed) { row.confirmed = false; row.op = ++inst.ops; }
+	row.low = 0;
+	row.restore = true;
+	inst.dirty.add(row);
+	inst.signal.add(row.bucket);
+}
+
+/** @param {Bucket} bucket @param {string} key @returns {Row} */
+function _newRow(bucket, key) {
+	/** @type {Row} */
+	const row = {
+		bucket, key, count: 0, data: '', op: 0, sentAs: '', asked: [], low: 0, high: 0, began: 0, after: 0, since: 0, tries: 0,
+		busy: false, restore: false, confirmed: false, announce: null, waiting: []
+	};
+	bucket.rows.set(key, row);
+	return row;
+}
+
+// Writes -----------------------------------------------------------------
+
 /**
- * Write a member ledger field only while `alive:{instId}` exists and `reap:{instId}` does not.
- * Returns `false` if the lease is already dead or being reaped.
- * @param {InstanceRecord} inst
- * @param {any} redis
- * @param {(name: string) => string} key
- * @param {string} instId
- * @param {string} mapKey
- * @param {number} p
- * @param {number} o
- * @param {number} c
- * @returns {Promise<boolean>}
+ * Store how much this server contributes to `key`. Resolves with the reply of
+ * the script, or null when Redis did not answer; the write is then repeated.
+ * `announce` runs once, when the write is confirmed.
+ * @param {any} platform @param {Kind} kind @param {string} topic @param {string} key @param {number} count
+ * @param {{ data?: string, announce?: ((reply: Reply) => void) | null, channel?: string, hasPredicate?: boolean, isSticky?: Function | null, hook?: Function | null }} [opts]
+ * @returns {Promise<Reply | null>}
  */
-async function _writeHeldMemberIfAlive(inst, redis, key, instId, mapKey, p, o, c) {
-	const aliveKey = key(_instAliveKey(instId));
-	const reapKey = key(_instReapKey(instId));
-	const heldKey = key(_instHeldKey(instId));
-	const field = 'm:' + mapKey;
-	if (p <= 0 && o <= 0 && c <= 0) {
-		if (typeof redis.eval === 'function') {
-			return (Number(await redis.eval(_CHECK_ALIVE_UNREAPED_LUA, 2, aliveKey, reapKey)) || 0) === 1;
-		}
-		return (await redis.get(aliveKey)) !== null && (await redis.get(reapKey)) === null;
+export function _setMembership(platform, kind, topic, key, count, opts = {}) {
+	const inst = _instanceFor(platform);
+	if (!inst) return Promise.resolve(null);
+	const known = inst.buckets.get(_KEY_PREFIX[kind] + topic)?.rows.get(key);
+	if (!known && count === 0) return Promise.resolve(null);
+	// The lease of a stopping server ends the memberships it still has.
+	if (inst.closing && count >= (known?.count ?? 1)) return Promise.resolve(null);
+	const bucket = _bucket(inst, kind, topic);
+	_describe(bucket, opts);
+	const row = known ?? _newRow(bucket, key);
+	if (row.count === 0) {
+		row.began = monotonicNow();
+		row.after = inst.redisTime;
+		row.since = row.tries = 0;
 	}
-	const enc = _encodeMemberLedger(p, o, c);
-	if (typeof redis.eval === 'function') {
-		return (Number(await redis.eval(_WRITE_HELD_IF_ALIVE_LUA, 3, aliveKey, reapKey, heldKey, field, enc, String(_ledgerTtlSec))) || 0) === 1;
-	}
-	return _withScriptlessLedgerLock(inst, async () => {
-		if ((await redis.get(aliveKey)) === null) return false;
-		if ((await redis.get(reapKey)) !== null) return false;
-		await redis.hset(heldKey, field, enc);
-		await redis.expire(heldKey, _ledgerTtlSec);
-		return true;
+	row.count = count;
+	row.low = Math.min(row.low, count);
+	row.high = Math.max(row.high, count);
+	row.op = ++inst.ops;
+	row.confirmed = false;
+	row.announce = opts.announce ?? null;
+	if (opts.data !== undefined) row.data = opts.data;
+	return new Promise((resolve) => {
+		row.waiting.push(resolve);
+		if (!row.busy) _enqueue(inst, row);
 	});
 }
 
 /**
- * Write a room-directory ledger field only while `alive:{instId}` exists and `reap:{instId}` does not.
- * Returns `false` if the lease is already dead or being reaped.
- * @param {InstanceRecord} inst
- * @param {any} redis
- * @param {(name: string) => string} key
- * @param {string} instId
- * @param {string} mapKey
- * @param {number} count
- * @returns {Promise<boolean>}
+ * What to store for a member when Redis has lost it.
+ * @param {any} platform @param {Kind} kind @param {string} topic @param {string} key @param {string} data
  */
-async function _writeHeldRoomIfAlive(inst, redis, key, instId, mapKey, count) {
-	const aliveKey = key(_instAliveKey(instId));
-	const reapKey = key(_instReapKey(instId));
-	const heldKey = key(_instHeldKey(instId));
-	const field = 'r:' + mapKey;
-	if (typeof redis.eval === 'function') {
-		return (Number(await redis.eval(_WRITE_HELD_IF_ALIVE_LUA, 3, aliveKey, reapKey, heldKey, field, String(count), String(_ledgerTtlSec))) || 0) === 1;
+export function _keepRow(platform, kind, topic, key, data) {
+	const row = _instanceFor(platform, false)?.buckets.get(_KEY_PREFIX[kind] + topic)?.rows.get(key);
+	if (row) row.data = data;
+}
+
+/** @typedef {{ channel?: string, hasPredicate?: boolean, isSticky?: Function | null, hook?: Function | null }} RoomView */
+/** @param {Bucket} bucket @param {RoomView} opts */
+function _describe(bucket, opts) {
+	if (opts.isSticky) bucket.isSticky = opts.isSticky;
+	if (opts.hook) bucket.hook = opts.hook;
+	if (opts.channel) {
+		bucket.channel = opts.channel;
+		bucket.hasPredicate = Boolean(opts.hasPredicate);
+		_orderLobby(opts.channel);
 	}
-	return _withScriptlessLedgerLock(inst, async () => {
-		if ((await redis.get(aliveKey)) === null) return false;
-		if ((await redis.get(reapKey)) !== null) return false;
-		await redis.hset(heldKey, field, String(count));
-		await redis.expire(heldKey, _ledgerTtlSec);
-		return true;
+}
+
+/** @param {Instance} inst @param {Row | Purge} job */
+function _enqueue(inst, job) {
+	if (!('purge' in job)) job.busy = true;
+	inst.queue.push(job);
+	if (inst.queue.length === 1) Promise.resolve().then(() => _flush(inst));
+}
+
+/**
+ * Erase `key` for every server. Rejects unless Redis confirms it.
+ * @param {any} platform @param {Kind} kind @param {string} topic @param {string} key @returns {Promise<Reply>}
+ */
+export async function _purgeMembership(platform, kind, topic, key) {
+	const inst = _instanceFor(platform);
+	if (!inst) throw new Error('Room storage unavailable');
+	const bucket = _bucket(inst, kind, topic);
+	const row = bucket.rows.get(key);
+	// A repeated write must not bring the name back while the erasure waits.
+	if (row) {
+		bucket.rows.delete(key);
+		inst.dirty.delete(row);
+		row.data = '';
+		row.announce = null;
+	}
+	if (row?.busy) await new Promise((resolve) => { row.waiting.push(resolve); });
+	const reply = await new Promise((/** @type {(reply: Reply | null) => void} */ resolve) => {
+		_enqueue(inst, { purge: true, bucket, key, op: ++inst.ops, resolve });
 	});
+	if (!bucket.rows.size && !bucket.watched && !bucket.reaping) _dropBucket(inst, bucket);
+	if (!reply) throw new Error('Room erasure was not confirmed');
+	// Who comes back now joins after the erasure.
+	inst.redisTime = Math.max(inst.redisTime, Number(reply[4]) + 1);
+	return reply;
 }
 
+/** @param {string} key */
+export function _shareField(key) { return 'v:' + createHash('sha1').update(key).digest('hex'); }
+
 /**
- * Forget one flag of a member whose release was answered under `instId`.
- * The owner and the presence release of a member run side by side, so the lease
- * may have been rotated since. The member is gone all the same: a flag kept
- * here would be written back by every resync for as long as this instance
- * lives. If a resync already wrote it under the new lease, queue its release.
- * @param {InstanceRecord} inst
- * @param {string} instId
- * @param {string} mapKey
- * @param {number} flag
+ * When the membership began, on the clock of Redis. Until Redis has taken it,
+ * that is an estimate which is never too early: a lease command that took its
+ * time to Redis makes it too late, so the best of the last three counts. On a
+ * Redis Cluster the room can be on a node whose clock differs from that of the
+ * leases, so there is no estimate.
+ * @param {Instance} inst @param {Row} row
  */
-function _dropDepartedFlag(inst, instId, mapKey, flag) {
-	const entry = inst.heldMembers.get(mapKey);
-	if (!entry) return;
-	if (inst.id !== instId && (entry.canonicalFlags & flag)) {
-		_queuePendingMemberRelease(inst, mapKey, entry, {
-			p: flag === _INST_FLAG_PRESENCE ? 1 : 0,
-			o: flag === _INST_FLAG_OWNER ? 1 : 0,
-			c: flag === _INST_FLAG_CURSOR ? 1 : 0
-		});
-		_markNeedsResync(inst);
-		_ensureTimers(inst);
-		_scheduleRecoveryTimer(inst);
-	}
-	entry.flags &= ~flag;
-	entry.canonicalFlags &= ~flag;
-	if (entry.ledgerMissingFlags) entry.ledgerMissingFlags &= ~flag;
-	if (entry.flags === 0) inst.heldMembers.delete(mapKey);
+const _since = (inst, row) => row.since || (inst.offsets.length && !_isCluster(inst.store.redis) ? Math.ceil(Math.max(row.after, row.began + Math.min(...inst.offsets.map(({ high }) => high)))) : '');
+
+/** @param {Instance} inst @param {Row | Purge} job @param {boolean} checked */
+function _writeCommand(inst, job, checked) {
+	const flag = checked ? 1 : 0;
+	if ('purge' in job) return _roomCommand(inst, job.bucket, 'purge', inst.id, job.key, job.op, flag, _shareField(job.key));
+	const from = job.sentAs && job.sentAs !== inst.id ? job.sentAs : '';
+	return _roomCommand(inst, job.bucket, 'set', inst.id, job.key, job.count, job.count > 0 ? job.data : '', job.op, from,
+		_since(inst, job), flag, _shareField(job.key), job.asked.join(), inst.leased && !_isCluster(inst.store.redis) ? inst.leaseEnds : '', job.since ? 'yes' : job.tries > 1 ? 'maybe' : 'no');
 }
 
-/**
- * Atomically check that this instance's lease is alive and unreaped and claim
- * one release decrement from `held:{inst.id}` BEFORE touching a canonical
- * presence/owner/cursor hash. Prevents post-reap double-decrement after a
- * network partition exceeds the instance lease TTL.
- *
- * @param {any} platform
- * @param {string} storageTopic
- * @param {string} userId
- * @param {number} flag
- * @returns {Promise<{ status: 'skip' | 'claimed' | 'fenced' | 'error', instId?: string, error?: unknown }>}
- */
-export async function _instFenceMemberRelease(platform, storageTopic, userId, flag) {
-	const inst = _instanceFor(platform, false);
-	if (!inst || !inst.leases || inst.shuttingDown) return { status: 'skip' };
-	const mapKey = storageTopic + '\0' + userId;
-	if (!inst.aliveEnsured && !inst.heldMembers.has(mapKey) && !inst.pendingMemberReleases.has(mapKey)) {
-		return { status: 'skip' };
-	}
-	const instId = inst.id;
-	const { redis, key } = inst.store;
-	const aliveKey = key(_instAliveKey(instId));
-	const reapKey = key(_instReapKey(instId));
-	const heldKey = key(_instHeldKey(instId));
-	const field = 'm:' + mapKey;
-	let claimed = 0;
-	let reservedMissing = false;
-	try {
-		if (typeof redis.eval === 'function') {
-			claimed = Number(await redis.eval(_FENCE_MEMBER_RELEASE_LUA, 3, aliveKey, reapKey, heldKey, field, String(flag), String(_ledgerTtlSec))) || 0;
-		} else {
-			claimed = await _withScriptlessLedgerLock(inst, async () => {
-				if ((await redis.get(aliveKey)) === null) return -1;
-				if ((await redis.get(reapKey)) !== null) return -1;
-				const raw = await _readHashField(redis, heldKey, field);
-				if (!raw) return 0;
-				const counts = _decodeMemberLedger(String(raw));
-				if (flag === _INST_FLAG_PRESENCE) {
-					if (counts.p <= 0) return 0;
-					counts.p--;
-				} else if (flag === _INST_FLAG_OWNER) {
-					if (counts.o <= 0) return 0;
-					counts.o--;
-				} else if (flag === _INST_FLAG_CURSOR) {
-					if (counts.c <= 0) return 0;
-					counts.c--;
-				} else {
-					return 0;
-				}
-				await _writeMemberLedger(redis, heldKey, field, counts.p, counts.o, counts.c);
-				if (counts.p > 0 || counts.o > 0 || counts.c > 0) {
-					await redis.expire(heldKey, _ledgerTtlSec);
-				}
-				return 1;
-			});
-		}
-		if (claimed === 0) {
-			// If an earlier acquire wrote canonical Redis but its ledger write blipped
-			// under this exact still-alive, unreaped lease, synchronously reserve the
-			// missing flag before verifying the lease so concurrent releases cannot double-bypass.
-			const entry = inst.heldMembers.get(mapKey);
-			if (entry && ((entry.ledgerMissingFlags || 0) & flag) && entry.ledgerMissingInstId === instId) {
-				entry.ledgerMissingFlags = (entry.ledgerMissingFlags || 0) & ~flag;
-				if (!entry.ledgerMissingFlags) entry.ledgerMissingInstId = null;
-				reservedMissing = true;
-				let aliveUnreaped = 0;
-				if (typeof redis.eval === 'function') {
-					aliveUnreaped = Number(await redis.eval(_CHECK_ALIVE_UNREAPED_LUA, 2, aliveKey, reapKey)) || 0;
-				} else {
-					aliveUnreaped = ((await redis.get(aliveKey)) !== null && (await redis.get(reapKey)) === null) ? 1 : 0;
-				}
-				if (aliveUnreaped === 1) {
-					_addInFlightMemberFence(inst, mapKey, instId, flag);
-					return { status: 'claimed', instId };
-				}
-				claimed = -1;
-			}
-		}
-	} catch (error) {
-		if (reservedMissing) {
-			const entry = inst.heldMembers.get(mapKey);
-			if (entry && inst.id === instId) {
-				entry.ledgerMissingFlags = (entry.ledgerMissingFlags || 0) | flag;
-				entry.ledgerMissingInstId = instId;
-			}
-		}
-		return { status: 'error', error };
-	}
-	if (claimed > 0) {
-		_addInFlightMemberFence(inst, mapKey, instId, flag);
-		return { status: 'claimed', instId };
-	}
-
-	// Fenced: lease expired, peer is reaping/already reaped this instance, or
-	// field absent from ledger. Drop this departed flag locally and, if the lease
-	// itself is dead/reaped (claimed < 0), rotate `inst.id` immediately so future
-	// acquires never write into the dead `held:{instId}` ledger.
-	_dropDepartedFlag(inst, instId, mapKey, flag);
-	if (claimed < 0) {
-		_markLeaseDead(inst, instId);
-	} else {
-		_markNeedsResync(inst);
-		_ensureTimers(inst);
-		_scheduleRecoveryTimer(inst);
-	}
-	return { status: 'fenced' };
-}
-
-/**
- * Complete local bookkeeping after a fenced member release committed in canonical Redis.
- * The Redis `held` ledger was already decremented atomically by `_instFenceMemberRelease`.
- * @param {any} platform
- * @param {string} storageTopic
- * @param {string} userId
- * @param {number} flag
- * @param {string} instId
- */
-export async function _instCompleteFencedMemberRelease(platform, storageTopic, userId, flag, instId) {
-	const inst = _instanceFor(platform, false);
-	if (!inst || inst.shuttingDown) return;
-	const mapKey = storageTopic + '\0' + userId;
-	_releaseInFlightMemberFence(inst, mapKey, instId, flag);
-	_dropDepartedFlag(inst, instId, mapKey, flag);
-	if (!inst.leases) return;
-	inst.inFlightLedgerOps++;
-	try {
-		if (inst.id === instId && !_hasHeldMemberInTopic(inst, storageTopic)) {
-			const { redis, key } = inst.store;
-			await redis.hdel(key(_INST_ROOM_PREFIX + storageTopic), instId);
-		}
-	} catch {
-		_markNeedsResync(inst);
-		_ensureTimers(inst);
-		_scheduleRecoveryTimer(inst);
-	} finally {
-		inst.inFlightLedgerOps--;
-		_maybeIdleStop(inst);
-	}
-}
-
-/**
- * Best-effort restore of a member ledger flag when canonical Redis release threw
- * after `_instFenceMemberRelease` decremented `held:{instId}`. Gated on
- * `EXISTS alive == 1 AND EXISTS reap == 0` so a dead/reaped ledger is never resurrected.
- * @param {any} platform
- * @param {string} storageTopic
- * @param {string} userId
- * @param {number} flag
- * @param {string} instId
- */
-export async function _instRestoreFencedMemberRelease(platform, storageTopic, userId, flag, instId) {
-	const inst = _instanceFor(platform, false);
-	if (!inst || !inst.leases || inst.shuttingDown) return;
-	const mapKey = storageTopic + '\0' + userId;
-	_releaseInFlightMemberFence(inst, mapKey, instId, flag);
-	if (inst.id !== instId) return;
-	const { redis, key } = inst.store;
-	const aliveKey = key(_instAliveKey(instId));
-	const reapKey = key(_instReapKey(instId));
-	const heldKey = key(_instHeldKey(instId));
-	const field = 'm:' + mapKey;
-	try {
-		if (typeof redis.eval === 'function') {
-			await redis.eval(_RESTORE_MEMBER_LEDGER_LUA, 3, aliveKey, reapKey, heldKey, field, String(flag), String(_ledgerTtlSec));
-		} else {
-			await _withScriptlessLedgerLock(inst, async () => {
-				if ((await redis.get(aliveKey)) === null) return;
-				if ((await redis.get(reapKey)) !== null) return;
-				const raw = await _readHashField(redis, heldKey, field);
-				const counts = _decodeMemberLedger(raw ? String(raw) : undefined);
-				if (flag === _INST_FLAG_PRESENCE) counts.p++;
-				else if (flag === _INST_FLAG_OWNER) counts.o++;
-				else if (flag === _INST_FLAG_CURSOR) counts.c++;
-				else return;
-				await _writeMemberLedger(redis, heldKey, field, counts.p, counts.o, counts.c);
-				await redis.expire(heldKey, _ledgerTtlSec);
-			});
-		}
-	} catch { /* best-effort; recovery resync reconciles */ }
-}
-
-/**
- * Atomically fence a room-directory release against `alive:{id}`, `reap:{id}`,
- * and `held:{id}` before decrementing the canonical `__live-rooms:<enumId>` hash.
- * @param {any} platform
- * @param {string} enumId
- * @param {string} dataTopic
- * @param {number} amount
- * @returns {Promise<{ status: 'skip' | 'claimed' | 'fenced' | 'error', claimed?: number, instId?: string, error?: unknown }>}
- */
-export async function _instFenceRoomRelease(platform, enumId, dataTopic, amount) {
-	const inst = _instanceFor(platform, false);
-	if (!inst || !inst.leases || inst.shuttingDown) return { status: 'skip' };
-	const mapKey = enumId + '\0' + dataTopic;
-	if (!inst.aliveEnsured && !inst.heldRooms.has(mapKey) && !inst.pendingRoomReleases.has(mapKey)) {
-		return { status: 'skip' };
-	}
-	const step = Math.max(1, Math.trunc(amount));
-	const instId = inst.id;
-	const { redis, key } = inst.store;
-	const aliveKey = key(_instAliveKey(instId));
-	const reapKey = key(_instReapKey(instId));
-	const heldKey = key(_instHeldKey(instId));
-	const field = 'r:' + mapKey;
-	let claimed = 0;
-	let reservedMissing = 0;
-	try {
-		if (typeof redis.eval === 'function') {
-			claimed = Number(await redis.eval(_FENCE_ROOM_RELEASE_LUA, 3, aliveKey, reapKey, heldKey, field, String(step), String(_ledgerTtlSec))) || 0;
-		} else {
-			claimed = await _withScriptlessLedgerLock(inst, async () => {
-				if ((await redis.get(aliveKey)) === null) return -1;
-				if ((await redis.get(reapKey)) !== null) return -1;
-				const raw = await _readHashField(redis, heldKey, field);
-				const cur = parseInt(raw ? String(raw) : '0', 10) || 0;
-				if (cur <= 0) return 0;
-				const take = Math.min(cur, step);
-				const nextVal = cur - take;
-				if (nextVal <= 0) await redis.hdel(heldKey, field);
-				else {
-					await redis.hset(heldKey, field, String(nextVal));
-					await redis.expire(heldKey, _ledgerTtlSec);
-				}
-				return take;
-			});
-		}
-		if (claimed === 0) {
-			const entry = inst.heldRooms.get(mapKey);
-			const missing = entry && entry.ledgerMissingInstId === instId ? (entry.ledgerMissingCount || 0) : 0;
-			if (entry && missing > 0) {
-				reservedMissing = Math.min(step, missing);
-				entry.ledgerMissingCount = missing - reservedMissing;
-				if (entry.ledgerMissingCount <= 0) {
-					entry.ledgerMissingCount = 0;
-					entry.ledgerMissingInstId = null;
-				}
-				let aliveUnreaped = 0;
-				if (typeof redis.eval === 'function') {
-					aliveUnreaped = Number(await redis.eval(_CHECK_ALIVE_UNREAPED_LUA, 2, aliveKey, reapKey)) || 0;
-				} else {
-					aliveUnreaped = ((await redis.get(aliveKey)) !== null && (await redis.get(reapKey)) === null) ? 1 : 0;
-				}
-				if (aliveUnreaped === 1) {
-					_addInFlightRoomFence(inst, mapKey, instId, reservedMissing);
-					return { status: 'claimed', claimed: reservedMissing, instId };
-				}
-				claimed = -1;
-			}
-		}
-	} catch (error) {
-		if (reservedMissing > 0) {
-			const entry = inst.heldRooms.get(mapKey);
-			if (entry && inst.id === instId) {
-				entry.ledgerMissingCount = (entry.ledgerMissingCount || 0) + reservedMissing;
-				entry.ledgerMissingInstId = instId;
-			}
-		}
-		return { status: 'error', error };
-	}
-	if (claimed > 0) {
-		_addInFlightRoomFence(inst, mapKey, instId, claimed);
-		return { status: 'claimed', claimed, instId };
-	}
-	if (claimed < 0) {
-		_markLeaseDead(inst, instId);
-	} else {
-		_markNeedsResync(inst);
-		_ensureTimers(inst);
-		_scheduleRecoveryTimer(inst);
-	}
-	return { status: 'fenced', instId };
-}
-
-/**
- * Best-effort restore of a room-directory ledger count when canonical release failed
- * after `_instFenceRoomRelease` decremented `held:{instId}`.
- * @param {any} platform
- * @param {string} enumId
- * @param {string} dataTopic
- * @param {number} amount
- * @param {string} instId
- */
-export async function _instRestoreFencedRoomRelease(platform, enumId, dataTopic, amount, instId) {
-	const inst = _instanceFor(platform, false);
-	if (!inst || !inst.leases || inst.shuttingDown) return;
-	const add = Math.max(0, Math.trunc(amount));
-	const mapKey = enumId + '\0' + dataTopic;
-	_releaseInFlightRoomFence(inst, mapKey, instId, add);
-	if (inst.id !== instId || add <= 0) return;
-	const { redis, key } = inst.store;
-	const aliveKey = key(_instAliveKey(instId));
-	const reapKey = key(_instReapKey(instId));
-	const heldKey = key(_instHeldKey(instId));
-	const field = 'r:' + mapKey;
-	try {
-		if (typeof redis.eval === 'function') {
-			await redis.eval(_RESTORE_ROOM_LEDGER_LUA, 3, aliveKey, reapKey, heldKey, field, String(add), String(_ledgerTtlSec));
-		} else {
-			await _withScriptlessLedgerLock(inst, async () => {
-				if ((await redis.get(aliveKey)) === null) return;
-				if ((await redis.get(reapKey)) !== null) return;
-				const raw = await _readHashField(redis, heldKey, field);
-				const cur = parseInt(raw ? String(raw) : '0', 10) || 0;
-				await redis.hset(heldKey, field, String(cur + add));
-				await redis.expire(heldKey, _ledgerTtlSec);
-			});
-		}
-	} catch { /* best-effort; recovery resync reconciles */ }
-}
-
-/**
- * Release a presence, owner, or cursor membership flag held by this instance.
- * When `meta.failed` is true, increments the per-flag count in `pendingMemberReleases`
- * so repeated failed leaves and concurrent flag releases never lose decrements.
- * When `meta.strict` is true (right-to-erasure), propagates Redis ledger errors.
- * @param {any} platform
- * @param {string} storageTopic
- * @param {string} userId
- * @param {number} flag
- * @param {{ failed?: boolean, strict?: boolean }} [meta]
- */
-export async function _instTrackMemberRelease(platform, storageTopic, userId, flag, meta = {}) {
-	const inst = _instanceFor(platform, false);
-	if (!inst || (inst.shuttingDown && !meta.strict)) return;
-	const isCursorControl = storageTopic.startsWith(_CURSOR_CONTROL_PREFIX);
-	const topic = isCursorControl ? storageTopic.slice(_CURSOR_CONTROL_PREFIX.length) : storageTopic;
-	const mapKey = storageTopic + '\0' + userId;
-	const entry = inst.heldMembers.get(mapKey);
-	const canonicalReleased = entry ? (entry.canonicalFlags & flag) : 0;
-	if (entry) {
-		entry.flags &= ~flag;
-		entry.canonicalFlags &= ~flag;
-		if (entry.flags === 0) inst.heldMembers.delete(mapKey);
-	}
-	if (meta.failed) {
-		if (canonicalReleased !== 0) {
-			let pend = inst.pendingMemberReleases.get(mapKey);
-			if (!pend) {
-				pend = { storageTopic, topic, userId, p: 0, o: 0, c: 0, cursorPublisher: isCursorControl };
-				inst.pendingMemberReleases.set(mapKey, pend);
-			}
-			if (canonicalReleased & _INST_FLAG_PRESENCE) pend.p++;
-			if (canonicalReleased & _INST_FLAG_OWNER) pend.o++;
-			if (canonicalReleased & _INST_FLAG_CURSOR) pend.c++;
-		}
-		if (!inst.leases) return;
-		_markNeedsResync(inst);
-		_ensureTimers(inst);
-		_scheduleRecoveryTimer(inst);
-		return;
-	}
-	// Strict erasure (HDEL) wipes all counts for the erased flag.
-	if (meta.strict) {
-		const pend = inst.pendingMemberReleases.get(mapKey);
-		if (pend) {
-			if (flag & _INST_FLAG_PRESENCE) pend.p = 0;
-			if (flag & _INST_FLAG_OWNER) pend.o = 0;
-			if (flag & _INST_FLAG_CURSOR) pend.c = 0;
-			if (pend.p === 0 && pend.o === 0 && pend.c === 0) inst.pendingMemberReleases.delete(mapKey);
-		}
-	}
-	if (!inst.leases) return;
-	if (!entry && !meta.strict) return;
-	const counts = _memberLedgerCountsFor(inst, mapKey);
-	const instId = inst.id;
-	inst.inFlightLedgerOps++;
-	try {
-		const { redis, key } = inst.store;
-		const heldKey = key(_instHeldKey(instId));
-		await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, counts.p, counts.o, counts.c);
-		if (counts.p === 0 && counts.o === 0 && counts.c === 0) {
-			if (inst.id === instId && !_hasHeldMemberInTopic(inst, storageTopic)) {
-				await redis.hdel(key(_INST_ROOM_PREFIX + storageTopic), instId);
-			}
-		} else {
-			await redis.expire(heldKey, _ledgerTtlSec);
-		}
-	} catch (err) {
-		if (meta.strict) throw err;
-		_markNeedsResync(inst);
-		_ensureTimers(inst);
-		_scheduleRecoveryTimer(inst);
-	} finally {
-		inst.inFlightLedgerOps--;
-		_maybeIdleStop(inst);
-	}
-}
-
-/**
- * Record this instance's current local subscriber count for one enumerable room.
- * Preserves previously recorded `args` and `meta` whenever `meta.args` or
- * `meta.meta` is undefined (such as on transient release failure).
- * @param {any} platform
- * @param {string} enumId
- * @param {string} dataTopic
- * @param {number} localCount
- * @param {{ channel: string, args?: any[], meta?: any, hasPredicate?: boolean, failed?: boolean, delta?: number, fenced?: boolean, alreadyFenced?: boolean, fencedInstId?: string, fencedClaimed?: number }} meta
- */
-export async function _instTrackRoomDir(platform, enumId, dataTopic, localCount, meta) {
-	const inst = _instanceFor(platform);
-	if (!inst || inst.shuttingDown) return;
-	const mapKey = enumId + '\0' + dataTopic;
-	const prev = inst.heldRooms.get(mapKey);
-	if (meta.fenced) {
-		const rotated = Boolean(meta.fencedInstId && inst.id !== meta.fencedInstId);
-		if (localCount > 0) {
-			const nextArgs = meta.args !== undefined ? meta.args : (prev ? prev.args : []);
-			const nextMeta = meta.meta !== undefined ? meta.meta : (prev ? prev.meta : undefined);
-			inst.heldRooms.set(mapKey, {
-				enumId, dataTopic,
-				channel: meta.channel,
-				args: nextArgs,
-				meta: nextMeta,
-				count: localCount,
-				canonicalCount: rotated && prev ? prev.canonicalCount : 0,
-				hasPredicate: Boolean(meta.hasPredicate),
-				ledgerMissingCount: rotated ? prev?.ledgerMissingCount : 0,
-				ledgerMissingInstId: rotated ? prev?.ledgerMissingInstId : null
-			});
-			inst.watchedDirs.set(enumId, { enumId, channel: meta.channel, hasPredicate: Boolean(meta.hasPredicate) });
-		} else {
-			inst.heldRooms.delete(mapKey);
-			if (rotated && prev && prev.canonicalCount > 0) {
-				const prevPend = inst.pendingRoomReleases.get(mapKey);
-				inst.pendingRoomReleases.set(mapKey, {
-					enumId, dataTopic, channel: meta.channel,
-					count: (prevPend ? prevPend.count : 0) + prev.canonicalCount
-				});
-			}
-		}
-		if (inst.leases) {
-			_markNeedsResync(inst);
-			_ensureTimers(inst);
-			_scheduleRecoveryTimer(inst);
-		}
-		return;
-	}
-	if (meta.alreadyFenced && meta.fencedInstId) {
-		const releaseAmount = typeof meta.fencedClaimed === 'number'
-			? meta.fencedClaimed
-			: (typeof meta.delta === 'number' ? Math.abs(meta.delta) : 1);
-		_releaseInFlightRoomFence(inst, mapKey, meta.fencedInstId, releaseAmount);
-	}
-	const staleFencedCompletion = Boolean(meta.alreadyFenced && meta.fencedInstId && inst.id !== meta.fencedInstId);
-	const prevCanonical = prev ? prev.canonicalCount : 0;
-	let nextCanonical = prevCanonical;
-	if (!meta.failed && !staleFencedCompletion) {
-		if (typeof meta.delta === 'number') {
-			const raw = prevCanonical + meta.delta;
-			nextCanonical = Math.max(0, raw);
-			if (raw < 0 && inst.inFlightRoomAdjusts.has(mapKey)) {
-				inst.inFlightRoomAdjusts.set(mapKey, (inst.inFlightRoomAdjusts.get(mapKey) || 0) + (-raw));
-			}
-		} else {
-			nextCanonical = Math.max(0, localCount);
-		}
-	}
-	if (localCount > 0) {
-		const nextArgs = meta.args !== undefined ? meta.args : (prev ? prev.args : []);
-		const nextMeta = meta.meta !== undefined ? meta.meta : (prev ? prev.meta : undefined);
-		inst.heldRooms.set(mapKey, {
-			enumId, dataTopic,
-			channel: meta.channel,
-			args: nextArgs,
-			meta: nextMeta,
-			count: localCount,
-			canonicalCount: nextCanonical,
-			hasPredicate: Boolean(meta.hasPredicate),
-			ledgerMissingCount: prev?.ledgerMissingCount,
-			ledgerMissingInstId: prev?.ledgerMissingInstId
-		});
-		inst.watchedDirs.set(enumId, { enumId, channel: meta.channel, hasPredicate: Boolean(meta.hasPredicate) });
-	} else {
-		inst.heldRooms.delete(mapKey);
-		if (nextCanonical > 0) {
-			const prevPend = inst.pendingRoomReleases.get(mapKey);
-			inst.pendingRoomReleases.set(mapKey, {
-				enumId, dataTopic, channel: meta.channel,
-				count: (prevPend ? prevPend.count : 0) + nextCanonical
-			});
-		}
-	}
-	if (!inst.leases) return;
-	if (localCount > 0 || nextCanonical > 0) _ensureTimers(inst);
-	const outOfSync = meta.failed || nextCanonical !== localCount || inst.pendingRoomReleases.has(mapKey);
-	if (outOfSync) {
-		_markNeedsResync(inst);
-		_ensureTimers(inst);
-		_scheduleRecoveryTimer(inst);
-		if (meta.failed) return;
-	}
-	if (meta.alreadyFenced) {
-		inst.inFlightLedgerOps++;
+/** @param {Instance} inst */
+async function _flush(inst) {
+	const jobs = inst.queue;
+	inst.queue = [];
+	const sent = jobs.map((job) => {
+		if ('purge' in job) return null;
+		const state = { op: job.op, count: job.count, began: job.began, announce: job.announce, waiting: job.waiting, retried: job.restore };
+		job.tries++;
+		if (job.asked.at(-1) !== job.op && job.asked.push(job.op) > _ASKED_MAX) job.asked.shift();
+		job.announce = null;
+		job.waiting = [];
+		return state;
+	});
+	/** @param {number[]} part @param {boolean} checked @param {boolean} [last] @returns {Promise<number[]>} the jobs that have to wait for a look at the leases */
+	const write = async (part, checked, last = false) => {
+		const check = [], again = [];
+		let { id, leaseEnds } = inst;
+		/** @type {any[]} */
+		let replies;
 		try {
-			if (inst.id === meta.fencedInstId && !_hasHeldRoomInDir(inst, enumId)) {
-				const { redis, key } = inst.store;
-				await redis.hdel(key(_INST_ROOMS_DIR_PREFIX + enumId), meta.fencedInstId);
-			}
-		} catch {
-			_markNeedsResync(inst);
-			_ensureTimers(inst);
-			_scheduleRecoveryTimer(inst);
-		} finally {
-			inst.inFlightLedgerOps--;
-			if (localCount <= 0) _maybeIdleStop(inst);
+			if (checked) await _sweep(inst, [...new Set(part.map((i) => jobs[i].bucket))]);
+			else if (!inst.closing) await _ensureLease(inst);
+			({ id, leaseEnds } = inst);
+			replies = await _run(inst.store.redis, part.map((i) => _writeCommand(inst, jobs[i], checked)));
+		} catch (error) {
+			replies = part.map(() => _asError(error));
 		}
-		return;
-	}
-	const acquiredDelta = (!meta.failed && typeof meta.delta === 'number' && meta.delta > 0)
-		? meta.delta
-		: (!meta.failed && meta.delta === undefined && localCount > 0 ? localCount : 0);
-	inst.inFlightLedgerOps++;
-	try {
-		const { redis, key } = inst.store;
-		const dirKey = key(_INST_ROOMS_DIR_PREFIX + enumId);
-		const initialLedger = _roomLedgerCountFor(inst, mapKey);
-		if (initialLedger > 0) await _ensureAlive(inst);
-		const attemptInstId = inst.id;
-		const ledgerCount = _roomLedgerCountFor(inst, mapKey);
-		if (ledgerCount > 0) {
-			if (!inst.aliveEnsured) await _ensureAlive(inst);
-			const activeInstId = inst.id;
-			const wroteAlive = await _writeHeldRoomIfAlive(inst, redis, key, activeInstId, mapKey, ledgerCount);
-			if (!wroteAlive) {
-				_markLeaseDead(inst, activeInstId);
-				if (acquiredDelta > 0) {
-					const postRoom = inst.heldRooms.get(mapKey);
-					if (postRoom) {
-						postRoom.canonicalCount += acquiredDelta;
-					} else {
-						const prevPend = inst.pendingRoomReleases.get(mapKey);
-						inst.pendingRoomReleases.set(mapKey, {
-							enumId, dataTopic, channel: meta.channel,
-							count: (prevPend ? prevPend.count : 0) + acquiredDelta
-						});
-					}
-				}
-				const freshCount = _roomLedgerCountFor(inst, mapKey);
-				if (freshCount > 0) {
-					await _ensureAlive(inst);
-					const freshHeldKey = key(_instHeldKey(inst.id));
-					await redis.hset(freshHeldKey, 'r:' + mapKey, String(freshCount));
-					await redis.expire(freshHeldKey, _ledgerTtlSec);
-					const curRoom = inst.heldRooms.get(mapKey);
-					if (curRoom) {
-						curRoom.ledgerMissingCount = 0;
-						curRoom.ledgerMissingInstId = null;
-					}
-					if (_hasHeldRoomInDir(inst, enumId)) {
-						await redis.hset(dirKey, inst.id, '1');
-						await redis.expire(dirKey, _ledgerTtlSec);
-					}
-				}
-			} else {
-				const curRoom = inst.heldRooms.get(mapKey);
-				if (curRoom) {
-					curRoom.ledgerMissingCount = 0;
-					curRoom.ledgerMissingInstId = null;
-				}
-				if (inst.id === activeInstId) {
-					if (_hasHeldRoomInDir(inst, enumId)) {
-						await redis.hset(dirKey, activeInstId, '1');
-						await redis.expire(dirKey, _ledgerTtlSec);
-					} else {
-						await redis.hdel(dirKey, activeInstId);
-					}
-				}
-			}
-		} else {
-			await redis.hdel(key(_instHeldKey(attemptInstId)), 'r:' + mapKey);
-			if (inst.id === attemptInstId && !_hasHeldRoomInDir(inst, enumId)) {
-				await redis.hdel(dirKey, attemptInstId);
-			}
+		for (const [n, i] of part.entries()) {
+			const job = jobs[i];
+			if (replies[n]?.[1] === 'check') { check.push(i); continue; }
+			// Redis got this after the lease it was sent under had ended.
+			const late = replies[n]?.[1] === 'late';
+			if (late && id === inst.id && leaseEnds === inst.leaseEnds) _changeLease(inst);
+			if (late && !last && !inst.closing) { again.push(i); continue; }
+			const reply = Array.isArray(replies[n]) && !late ? /** @type {Reply} */ (replies[n]) : null;
+			if (replies[n] instanceof Error) inst.refusal = replies[n].message;
+			if ('purge' in job) job.resolve(reply);
+			else _settle(inst, job, /** @type {any} */ (sent[i]), reply, id);
 		}
-	} catch {
-		const curRoom = inst.heldRooms.get(mapKey);
-		if (curRoom && acquiredDelta > 0) {
-			curRoom.ledgerMissingCount = (curRoom.ledgerMissingInstId === inst.id ? (curRoom.ledgerMissingCount || 0) : 0) + acquiredDelta;
-			curRoom.ledgerMissingInstId = inst.id;
-		}
-		_markNeedsResync(inst);
-		_ensureTimers(inst);
-		_scheduleRecoveryTimer(inst);
-	} finally {
-		inst.inFlightLedgerOps--;
-		if (localCount <= 0) _maybeIdleStop(inst);
-	}
+		return again.length ? [...check, ...await write(again, checked, true)] : check;
+	};
+	const check = await write([...jobs.keys()], false);
+	if (check.length) await write(check, true);
 }
 
 /**
- * Watch a room topic so periodic reconciliation reaps dead peer instances even
- * when this instance has only passive viewers (no room members of its own).
- * @param {any} platform
- * @param {string} topic
- * @param {Function | null} [isSticky]
+ * @param {Instance} inst @param {Row} row
+ * @param {{ op: number, count: number, began: number, announce: Row['announce'], waiting: Row['waiting'], retried: boolean }} sent
+ * @param {Reply | null} reply @param {string} id
  */
-export function _instWatchRoom(platform, topic, isSticky = null) {
-	const inst = _instanceFor(platform);
-	if (!inst || !inst.leases || inst.shuttingDown) return;
-	const prev = inst.watchedRooms.get(topic);
-	if (!prev) inst.watchedRooms.set(topic, { topic, isSticky });
-	else if (isSticky && !prev.isSticky) prev.isSticky = isSticky;
-	_ensureTimers(inst);
-}
-
-/**
- * Watch a room directory so periodic reconciliation updates counts when a peer dies.
- * @param {any} platform
- * @param {string} enumId
- * @param {string} channel
- * @param {boolean} [hasPredicate]
- */
-export function _instWatchDir(platform, enumId, channel, hasPredicate = false) {
-	const inst = _instanceFor(platform);
-	if (!inst || !inst.leases || inst.shuttingDown) return;
-	inst.watchedDirs.set(enumId, { enumId, channel, hasPredicate });
-	_ensureTimers(inst);
-}
-
-/**
- * Check a deduplicated set of peer instance ids against Redis, memoizing
- * positive alive results for a short window so join bursts and large room
- * counts scale with O(peers) instead of O(rooms * peers).
- * @param {InstanceRecord} inst
- * @param {string[]} peerIds
- * @returns {Promise<string[]>} peer ids whose lease key is absent
- */
-async function _findDeadPeers(inst, peerIds) {
-	if (peerIds.length === 0) return [];
-	const nowMs = wallEpoch();
-	const maxCacheMs = _aliveCacheMs();
-	/** @type {string[]} */
-	const toQuery = [];
-	for (const id of peerIds) {
-		const until = inst.peerAliveUntil.get(id);
-		if (until !== undefined && nowMs < until && until <= nowMs + maxCacheMs) continue;
-		toQuery.push(id);
-	}
-	if (toQuery.length === 0) return [];
-	const { redis, key } = inst.store;
-	const keys = toQuery.map(id => key(_instAliveKey(id)));
-	let states;
-	if (typeof redis.mget === 'function' && (!inst.mgetCrossSlot || keys.length === 1)) {
-		try {
-			states = await redis.mget(...keys);
-		} catch (err) {
-			const msg = String(/** @type {any} */ (err)?.message || '');
-			if (keys.length > 1 && (msg.includes('CROSSSLOT') || msg.toLowerCase().includes('same slot'))) {
-				inst.mgetCrossSlot = true;
-				states = await Promise.all(keys.map(k => redis.get(k)));
-			} else {
-				throw err;
-			}
+function _settle(inst, row, sent, reply, id) {
+	const { bucket } = row;
+	const held = bucket.rows.get(row.key) === row;
+	const current = row.op === sent.op;
+	row.busy = false;
+	row.sentAs = id;
+	if (!held) {
+		// Erased while the write was on its way.
+	} else if (!reply) {
+		if (current) {
+			row.announce = sent.announce;
+			row.restore = true;
+		}
+		inst.dirty.add(row);
+		_retrySoon(inst);
+	} else if (reply[1] === 'erased') {
+		// Unless the person has come back meanwhile, which is written next.
+		if (current || row.count === 0) {
+			bucket.rows.delete(row.key);
+			inst.dirty.delete(row);
 		}
 	} else {
-		states = await Promise.all(keys.map(k => redis.get(k)));
-	}
-	const cacheUntil = wallEpoch() + maxCacheMs;
-	/** @type {string[]} */
-	const dead = [];
-	for (let i = 0; i < toQuery.length; i++) {
-		if (states[i] === null || states[i] === undefined) {
-			inst.peerAliveUntil.delete(toQuery[i]);
-			dead.push(toQuery[i]);
-		} else {
-			inst.peerAliveUntil.set(toQuery[i], cacheUntil);
+		row.asked = [];
+		if (sent.count > 0 && sent.began === row.began) row.since = Number(reply[4]);
+		row.low = Math.min(sent.count, row.count);
+		row.high = Math.max(sent.count, row.count);
+		if (current && (id === inst.id || row.count === 0)) {
+			row.confirmed = true;
+			row.restore = false;
+			inst.dirty.delete(row);
+			if (row.count === 0) bucket.rows.delete(row.key);
+		} else if (current) {
+			// It is written again under the new lease, but announced only now.
+			row.op = ++inst.ops;
+			row.low = 0;
 		}
+		// While Redis was away our viewers were told that the member had left.
+		if (sent.retried && bucket.kind === 'presence' && row.count === 0 && reply[1] !== 'last') inst.reload.add(bucket);
+		if (sent.announce) sent.announce(reply);
+		else if (bucket.kind === 'owner') _announceOwner(inst, bucket.topic, bucket.hook, reply, row.key);
 	}
-	if (inst.peerAliveUntil.size > 64) {
-		const cutoff = wallEpoch();
-		for (const [id, exp] of inst.peerAliveUntil) {
-			if (exp <= cutoff) inst.peerAliveUntil.delete(id);
-		}
-	}
-	return dead;
+	if (held && !current && bucket.rows.get(row.key) === row) _enqueue(inst, row);
+	else if (row.waiting.length) for (const resolve of row.waiting.splice(0)) resolve(reply?.[1] === 'erased' ? reply : null);
+	if (!bucket.rows.size && !bucket.watched && !inst.reload.has(bucket) && !inst.signal.has(bucket) && inst.buckets.get(bucket.name) === bucket) _dropBucket(inst, bucket);
+	for (const resolve of sent.waiting) resolve(reply);
 }
 
 /**
- * Reap a single dead instance whose lease key has expired in Redis.
- * Uses an atomic `SET NX` claim so at most one surviving instance executes
- * the decrements and publishes the leave / succession / directory deltas.
- * Each field is updated/deleted from the dead instance's ledger immediately
- * after its canonical Redis release commits, so a mid-reap Redis failure can
- * safely release the claim lock and retry without double-decrementing.
- * @param {InstanceRecord} inst
- * @param {string} deadId
- * @param {{ roomTopics?: Iterable<string>, dirIds?: Iterable<string> }} [origin]
- * @returns {Promise<{ reaped: boolean, roomKeys: Set<string> }>}
+ * Hand the owner role from one member to another. Rejects without an answer. A
+ * transfer that Redis made all the same is announced when it answers again.
+ * @param {any} platform @param {string} topic @param {string} from @param {string} to @param {Function | null} hook
+ * @returns {Promise<Reply>}
  */
-async function _reapDeadInstance(inst, deadId, origin = {}) {
-	/** @type {Set<string>} */
-	const reapedRoomKeys = new Set();
-	if (!inst.leases || inst.shuttingDown || inst.reaping.has(deadId)) {
-		return { reaped: false, roomKeys: reapedRoomKeys };
-	}
-	inst.reaping.add(deadId);
-	const { redis, key } = inst.store;
-	const aliveKey = key(_instAliveKey(deadId));
-	const reapKey = key(_instReapKey(deadId));
-	let won = false;
-	try {
-		if (typeof redis.eval === 'function') {
-			const claim = Number(await redis.eval(_CLAIM_REAP_LUA, 2, aliveKey, reapKey, String(_REAP_LOCK_TTL_MS))) || 0;
-			if (claim === -1) {
-				inst.peerAliveUntil.set(deadId, wallEpoch() + _aliveCacheMs());
-				return { reaped: false, roomKeys: reapedRoomKeys };
-			}
-			inst.peerAliveUntil.delete(deadId);
-			won = claim === 1;
-		} else {
-			const alive = await redis.get(aliveKey);
-			if (alive !== null) {
-				inst.peerAliveUntil.set(deadId, wallEpoch() + _aliveCacheMs());
-				return { reaped: false, roomKeys: reapedRoomKeys };
-			}
-			inst.peerAliveUntil.delete(deadId);
-			won = (await _setKeyPx(redis, reapKey, '1', _REAP_LOCK_TTL_MS, true)) === 'OK';
-		}
-		if (!won) return { reaped: false, roomKeys: reapedRoomKeys };
-		const heldKey = key(_instHeldKey(deadId));
-		const held = await redis.hgetall(heldKey);
-		const heldFields = Object.keys(held);
-		/** @type {Set<string>} */
-		const roomTopics = new Set();
-		/** @type {Set<string>} */
-		const dirIds = new Set();
-		if (origin.roomTopics) for (const rt of origin.roomTopics) roomTopics.add(rt);
-		if (origin.dirIds) for (const d of origin.dirIds) dirIds.add(d);
-
-		for (const field of heldFields) {
-			if (field.startsWith('m:')) {
-				const rest = field.slice(2);
-				const sep = rest.lastIndexOf('\0');
-				if (sep <= 0) {
-					await redis.hdel(heldKey, field);
-					continue;
-				}
-				const storageTopic = rest.slice(0, sep);
-				const userId = rest.slice(sep + 1);
-				const counts = _decodeMemberLedger(held[field]);
-				roomTopics.add(storageTopic);
-				const isCursorControl = storageTopic.startsWith(_CURSOR_CONTROL_PREFIX);
-				const topic = isCursorControl ? storageTopic.slice(_CURSOR_CONTROL_PREFIX.length) : storageTopic;
-				// Run owner succession BEFORE presence leave so clients reacting to
-				// the leave already observe the successor. Commit ledger progress
-				// right after each canonical Redis step so retry never double-decrements.
-				while (counts.o > 0 && _ops.ownerReleaseRemote) {
-					const change = await _ops.ownerReleaseRemote(inst.root, topic, userId, { strict: true });
-					counts.o--;
-					await _writeMemberLedger(redis, heldKey, field, counts.p, counts.o, counts.c);
-					_safeOwnerEmit(inst, topic, change);
-				}
-				while ((counts.p > 0 || counts.c > 0) && _ops.presenceRelease) {
-					const hadPresence = counts.p > 0;
-					const res = await _ops.presenceRelease(inst.root, storageTopic, userId, { skipInstanceTrack: true, strict: true });
-					if (counts.p > 0) counts.p--;
-					else counts.c--;
-					await _writeMemberLedger(redis, heldKey, field, counts.p, counts.o, counts.c);
-					if (res?.isLast) {
-						if (hadPresence && !isCursorControl) {
-							_safePublish(inst.root, topic + ':presence', 'leave', { key: userId });
-						}
-						if (_ops.removeCursorIfDeparted) {
-							try { await _ops.removeCursorIfDeparted(inst.root, topic, userId); } catch { /* best-effort */ }
-						}
-					}
-				}
-				if (counts.p > 0 || counts.o > 0 || counts.c > 0) {
-					await redis.hdel(heldKey, field);
-				}
-			} else if (field.startsWith('r:')) {
-				const rest = field.slice(2);
-				const sep = rest.lastIndexOf('\0');
-				if (sep <= 0) {
-					await redis.hdel(heldKey, field);
-					continue;
-				}
-				const rosterId = rest.slice(0, sep);
-				const dataTopic = rest.slice(sep + 1);
-				const deadCount = parseInt(held[field], 10) || 0;
-				dirIds.add(rosterId);
-				if (deadCount > 0 && _ops.roomsReleaseBy) {
-					const res = await _ops.roomsReleaseBy(inst.root, rosterId, dataTopic, deadCount, { skipInstanceTrack: true, strict: true });
-					await redis.hdel(heldKey, field);
-					reapedRoomKeys.add(rosterId + '\0' + dataTopic);
-					if (res) {
-						const channel = _enumChannelFromRosterId(rosterId);
-						if (res.isLast) {
-							_safePublish(inst.root, channel, 'deleted', { topic: dataTopic });
-						} else {
-							_safePublish(inst.root, channel, 'updated', {
-								topic: dataTopic, args: res.args, count: res.count, meta: res.meta
-							});
-						}
-					}
-				} else {
-					await redis.hdel(heldKey, field);
-				}
-			}
-		}
-		for (const rt of roomTopics) {
-			try { await redis.hdel(key(_INST_ROOM_PREFIX + rt), deadId); } catch { /* best-effort */ }
-		}
-		for (const dir of dirIds) {
-			try { await redis.hdel(key(_INST_ROOMS_DIR_PREFIX + dir), deadId); } catch { /* best-effort */ }
-		}
-		try { await redis.del(heldKey); } catch { /* best-effort */ }
-		return { reaped: heldFields.length > 0, roomKeys: reapedRoomKeys };
-	} catch (err) {
-		if (won) {
-			try { await redis.del(reapKey); } catch { /* best-effort */ }
-		}
-		throw err;
-	} finally {
-		inst.reaping.delete(deadId);
-	}
-}
-
-/**
- * Reconcile any dead instances participating in `storageTopic`.
- * Propagates Redis errors so read callers can detect an outage.
- * @param {any} platform
- * @param {string} storageTopic
- */
-export async function _reconcileRoomInstances(platform, storageTopic) {
+export async function _transferMembership(platform, topic, from, to, hook) {
 	const inst = _instanceFor(platform);
-	if (!inst || !inst.leases || inst.shuttingDown) return;
+	if (!inst) throw new Error('Room storage unavailable');
+	const transfer = { id: inst.id, topic, from, to, op: ++inst.ops, hook };
+	const [reply] = await _run(inst.store.redis, [_transferCommand(inst, transfer, false)]);
+	if (!(reply instanceof Error)) return reply;
+	inst.refusal = reply.message;
+	inst.transfers.add(transfer);
+	_retrySoon(inst);
+	throw reply;
+}
+
+/** @param {Instance} inst @param {Transfer} transfer @param {boolean} ask do not make it, only tell whether it was made */
+function _transferCommand({ store: { redis, key } }, { id, topic, from, to, op }, ask) {
+	return _script(redis, _MEMBERSHIP, ROOM_MEMBERSHIP, key(_OWNER_KEY_PREFIX + topic), ['owner', 'transfer', from, to, id, op, ask ? 1 : 0]);
+}
+
+// Dead servers -----------------------------------------------------------
+
+/** Take servers that are dead at this moment off these buckets. @param {Instance} inst @param {Bucket[]} buckets */
+async function _sweep(inst, buckets) {
 	const { redis, key } = inst.store;
-	const participants = await redis.hgetall(key(_INST_ROOM_PREFIX + storageTopic));
-	const peers = Object.keys(participants).filter(id => id !== inst.id);
-	if (peers.length === 0) return;
-	const dead = await _findDeadPeers(inst, peers);
-	for (const deadId of dead) {
-		await _reapDeadInstance(inst, deadId, { roomTopics: [storageTopic] });
-	}
+	const indices = _throwFirst(await _run(redis, buckets.map((bucket) => ['hget', key(bucket.name), '@'])));
+	return _sweepIndexed(inst, buckets, indices, true);
 }
 
 /**
- * Reconcile any dead instances participating in enumerable directory `enumId`.
- * Propagates Redis errors so read callers can detect an outage.
- * @param {any} platform
- * @param {string} enumId
+ * @param {Instance} inst @param {Bucket[]} buckets @param {Array<string | null | undefined>} indices the @ field of each bucket
+ * @param {boolean} [now] do not trust what the last tick saw
  */
-export async function _reconcileDirInstances(platform, enumId) {
-	const inst = _instanceFor(platform);
-	if (!inst || !inst.leases || inst.shuttingDown) return;
-	const { redis, key } = inst.store;
-	const participants = await redis.hgetall(key(_INST_ROOMS_DIR_PREFIX + enumId));
-	const peers = Object.keys(participants).filter(id => id !== inst.id);
-	if (peers.length === 0) return;
-	const dead = await _findDeadPeers(inst, peers);
-	for (const deadId of dead) {
-		await _reapDeadInstance(inst, deadId, { dirIds: [enumId] });
-	}
+async function _sweepIndexed(inst, buckets, indices, now = false) {
+	const peers = indices.map((raw) => raw ? Object.keys(JSON.parse(raw)) : []);
+	// Our own former id goes away by itself while the rows move to the new one.
+	const gone = (/** @type {string} */ id) => !_isAlive(inst, id) && !(inst.former.has(id) && inst.dirty.size > 0);
+	// The leases are read after the buckets: a server that has just started has
+	// its lease before it writes anything.
+	const others = peers.some((ids) => ids.some((id) => id !== inst.id));
+	if (now ? others : peers.some((ids) => ids.some(gone))) await _lease(inst, 'read');
+	const dead = peers.map((ids) => ids.filter(gone));
+	await _each(buckets, (bucket, i) => dead[i].length || bucket.reaping ? _reap(inst, bucket, dead[i]) : undefined);
 }
 
-/** Sync `inst.store` from `inst.root.redis` so runtime client swaps take effect immediately. */
-function _syncStore(inst) {
-	const latest = _roomRedis(inst.root);
-	if (!latest?.redis) return false;
-	if (inst.store.redis !== latest.redis) {
-		inst.store = latest;
-		inst.leases = _supportsRoomLeases(latest.redis);
-		inst.mgetCrossSlot = false;
-	} else {
-		inst.store = latest;
-	}
-	return inst.leases;
-}
-
-/**
- * Re-sync this instance's held memberships to Redis after an outage or restart.
- * Idempotent and resumable: every canonical write updates `canonicalFlags` /
- * `canonicalCount` and the Redis ledger immediately so a mid-resync blip never
- * double-increments or drops remaining entries.
- * @param {InstanceRecord} inst
- */
-async function _resyncInstance(inst) {
-	if (inst.resyncPromise) return inst.resyncPromise;
-	if (!_syncStore(inst) || inst.shuttingDown) return;
-	const run = _runResyncInstance(inst);
-	inst.resyncPromise = run;
-	try {
-		return await run;
-	} finally {
-		if (inst.resyncPromise === run) inst.resyncPromise = null;
-	}
-}
-
-/**
- * Queue a compensating pending member release when a canonical acquire lands
- * concurrently with a member leave or erasure.
- * @param {InstanceRecord} inst
- * @param {string} mapKey
- * @param {HeldMemberEntry} entry
- * @param {{ p?: number, o?: number, c?: number }} delta
- */
-function _queuePendingMemberRelease(inst, mapKey, entry, delta) {
-	let pend = inst.pendingMemberReleases.get(mapKey);
-	if (!pend) {
-		pend = {
-			storageTopic: entry.storageTopic,
-			topic: entry.topic,
-			userId: entry.userId,
-			p: 0, o: 0, c: 0,
-			cursorPublisher: entry.cursorPublisher
-		};
-		inst.pendingMemberReleases.set(mapKey, pend);
-	}
-	if (delta.p) pend.p += delta.p;
-	if (delta.o) pend.o += delta.o;
-	if (delta.c) pend.c += delta.c;
-}
-
-/**
- * Reconcile a single held member entry against canonical Redis, re-checking
- * live membership and erasure state after every async boundary so concurrent
- * leaves or `live.forget` calls never resurrect PII or leak canonical counts.
- * @param {InstanceRecord} inst
- * @param {any} redis
- * @param {(name: string) => string} key
- * @param {string} heldKey
- * @param {string} mapKey
- * @param {HeldMemberEntry} entry
- * @param {Record<string, string> | null} recorded
- * @returns {Promise<{ wrote: boolean, dirty: boolean }>}
- */
-async function _reconcileHeldMember(inst, redis, key, heldKey, mapKey, entry, recorded) {
-	let wrote = false;
-	let dirty = false;
-	const resyncInstId = inst.id;
-	const isLive = (cur, ref) => Boolean(cur && !cur.erased && !(ref && (ref.gone || ref.erasure)));
-
-	let cur = inst.heldMembers.get(mapKey);
-	let ref = _presenceRef.get(mapKey);
-	if (!isLive(cur, ref)) return { wrote, dirty };
-
-	const missingOwner = (cur.flags & ~cur.canonicalFlags & _INST_FLAG_OWNER) !== 0;
-	if (missingOwner && _ops.ownerJoinRemote) {
-		const change = await _ops.ownerJoinRemote(inst.root, cur.topic, cur.userId, { strict: true });
-		cur = inst.heldMembers.get(mapKey);
-		ref = _presenceRef.get(mapKey);
-		if (isLive(cur, ref) && (cur.flags & _INST_FLAG_OWNER) && !(cur.canonicalFlags & _INST_FLAG_OWNER)) {
-			cur.canonicalFlags |= _INST_FLAG_OWNER;
-			if (inst.id !== resyncInstId) return { wrote, dirty: true };
-			const counts = _memberLedgerCountsFor(inst, mapKey);
-			await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, counts.p, counts.o, counts.c);
-			cur.ledgerMissingFlags = 0;
-			cur.ledgerMissingInstId = null;
-			wrote = true;
-			if (isLive(inst.heldMembers.get(mapKey), _presenceRef.get(mapKey))) {
-				_safeOwnerEmit(inst, entry.topic, change);
-			}
-		} else {
-			_queuePendingMemberRelease(inst, mapKey, entry, { o: 1 });
-			dirty = true;
-			if (inst.id !== resyncInstId) return { wrote, dirty: true };
-			const counts = _memberLedgerCountsFor(inst, mapKey);
-			await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, counts.p, counts.o, counts.c);
-			wrote = true;
-		}
-	}
-
-	if (inst.id !== resyncInstId) return { wrote, dirty: true };
-	cur = inst.heldMembers.get(mapKey);
-	ref = _presenceRef.get(mapKey);
-	if (isLive(cur, ref)) {
-		const missingPres = cur.flags & ~cur.canonicalFlags & (_INST_FLAG_PRESENCE | _INST_FLAG_CURSOR);
-		if (missingPres && _ops.presenceAcquire) {
-			const data = ref && ref.data !== undefined ? ref.data : cur.data;
-			const res = await _ops.presenceAcquire(inst.root, cur.storageTopic, cur.userId, data, { skipInstanceTrack: true, strict: true });
-			cur = inst.heldMembers.get(mapKey);
-			ref = _presenceRef.get(mapKey);
-			if (isLive(cur, ref) && (cur.flags & missingPres) && !(cur.canonicalFlags & missingPres)) {
-				cur.canonicalFlags |= (cur.flags & missingPres);
-				if (inst.id !== resyncInstId) return { wrote, dirty: true };
-				const counts = _memberLedgerCountsFor(inst, mapKey);
-				await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, counts.p, counts.o, counts.c);
-				cur.ledgerMissingFlags = 0;
-				cur.ledgerMissingInstId = null;
-				wrote = true;
-				const liveNow = inst.heldMembers.get(mapKey);
-				if (isLive(liveNow, _presenceRef.get(mapKey)) && res?.isFirst && data != null && !liveNow.cursorPublisher && _ops.presenceRosterEntry) {
-					_safePublish(inst.root, liveNow.topic + ':presence', 'join', _ops.presenceRosterEntry(liveNow.userId, data, liveNow.isSticky));
-				}
-			} else {
-				const comp = (missingPres & _INST_FLAG_PRESENCE) ? { p: 1 } : { c: 1 };
-				_queuePendingMemberRelease(inst, mapKey, entry, comp);
-				dirty = true;
-				if (inst.id !== resyncInstId) return { wrote, dirty: true };
-				const counts = _memberLedgerCountsFor(inst, mapKey);
-				await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, counts.p, counts.o, counts.c);
-				wrote = true;
-			}
-		}
-	}
-
-	if (inst.id !== resyncInstId) return { wrote, dirty: true };
-	if (recorded) {
-		const inflight = inst.inFlightMemberFences.get(mapKey);
-		if (inflight && inflight.instId === inst.id) {
-			dirty = true;
-		} else {
-			const desired = _memberLedgerCountsFor(inst, mapKey);
-			const desiredStr = (desired.p || desired.o || desired.c)
-				? _encodeMemberLedger(desired.p, desired.o, desired.c)
-				: undefined;
-			if (recorded['m:' + mapKey] !== desiredStr) {
-				await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, desired.p, desired.o, desired.c);
-				if (desiredStr) wrote = true;
-			}
-			const liveAfter = inst.heldMembers.get(mapKey);
-			if (liveAfter && inst.id === resyncInstId) {
-				liveAfter.ledgerMissingFlags = 0;
-				liveAfter.ledgerMissingInstId = null;
-			}
-		}
-	}
-	if (inst.id !== resyncInstId) return { wrote, dirty: true };
-	const roomKey = key(_INST_ROOM_PREFIX + entry.storageTopic);
-	if (_hasHeldMemberInTopic(inst, entry.storageTopic)) {
-		await redis.hset(roomKey, resyncInstId, '1');
-		await redis.expire(roomKey, _ledgerTtlSec);
-	} else {
-		await redis.hdel(roomKey, resyncInstId);
-	}
-	return { wrote, dirty };
-}
-
-/** @param {InstanceRecord} inst */
-async function _runResyncInstance(inst) {
-	if (!_syncStore(inst) || inst.shuttingDown || inst.resyncing) return;
-	inst.resyncing = true;
-	const { redis, key } = inst.store;
-	const startEpoch = inst.resyncEpoch;
-	let dirty = false;
-	try {
-		const aliveKey = key(_instAliveKey(inst.id));
-		const kept = inst.aliveEnsured ? await _setKeyTtl(redis, aliveKey, _leaseTtlMs) : 0;
-		if (kept === 1) {
-			const resyncInstId = inst.id;
-			const heldKey = key(_instHeldKey(resyncInstId));
-			const recorded = await redis.hgetall(heldKey);
-
-			// Step 1: Reconcile held members (skipping erased/departed refs whose
-			// in-flight release or erasure owns the canonical Redis decrement).
-			for (const [mapKey, entry] of [...inst.heldMembers]) {
-				if (inst.id !== resyncInstId) { dirty = true; break; }
-				const out = await _reconcileHeldMember(inst, redis, key, heldKey, mapKey, entry, recorded);
-				if (out.dirty) dirty = true;
-			}
-
-			// Step 2: Drain failed member releases strictly (per-flag integer counts).
-			for (const [mapKey, pend] of [...inst.pendingMemberReleases]) {
-				if (inst.id !== resyncInstId) { dirty = true; break; }
-				while (pend.o > 0 && _ops.ownerReleaseRemote) {
-					if (inst.id !== resyncInstId) { dirty = true; break; }
-					const change = await _ops.ownerReleaseRemote(inst.root, pend.topic, pend.userId, { strict: true });
-					if (inst.id !== resyncInstId) { dirty = true; break; }
-					pend.o--;
-					const counts = _memberLedgerCountsFor(inst, mapKey);
-					await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, counts.p, counts.o, counts.c);
-					_safeOwnerEmit(inst, pend.topic, change);
-				}
-				while ((pend.p > 0 || pend.c > 0) && _ops.presenceRelease) {
-					if (inst.id !== resyncInstId) { dirty = true; break; }
-					const hadPresence = pend.p > 0;
-					const res = await _ops.presenceRelease(inst.root, pend.storageTopic, pend.userId, { skipInstanceTrack: true, strict: true });
-					if (inst.id !== resyncInstId) { dirty = true; break; }
-					if (pend.p > 0) pend.p--;
-					else pend.c--;
-					const counts = _memberLedgerCountsFor(inst, mapKey);
-					await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, counts.p, counts.o, counts.c);
-					if (res?.isLast) {
-						if (hadPresence && !pend.cursorPublisher) {
-							_safePublish(inst.root, pend.topic + ':presence', 'leave', { key: pend.userId });
-						}
-						if (_ops.removeCursorIfDeparted) {
-							try { await _ops.removeCursorIfDeparted(inst.root, pend.topic, pend.userId); } catch { /* best-effort */ }
-						}
-					}
-				}
-				if (inst.id !== resyncInstId) { dirty = true; break; }
-				if (pend.p === 0 && pend.o === 0 && pend.c === 0) {
-					inst.pendingMemberReleases.delete(mapKey);
-					if (!_hasHeldMemberInTopic(inst, pend.storageTopic)) {
-						await redis.hdel(key(_INST_ROOM_PREFIX + pend.storageTopic), resyncInstId);
-					}
-				}
-			}
-
-			// Step 3: Drain failed room-directory releases strictly.
-			for (const [mapKey, pend] of [...inst.pendingRoomReleases]) {
-				if (inst.id !== resyncInstId) { dirty = true; break; }
-				if (pend.count > 0 && _ops.roomsReleaseBy) {
-					const res = await _ops.roomsReleaseBy(inst.root, pend.enumId, pend.dataTopic, pend.count, { skipInstanceTrack: true, strict: true });
-					if (inst.id !== resyncInstId) { dirty = true; break; }
-					inst.pendingRoomReleases.delete(mapKey);
-					const rem = _roomLedgerCountFor(inst, mapKey);
-					if (rem === 0) await redis.hdel(heldKey, 'r:' + mapKey);
-					else await redis.hset(heldKey, 'r:' + mapKey, String(rem));
-					if (res) {
-						if (res.isLast) _safePublish(inst.root, pend.channel, 'deleted', { topic: pend.dataTopic });
-						else _safePublish(inst.root, pend.channel, 'updated', { topic: pend.dataTopic, args: res.args, count: res.count, meta: res.meta });
-					}
-				} else {
-					inst.pendingRoomReleases.delete(mapKey);
-				}
-				if (inst.id !== resyncInstId) { dirty = true; break; }
-				if (!_hasHeldRoomInDir(inst, pend.enumId)) {
-					await redis.hdel(key(_INST_ROOMS_DIR_PREFIX + pend.enumId), resyncInstId);
-				}
-			}
-
-			// Step 4: Clean any orphaned ledger fields absent from local held state
-			// (e.g. a canonical release succeeded earlier, only its ledger HDEL failed).
-			for (const field of Object.keys(recorded)) {
-				if (inst.id !== resyncInstId) { dirty = true; break; }
-				if (field.startsWith('m:')) {
-					const mapKey = field.slice(2);
-					if (inst.heldMembers.has(mapKey) || inst.pendingMemberReleases.has(mapKey)) continue;
-					await redis.hdel(heldKey, field);
-					const sep = mapKey.lastIndexOf('\0');
-					if (sep > 0) {
-						const storageTopic = mapKey.slice(0, sep);
-						if (inst.id === resyncInstId && !_hasHeldMemberInTopic(inst, storageTopic)) {
-							await redis.hdel(key(_INST_ROOM_PREFIX + storageTopic), resyncInstId);
-						}
-					}
-				} else if (field.startsWith('r:')) {
-					const mapKey = field.slice(2);
-					if (inst.heldRooms.has(mapKey) || inst.pendingRoomReleases.has(mapKey)) continue;
-					await redis.hdel(heldKey, field);
-					const sep = mapKey.lastIndexOf('\0');
-					if (sep > 0) {
-						const rosterId = mapKey.slice(0, sep);
-						if (inst.id === resyncInstId && !_hasHeldRoomInDir(inst, rosterId)) {
-							await redis.hdel(key(_INST_ROOMS_DIR_PREFIX + rosterId), resyncInstId);
-						}
-					}
-				}
-			}
-
-			// Step 5: Reconcile held room directory counts using canonicalCount so
-			// ledger-only write failures never double-increment canonical Redis.
-			for (const [mapKey, entry] of [...inst.heldRooms]) {
-				if (inst.id !== resyncInstId) { dirty = true; break; }
-				const delta = entry.count - entry.canonicalCount;
-				if (delta !== 0 && _ops.roomsAdjust) {
-					inst.inFlightRoomAdjusts.set(mapKey, 0);
-					let res;
-					let absorbed = 0;
-					try {
-						res = await _ops.roomsAdjust(inst.root, entry.enumId, entry.dataTopic, delta, entry.args, entry.meta, { strict: true });
-					} finally {
-						absorbed = inst.inFlightRoomAdjusts.get(mapKey) || 0;
-						inst.inFlightRoomAdjusts.delete(mapKey);
-					}
-					if (res?.fenced) {
-						dirty = true;
-						break;
-					}
-					if (delta < 0 && res?.fencedInstId) {
-						const releaseAmount = typeof res.fencedClaimed === 'number'
-							? res.fencedClaimed
-							: (res.decremented || 0);
-						_releaseInFlightRoomFence(inst, mapKey, res.fencedInstId, releaseAmount);
-					}
-					const actualNeg = delta < 0 ? -(res?.fencedClaimed ?? -delta) : 0;
-					if (delta < 0 && -actualNeg < -delta) dirty = true;
-					const netDelta = delta > 0 ? Math.max(0, delta - absorbed) : actualNeg;
-					if (inst.id === resyncInstId) {
-						const cur = inst.heldRooms.get(mapKey);
-						if (cur) {
-							cur.canonicalCount = Math.max(0, cur.canonicalCount + netDelta);
-						} else {
-							const prevPend = inst.pendingRoomReleases.get(mapKey);
-							const nextPend = Math.max(0, (prevPend ? prevPend.count : 0) + netDelta);
-							if (nextPend > 0) {
-								inst.pendingRoomReleases.set(mapKey, {
-									enumId: entry.enumId, dataTopic: entry.dataTopic, channel: entry.channel,
-									count: nextPend
-								});
-								dirty = true;
-							} else if (prevPend) {
-								inst.pendingRoomReleases.delete(mapKey);
-							}
-						}
-						if (!(delta < 0 && res?.fencedInstId === resyncInstId)) {
-							const ledgerCount = _roomLedgerCountFor(inst, mapKey);
-							if (ledgerCount > 0) await redis.hset(heldKey, 'r:' + mapKey, String(ledgerCount));
-							else await redis.hdel(heldKey, 'r:' + mapKey);
-							if (cur) {
-								cur.ledgerMissingCount = 0;
-								cur.ledgerMissingInstId = null;
-							}
-						} else if (cur && (cur.ledgerMissingCount || 0) > 0) {
-							dirty = true;
-						}
-					} else {
-						dirty = true;
-					}
-					if (res) {
-						if (res.isLast) _safePublish(inst.root, entry.channel, 'deleted', { topic: entry.dataTopic });
-						else _safePublish(inst.root, entry.channel, res.isFirst ? 'created' : 'updated', {
-							topic: entry.dataTopic, args: res.args, count: res.count, meta: res.meta
-						});
-					}
-				} else {
-					const inflight = inst.inFlightRoomFences.get(mapKey);
-					if (inflight && inflight.instId === inst.id) {
-						dirty = true;
-					} else {
-						const cur = inst.heldRooms.get(mapKey);
-						const ledgerCount = _roomLedgerCountFor(inst, mapKey);
-						const recCount = parseInt(recorded['r:' + mapKey] || '0', 10) || 0;
-						if (recCount !== ledgerCount) {
-							if (ledgerCount > 0) await redis.hset(heldKey, 'r:' + mapKey, String(ledgerCount));
-							else await redis.hdel(heldKey, 'r:' + mapKey);
-						}
-						if (cur) {
-							cur.ledgerMissingCount = 0;
-							cur.ledgerMissingInstId = null;
-						}
-					}
-				}
-				if (inst.id === resyncInstId) {
-					const dirKey = key(_INST_ROOMS_DIR_PREFIX + entry.enumId);
-					if (_hasHeldRoomInDir(inst, entry.enumId)) {
-						await redis.hset(dirKey, resyncInstId, '1');
-						await redis.expire(dirKey, _ledgerTtlSec);
-					} else {
-						await redis.hdel(dirKey, resyncInstId);
-					}
-				}
-			}
-
-			// Step 6: Finish reaping any previously rotated instance ids.
-			for (const oldId of [...inst.pendingReapIds]) {
-				if (oldId === inst.id) { inst.pendingReapIds.delete(oldId); continue; }
-				await _reapDeadInstance(inst, oldId);
-				inst.pendingReapIds.delete(oldId);
-			}
-
-			if (inst.id === resyncInstId && _hasHeldOrPending(inst)) {
-				await redis.expire(heldKey, _ledgerTtlSec);
-				inst.ledgerRefreshAt = wallEpoch();
-			}
-			if (dirty || inst.resyncEpoch !== startEpoch) {
-				inst.needsResync = true;
-				_scheduleRecoveryTimer(inst);
-			} else {
-				inst.needsResync = false;
-			}
-			return;
-		}
-
-		// Lease was lost (Redis restarted empty or outage exceeded lease TTL).
-		// Record previous id for reaping BEFORE rotating, clear pending release
-		// deltas (the old ledger reap or empty Redis supersedes them), then write
-		// every live entry step-by-step so a mid-resync blip resumes cleanly on
-		// the `kept === 1` branch with zero double-increment.
-		if (inst.aliveEnsured) inst.pendingReapIds.add(inst.id);
-		inst.pendingMemberReleases.clear();
-		inst.pendingRoomReleases.clear();
-		inst.inFlightMemberFences.clear();
-		inst.inFlightRoomFences.clear();
-		inst.id = randomUuid();
-		for (const entry of inst.heldMembers.values()) {
-			entry.canonicalFlags = 0;
-			entry.ledgerMissingFlags = 0;
-			entry.ledgerMissingInstId = null;
-		}
-		for (const entry of inst.heldRooms.values()) {
-			entry.canonicalCount = 0;
-			entry.ledgerMissingCount = 0;
-			entry.ledgerMissingInstId = null;
-		}
-		const hasLiveHold = inst.heldMembers.size > 0 || inst.heldRooms.size > 0;
-		if (hasLiveHold) {
-			await _setKeyPx(redis, key(_instAliveKey(inst.id)), '1', _leaseTtlMs);
-			inst.aliveEnsured = true;
-		} else {
-			inst.aliveEnsured = false;
-		}
-		const heldKey = key(_instHeldKey(inst.id));
-		let wroteLedger = false;
-		/** @type {Array<{ mapKey: string, channel: string, event: string, payload: any }>} */
-		const roomDeltas = [];
-
-		for (const [mapKey, entry] of [...inst.heldMembers]) {
-			const ref = _presenceRef.get(mapKey);
-			if (entry.erased || (ref && (ref.gone || ref.erasure))) {
-				inst.heldMembers.delete(mapKey);
-				continue;
-			}
-			const out = await _reconcileHeldMember(inst, redis, key, heldKey, mapKey, entry, null);
-			if (out.wrote) wroteLedger = true;
-			if (out.dirty) dirty = true;
-		}
-		for (const [mapKey, entry] of [...inst.heldRooms]) {
-			const delta = entry.count;
-			if (delta <= 0) continue;
-			if (_ops.roomsAdjust) {
-				inst.inFlightRoomAdjusts.set(mapKey, 0);
-				let res;
-				let absorbed = 0;
-				try {
-					res = await _ops.roomsAdjust(inst.root, entry.enumId, entry.dataTopic, delta, entry.args, entry.meta, { strict: true });
-				} finally {
-					absorbed = inst.inFlightRoomAdjusts.get(mapKey) || 0;
-					inst.inFlightRoomAdjusts.delete(mapKey);
-				}
-				const netDelta = Math.max(0, delta - absorbed);
-				const cur = inst.heldRooms.get(mapKey);
-				if (cur) {
-					cur.canonicalCount += netDelta;
-				} else if (netDelta > 0) {
-					const prevPend = inst.pendingRoomReleases.get(mapKey);
-					inst.pendingRoomReleases.set(mapKey, {
-						enumId: entry.enumId, dataTopic: entry.dataTopic, channel: entry.channel,
-						count: (prevPend ? prevPend.count : 0) + netDelta
-					});
-					dirty = true;
-				}
-				const ledgerCount = _roomLedgerCountFor(inst, mapKey);
-				if (ledgerCount > 0) {
-					await redis.hset(heldKey, 'r:' + mapKey, String(ledgerCount));
-					wroteLedger = true;
-				} else {
-					await redis.hdel(heldKey, 'r:' + mapKey);
-				}
-				if (res) {
-					roomDeltas.push({
-						mapKey,
-						channel: entry.channel,
-						event: res.isFirst ? 'created' : 'updated',
-						payload: { topic: entry.dataTopic, args: res.args, count: res.count, meta: res.meta }
-					});
-				}
-			}
-			const dirKey = key(_INST_ROOMS_DIR_PREFIX + entry.enumId);
-			if (_hasHeldRoomInDir(inst, entry.enumId)) {
-				await redis.hset(dirKey, inst.id, '1');
-				await redis.expire(dirKey, _ledgerTtlSec);
-			} else {
-				await redis.hdel(dirKey, inst.id);
-			}
-		}
-		if (wroteLedger) {
-			await redis.expire(heldKey, _ledgerTtlSec);
-		}
-		inst.ledgerRefreshAt = wallEpoch();
-
-		/** @type {Set<string>} */
-		const reapedRoomKeys = new Set();
-		for (const oldId of [...inst.pendingReapIds]) {
-			if (oldId === inst.id) { inst.pendingReapIds.delete(oldId); continue; }
-			const outcome = await _reapDeadInstance(inst, oldId);
-			for (const rk of outcome.roomKeys) reapedRoomKeys.add(rk);
-			inst.pendingReapIds.delete(oldId);
-		}
-		// Only suppress room deltas for rooms whose previous ledger entry just
-		// emitted an authoritative updated/deleted delta; newly opened rooms
-		// during the partition still publish their created/updated delta.
-		for (const d of roomDeltas) {
-			if (!reapedRoomKeys.has(d.mapKey)) {
-				_safePublish(inst.root, d.channel, d.event, d.payload);
-			}
-		}
-		if (dirty || inst.resyncEpoch !== startEpoch) {
-			inst.needsResync = true;
-			_scheduleRecoveryTimer(inst);
-		} else {
-			inst.needsResync = false;
-		}
-	} finally {
-		inst.resyncing = false;
-	}
-}
-
-/** @param {InstanceRecord} inst */
-async function _onHeartbeat(inst) {
-	if (!_syncStore(inst) || inst.shuttingDown) return;
-	if (!_needsHeartbeat(inst)) {
-		_maybeIdleStop(inst);
-		return;
-	}
-	try {
-		if (
-			inst.needsResync || !inst.aliveEnsured || inst.pendingReapIds.size > 0
-			|| inst.pendingMemberReleases.size > 0 || inst.pendingRoomReleases.size > 0
-		) {
-			await _resyncInstance(inst);
-			if (!_needsHeartbeat(inst)) _maybeIdleStop(inst);
-			return;
-		}
-		const { redis, key } = inst.store;
-		const kept = await _setKeyTtl(redis, key(_instAliveKey(inst.id)), _leaseTtlMs);
-		if (kept === 0) {
-			await _resyncInstance(inst);
-			if (!_needsHeartbeat(inst)) _maybeIdleStop(inst);
-			return;
-		}
-		const elapsed = wallEpoch() - inst.ledgerRefreshAt;
-		if (elapsed >= _ledgerRefreshMs || elapsed < 0) {
-			await _refreshLedgerTtls(inst);
-		}
-	} catch {
-		_markNeedsResync(inst);
-		_scheduleRecoveryTimer(inst);
-	}
-}
-
-/** @param {InstanceRecord} inst */
-async function _onReconcileTick(inst) {
-	if (!_syncStore(inst) || inst.shuttingDown || inst.reconciling) return;
-	inst.reconciling = true;
-	const { redis, key } = inst.store;
-	try {
-		/** @type {Map<string, { roomTopics: Set<string>, dirIds: Set<string> }>} */
-		const peerOrigins = new Map();
-		const recordPeer = (id, roomTopic, dirId) => {
-			let entry = peerOrigins.get(id);
-			if (!entry) {
-				entry = { roomTopics: new Set(), dirIds: new Set() };
-				peerOrigins.set(id, entry);
-			}
-			if (roomTopic) entry.roomTopics.add(roomTopic);
-			if (dirId) entry.dirIds.add(dirId);
-		};
-
-		for (const [storageTopic] of [...inst.watchedRooms]) {
-			const isCursorControl = storageTopic.startsWith(_CURSOR_CONTROL_PREFIX);
-			const baseTopic = isCursorControl ? storageTopic.slice(_CURSOR_CONTROL_PREFIX.length) : storageTopic;
-			const active = _hasHeldMemberInTopic(inst, storageTopic)
-				|| (_topicWsCounts.get(baseTopic)?.size ?? 0) > 0
-				|| (_topicWsCounts.get(baseTopic + ':presence')?.size ?? 0) > 0
-				|| (_topicWsCounts.get(baseTopic + ':owner')?.size ?? 0) > 0
-				|| (_topicWsCounts.get(baseTopic + ':cursors')?.size ?? 0) > 0;
-			if (!active) { inst.watchedRooms.delete(storageTopic); continue; }
-			try {
-				const participants = await redis.hgetall(key(_INST_ROOM_PREFIX + storageTopic));
-				for (const id of Object.keys(participants)) {
-					if (id !== inst.id) recordPeer(id, storageTopic, null);
-				}
-			} catch {
-				_markNeedsResync(inst);
-				_ensureTimers(inst);
-				_scheduleRecoveryTimer(inst);
-				return;
-			}
-		}
-		for (const [enumId, dir] of [...inst.watchedDirs]) {
-			const active = _hasHeldRoomInDir(inst, enumId)
-				|| (_topicWsCounts.get(dir.channel)?.size ?? 0) > 0;
-			if (!active) { inst.watchedDirs.delete(enumId); continue; }
-			try {
-				const participants = await redis.hgetall(key(_INST_ROOMS_DIR_PREFIX + enumId));
-				for (const id of Object.keys(participants)) {
-					if (id !== inst.id) recordPeer(id, null, enumId);
-				}
-			} catch {
-				_markNeedsResync(inst);
-				_ensureTimers(inst);
-				_scheduleRecoveryTimer(inst);
-				return;
-			}
-		}
-		if (peerOrigins.size > 0) {
-			try {
-				const dead = await _findDeadPeers(inst, [...peerOrigins.keys()]);
-				for (const deadId of dead) {
-					await _reapDeadInstance(inst, deadId, peerOrigins.get(deadId));
-				}
-			} catch {
-				_markNeedsResync(inst);
-				_ensureTimers(inst);
-				_scheduleRecoveryTimer(inst);
-				return;
-			}
-		}
-	} finally {
-		inst.reconciling = false;
-		_maybeIdleStop(inst);
-	}
-}
-
-/** @param {InstanceRecord} inst */
-function _scheduleRecoveryTimer(inst) {
-	if (inst.shuttingDown || inst.recoveryTimer) return;
-	_activeInstances.add(inst);
-	const delay = Math.min(_recoveryMaxMs, _recoveryBaseMs * (1 << Math.min(inst.recoveryAttempts, 4)));
-	const timer = setTimer(() => {
-		inst.recoveryTimer = null;
-		_flushRecovery(inst).catch(() => {});
-	}, delay);
-	timer?.unref?.();
-	inst.recoveryTimer = timer;
-}
-
-/**
- * Schedule a retry for a room surface whose Redis read failed during an outage.
- * Once Redis answers again, this instance re-syncs its held memberships and
- * pushes the authoritative list/owner/directory to all connected subscribers.
- * @param {any} platform
- * @param {{ kind: 'presence' | 'owner' | 'rooms', topic: string, enumId?: string, channel?: string, isSticky?: Function | null, hasPredicate?: boolean }} target
- */
-export function _scheduleRoomRecovery(platform, target) {
-	const inst = _instanceFor(platform);
-	if (!inst || inst.shuttingDown) return;
-	const recKey = target.kind + '\0' + (target.enumId ?? target.topic);
-	inst.pendingRecovery.set(recKey, target);
-	if (inst.leases) _markNeedsResync(inst);
-	_ensureTimers(inst);
-	_scheduleRecoveryTimer(inst);
-}
-
-/** @param {InstanceRecord} inst */
-async function _flushRecovery(inst) {
-	if (inst.shuttingDown) return;
-	_syncStore(inst);
-	let stillFailing = false;
-	if (inst.leases && (inst.needsResync || (!inst.aliveEnsured && _hasHeldOrPending(inst)))) {
-		try {
-			await _resyncInstance(inst);
-		} catch {
-			stillFailing = true;
-		}
-	}
-	if (!stillFailing && !(inst.leases && inst.needsResync) && inst.pendingRecovery.size > 0) {
-		for (const [recKey, target] of [...inst.pendingRecovery]) {
-			try {
-				if (target.kind === 'presence' && _ops.presenceRead) {
-					const res = await _ops.presenceRead(inst.root, target.topic);
-					if (res.failed) { stillFailing = true; continue; }
-					inst.pendingRecovery.delete(recKey);
-					const roster = target.isSticky && _ops.presenceRosterEntry
-						? res.list.map(e => _ops.presenceRosterEntry(e.key, e.data, target.isSticky))
-						: res.list;
-					_safePublish(inst.root, target.topic + ':presence', 'set', roster);
-				} else if (target.kind === 'owner' && _ops.ownerRead) {
-					const res = await _ops.ownerRead(inst.root, target.topic);
-					if (res.failed) { stillFailing = true; continue; }
-					inst.pendingRecovery.delete(recKey);
-					const ownerPublish = _ops.ownerReplayPublisher?.(inst.root);
-					if (ownerPublish) {
-						try { ownerPublish(target.topic + ':owner', 'set', { key: res.owner, reason: null }, UNSEQUENCED); } catch { /* best-effort */ }
-					}
-				} else if (target.kind === 'rooms' && _ops.roomsRead && target.enumId && target.channel) {
-					const res = await _ops.roomsRead(inst.root, target.enumId);
-					if (res.failed || res.list === null) { stillFailing = true; continue; }
-					inst.pendingRecovery.delete(recKey);
-					if (target.hasPredicate) {
-						_recoverEnumChannel(inst.root, target.channel);
-					} else {
-						_safePublish(inst.root, target.channel, 'refreshed', res.list);
-					}
-				} else {
-					inst.pendingRecovery.delete(recKey);
-				}
-			} catch {
-				stillFailing = true;
-			}
-		}
-	}
-	if (stillFailing || inst.pendingRecovery.size > 0 || (inst.leases && inst.needsResync)) {
-		inst.recoveryAttempts++;
-		_scheduleRecoveryTimer(inst);
-	} else {
-		inst.recoveryAttempts = 0;
-		_maybeIdleStop(inst);
-	}
-}
-
-/**
- * Graceful shutdown: stop refreshing this instance's lease and shorten its
- * Redis TTL to the 5-second reconnect grace window so memberships end cleanly
- * if visitors do not reconnect, while visitors who reconnect to another
- * instance within 5 seconds keep their place and host role.
- * @param {any} [platform]
- */
-export async function _shutdownRoomInstances(platform) {
-	/** @type {InstanceRecord[]} */
-	const targets = [];
-	if (platform) {
-		const inst = _instanceFor(platform, false);
-		if (inst) targets.push(inst);
-		else {
-			for (const active of _activeInstances) {
-				if (active.root === platform || Object.prototype.isPrototypeOf.call(active.root, platform)) {
-					targets.push(active);
-				}
-			}
-		}
-	} else {
-		for (const inst of _activeInstances) targets.push(inst);
-	}
-	await Promise.all(targets.map(async (inst) => {
-		inst.shuttingDown = true;
-		_stopTimers(inst);
-		_activeInstances.delete(inst);
-		_syncStore(inst);
-		// Clear local grace timers belonging to this shutting-down instance so
-		// they neither fire late nor race the 5-second Redis lease expiry.
-		for (const [mapKey, entry] of inst.heldMembers) {
-			const ref = _presenceRef.get(mapKey);
-			if (ref && _platformRoot(ref.platform) === inst.root) {
-				if (ref.timer) { clearTimer(ref.timer); ref.timer = null; }
-				if (ref.count <= 0) {
-					ref.gone = true;
-					_presenceRef.delete(mapKey);
-					if ((entry.flags & _INST_FLAG_OWNER) && _ops.ownerReleaseLocalOnly) {
-						_ops.ownerReleaseLocalOnly(entry.topic, entry.userId);
-					}
-				}
-			}
-		}
-		if (!inst.leases) return;
-		if (!_hasHeldOrPending(inst) && !inst.aliveEnsured) return;
-		const { redis, key } = inst.store;
-		const aliveKey = key(_instAliveKey(inst.id));
-		let timer;
-		try {
-			await Promise.race([
-				(async () => {
-					// Never resurrect an expired lease during shutdown: a peer may
-					// already be reaping or have reaped this instance id.
-					await _setKeyTtl(redis, aliveKey, _shutdownTtlMs);
-				})(),
-				new Promise(resolve => {
-					timer = setTimer(resolve, _SHUTDOWN_REDIS_BUDGET_MS);
-					timer?.unref?.();
-				})
-			]);
-		} catch { /* best-effort during shutdown */ }
-		finally { if (timer) clearTimer(timer); }
+/** Go through the items side by side. @template T @param {T[]} items @param {(item: T, i: number) => any} visit */
+async function _each(items, visit) {
+	let next = 0;
+	await Promise.all(Array.from({ length: Math.min(_WIDTH, items.length) }, async () => {
+		while (next < items.length) await visit(items[next], next++);
 	}));
 }
 
 /**
- * Force an immediate reconcile pass for tests (bypasses alive cache and timers).
- * @internal
- * @param {any} platform
+ * One at a time in a room: two would announce the same change of host.
+ * @param {Instance} inst @param {Bucket} bucket @param {string[]} dead
  */
-export async function _reconcileRoomInstanceNowForTests(platform) {
-	const inst = _instanceFor(platform, false);
-	if (inst) {
-		inst.peerAliveUntil.clear();
-		await _onReconcileTick(inst);
+async function _reap(inst, bucket, dead) {
+	for (let run = bucket.running; run; run = bucket.running) {
+		await run.done;
+		if (dead.every((id) => run.dead.includes(id))) return;
+	}
+	bucket.running = { dead, done: _reapOnce(inst, bucket, dead).finally(() => { bucket.running = null; }) };
+	await bucket.running.done;
+}
+
+/** @param {Instance} inst @param {Bucket} bucket @param {string[]} dead */
+async function _reapOnce(inst, bucket, dead) {
+	const { redis, key } = inst.store;
+	const { kind, topic } = bucket;
+	const hash = key(bucket.name);
+	const [fields, owner] = _throwFirst(await _run(redis, [['hkeys', hash], ['hget', hash, 'o']]));
+	// A repeated call carries the same number, so a lost answer comes again.
+	const run = bucket.reaping ??= { op: ++inst.ops, dead: [], host: '' };
+	run.host ||= owner;
+	run.dead = [...new Set([...run.dead, ...dead])];
+	const counts = kind === 'owner' ? 'n:' : 'c:';
+	const shares = new Set(fields.filter((/** @type {string} */ field) => field.startsWith('v:')));
+	const keys = [];
+	let host = '';
+	for (const field of fields) {
+		if (!field.startsWith(counts)) continue;
+		const name = field.slice(2), share = _shareField(name);
+		if (!shares.delete(share)) continue;
+		if (name === owner) host = share + name;
+		else keys.push(share + name);
+	}
+	// What is left lost its public fields to a forget store.
+	keys.push(...shares);
+	// The host goes last: until then a joiner cannot become host over a member.
+	if (host) keys.push(host);
+	const deadMap = JSON.stringify(Object.fromEntries(run.dead.map((id) => [id, 1])));
+	const commands = [];
+	for (let i = 0; i === 0 || i < keys.length; i += _REAP_CHUNK) {
+		const final = i + _REAP_CHUNK >= keys.length;
+		commands.push(_roomCommand(inst, bucket, 'reap', inst.id, run.op, deadMap, final ? 1 : 0, ...keys.slice(i, i + _REAP_CHUNK)));
+	}
+	const replies = await _run(redis, commands);
+	const cursors = [];
+	for (const reply of replies) {
+		if (reply instanceof Error) {
+			// The change may have been made. Load the list again for everybody.
+			inst.signal.add(bucket);
+			_retrySoon(inst);
+			continue;
+		}
+		if (kind === 'owner') { if (reply.length) _announceOwner(inst, topic, bucket.hook, reply, run.host); continue; }
+		for (const [name, count, data, version] of reply) {
+			if (kind === 'rooms') { _announceRoom(inst, bucket, name, count, data, version); continue; }
+			const isCursor = topic.startsWith(_CURSOR_CONTROL_PREFIX);
+			const base = isCursor ? topic.slice(_CURSOR_CONTROL_PREFIX.length) : topic;
+			if (!isCursor) _safePublish(inst.root, base + ':presence', 'leave', _versioned(inst.root, { key: name }, version));
+			if (_surfaces.removeCursor) {
+				cursors.push(_surfaces.removeCursor(inst.root, base, name).catch(() => {}));
+				if (cursors.length >= 128) await Promise.all(cursors.splice(0));
+			}
+		}
+	}
+	if (!replies.some((reply) => reply instanceof Error)) bucket.reaping = null;
+	await Promise.all(cursors);
+}
+
+/** @param {Instance} inst @param {Bucket} bucket @param {string} name @param {number} count @param {string} data @param {number} version */
+function _announceRoom(inst, bucket, name, count, data, version) {
+	const channel = bucket.channel;
+	if (!channel) return;
+	if (!count) return _safePublish(inst.root, channel, 'deleted', _versioned(inst.root, { topic: name }, version));
+	let card;
+	try { card = JSON.parse(data); } catch { return; }
+	_safePublish(inst.root, channel, 'updated', _versioned(inst.root, { topic: name, args: card.args, count, meta: card.meta }, version));
+}
+
+/** @param {Instance} inst @param {string} topic @param {Function | null} hook @param {Reply} reply @param {string} previous */
+function _announceOwner(inst, topic, hook, reply, previous) {
+	const change = _ownerChangeOf(reply, previous, hook);
+	if (!change || !_surfaces.emitOwner) return;
+	try { _surfaces.emitOwner(inst.root, topic, _tenantOf(topic), change); } catch { /* best-effort */ }
+}
+
+/**
+ * @param {Reply | null} reply @param {string} previous used when a repeated answer no longer names the former owner
+ * @param {Function | null | undefined} hook
+ */
+export function _ownerChangeOf(reply, previous, hook) {
+	if (!reply || !reply[1] || reply[1] === 'erased') return null;
+	const former = String(reply[2] || (previous !== reply[0] && previous) || '');
+	return { owner: reply[0] || null, previous: former || null, reason: String(reply[1]), version: Number(reply[3]), _hook: hook || null };
+}
+
+/** The onOwnerChange of a room this server uses. @param {any} platform @param {string} topic @returns {Function | null} */
+export function _roomHook(platform, topic) {
+	return _instanceFor(platform, false)?.buckets.get(_OWNER_KEY_PREFIX + topic)?.hook ?? null;
+}
+
+/** @param {string} wireTopic */
+function _tenantOf(wireTopic) {
+	if (_isSharedTopic(wireTopic) || !wireTopic.startsWith(_TENANT_TOPIC_NS)) return null;
+	const end = wireTopic.indexOf('/', _TENANT_TOPIC_NS.length);
+	return end > _TENANT_TOPIC_NS.length ? wireTopic.slice(_TENANT_TOPIC_NS.length, end) : null;
+}
+
+/**
+ * Give a frame the version of the change it reports, when this server takes it
+ * off again before its own viewers see it.
+ * @template {Record<string, any>} T
+ * @param {any} platform @param {T} data @param {number | undefined} version @returns {T}
+ */
+export function _versioned(platform, data, version) {
+	return version && platform && _isOrdered(_platformRoot(platform) ?? platform) ? { ...data, __roomVersion: Number(version) } : data;
+}
+
+/** @param {any} platform @param {string} topic @param {string} event @param {any} data */
+function _safePublish(platform, topic, event, data) {
+	if (typeof platform?.publish !== 'function') return;
+	try { _platformPublish(platform, topic, event, data, UNSEQUENCED); } catch { /* best-effort */ }
+}
+
+// Watching ---------------------------------------------------------------
+
+/**
+ * Keep a surface that this server shows up to date, also without a member here.
+ * @param {any} platform @param {Kind} kind @param {string} topic
+ * @param {{ channel?: string, hasPredicate?: boolean, isSticky?: Function | null, hook?: Function | null }} [opts]
+ */
+export function _watchRoom(platform, kind, topic, opts = {}) {
+	const inst = _instanceFor(platform);
+	if (!inst || inst.closing) return;
+	const bucket = _bucket(inst, kind, topic);
+	bucket.watched = true;
+	_describe(bucket, opts);
+}
+
+/** @param {Bucket} bucket */
+function _hasViewers({ kind, topic, channel }) {
+	if (kind === 'rooms') return Boolean(_topicWsCounts.get(channel)?.size);
+	const base = topic.startsWith(_CURSOR_CONTROL_PREFIX) ? topic.slice(_CURSOR_CONTROL_PREFIX.length) : topic;
+	return Boolean(_topicWsCounts.get(base)?.size || _topicWsCounts.get(base + ':' + kind)?.size || _topicWsCounts.get(base + ':cursors')?.size);
+}
+
+/**
+ * Read a surface without the shares of dead servers. `read` gets the Redis
+ * client and the key and returns the @ and + fields next to its value.
+ * @template T
+ * @param {any} platform @param {Kind} kind @param {string} topic
+ * @param {(redis: any, hash: string) => Promise<{ index: string | null | undefined, changes: string | null | undefined, value: T }>} read
+ * @param {{ hook?: Function | null, channel?: string, hasPredicate?: boolean }} [opts]
+ * @returns {Promise<T>}
+ */
+export async function _readRoom(platform, kind, topic, read, opts = {}) {
+	const inst = _instanceFor(platform);
+	if (!inst) throw new Error('Room storage unavailable');
+	const { redis, key } = inst.store;
+	const hash = key(_KEY_PREFIX[kind] + topic);
+	const shown = inst.buckets.get(_KEY_PREFIX[kind] + topic);
+	const fresh = shown?.seen === null;
+	if (fresh) _takeDelivered(inst.root, _frameTopic(shown));
+	const first = await read(redis, hash);
+	if (fresh) shown.seen ??= Number(first.changes) || 0;
+	const ids = first.index ? Object.keys(JSON.parse(first.index)) : [];
+	if (inst.closing || ids.every((id) => _isAlive(inst, id))) return first.value;
+	// Reading does not keep the surface, so a view that only asks once leaves
+	// nothing behind.
+	const known = inst.buckets.get(_KEY_PREFIX[kind] + topic);
+	const bucket = known ?? _bucket(inst, kind, topic);
+	_describe(bucket, opts);
+	try { await _sweepIndexed(inst, [bucket], [first.index]); }
+	finally { if (!known && !bucket.rows.size && !bucket.watched && !bucket.reaping) _dropBucket(inst, bucket); }
+	return (await read(redis, hash)).value;
+}
+
+// Timers and recovery ----------------------------------------------------
+
+/** @param {Instance} inst */
+function _start(inst) {
+	if (inst.closing) return;
+	_active.add(inst);
+	if (inst.timer) return;
+	inst.timer = setIntervalTimer(() => { _tick(inst).catch(() => {}); }, _timing.tickMs);
+	inst.timer?.unref?.();
+}
+
+/** @param {Instance} inst */
+function _stop(inst) {
+	if (inst.timer) { clearIntervalTimer(inst.timer); inst.timer = null; }
+	if (inst.retryTimer) { clearTimer(inst.retryTimer); inst.retryTimer = null; }
+	_active.delete(inst);
+}
+
+/** @param {Instance} inst */
+async function _tick(inst) {
+	if (inst.closing || inst.renewing) return;
+	inst.renewing = true;
+	try {
+		_instanceFor(inst.root);
+		for (const bucket of inst.buckets.values()) {
+			if (bucket.watched && !_hasViewers(bucket)) bucket.watched = false;
+			if (!bucket.watched && !bucket.rows.size && !bucket.reaping) _dropBucket(inst, bucket);
+		}
+		if (!inst.buckets.size && !inst.queue.length && !inst.transfers.size && !inst.announced.size) {
+			_stop(inst);
+			if (inst.leased) {
+				const drop = _lease(inst, 'drop');
+				inst.leased = false;
+				inst.id = randomUuid();
+				await drop;
+			}
+			return;
+		}
+		const holds = inst.leased || [...inst.buckets.values()].some((bucket) => bucket.rows.size > 0);
+		await _lease(inst, !holds ? 'read' : inst.leased ? 'renew' : 'open');
+	} catch {
+		_retrySoon(inst);
+		return;
+	} finally {
+		inst.renewing = false;
+	}
+	// This can take longer than the lease lasts, so the ticks go on meanwhile.
+	if (inst.working) return;
+	inst.working = true;
+	try {
+		if (inst.dirty.size || inst.transfers.size || inst.announced.size) await _recover(inst);
+		if (!inst.dirty.size) inst.former.clear();
+		const { died } = inst;
+		inst.died = false;
+		await _check(inst, died);
+	} catch {
+		_retrySoon(inst);
+	} finally {
+		inst.working = false;
 	}
 }
 
 /**
- * Force an immediate heartbeat pass for tests.
- * @internal
- * @param {any} platform
+ * Compare the buckets that are due with what Redis has. A part of Redis can
+ * lose a room while our lease is on another part and stays.
+ * @param {Instance} inst @param {boolean} all
  */
-export async function _heartbeatRoomInstanceNowForTests(platform) {
-	const inst = _instanceFor(platform, false);
-	if (inst) await _onHeartbeat(inst);
+async function _check(inst, all) {
+	const { redis, key } = inst.store;
+	const now = wallEpoch();
+	const due = [];
+	for (const bucket of inst.buckets.values()) {
+		const early = bucket.checkAt > now + _timing.repairMs * 2;
+		const late = bucket.checkAt <= now || early;
+		if (!all && !late) continue;
+		if (late) bucket.checkAt = now + _timing.repairMs;
+		due.push(bucket);
+	}
+	if (!due.length) return;
+	const commands = [];
+	const held = due.map((bucket) => {
+		let low = 0, high = 0;
+		for (const row of bucket.rows.values()) { low += row.low; high += row.high; }
+		commands.push(['hmget', key(bucket.name), '@', '+', 'e']);
+		return { low, high };
+	});
+	const refresh = due.filter((bucket) => bucket.expireAt <= now || bucket.expireAt > now + _REFRESH_TTL_MS);
+	for (const bucket of refresh) commands.push(_roomCommand(inst, bucket, 'keep'));
+	const id = inst.id;
+	const replies = await _run(redis, commands);
+	try { _throwFirst(replies); }
+	catch (error) {
+		for (const bucket of due) bucket.checkAt = _nextCheck(inst, now);
+		throw error;
+	}
+	for (const bucket of refresh) bucket.expireAt = now + _REFRESH_TTL_MS;
+	if (id !== inst.id) return;
+	const indices = due.map((_, i) => replies[i][0]);
+	for (let i = 0; i < due.length; i++) _countChanges(inst, due[i], Number(replies[i][1]) || 0);
+	await _each(due.filter((_, i) => {
+		const stored = indices[i] ? JSON.parse(indices[i])[id] ?? 0 : 0;
+		return stored < held[i].low || stored > held[i].high;
+	}), (bucket) => _compare(inst, bucket));
+	if (all && inst.root.replay) due.forEach((bucket, i) => { if (bucket.kind === 'owner') _checkReplay(inst, bucket, replies[i][2]); });
+	await _sweepIndexed(inst, due, indices);
+	if (inst.dirty.size || inst.signal.size || inst.reload.size || inst.announced.size) await _recover(inst);
 }
 
 /**
- * Force an immediate recovery/resync pass for tests.
- * @internal
- * @param {any} platform
+ * A dead server may not have announced its last change of host, and the replay
+ * buffer then ends with the one before. Announce the host again.
+ * @param {Instance} inst @param {Bucket} bucket @param {string | null | undefined} changes the e field
  */
-export async function _flushRoomRecoveryNowForTests(platform) {
-	const inst = _instanceFor(platform, false);
-	if (inst) {
-		if (inst.recoveryTimer) { clearTimer(inst.recoveryTimer); inst.recoveryTimer = null; }
-		await _flushRecovery(inst);
+function _checkReplay(inst, bucket, changes) {
+	const [last] = Object.entries(changes ? JSON.parse(changes) : {}).sort((a, b) => b[1][2] - a[1][2]);
+	if (!last || _isAlive(inst, last[0]) || inst.announced.has(bucket.topic)) return;
+	if (last[1][2] > inst.redisTime - 2 * _timing.leaseMs) inst.announced.set(bucket.topic, undefined);
+}
+
+/**
+ * A server can die between a change and its announcement, and the bus can lose
+ * one. Load the room again when changes are missing in two looks, a tick apart:
+ * after the first one they may still be on their way.
+ * @param {Instance} inst @param {Bucket} bucket @param {number} counted
+ */
+function _countChanges(inst, bucket, counted) {
+	const topic = _frameTopic(bucket);
+	// Owner changes that go through the replay buffer are ordered there.
+	const looks = topic && _isOrdered(inst.root) && _topicWsCounts.get(topic)?.size && !(bucket.kind === 'owner' && inst.root.replay);
+	if (!looks) { bucket.seen = null; bucket.behind = false; return; }
+	const delivered = _takeDelivered(inst.root, topic);
+	bucket.seen = bucket.seen === null ? counted : bucket.seen + delivered;
+	if (bucket.seen >= counted) {
+		bucket.behind = false;
+		// More than there are, with nothing new on its way: one came twice.
+		if (counted === bucket.counted) bucket.seen = counted;
+	} else if (bucket.behind) {
+		bucket.behind = false;
+		inst.reload.add(bucket);
+	} else {
+		bucket.behind = true;
+		bucket.checkAt = wallEpoch() + _timing.tickMs;
+	}
+	bucket.counted = counted;
+}
+
+/**
+ * The sum Redis has for us is not ours. Find the shares that differ: a part of
+ * Redis was lost, or a write from a lost connection arrived after newer ones.
+ * @param {Instance} inst @param {Bucket} bucket
+ */
+async function _compare(inst, bucket) {
+	const { redis, key } = inst.store;
+	const { id } = inst;
+	const held = new Map();
+	for (const row of bucket.rows.values()) held.set(_shareField(row.key), { row, op: row.confirmed && !row.busy ? row.op : 0 });
+	const [all] = _throwFirst(await _run(redis, [['hgetall', key(bucket.name)]]));
+	if (id !== inst.id) return;
+	const mine = new Map();
+	for (const field of Object.keys(all)) {
+		const count = field.startsWith('v:') ? JSON.parse(all[field])[id] : 0;
+		if (count) mine.set(field, count);
+	}
+	for (const [share, { row, op }] of held) {
+		if (row.op === op && row.confirmed && (mine.get(share) ?? 0) !== row.count) _restoreRow(inst, row);
+		mine.delete(share);
+	}
+	if (!mine.size) return;
+	const counts = bucket.kind === 'owner' ? 'n:' : 'c:';
+	for (const field of Object.keys(all)) {
+		if (!field.startsWith(counts)) continue;
+		const name = field.slice(2), share = _shareField(name), count = mine.get(share);
+		if (!count || !mine.delete(share) || bucket.rows.has(name)) continue;
+		const row = _newRow(bucket, name);
+		row.op = ++inst.ops;
+		row.high = count;
+		_restoreRow(inst, row);
+	}
+	// A forget store has deleted the public fields of these.
+	if (mine.size) _throwFirst(await _run(redis, [_roomCommand(inst, bucket, 'reap', id, 0, '{}', 0, ...mine.keys())]));
+}
+
+/** @param {Instance} inst */
+function _retrySoon(inst) {
+	if (inst.closing || inst.retryTimer) return;
+	_start(inst);
+	const delay = Math.min(_timing.retryMaxMs, _timing.retryMs * (1 << Math.min(inst.attempts, 4)));
+	inst.retryTimer = setTimer(() => {
+		inst.retryTimer = null;
+		_recover(inst).catch(() => {});
+	}, delay);
+	inst.retryTimer?.unref?.();
+}
+
+/** @param {Instance} inst */
+function _recover(inst) {
+	return inst.recovering ??= _recoverOnce(inst).finally(() => { inst.recovering = null; });
+}
+
+/** @param {Instance} inst */
+async function _recoverOnce(inst) {
+	if (inst.closing) return;
+	try {
+		for (let again = inst.dirty.size > 0; again;) {
+			again = false;
+			await _ensureLease(inst);
+			const pending = [];
+			for (const row of inst.dirty) {
+				// A row whose write began under the old lease needs another one.
+				if (row.busy) again = true;
+				pending.push(new Promise((resolve) => { row.waiting.push(resolve); if (!row.busy) _enqueue(inst, row); }));
+			}
+			await Promise.all(pending);
+		}
+		if (inst.dirty.size) throw new Error('Room memberships are not stored yet');
+		const transfers = [...inst.transfers];
+		const made = _throwFirst(await _run(inst.store.redis, transfers.map((transfer) => _transferCommand(inst, transfer, true))));
+		transfers.forEach((transfer, i) => {
+			inst.transfers.delete(transfer);
+			_announceOwner(inst, transfer.topic, transfer.hook, made[i], transfer.from);
+		});
+		const unfinished = [...inst.buckets.values()].filter((bucket) => bucket.reaping);
+		if (unfinished.length) await _sweep(inst, unfinished);
+		for (const bucket of [...inst.signal]) {
+			inst.signal.delete(bucket);
+			_askForReload(inst, bucket);
+		}
+		await _each([...inst.announced], ([topic, owner]) => _settleOwner(inst, topic, owner));
+		await _each([...inst.reload], async (bucket) => {
+			inst.reload.delete(bucket);
+			if (await _reloadViews(inst, bucket)) return;
+			inst.reload.add(bucket);
+			throw new Error('Room could not be read');
+		});
+		inst.attempts = 0;
+		inst.refusal = '';
+	} catch (error) {
+		_forgetLeft(inst);
+		if (inst.attempts++ === 0) _reportOutage(inst.refusal ? new Error(inst.refusal) : error);
+		_retrySoon(inst);
 	}
 }
 
 /**
- * Stop timers and clear all per-instance room state. Tests / HMR only.
- * @internal
+ * Redis may still list each of these people, so their last write has to wait. Of
+ * a long outage with many visitors only the lease has to be remembered: under
+ * the next one the old entries are those of a dead server.
+ * @param {Instance} inst
  */
+function _forgetLeft(inst) {
+	const left = [...inst.dirty].filter((row) => row.count === 0);
+	if (left.length <= _LEFT_MAX) return;
+	for (const row of left) {
+		inst.dirty.delete(row);
+		row.bucket.rows.delete(row.key);
+	}
+	_changeLease(inst);
+}
+
+/**
+ * The replay buffer has an order of its own, so the last frame can name an older
+ * host. Whoever published looks again, and corrects it.
+ * @param {any} platform @param {string} topic @param {string | null} owner the host that was announced
+ */
+export function _ownerAnnounced(platform, topic, owner) {
+	const inst = platform?.replay ? _instanceFor(platform) : null;
+	if (!inst || inst.closing) return;
+	inst.announced.set(topic, owner);
+	_retrySoon(inst);
+}
+
+/** @param {Instance} inst @param {string} topic @param {string | null | undefined} announced undefined when a dead server had to do it */
+async function _settleOwner(inst, topic, announced) {
+	const { value: { key: owner }, failed } = await _surfaces.readOwner(inst.root, topic);
+	if (failed) throw new Error('Room could not be read');
+	if (inst.announced.get(topic) !== announced) return;
+	inst.announced.delete(topic);
+	if (owner !== announced) _surfaces.emitOwner(inst.root, topic, _tenantOf(topic), { owner, previous: null, reason: null, _hook: null });
+}
+
+/** Once per outage. @param {unknown} error */
+function _reportOutage(error) {
+	const code = /^[A-Z]{2,20}\b/.exec(error instanceof Error ? error.message : '')?.[0];
+	emitRuntimeFailure({
+		component: 'server.room', event: 'room.store.failed', severity: 'warn',
+		message: 'Redis did not take a change of a room. It is sent again until Redis takes it.',
+		...(code && { attributes: { code } })
+	}, { error });
+}
+
+/** The topic a surface's own frames go out on. @param {Bucket} bucket */
+function _frameTopic({ kind, topic, channel }) {
+	return kind === 'rooms' ? channel : topic.startsWith(_CURSOR_CONTROL_PREFIX) ? '' : topic + ':' + kind;
+}
+
+/** Every server loads the surface again for its own viewers. @param {Instance} inst @param {Bucket} bucket */
+function _askForReload(inst, bucket) {
+	const topic = _frameTopic(bucket);
+	if (!topic) return;
+	if (_isOrdered(inst.root)) _safePublish(inst.root, topic, RELOAD_EVENT, { __roomVersion: 1 });
+	else inst.reload.add(bucket);
+}
+
+/** @param {Instance} inst @param {Bucket} bucket @returns {Promise<boolean>} */
+async function _reloadViews(inst, bucket) {
+	const topic = _frameTopic(bucket);
+	if (!topic) return true;
+	if (bucket.kind === 'rooms' && bucket.hasPredicate) {
+		_recoverEnumChannel(inst.root, topic);
+		return true;
+	}
+	const read = bucket.kind === 'presence' ? _surfaces.readPresence : bucket.kind === 'owner' ? _surfaces.readOwner : _surfaces.readRooms;
+	_beginRoomSnapshot(inst.root, topic);
+	bucket.seen = null;
+	const { value, version, failed } = await read(inst.root, bucket.topic, bucket);
+	const later = _endRoomSnapshot(inst.root, topic, failed ? null : version);
+	if (failed) return false;
+	// Too much went on in the room to put the list right. Take the next one.
+	if (!later) { inst.reload.add(bucket); _retrySoon(inst); return true; }
+	_publishRoomHere(inst.root, topic, bucket.kind === 'rooms' ? 'refreshed' : 'set', _withLater(bucket.kind, value, later));
+	return true;
+}
+
+/** Put what went out while a list was read into the list. @param {Kind} kind @param {any} value @param {Array<{ event: string, data: any }>} later */
+function _withLater(kind, value, later) {
+	if (!later.length) return value;
+	if (kind === 'owner') return later[later.length - 1].data;
+	const field = kind === 'presence' ? 'key' : 'topic';
+	const rows = new Map(value.map((/** @type {any} */ row) => [row[field], row]));
+	for (const { event, data } of later) {
+		if (event === 'leave' || event === 'deleted') rows.delete(data[field]);
+		else rows.set(data[field], data);
+	}
+	return [...rows.values()];
+}
+
+_onRoomReload((platform, topic) => {
+	const inst = _instanceFor(platform, false);
+	if (!inst || inst.closing) return;
+	for (const kind of /** @type {Kind[]} */ (['presence', 'owner'])) {
+		if (!topic.endsWith(':' + kind)) continue;
+		const bucket = inst.buckets.get(_KEY_PREFIX[kind] + topic.slice(0, -kind.length - 1));
+		if (bucket) { inst.reload.add(bucket); _retrySoon(inst); return; }
+	}
+	for (const bucket of inst.buckets.values()) {
+		if (bucket.kind === 'rooms' && bucket.channel === topic) { inst.reload.add(bucket); _retrySoon(inst); }
+	}
+});
+
+/**
+ * A read failed: load the surface again for this server's viewers when Redis answers.
+ * @param {any} platform @param {Kind} kind @param {string} topic
+ * @param {{ channel?: string, hasPredicate?: boolean, isSticky?: Function | null, hook?: Function | null }} [opts]
+ */
+export function _reloadLater(platform, kind, topic, opts = {}) {
+	const inst = _instanceFor(platform);
+	if (!inst || inst.closing) return;
+	_watchRoom(platform, kind, topic, opts);
+	inst.reload.add(_bucket(inst, kind, topic));
+	_retrySoon(inst);
+}
+
+// Shutdown ---------------------------------------------------------------
+
+/** @param {any} platform */
+export function _isRoomInstanceShuttingDown(platform) {
+	return Boolean(_instanceFor(platform, false)?.closing);
+}
+
+/**
+ * Stop refreshing the lease and let it end after the reconnect grace. Visitors
+ * who come back on another server by then keep their place and the host role.
+ * @param {any} [platform]
+ */
+export async function _shutdownRoomInstances(platform) {
+	const targets = [..._active].filter((inst) => !platform || inst.root === platform
+		|| Object.prototype.isPrototypeOf.call(inst.root, platform));
+	await Promise.all(targets.map(async (inst) => {
+		inst.closing = true;
+		_stop(inst);
+		for (const { kind, topic, rows } of inst.buckets.values()) {
+			if (kind === 'rooms') continue;
+			for (const key of rows.keys()) {
+				const refKey = topic + '\0' + key;
+				const ref = _presenceRef.get(refKey);
+				if (!ref || _platformRoot(ref.platform) !== inst.root) continue;
+				if (ref.timer) { clearTimer(ref.timer); ref.timer = null; }
+				if (ref.count <= 0) {
+					ref.gone = true;
+					_presenceRef.delete(refKey);
+				}
+			}
+		}
+		if (!inst.leased) return;
+		let timer;
+		try {
+			await Promise.race([
+				_lease(inst, 'renew', _timing.shutdownMs),
+				new Promise((resolve) => { timer = setTimer(resolve, _SHUTDOWN_REDIS_BUDGET_MS); timer?.unref?.(); })
+			]);
+		} catch { /* the lease then ends by itself */ }
+		finally { if (timer) clearTimer(timer); }
+	}));
+}
+
+// Tests ------------------------------------------------------------------
+
+/** @internal @param {any} platform */
+export function _getRoomInstanceIdForTests(platform) {
+	return _instanceFor(platform, false)?.id ?? null;
+}
+
+/** Run one tick now, with every bucket due. @internal @param {any} platform */
+export async function _tickRoomsForTests(platform) {
+	const inst = _instanceFor(platform, false);
+	if (!inst) return;
+	for (const bucket of inst.buckets.values()) bucket.checkAt = 0;
+	await _tick(inst);
+	if (inst.retryTimer) { clearTimer(inst.retryTimer); inst.retryTimer = null; }
+	await _recover(inst);
+}
+
+/** Stop timers and forget all state. Tests and HMR only. @internal */
 export function _resetRoomInstancesForTests() {
-	for (const inst of _activeInstances) _stopTimers(inst);
-	_activeInstances.clear();
-	_instancesByRoot = new WeakMap();
+	for (const inst of _active) _stop(inst);
+	_active.clear();
+	_instances = new WeakMap();
 	_setRoomInstanceTimingForTests(null);
 }

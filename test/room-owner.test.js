@@ -5,6 +5,7 @@ import { _purgePresenceUser } from '../src/server/presence.js';
 import { _extractRoomInfo, _extractMultiplayerInfo } from '../src/vite/extract-options.js';
 import { state } from '../src/server/state.js';
 import { _maybeReplayPublish, _resetReplayRouting } from '../src/server/replay-routing.js';
+import { createRoomRedis } from './helpers/room-redis.js';
 
 // ---------------------------------------------------------------------------
 // Room ownership: `live.room({ owner: true })` tracks a per-room owner role.
@@ -15,10 +16,8 @@ import { _maybeReplayPublish, _resetReplayRouting } from '../src/server/replay-r
 //
 // Tests drive the room's data-stream subscribe/unsubscribe hooks directly
 // (the same harness the presence and enumeration suites use) with hand-built
-// ctx objects. Cluster behavior runs on a Map-backed fake-redis stub shared
-// across two platform objects modeling two instances - no Docker, no real
-// Redis - with an `eval` that emulates the owner transition scripts, plus a
-// scriptless variant that exercises the plain-hash-command fallback.
+// ctx objects. Cluster behavior runs on an in-memory Redis shared across two
+// platform objects modeling two instances.
 // ---------------------------------------------------------------------------
 
 const flushAsync = async () => {
@@ -400,109 +399,8 @@ describe('live.room owner - actions', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Cluster: a Map-backed fake-redis stub shared by two platform objects. The
-// `eval` emulates the three owner transition scripts (join / leave /
-// transfer) with the same atomic-per-call semantics real Redis scripting
-// gives; the scriptless variant drops eval so the plain-command fallback
-// path runs instead.
+// Cluster: an in-memory Redis shared by two platform objects.
 // ---------------------------------------------------------------------------
-
-function makeOwnerFakeRedis({ scripting = true } = {}) {
-	/** @type {Map<string, Map<string, string>>} */
-	const hashes = new Map();
-	const h = (k) => {
-		let m = hashes.get(k);
-		if (!m) { m = new Map(); hashes.set(k, m); }
-		return m;
-	};
-	const incr = (k, field, by) => {
-		const m = h(k);
-		const next = (m.has(field) ? parseInt(m.get(field), 10) : 0) + by;
-		m.set(field, String(next));
-		return next;
-	};
-	const base = {
-		async hget(k, field) {
-			const m = hashes.get(k);
-			const v = m && m.get(field);
-			return v === undefined ? null : v;
-		},
-		async hset(k, field, value) {
-			const m = h(k);
-			const isNew = m.has(field) ? 0 : 1;
-			m.set(field, String(value));
-			return isNew;
-		},
-		async hgetall(k) {
-			const m = hashes.get(k);
-			if (!m) return {};
-			const out = {};
-			for (const [f, v] of m) out[f] = v;
-			return out;
-		},
-		async hincrby(k, field, by) {
-			return incr(k, field, by);
-		},
-		async hdel(k, ...fields) {
-			const m = hashes.get(k);
-			if (!m) return 0;
-			let n = 0;
-			for (const f of fields) { if (m.delete(f)) n++; }
-			return n;
-		},
-		async expire() { return 1; },
-		_hashes: hashes
-	};
-	if (!scripting) return base;
-	return {
-		...base,
-		async eval(script, _numKeys, hKey, ...argv) {
-			const m = h(hKey);
-			const get = (f) => (m.has(f) ? m.get(f) : null);
-			const pickSuccessor = () => {
-				let best = null;
-				let bestSeq = Infinity;
-				for (const [f, v] of m) {
-					if (!f.startsWith('j:')) continue;
-					const cand = f.slice(2);
-					const s = parseInt(v, 10);
-					if (s < bestSeq || (s === bestSeq && (best === null || cand < best))) { best = cand; bestSeq = s; }
-				}
-				return best;
-			};
-			if (script.includes("'claimed'")) {
-				const k = argv[0];
-				incr(hKey, 'n:' + k, 1);
-				if (get('j:' + k) === null) m.set('j:' + k, String(incr(hKey, 'q', 1)));
-				const o = get('o');
-				if (o !== null && get('j:' + o) !== null) return [o, '', ''];
-				m.set('o', k);
-				return [k, 'claimed', o === null ? '' : o];
-			}
-			if (script.includes("'succeeded'")) {
-				const k = argv[0];
-				const n = incr(hKey, 'n:' + k, -1);
-				if (n > 0) return [get('o') || '', '', ''];
-				m.delete('n:' + k);
-				m.delete('j:' + k);
-				const o = get('o');
-				if (o === null || o !== k) return [o === null ? '' : o, '', ''];
-				const best = pickSuccessor();
-				if (best !== null) { m.set('o', best); return [best, 'succeeded', k]; }
-				m.delete('o');
-				m.delete('q');
-				return ['', 'vacated', k];
-			}
-			// transfer
-			const [from, to] = argv;
-			const o = get('o');
-			if (o === null || o !== from) return [o === null ? '' : o, '', ''];
-			if (get('j:' + to) === null) return [o, '', ''];
-			m.set('o', to);
-			return [to, 'transferred', from];
-		}
-	};
-}
 
 function clusterHarness(redis, extra = {}) {
 	const game = mkRoom(extra);
@@ -527,7 +425,7 @@ function clusterHarness(redis, extra = {}) {
 
 describe('live.room owner - cluster (two instances over shared fake redis)', () => {
 	it('claims once cluster-wide; both instances read the same owner', async () => {
-		const redis = makeOwnerFakeRedis();
+		const redis = createRoomRedis();
 		const { ds, pubA, pubB, platformA, platformB, ctxA, ctxB } = clusterHarness(redis);
 		await ds.__onSubscribe(ctxA('alice'), 'game:7', [7]);
 		await ds.__onSubscribe(ctxB('bob'), 'game:7', [7]);
@@ -539,7 +437,7 @@ describe('live.room owner - cluster (two instances over shared fake redis)', () 
 
 	it('succession is decided once, by the instance that released the owner, in cross-replica join order', async () => {
 		vi.useFakeTimers();
-		const redis = makeOwnerFakeRedis();
+		const redis = createRoomRedis();
 		const changes = [];
 		const { ds, pubA, pubB, ctxA, ctxB } = clusterHarness(redis, { onOwnerChange: (c) => changes.push(c) });
 		const alice = ctxA('alice');
@@ -566,7 +464,7 @@ describe('live.room owner - cluster (two instances over shared fake redis)', () 
 		// Driven through the module directly: two real processes each hold
 		// their own local gate, which a single test process cannot model
 		// through the room hooks (the shared ref map collapses the identity).
-		const redis = makeOwnerFakeRedis();
+		const redis = createRoomRedis();
 		const pA = { redis };
 		const pB = { redis };
 		expect((await _ownerOnJoin(pA, 'game:7', 'alice', null))?.reason).toBe('claimed');
@@ -581,13 +479,12 @@ describe('live.room owner - cluster (two instances over shared fake redis)', () 
 	});
 
 	it('heals a stale owner on the next join', async () => {
-		const redis = makeOwnerFakeRedis();
+		const redis = createRoomRedis();
 		const { ds, pubB, platformB, ctxA, ctxB } = clusterHarness(redis);
 		await ds.__onSubscribe(ctxA('alice'), 'game:7', [7]);
 		// Simulate a crashed replica's orphan: the owner's membership fields
 		// vanish (TTL edge) but the role field survives.
-		redis._hashes.get('__live-room-owner:game:7').delete('j:alice');
-		redis._hashes.get('__live-room-owner:game:7').delete('n:alice');
+		await redis.hdel('__live-room-owner:game:7', 'j:alice', 'n:alice');
 
 		await ds.__onSubscribe(ctxB('bob'), 'game:7', [7]);
 		expect(pubB).toContainEqual({ topic: 'game:7:owner', event: 'set', data: { key: 'bob', reason: 'claimed' } });
@@ -595,9 +492,9 @@ describe('live.room owner - cluster (two instances over shared fake redis)', () 
 	});
 
 	it('a leave for a topic this replica never joined touches nothing on redis', async () => {
-		const redis = makeOwnerFakeRedis();
+		const redis = createRoomRedis();
 		await _ownerOnLeave({ redis }, 'game:foreign', 'alice');
-		expect(redis._hashes.has('__live-room-owner:game:foreign')).toBe(false);
+		expect(await redis.exists('__live-room-owner:game:foreign')).toBe(0);
 	});
 
 	it('a stray orphaned count never suppresses a rejoin claim', async () => {
@@ -605,43 +502,35 @@ describe('live.room owner - cluster (two instances over shared fake redis)', () 
 		// no owner. The identity's next join must still allocate its sequence
 		// and claim - membership is verified per join, never inferred from the
 		// count.
-		const redis = makeOwnerFakeRedis();
+		const redis = createRoomRedis();
 		const p = { redis };
-		redis._hashes.set('__live-room-owner:game:7', new Map([['n:alice', '1']]));
+		await redis.hset('__live-room-owner:game:7', 'n:alice', '1');
 		const change = await _ownerOnJoin(p, 'game:7', 'alice', null);
 		expect(change).toMatchObject({ owner: 'alice', previous: null, reason: 'claimed' });
 		expect(await _ownerGet(p, 'game:7')).toBe('alice');
 	});
 });
 
-describe('live.room owner - cluster without scripting (fallback path)', () => {
-	it('claim, succession, and vacate run on plain hash commands', async () => {
+describe('live.room owner - a client that cannot run scripts', () => {
+	it('keeps the role on each server by itself and says so once', async () => {
 		vi.useFakeTimers();
-		const redis = makeOwnerFakeRedis({ scripting: false });
-		const { ds, pubA, pubB, platformA, ctxA, ctxB } = clusterHarness(redis);
-		const alice = ctxA('alice');
-		const bob = ctxB('bob');
-		await ds.__onSubscribe(alice, 'game:7', [7]);
-		await ds.__onSubscribe(bob, 'game:7', [7]);
-		expect(await _ownerGet(platformA, 'game:7')).toBe('alice');
-		pubA.length = 0;
-		pubB.length = 0;
-
-		await ds.__onUnsubscribe(alice, 'game:7', 1);
-		await vi.advanceTimersByTimeAsync(5001);
-		await flushAsync();
-		expect(pubA.filter(frame => frame.topic.endsWith(':owner'))).toEqual([
-			{ topic: 'game:7:owner', event: 'set', data: { key: 'bob', reason: 'succeeded' } }
-		]);
-		expect(pubA).toContainEqual({ topic: 'game:7:cursors', event: 'remove', data: { key: 'alice' } });
-
-		await ds.__onUnsubscribe(bob, 'game:7', 0);
-		await vi.advanceTimersByTimeAsync(5001);
-		await flushAsync();
-		expect(pubB.filter(frame => frame.topic.endsWith(':owner'))).toEqual([
-			{ topic: 'game:7:owner', event: 'set', data: { key: null, reason: 'vacated' } }
-		]);
-		expect(pubB).toContainEqual({ topic: 'game:7:cursors', event: 'remove', data: { key: 'bob' } });
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			const redis = createRoomRedis();
+			redis.eval = undefined;
+			const { ds, pubA, platformA, ctxA } = clusterHarness(redis);
+			const alice = ctxA('alice');
+			await ds.__onSubscribe(alice, 'game:7', [7]);
+			await ds.__onSubscribe(ctxA('bob'), 'game:7', [7]);
+			expect(await _ownerGet(platformA, 'game:7')).toBe('alice');
+			await ds.__onUnsubscribe(alice, 'game:7', 1);
+			await vi.advanceTimersByTimeAsync(5001);
+			expect(pubA.filter(({ topic }) => topic === 'game:7:owner').map(({ data }) => data)).toEqual([
+				{ key: 'alice', reason: 'claimed' }, { key: 'bob', reason: 'succeeded' }
+			]);
+			expect(redis.state.calls).toEqual([]);
+			expect(warn.mock.calls.filter(([text]) => String(text).includes('cannot run scripts'))).toHaveLength(1);
+		} finally { warn.mockRestore(); }
 	});
 });
 

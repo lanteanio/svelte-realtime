@@ -210,21 +210,25 @@ How it behaves:
 - **This is the lobby occupancy read.** A room that is missing from the view has no subscribers (or, with a predicate, is hidden from this caller), so show it as 0. `count` counts connections subscribed to the room's data stream, so two tabs of one user count twice.
 
   It carries no identities, which makes it safe to show to anyone who can see the room; to see who is in a room, join it and read its `presence`. The extensions `createPresence()` store is a separate registry: its `count(topic)` and `list(topic)` do not see `live.room` presence or membership and report 0 for a room with players in it.
-- **Room details.** Opening the room runs `meta(args)`. The result is frozen, so use it for details like name, map and cap. `meta` must be synchronous. If it throws or returns a promise, the room still opens with empty metadata. Put changing values in the room's data stream.
+- **Room details.** Opening the room runs `meta(args)`. The result stays until the room closes, so use it for details like name, map and cap. `meta` must be synchronous. If it throws or returns a promise, the room still opens with empty metadata. Put changing values in the room's data stream.
 - **Off by default.** Omitting both `meta` and `enumerable` skips the registry and enumeration stream.
 
 
-With `platform.redis`, `rooms()` uses the same Redis client as presence. The first subscriber anywhere opens the room. `count` sums subscribers across instances, and the room closes when the last one leaves.
+With `platform.redis`, all servers share one list of rooms, members and hosts. The first subscriber anywhere opens the room. `count` sums subscribers across servers, and the room closes when the last one leaves.
 
 Redis holds one roster hash per room export. The publish bus carries updates to every instance, so the lobby works behind a load balancer.
 
-Normally only the opening instance runs `meta(args)`. If two instances open the same room concurrently, both can run it. Make it a pure function of the room arguments and return a JSON-serializable value.
+Each server runs `meta(args)` once for its first subscriber of an open room. The result of the server that opened the room is the one everybody sees. Make it a pure function of the room arguments and return a JSON-serializable value.
 
-Each instance renews a short Redis lease for its memberships. Reloading a stream on an open socket keeps a single entry in `rooms()`.
+Assign the Redis client of the extensions or an ioredis client. Each server stores how many sockets it has in the room and repeats the write until Redis confirms it, so a lost answer or a reload on the same socket never counts twice. Presence and the host role count each user once per server, also with several tabs. With a client that has no `eval` or `pipeline`, every server keeps lists of its own and logs a warning.
 
-- **Graceful shutdown.** Visitors have five seconds to reconnect elsewhere and keep their place. Anyone who does not return drops off after that grace period.
-- **Crash.** The lease expires within about a minute. Surviving instances remove stale entries even in active rooms.
-- **Redis outage.** Connected clients keep their current list and new visitors can still load the page. When Redis responds again, each instance syncs its live memberships and sends the updated list.
+- **Graceful shutdown.** Visitors have five seconds to reconnect elsewhere and keep their place and the host role. Anyone who does not return drops off about 5-10 seconds after the stop.
+- **Crash.** Each server renews a 45-second lease every five seconds. The others remove the members of a crashed server within about a minute and choose one new host per room. A room that no server uses at that time is cleaned up when somebody opens it or lists the rooms.
+- **Quiet rooms.** A running server keeps its rooms in Redis. A room without a server expires after an hour.
+- **Redis outage.** Connected clients keep their last list and new visitors can still load the page. Once Redis answers, the server writes the joins and leaves it missed and refreshes the affected views. If Redis came back empty, or lost only some of the rooms, the members are back within about a minute. A `room.store.failed` event reports the start of an outage.
+- **Lost updates.** Every server counts the changes that reach its viewers. When one is missing, because its server died or the bus lost it, the view is loaded again within about a minute.
+
+**Upgrading a cluster.** Servers on 0.6.0-next.93 or older keep plain counts that do not say which server they belong to, so nobody can take them off when such a server stops. Stop all old servers before you start the new version. It ignores their lists and starts each room over with the first person who joins. With old and new servers side by side, neither sees everybody, and people who join on an old server can stay in the lists.
 
 Without `platform.redis`, `rooms()` lists the rooms active on the connected instance.
 
@@ -337,12 +341,12 @@ export const game = live.room({
 How it behaves:
 
 - **Join-order succession:** Each member receives a monotonic join sequence; the first member claims ownership, and when the owner leaves, the earliest remaining member inherits (computed from tracked state, not arrival order). Leaving and rejoining moves a member to the back.
-- **Client and server handoff:** `owner(...roomArgs)` snapshots `{ key, reason: null }` and replaces in place on changes (`'claimed'`, `'succeeded'`, `'transferred'`, `'vacated'`). `onOwnerChange` runs once cluster-wide on the deciding instance.
+- **Client and server handoff:** `owner(...roomArgs)` snapshots `{ key, reason: null }` and replaces in place on changes (`'claimed'`, `'succeeded'`, `'transferred'`, `'vacated'`). `onOwnerChange` runs once per change, on the server that made it. A change made during a Redis outage is announced when Redis has it.
 - **Owner-gated actions:** `ownerOnly` rejects non-owners and ownerless rooms with `FORBIDDEN` before the handler runs; naming a missing action throws at declaration time.
 - **Action helpers.** Read `ctx.owner()` and `ctx.isOwner()` inside an action. `ctx.transferOwner(to)` uses compare-and-set. It returns `false` unless the caller still owns the room and `to` is a member. On the client, `live.multiplayer()` exposes `room.owner` and `room.isOwner`.
 - **Reconnect grace.** The server holds presence, ownership and cursor state for five seconds on unsubscribe or an eligible close. It uses authenticated user IDs and per-connection guest keys. An authenticated owner who returns in time keeps the role.
 
   Codes 1000, 1001, 1005, 1006, 1011, 1012 and 1014 qualify without `leave: true`. Leave (`4410`), revocation (`4403`), other close codes or a close hook called without a code release state immediately.
 - **Standalone or with presence:** `owner: true` tracks membership on its own and shares join/leave transitions when paired with `presence`.
-- **Cluster coordination:** With `platform.redis`, join order and ownership live in a shared per-room hash updated atomically via one script so concurrent joins and leaves serialize cleanly and broadcast handoffs over the bus. Per-instance leases hold ownership across the five-second graceful-shutdown window, trigger succession within about a minute after a hard crash, and keep connected clients' current host view during Redis read outages until recovery pushes authoritative state. Without `platform.redis`, each server process names a host of its own, so set it as soon as a room can have members on more than one server. With several worker threads (`CLUSTER_WORKERS`) and no `platform.redis`, no room has a host: `ownerOnly` actions answer `FORBIDDEN`, `ctx.owner()` is `null`, and each worker reports [`REALTIME-ERR-DEPLOYMENT-CAPABILITY`](errors.md#realtime-err-deployment-capability) once with the reason `room-owner-workers`.
+- **Cluster coordination:** With `platform.redis`, join order and ownership are shared by all servers. The host role survives the five seconds of a graceful shutdown and passes on within about a minute after a crash. See [room enumeration](#room-enumeration-lobby-browser) for stops, crashes and Redis outages. Without `platform.redis`, each server process names a host of its own, so set it as soon as a room can have members on more than one server. With several worker threads (`CLUSTER_WORKERS`) and no `platform.redis`, no room has a host: `ownerOnly` actions answer `FORBIDDEN`, `ctx.owner()` is `null`, and each worker reports [`REALTIME-ERR-DEPLOYMENT-CAPABILITY`](errors.md#realtime-err-deployment-capability) once with the reason `room-owner-workers`.
 - **Role, not authorization:** Pair ownership with your room `guard` for access control, and with [per-caller visibility](#per-caller-visibility-enumerable-as-a-predicate) and [`shortCodes`](#unguessable-join--share-codes-shortcodes) for discovery. Room ownership is separate from instance-level cron leadership (`configureCron({ leader })`).

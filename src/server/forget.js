@@ -497,9 +497,9 @@ export function _forgetSurfaceNames() {
  * fallback the aggregate leg uses. The store has already committed, so a retry
  * cannot re-announce: when no platform exists at all, the unannounced count is
  * reported as an operational event instead of being dropped silently.
- * The `onOwnerChange` SERVER hook is deliberately NOT fired here - it is bound to
- * a room's local join state (its `_ownerRooms` entry), which the forgetting
- * instance need not hold (a remote-only room, a dedicated erasure runner), so only
+ * The `onOwnerChange` SERVER hook is deliberately NOT fired here. The store names
+ * a wire topic, and the forgetting instance need not have loaded the room that
+ * declares the hook (a remote-only room, a dedicated erasure runner). So only
  * the cluster-safe wire announcement is emitted; the hook still fires for a
  * locally-resolved succession on the instance that holds the room.
  * @param {string | null} tenantId
@@ -508,7 +508,8 @@ export function _forgetSurfaceNames() {
  *   a throwing platform swallows inside `_ownerEmit` and still counts)
  */
 function _publishOwnerSuccessions(tenantId, successions) {
-	const publish = _ownerReplayPublisher(_forgetPlatform || state.cronPlatform || state.derivedPlatform);
+	const platform = _forgetPlatform || state.cronPlatform || state.derivedPlatform;
+	const publish = _ownerReplayPublisher(platform);
 	if (!publish) {
 		if (successions.length) _reportUnannounced(successions.length);
 		return 0;
@@ -518,7 +519,7 @@ function _publishOwnerSuccessions(tenantId, successions) {
 		if (!s || typeof s.topic !== 'string' || s.topic.length === 0) continue;
 		const owner = typeof s.owner === 'string' ? s.owner : null;
 		const reason = typeof s.reason === 'string' ? s.reason : 'succeeded';
-		_ownerEmit(s.topic, tenantId, { owner, previous: null, reason, _hook: null }, publish);
+		_ownerEmit(s.topic, tenantId, { owner, previous: null, reason, _hook: null }, publish, platform);
 		n++;
 	}
 	return n;

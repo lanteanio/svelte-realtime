@@ -10,7 +10,7 @@ const require = createRequire(new URL('../fixture/package.json', import.meta.url
 const Redis = require('ioredis');
 const { redisUrl } = readContext(chaosRun());
 
-for (const fault of ['none', 'before', 'after', 'malformed']) {
+for (const fault of ['none', 'before', 'after']) {
 	test(`strict erasure on real Redis Lua: ${fault} response failure`, async () => {
 		const redis = new Redis(redisUrl, { maxRetriesPerRequest: 1 });
 		const topic = 'erasure:' + randomUUID();
@@ -31,15 +31,15 @@ for (const fault of ['none', 'before', 'after', 'malformed']) {
 			await redis.hincrby(ownerKey, 'n:alice', 4);
 			configureForget({ platform });
 			let attempted = false;
-			platform.redis.eval = async (...args) => {
-				if (!attempted && fault !== 'none') {
+			platform.redis.pipeline = () => {
+				const pipeline = redis.pipeline.call(platform.redis), exec = pipeline.exec;
+				pipeline.exec = async function () {
+					if (attempted || fault === 'none') return exec.call(this);
 					attempted = true;
-					if (fault === 'before') throw new Error('before send');
-					await redis.eval(...args);
-					if (fault === 'after') throw new Error('lost reply');
-					return false;
-				}
-				return redis.eval(...args);
+					if (fault === 'after') await exec.call(this);
+					throw new Error('connection lost');
+				};
+				return pipeline;
 			};
 			if (fault !== 'none') await expect(live.forget('alice')).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
 			await live.forget('alice');
@@ -49,10 +49,12 @@ for (const fault of ['none', 'before', 'after', 'malformed']) {
 			expect(owner['n:bob']).toBe('1'); expect(owner['n:carol']).toBe('1');
 			expect(await redis.hget(presenceKey, 'd:alice')).toBeNull();
 			expect(_presenceRef.has(topic + '\0alice')).toBe(false);
-			expect(changes.filter(change => change.reason === 'succeeded')).toHaveLength(fault === 'none' || fault === 'before' ? 1 : 0);
+			expect(changes.filter(change => change.reason === 'succeeded')).toHaveLength(1);
 			expect(published.some(([wireTopic, event, data]) => wireTopic === topic + ':owner' && event === 'set' && data.key === 'bob')).toBe(true);
 			await live.forget('bob'); expect(await _ownerGet(platform, topic)).toBe('carol');
-			await live.forget('carol'); expect(await redis.hgetall(ownerKey)).toEqual({});
+			await live.forget('carol');
+			expect(Object.keys(await redis.hgetall(ownerKey)).filter(field => /^(?:[nj]:|[oq]$)/.test(field))).toEqual([]);
+			expect(await redis.ttl(ownerKey)).toBeGreaterThan(0);
 		} finally {
 			await redis.del(presenceKey, ownerKey);
 			await redis.quit();

@@ -4,19 +4,12 @@ import { _presenceByTopic, _presenceRef, state } from '../src/server/state.js';
 import { _resetOwnerForTests, _ownerGet } from '../src/server/room-owner.js';
 import { _clusterPresenceList } from '../src/server/presence.js';
 import { _tenantTopic } from '../src/server/tenant.js';
+import { _resetRoomInstancesForTests } from '../src/server/room-instances.js';
+import { createRoomRedis, roomFields } from './helpers/room-redis.js';
 
-function fakeRedis() {
-	const hashes = new Map();
-	const hash = key => { if (!hashes.has(key)) hashes.set(key, new Map()); return hashes.get(key); };
-	return {
-		hget: vi.fn(async (key, field) => hashes.get(key)?.get(field) ?? null),
-		hgetall: vi.fn(async key => Object.fromEntries(hashes.get(key) || [])),
-		hset: vi.fn(async (key, field, value) => { hash(key).set(field, String(value)); return 1; }),
-		hincrby: vi.fn(async (key, field, delta) => { const next = Number(hash(key).get(field) || 0) + delta; hash(key).set(field, String(next)); return next; }),
-		hdel: vi.fn(async (key, ...fields) => fields.reduce((n, field) => n + Number(hashes.get(key)?.delete(field) || false), 0)),
-		expire: vi.fn(async () => 1)
-	};
-}
+const ROSTER = '__live-presence:room:one';
+const OWNER = '__live-room-owner:room:one';
+
 function deferred() { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; }
 
 it('lists only local room members in eviction order through replacement, rejoin and teardown', async () => {
@@ -47,7 +40,7 @@ it('lists only local room members in eviction order through replacement, rejoin 
 });
 
 function setup() {
-	const redis = fakeRedis();
+	const redis = createRoomRedis();
 	const publish = vi.fn();
 	const platform = { redis, publish };
 	const changes = vi.fn();
@@ -64,7 +57,7 @@ function setup() {
 	return { redis, platform, room, changes, publish, context, join, durable };
 }
 beforeEach(() => { _resetForget(); _presenceRef.clear(); _resetOwnerForTests(); });
-afterEach(() => { for (const ref of _presenceRef.values()) if (ref.timer) clearTimeout(ref.timer); _presenceRef.clear(); _resetOwnerForTests(); _resetForget(); vi.useRealTimers(); });
+afterEach(() => { for (const ref of _presenceRef.values()) if (ref.timer) clearTimeout(ref.timer); _presenceRef.clear(); _resetOwnerForTests(); _resetRoomInstancesForTests(); _resetForget(); vi.useRealTimers(); });
 
 describe('presence erasure confirmation and retry', () => {
 	it.each(['before', 'after'])('retains a scrubbed retry target when roster deletion fails %s applying', async when => {
@@ -72,15 +65,14 @@ describe('presence erasure confirmation and retry', () => {
 		const alice = await env.join('alice');
 		await env.join('bob');
 		expect(env.room.__isMember(null, 'room:one', 'alice', alice.ws)).toBe(true);
-		const remove = env.redis.hdel.getMockImplementation();
 		let broken = true;
-		env.redis.hdel.mockImplementation(async (key, ...fields) => {
-			if (broken && key === '__live-presence:room:one') {
-				if (when === 'after') await remove(key, ...fields);
-				throw new Error('unconfirmed delete');
-			}
-			return remove(key, ...fields);
-		});
+		const commands = [];
+		env.redis.state.onRoom = (op, run) => {
+			commands.push(op);
+			if (!broken || op.hash !== ROSTER || op.mode !== 'purge') return run();
+			if (when === 'after') run();
+			throw new Error('unconfirmed delete');
+		};
 		const completed = vi.fn();
 		await expect(live.forget('alice', { tenantId: null, onForget: completed })).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
 		expect(completed).not.toHaveBeenCalled();
@@ -94,20 +86,19 @@ describe('presence erasure confirmation and retry', () => {
 		broken = false;
 		await expect(live.forget('alice', { tenantId: null })).resolves.toMatchObject({ ok: true, surfaces: { presence: 1 } });
 		expect(_presenceRef.has('room:one\0alice')).toBe(false);
-		expect(await env.redis.hgetall('__live-presence:room:one')).toEqual({ 'c:bob': '1', 'd:bob': '{"name":"bob"}' });
-		expect(env.redis.hincrby.mock.calls.filter(([, , delta]) => delta < 0)).toEqual([]);
+		expect(await roomFields(env.redis, ROSTER)).toEqual({ 'c:bob': '1', 'd:bob': '{"name":"bob"}' });
+		expect(commands.filter(({ mode }) => mode !== 'purge')).toEqual([]);
 		expect(env.changes.mock.calls.filter(([change]) => change.reason === 'succeeded')).toHaveLength(1);
 	});
 
 	it('retries owner cleanup after roster cleanup succeeds and ownership deletion fails', async () => {
 		const env = setup();
 		await env.join('alice'); await env.join('bob');
-		const remove = env.redis.hdel.getMockImplementation();
 		let broken = true;
-		env.redis.hdel.mockImplementation((key, ...fields) => {
-			if (broken && key === '__live-room-owner:room:one') throw new Error('owner unavailable');
-			return remove(key, ...fields);
-		});
+		env.redis.state.onRoom = (op, run) => {
+			if (broken && op.hash === OWNER) throw new Error('owner unavailable');
+			return run();
+		};
 		await expect(live.forget('alice', { tenantId: null })).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
 		expect(await env.redis.hget('__live-presence:room:one', 'd:alice')).toBeNull();
 		expect(await _ownerGet(env.platform, 'room:one')).toBe('alice');
@@ -119,36 +110,29 @@ describe('presence erasure confirmation and retry', () => {
 
 	it('repairs a lost owner-write reply without repeating the authoritative succession', async () => {
 		const env = setup(); await env.join('alice'); await env.join('bob');
-		const write = env.redis.hset.getMockImplementation();
 		let lost = true;
-		env.redis.hset.mockImplementation(async (key, field, value) => {
-			const result = await write(key, field, value);
-			if (lost && key === '__live-room-owner:room:one' && field === 'o') { lost = false; throw new Error('reply lost'); }
-			return result;
-		});
+		const replies = [];
+		env.redis.state.onRoom = (op, run) => {
+			const reply = run();
+			if (op.hash !== OWNER) return reply;
+			replies.push(reply.slice(0, 3));
+			if (lost) { lost = false; throw new Error('reply lost'); }
+			return reply;
+		};
 		await expect(live.forget('alice', { tenantId: null })).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
 		expect(await _ownerGet(env.platform, 'room:one')).toBe('bob');
-		env.redis.hset.mockClear(); env.publish.mockClear();
+		env.publish.mockClear();
 		await live.forget('alice', { tenantId: null });
-		expect(env.redis.hset.mock.calls.filter(([, field]) => field === 'o')).toEqual([]);
+		expect(replies).toEqual([['bob', 'succeeded', 'alice'], ['bob', '', '']]);
 		expect(env.publish.mock.calls.map(call => call.slice(0, 3))).toContainEqual(['room:one:owner', 'set', { key: 'bob', reason: 'succeeded' }]);
 		expect(env.changes.mock.calls.filter(([change]) => change.reason === 'succeeded')).toHaveLength(0);
-	});
-
-	it.each([undefined, false, NaN, -1])('does not confirm malformed roster deletion result %s', async result => {
-		const env = setup(); await env.join('alice');
-		const remove = env.redis.hdel.getMockImplementation();
-		env.redis.hdel.mockImplementation((key, ...fields) => key.startsWith('__live-presence:') ? result : remove(key, ...fields));
-		await expect(live.forget('alice', { tenantId: null })).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
-		expect(_presenceRef.has('room:one\0alice')).toBe(true);
 	});
 
 	it('continues other refs and scopes retry targets to the requested tenant', async () => {
 		const env = setup();
 		await env.join('alice', 'broken', 'one'); await env.join('alice', 'healthy', 'one'); await env.join('alice', 'broken', 'two');
 		const brokenKey = '__live-presence:' + _tenantTopic('one', 'room:broken');
-		const remove = env.redis.hdel.getMockImplementation();
-		env.redis.hdel.mockImplementation((key, ...fields) => { if (key === brokenKey) throw new Error('down'); return remove(key, ...fields); });
+		env.redis.state.onRoom = (op, run) => { if (op.hash === brokenKey) throw new Error('down'); return run(); };
 		await expect(live.forget('alice', { tenantId: 'one' })).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
 		expect(_presenceRef.has(_tenantTopic('one', 'room:healthy') + '\0alice')).toBe(false);
 		expect(await env.redis.hget('__live-presence:' + _tenantTopic('one', 'room:healthy'), 'd:alice')).toBeNull();
@@ -169,16 +153,15 @@ describe('presence erasure confirmation and retry', () => {
 	it('waits for an in-flight join before confirming erasure and suppresses its late join publication', async () => {
 		const env = setup();
 		const gate = deferred(); const entered = deferred();
-		const incr = env.redis.hincrby.getMockImplementation();
-		env.redis.hincrby.mockImplementation(async (...args) => {
-			if (args[0] === '__live-presence:room:one') { entered.resolve(); await gate.promise; }
-			return incr(...args);
-		});
+		env.redis.state.onRoom = async (op, run) => {
+			if (op.hash === ROSTER && op.mode === 'set') { entered.resolve(); await gate.promise; }
+			return run();
+		};
 		const joining = env.join('alice'); await entered.promise;
 		const erasing = live.forget('alice', { tenantId: null });
 		await Promise.resolve(); gate.resolve();
 		await Promise.all([joining, erasing]);
-		expect(await env.redis.hgetall('__live-presence:room:one')).toEqual({});
+		expect(await roomFields(env.redis, ROSTER)).toEqual({});
 		expect(_presenceRef.has('room:one\0alice')).toBe(false);
 		expect(env.publish.mock.calls.filter(([, event]) => event === 'join')).toEqual([]);
 	});
@@ -187,11 +170,10 @@ describe('presence erasure confirmation and retry', () => {
 		vi.useFakeTimers();
 		const env = setup(); const alice = await env.join('alice'); await env.join('bob');
 		const gate = deferred(); const entered = deferred();
-		const incr = env.redis.hincrby.getMockImplementation();
-		env.redis.hincrby.mockImplementation(async (...args) => {
-			if (args[0] === '__live-presence:room:one' && args[2] < 0) { entered.resolve(); await gate.promise; throw new Error('lost release'); }
-			return incr(...args);
-		});
+		env.redis.state.onRoom = async (op, run) => {
+			if (op.hash === ROSTER && op.mode === 'set') { entered.resolve(); await gate.promise; throw new Error('lost release'); }
+			return run();
+		};
 		await env.room.__dataStream.__onUnsubscribe(alice, 'room:one', 1);
 		vi.advanceTimersByTime(5001); await entered.promise;
 		const erasing = live.forget('alice', { tenantId: null });
@@ -204,8 +186,7 @@ describe('presence erasure confirmation and retry', () => {
 		const env = setup(); await env.join('alice');
 		const cap = state.maxPresenceRef; state.maxPresenceRef = 1;
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-		const remove = env.redis.hdel.getMockImplementation();
-		env.redis.hdel.mockImplementation((key, ...fields) => { if (key.startsWith('__live-presence:')) throw new Error('down'); return remove(key, ...fields); });
+		env.redis.state.onRoom = (op, run) => { if (op.kind === 'presence' && op.mode === 'purge') throw new Error('down'); return run(); };
 		try {
 			await expect(live.forget('alice', { tenantId: null })).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
 			await env.join('bob', 'other');
@@ -219,11 +200,10 @@ describe('presence erasure confirmation and retry', () => {
 		await env.room.__dataStream.__onUnsubscribe(alice, 'room:one', 0);
 		const cap = state.maxPresenceRef; state.maxPresenceRef = 1;
 		const gate = deferred(); const entered = deferred();
-		const incr = env.redis.hincrby.getMockImplementation();
-		env.redis.hincrby.mockImplementation(async (...args) => {
-			if (args[0] === '__live-presence:room:one' && args[2] < 0) { entered.resolve(); await gate.promise; }
-			return incr(...args);
-		});
+		env.redis.state.onRoom = async (op, run) => {
+			if (op.hash === ROSTER && op.count === 0) { entered.resolve(); await gate.promise; }
+			return run();
+		};
 		try {
 			const first = env.join('bob', 'two'); await entered.promise;
 			const second = env.join('bob', 'two');
@@ -237,15 +217,15 @@ describe('presence erasure confirmation and retry', () => {
 	it('shares an active erasure attempt across concurrent callers', async () => {
 		const env = setup(); await env.join('alice'); await env.join('bob');
 		const gate = deferred(); const entered = deferred();
-		const remove = env.redis.hdel.getMockImplementation();
-		env.redis.hdel.mockImplementation(async (key, ...fields) => {
-			if (key === '__live-presence:room:one' && fields.includes('d:alice')) { entered.resolve(); await gate.promise; }
-			return remove(key, ...fields);
-		});
+		let erasures = 0;
+		env.redis.state.onRoom = async (op, run) => {
+			if (op.hash === ROSTER && op.mode === 'purge') { erasures++; entered.resolve(); await gate.promise; }
+			return run();
+		};
 		const first = live.forget('alice', { tenantId: null }); await entered.promise;
 		const second = live.forget('alice', { tenantId: null }); await Promise.resolve(); gate.resolve();
 		await Promise.all([first, second]);
-		expect(env.redis.hdel.mock.calls.filter(([key, ...fields]) => key === '__live-presence:room:one' && fields.includes('d:alice'))).toHaveLength(1);
+		expect(erasures).toBe(1);
 		expect(env.changes.mock.calls.filter(([change]) => change.reason === 'succeeded')).toHaveLength(1);
 	});
 });

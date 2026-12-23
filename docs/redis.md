@@ -47,6 +47,9 @@ Passing the raw `redis.redis` client keeps the previous unprefixed keys. If
 you switch an existing deployment to a prefix, update all workers together.
 The new namespace starts with empty lists until clients rejoin.
 
+Rooms change these lists with Lua scripts. If your Redis limits commands with an
+ACL, allow `EVAL`, `EVALSHA` and `SCRIPT`.
+
 `createPresence` from the extensions is a separate list for rosters you manage
 yourself. Rooms do not use it.
 

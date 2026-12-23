@@ -15,26 +15,13 @@ import { state, _derivedBySource } from '../src/server/state.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { toArrayBuffer } from './helpers/encode.js';
+import { createRoomRedis } from './helpers/room-redis.js';
 
 afterEach(() => _resetTenantResolver());
 
 /** Build a real ctx (with the tenant wrapper) for a user over a capturing platform. */
 function ctxFor(platform, user) {
 	return _buildCtx(user, {}, platform, _getCtxHelpers(platform), null, null);
-}
-
-/** Minimal ioredis-shaped fake hosting the cluster rooms roster (hash ops only). */
-function makeFakeRedis() {
-	const hashes = new Map();
-	const get = (h) => { let m = hashes.get(h); if (!m) { m = new Map(); hashes.set(h, m); } return m; };
-	return {
-		async hincrby(h, field, by) { const m = get(h); const cur = m.has(field) ? parseInt(m.get(field), 10) : 0; const next = cur + by; m.set(field, String(next)); return next; },
-		async hset(h, field, value) { get(h).set(field, String(value)); return 1; },
-		async hget(h, field) { const m = hashes.get(h); const v = m && m.get(field); return v === undefined ? null : v; },
-		async hgetall(h) { const m = hashes.get(h); if (!m) return {}; const out = {}; for (const [k, v] of m) out[k] = v; return out; },
-		async hdel(h, ...fields) { const m = hashes.get(h); if (!m) return 0; let n = 0; for (const f of fields) if (m.delete(f)) n++; return n; },
-		async expire() { return 1; }
-	};
 }
 
 describe('live.tenant: id validation + prefix helpers', () => {
@@ -203,7 +190,7 @@ describe('live.tenant: room enumeration is isolated per tenant', () => {
 		_setTenantResolver(orgResolver);
 		const game = enumGame();
 		const p = mockPlatform();
-		p.redis = makeFakeRedis();
+		p.redis = createRoomRedis();
 		const ctxA = ctxFor(p, { org: 'a' });
 		const ctxB = ctxFor(p, { org: 'b' });
 		await game.__dataStream.__onSubscribe(ctxA, _tenantTopic('a', 'game:7'), [7]);
@@ -225,7 +212,7 @@ describe('live.tenant: room enumeration is isolated per tenant', () => {
 		_setTenantResolver(orgResolver);
 		const game = enumGame();
 		const p = mockPlatform();
-		p.redis = makeFakeRedis();
+		p.redis = createRoomRedis();
 		const ctxA = ctxFor(p, { org: 'a' });
 		await game.__dataStream.__onSubscribe(ctxA, _tenantTopic('a', 'game:7'), [7]);
 		expect(await _clusterRoomsList(p, _tenantKey('a', 'lobby/game'))).toHaveLength(1);

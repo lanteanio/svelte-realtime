@@ -10,6 +10,10 @@ After a configurable timeout (default 30s), the breaker enters a probing state w
 
 ## Instance crashes mid-session
 
+With the Redis extension, `live.room` stores each server's contribution with the presence, owner and directory counts. Surviving servers remove expired contributions before selecting a successor. See [room lists](rooms.md#room-enumeration-lobby-browser) for lease timing, reconnect grace and upgrade guidance.
+
+The separate distributed presence extension uses its own heartbeat and expiry settings.
+
 The distributed presence extension runs a heartbeat cycle (default 30s) that probes each tracked WebSocket with `getBufferedAmount()`.
 
 Under mass disconnect, the runtime may drop close events entirely - the heartbeat catches these and triggers a synchronous leave.

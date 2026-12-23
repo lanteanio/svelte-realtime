@@ -20,60 +20,10 @@ import { createTestEnv } from '../src/testing.js';
 import { handleRpc } from '../src/server/dispatch.js';
 import { inFlightCount } from '../src/server/lifecycle.js';
 import { _beginRoomClaims, _finishRoomClaims, _ownerClaimAwait, _ownerClaimResolve, _presenceClaimAwait, _presenceClaimResolve } from '../src/server/room-owner.js';
+import { createRoomRedis } from './helpers/room-redis.js';
 
 const textEncoder = new TextEncoder();
 const settle = (ms = 30) => new Promise((r) => setTimeout(r, ms));
-
-// Minimal Map-backed stand-in for the raw ioredis hash commands the cluster
-// presence/rooms helpers call (one shared instance = one cluster-shared Redis).
-function makeFakeRedis() {
-	const hashes = new Map();
-	const get = (h) => {
-		let m = hashes.get(h);
-		if (!m) { m = new Map(); hashes.set(h, m); }
-		return m;
-	};
-	return {
-		hashes,
-		async hget(h, field) {
-			const m = hashes.get(h);
-			const v = m && m.get(field);
-			return v === undefined ? null : v;
-		},
-		async hset(h, field, value) {
-			const m = get(h);
-			const isNew = m.has(field) ? 0 : 1;
-			m.set(field, String(value));
-			return isNew;
-		},
-		async hgetall(h) {
-			const m = hashes.get(h);
-			if (!m) return {};
-			const out = {};
-			for (const [k, v] of m) out[k] = v;
-			return out;
-		},
-		async hincrby(h, field, by) {
-			const m = get(h);
-			const cur = m.has(field) ? parseInt(m.get(field), 10) : 0;
-			const next = cur + by;
-			m.set(field, String(next));
-			return next;
-		},
-		async hdel(h, ...fields) {
-			const m = hashes.get(h);
-			if (!m) return 0;
-			let n = 0;
-			for (const f of fields) { if (m.delete(f)) n++; }
-			return n;
-		},
-		async hexists(h, field) {
-			const m = hashes.get(h);
-			return m && m.has(field) ? 1 : 0;
-		},
-		async expire() { return 1; }
-	};
-}
 
 // The demo-lobbies shape: dynamic topic + enumeration + ownership + presence.
 function ownerLobbyModule() {
@@ -138,7 +88,7 @@ describe('live.room presence - first-joiner self delivery (real dispatch, batche
 
 	beforeEach(() => {
 		env = createTestEnv();
-		redis = makeFakeRedis();
+		redis = createRoomRedis();
 		env.platform.redis = redis;
 		published = [];
 		const origPublish = env.platform.publish;
@@ -257,8 +207,7 @@ describe('live.room presence - first-joiner self delivery (real dispatch, batche
 		unsubscribe(bob.ws, 'tbl:9:presence', { platform: env.platform });
 		await settle(50);
 
-		const rooms = redis.hashes.get('__live-rooms:game/lobby');
-		expect(rooms && rooms.get('c:tbl:9')).toBe('1');
+		expect(await redis.hget('__live-rooms:game/lobby', 'c:tbl:9')).toBe('1');
 		const upd = published.find((p) => p.topic === 'rooms-enum:game/lobby' && p.event === 'updated');
 		expect(upd).toBeDefined();
 		expect(upd.data.count).toBe(1);
@@ -281,7 +230,7 @@ describe('live.room claim barriers - a denied data subscribe settles the barrier
 
 	beforeEach(() => {
 		env = createTestEnv();
-		redis = makeFakeRedis();
+		redis = createRoomRedis();
 		env.platform.redis = redis;
 		env.register('game', ownerLobbyModule());
 		env.register('talk', plainRoomModule());

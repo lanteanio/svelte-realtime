@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { live, configureForget, _resetForget } from '../src/server.js';
 import { state, _presenceRef } from '../src/server/state.js';
-import { _clusterPresenceAcquire, _clusterPresenceRelease, _removeCursorIfDeparted } from '../src/server/presence.js';
+import { _removeCursorIfDeparted } from '../src/server/presence.js';
 import { createTestEnv } from '../src/testing.js';
 import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
+import { createRoomRedis, otherServer, roomFields } from './helpers/room-redis.js';
 
 describe('cursor samples follow room membership departures', () => {
 	let env, originalCap, clients;
@@ -90,21 +91,14 @@ describe('cursor samples follow room membership departures', () => {
 	});
 
 	it('keeps the cursor when the cluster still holds the identity on another replica', async () => {
-		let count = 1;
-		const remove = vi.fn(async () => 2);
-		env.platform.redis = {
-			hset: async () => 1,
-			hincrby: async (key, field, by) => (count += by),
-			expire: async () => 1,
-			hdel: remove
-		};
+		const redis = env.platform.redis = createRoomRedis();
+		await otherServer(redis, 'presence', 'cursor-board:one', 'alice');
 		const alice = await join('alice');
 		const bob = await watch('bob');
 		await alice.call('board/room/__cursor/move', 'one', { x: 5 });
 		alice.disconnect();
 		await vi.advanceTimersByTimeAsync(5001);
-		expect(count).toBe(1);
-		expect(remove).not.toHaveBeenCalled();
+		expect(await redis.hget('__live-presence:cursor-board:one', 'c:alice')).toBe('1');
 		expect(bob.value).toHaveLength(1);
 		expect(bob.events.some(e => e.event === 'remove')).toBe(false);
 	});
@@ -205,11 +199,12 @@ describe('cursor samples follow room membership departures', () => {
 		let entered, resume, released = 0;
 		const started = new Promise(resolve => { entered = resolve; });
 		const gate = new Promise(resolve => { resume = resolve; });
-		env.platform.redis = { hset: async () => 1, hincrby: async (key, field, by) => {
-			if (by === 1) { entered(); await gate; return 1; }
-			released++;
-			return 0;
-		}, expire: async () => 1, hdel: async () => 2 };
+		env.platform.redis = createRoomRedis();
+		env.platform.redis.state.onRoom = async (op, run) => {
+			if (op.count === 1) { entered(); await gate; }
+			else released++;
+			return run();
+		};
 		const moving = alice.call('simple/room/__cursor/move', { x: 9 }).catch(() => {});
 		await started;
 		alice.disconnect();
@@ -262,28 +257,19 @@ describe('cursor samples follow room membership departures', () => {
 	}
 
 	it('keeps cursor-only Redis counters separate from data membership', async () => {
-		const rows = new Map();
-		const field = (hash, key) => hash + ':' + key;
-		env.platform.redis = {
-			hset: async (hash, key, value) => (rows.set(field(hash, key), value), 1),
-			hsetnx: async (hash, key, value) => { const k=field(hash,key); if (rows.has(k)) return 0; rows.set(k,value); return 1; },
-			hget: async (hash, key) => rows.get(field(hash,key)) ?? null,
-			hincrby: async (hash, key, by) => { const k=field(hash,key), n=Number(rows.get(k)||0)+by; rows.set(k,n); return n; },
-			hdel: async (hash, ...keys) => keys.reduce((n,key) => n + Number(rows.delete(field(hash,key))), 0),
-			expire: async () => 1
-		};
+		const redis = env.platform.redis = createRoomRedis();
 		const { alice } = await simple();
 		await alice.call('simple/room/__cursor/move', { x: 1 });
 		env.register('roster', { room: live.room({ topic: () => 'simple-room', init: async () => [], presence: ctx => ({ name: ctx.user.id }) }) });
 		const member = env.connect({ id: 'alice' });
 		member.subscribe('roster/room/__data');
 		await vi.advanceTimersByTimeAsync(0);
-		expect(rows.get('__live-presence:simple-room:c:alice')).toBe(1);
-		expect(rows.get('__live-presence:\0cursors:simple-room:c:alice')).toBe(1);
-		expect(JSON.parse(rows.get('__live-presence:simple-room:d:alice'))).toEqual({ name: 'alice' });
+		expect(await roomFields(redis, '__live-presence:simple-room')).toEqual({ 'c:alice': '1', 'd:alice': '{"name":"alice"}' });
+		expect(await redis.hget('__live-presence:\0cursors:simple-room', 'c:alice')).toBe('1');
 		member.disconnect(); alice.disconnect();
 		await vi.advanceTimersByTimeAsync(5001);
-		expect(rows.size).toBe(0);
+		expect(await roomFields(redis, '__live-presence:simple-room')).toEqual({});
+		expect(await roomFields(redis, '__live-presence:\0cursors:simple-room')).toEqual({});
 	});
 
 
@@ -293,7 +279,12 @@ describe('cursor samples follow room membership departures', () => {
 		const ref = _presenceRef.get('\0cursors:simple-room\0alice');
 		let fail = true;
 		const deletes = [];
-		env.platform.redis = { hincrby: async () => 0, hdel: async (hash) => { deletes.push(hash); if (fail) throw Error('offline'); return 2; } };
+		env.platform.redis = createRoomRedis();
+		env.platform.redis.state.onRoom = (op, run) => {
+			if (op.mode === 'purge') deletes.push(op.hash);
+			if (fail) throw Error('offline');
+			return run();
+		};
 		configureForget({ platform: env.platform, store: { purgeUser: async () => 0 } });
 		await expect(live.forget('alice', { tenantId: null })).rejects.toBeTruthy();
 		expect(ref).toMatchObject({ cursorKey: null, cursorTopic: null, gone: true });
@@ -305,28 +296,22 @@ describe('cursor samples follow room membership departures', () => {
 	});
 
 	it('keeps a departing member sample while a cursor-only publisher remains on another replica', async () => {
-		let count = 0;
-		env.platform.redis = {
-			hset: async () => 1, hincrby: async (hash, key, by) => count += by, expire: async () => 1, hdel: async () => 2,
-			hget: async (hash, key) => hash === '__live-presence:\0cursors:cursor-board:one' && key === 'c:alice' ? '1' : null
-		};
+		const redis = env.platform.redis = createRoomRedis();
+		await otherServer(redis, 'presence', '\0cursors:cursor-board:one', 'alice');
 		const alice = await join('alice'); const cursors = await watch('bob');
 		await alice.call('board/room/__cursor/move', 'one', { x: 9 });
 		alice.disconnect(); await vi.advanceTimersByTimeAsync(5001);
-		expect(count).toBe(0);
+		expect(await roomFields(redis, '__live-presence:cursor-board:one')).toEqual({});
 		expect(cursors.value).toHaveLength(1);
 	});
 
 	it('keeps a standalone sample while the same identity owns membership on another replica', async () => {
-		let count = 0;
-		env.platform.redis = {
-			hset: async () => 1, hincrby: async (hash, key, by) => count += by, expire: async () => 1, hdel: async () => 2,
-			hget: async (hash, key) => hash === '__live-room-owner:simple-room' && key === 'n:alice' ? '1' : null
-		};
+		const redis = env.platform.redis = createRoomRedis();
+		await otherServer(redis, 'owner', 'simple-room', 'alice');
 		const { alice, cursors } = await simple();
 		await alice.call('simple/room/__cursor/move', { x: 9 });
 		alice.disconnect(); await vi.advanceTimersByTimeAsync(5001);
-		expect(count).toBe(0);
+		expect(await roomFields(redis, '__live-presence:\0cursors:simple-room')).toEqual({});
 		expect(cursors.value).toHaveLength(1);
 	});
 
@@ -358,14 +343,9 @@ describe('cursor samples follow room membership departures', () => {
 		let entered, resume, gated = false;
 		const started = new Promise(resolve => { entered = resolve; });
 		const gate = new Promise(resolve => { resume = resolve; });
-		const counts = new Map();
-		env.platform.redis = {
-			hset: async () => 1, expire: async () => 1, hdel: async () => 2,
-			hincrby: async (hash, key, by) => { const n=(counts.get(hash)||0)+by; counts.set(hash,n); return n; },
-			hget: async (hash, key) => {
-				if (hash === '__live-presence:simple-room' && !gated) { gated = true; entered(); await gate; return null; }
-				return counts.get(hash) ?? null;
-			}
+		env.platform.redis = createRoomRedis();
+		env.platform.redis.state.before = async (name, args) => {
+			if (name.startsWith('h') && args[0] === '__live-presence:simple-room' && !gated) { gated = true; entered(); await gate; }
 		};
 		const { alice, cursors } = await simple();
 		await alice.call('simple/room/__cursor/move', { x: 1 });
@@ -382,16 +362,7 @@ describe('cursor samples follow room membership departures', () => {
 
 	for (const controlLoss of ['release', 'expiry']) for (const ending of ['disconnect', 'forget']) {
 		it(`cleans a remote cursor after control ${controlLoss} when a cursor-unaware member ends by ${ending}`, async () => {
-			const hashes = new Map();
-			const hash = key => { if (!hashes.has(key)) hashes.set(key, new Map()); return hashes.get(key); };
-			env.platform.redis = {
-				hget: async (key, field) => hashes.get(key)?.get(field) ?? null,
-				hgetall: async key => Object.fromEntries(hashes.get(key) || []),
-				hset: async (key, field, value) => { hash(key).set(field, String(value)); return 1; },
-				hincrby: async (key, field, by) => { const next = Number(hash(key).get(field) || 0) + by; hash(key).set(field, String(next)); return next; },
-				hdel: async (key, ...fields) => fields.reduce((n, field) => n + Number(hashes.get(key)?.delete(field) || false), 0),
-				expire: async () => 1
-			};
+			env.platform.redis = createRoomRedis();
 			env.register('remote', {
 				members: live.room({ topic: () => 'remote-shared', init: () => [], owner: true }),
 				pointers: live.multiplayer({ topic: () => 'remote-shared', cursors: true })
@@ -403,11 +374,11 @@ describe('cursor samples follow room membership departures', () => {
 			expect(_presenceRef.get('remote-shared\0alice').cursors).toBe(false);
 			// A foreign replica acquires only shared counters and broadcasts its
 			// sample. It has no cursor ref in this process's membership map.
-			await _clusterPresenceAcquire(env.platform, '\0cursors:remote-shared', 'alice', null);
+			await otherServer(env.platform.redis, 'presence', '\0cursors:remote-shared', 'alice');
 			env.platform.publish('remote-shared:cursors', 'update', { key: 'alice', x: 5 }, { seq: false });
 			expect(cursors.value).toEqual([{ key: 'alice', x: 5 }]);
-			if (controlLoss === 'release') await _clusterPresenceRelease(env.platform, '\0cursors:remote-shared', 'alice');
-			else hashes.delete('__live-presence:\0cursors:remote-shared');
+			if (controlLoss === 'release') await otherServer(env.platform.redis, 'presence', '\0cursors:remote-shared', 'alice', 0);
+			else await env.platform.redis.del('__live-presence:\0cursors:remote-shared');
 			await _removeCursorIfDeparted(env.platform, 'remote-shared', 'alice');
 			expect(cursors.value).toHaveLength(1);
 			expect(await env.platform.redis.hget('__live-presence:\0cursors:remote-shared', 'd:alice')).toBeNull();

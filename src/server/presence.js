@@ -1,5 +1,5 @@
 // @ts-check
-import { _roomRedis, _OWNER_KEY_PREFIX } from './room-redis.js';
+import { _roomStore, _OWNER_KEY_PREFIX, _PRESENCE_KEY_PREFIX } from './room-redis.js';
 import { _presenceByTopic, _presenceRef, state } from './state.js';
 import { clearTimer, setTimer } from '../shared/runtime.js';
 import { _topicInTenant, _isSharedTopic } from './tenant.js';
@@ -8,10 +8,7 @@ import { _ownerPurge, _ownerEmit } from './room-owner.js';
 import { _maybeReplayPublish, _confirmedReplayPublish, _withReplayTopic } from './replay-routing.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import {
-	_registerRoomInstanceOps, _instTrackMemberAcquire, _instTrackMemberRelease,
-	_instFenceMemberRelease, _instCompleteFencedMemberRelease, _instRestoreFencedMemberRelease,
-	_instScrubMember, _instUpdateMemberData, _reconcileRoomInstances, _isRoomInstanceShuttingDown,
-	_INST_FLAG_PRESENCE, _INST_FLAG_CURSOR
+	_setMembership, _purgeMembership, _readRoom, _keepRow, _versioned, _registerRoomSurfaces, _isRoomInstanceShuttingDown
 } from './room-instances.js';
 import { hasPlatformCapability } from './platform-contract.js';
 import * as adapterConnection from 'svelte-adapter-uws/connection';
@@ -38,9 +35,9 @@ const _MAX_CURSOR_PUBLISHERS_PER_SOCKET = 64;
 async function _presenceIdentityActive(platform, topic, key, includeOwner = false) {
 	const ref = _presenceRef.get(topic + '\0' + key);
 	if (ref && !ref.gone) return true;
-	const store = _roomRedis(platform);
-	const redis = store?.redis;
-	if (!redis || typeof redis.hget !== 'function') return false;
+	const store = _roomStore(platform);
+	if (!store) return false;
+	const { redis } = store;
 	try {
 		if (Number(await redis.hget(store.key(_PRESENCE_KEY_PREFIX + topic), 'c:' + key)) > 0) return true;
 		return includeOwner && Number(await redis.hget(store.key(_OWNER_KEY_PREFIX + topic), 'n:' + key)) > 0;
@@ -195,22 +192,22 @@ export function _presenceRefForTest() {
  *
  * Storage layout (one Redis HASH per topic):
  *   key:    `__live-presence:{topic}`
- *   fields: 'c:{userKey}' -> integer (cluster-wide subscriber count)
+ *   fields: 'c:{userKey}' -> number of replicas holding the identity
  *           'd:{userKey}' -> JSON-stringified presence data
+ *   and the bookkeeping room-membership-script.js describes.
  *
  * Cluster semantics:
- * - First replica to take a user's count from 0->1 publishes 'join' (cluster-
- *   wide isFirst). Subsequent replicas just increment.
- * - Last replica to take a user's count from 1->0 publishes 'leave'.
+ * - The replica that adds an identity first publishes 'join', and its payload
+ *   stands while the identity stays. The one that takes the last contribution
+ *   away publishes 'leave', also when it cleans up after a dead replica.
  * - Loader returns the full HGETALL view so any replica's new subscriber sees
  *   all users from all replicas, not just the locally-attached ones.
  *
  * Per-replica refcount (multiple tabs of the same user on the same replica)
  * and grace-timer behavior stay in the existing _presenceRef Map. The cluster
  * helpers only fire at the local 0<->1 transitions, so a quick reconnect
- * burst on a single replica doesn't churn the cluster counter.
+ * burst on a single replica doesn't churn the shared count.
  */
-const _PRESENCE_KEY_PREFIX = '__live-presence:';
 const _PRESENCE_TTL_SEC = 3600;
 
 // Bound on a roster entry's serialized size after a sticky merge:
@@ -328,137 +325,47 @@ function _hasStamp(delta) {
 	return false;
 }
 
+/** @typedef {{ version?: number }} PresenceChange */
+
 /**
- * Bump the cluster-wide count for (topic, key). Returns isFirst=true when
- * this acquire took the count from 0 to 1 cluster-wide, signaling that the
- * caller should publish a 'join' event. Falls through to a no-op stub when
- * platform.redis is missing (single-replica dev path).
+ * Hold (topic, key) for this replica. `announce` runs when the identity is new
+ * in the cluster, so its 'join' has to go out; it can run again after a Redis
+ * failure, when the write is confirmed. Without `platform.redis` this replica
+ * is the whole cluster, and while Redis is away its own viewers still have to
+ * see the arrival.
  * @param {any} platform
  * @param {string} topic
  * @param {string} key
  * @param {any} data
- * @param {{ skipInstanceTrack?: boolean, isSticky?: Function | null, strict?: boolean }} [opts]
+ * @param {{ isSticky?: Function | null, announce?: (change: PresenceChange) => void }} [opts]
+ * @returns {Promise<{ isFirst: boolean }>}
  */
-export async function _clusterPresenceAcquire(platform, topic, key, data, opts = {}) {
-	const store = _roomRedis(platform);
-	const redis = store?.redis;
-	if (!redis || typeof redis.hincrby !== 'function') return { isFirst: true };
-	const hKey = store.key(_PRESENCE_KEY_PREFIX + topic);
-	const countField = 'c:' + key;
-	const dataField = 'd:' + key;
-	const isCursor = topic.startsWith(_CURSOR_CONTROL_PREFIX);
-	const flag = isCursor ? _INST_FLAG_CURSOR : _INST_FLAG_PRESENCE;
-	let serialized;
-	try { serialized = JSON.stringify(data); } catch { serialized = 'null'; }
-	try {
-		// Write the data field BEFORE bumping the count. A concurrent
-		// `_clusterPresenceList` (e.g. the same user's own :presence stream
-		// loader racing the data stream's acquire) reads data fields only;
-		// if HINCRBY ran first the loader could observe a count without a
-		// data field and return an empty roster, missing the user's own
-		// entry. Writing data first guarantees the loader sees the entry
-		// as soon as the count is visible.
-		//
-		// Never over a live member's row, though: the sticky fields (selection,
-		// locks) are merged into it, and a second tab landing on another
-		// replica would erase them. The first acquirer's payload stands while
-		// the member stays, as it does for a second tab on one replica.
-		const wrote = typeof redis.hsetnx === 'function'
-			? await redis.hsetnx(hKey, dataField, serialized)
-			: (await redis.hset(hKey, dataField, serialized), 1);
-		const count = await redis.hincrby(hKey, countField, 1);
-		if (count === 1) {
-			// A fresh member. A row this acquire did not write is left from an
-			// earlier membership whose delete failed, sticky fields and all.
-			if (!wrote) { try { await redis.hset(hKey, dataField, serialized); } catch { /* best-effort after hincrby */ } }
-			try { await redis.expire(hKey, _PRESENCE_TTL_SEC); } catch { /* best-effort */ }
-			if (!opts.skipInstanceTrack) {
-				await _instTrackMemberAcquire(platform, topic, key, flag, {
-					data, cursorPublisher: isCursor, isSticky: opts.isSticky ?? null
-				});
-			}
-			return { isFirst: true };
-		}
-		// Refresh TTL on activity so the hash doesn't expire under a busy room.
-		try { await redis.expire(hKey, _PRESENCE_TTL_SEC); } catch { /* best-effort */ }
-		if (!opts.skipInstanceTrack) {
-			await _instTrackMemberAcquire(platform, topic, key, flag, {
-				data, cursorPublisher: isCursor, isSticky: opts.isSticky ?? null
-			});
-		}
-		return { isFirst: false };
-	} catch (err) {
-		if (opts.strict) throw err;
-		if (!opts.skipInstanceTrack) {
-			await _instTrackMemberAcquire(platform, topic, key, flag, {
-				data, cursorPublisher: isCursor, isSticky: opts.isSticky ?? null, failed: true
-			});
-		}
-		// Redis blip: treat as first so we publish a join. Worst case a duplicate
-		// 'join' merges idempotently by key on the client.
-		return { isFirst: true };
-	}
+export async function _clusterPresenceAcquire(platform, topic, key, data, { isSticky, announce } = {}) {
+	let row;
+	try { row = JSON.stringify(data) ?? 'null'; } catch { row = 'null'; }
+	const reply = await _setMembership(platform, 'presence', topic, key, 1, {
+		data: row, isSticky,
+		announce: announce && ((reply) => { if (reply[1] === 'first') announce({ version: reply[3] }); })
+	});
+	if (!reply) announce?.({});
+	return { isFirst: !reply || reply[1] === 'first' };
 }
 
 /**
- * Decrement the cluster-wide count for (topic, key). Returns isLast=true when
- * this release took the count from 1 to 0 cluster-wide, signaling that the
- * caller should publish a 'leave' event. Falls through to isLast=true when
- * platform.redis is missing (single-replica dev path treats every grace-timer
- * expiry as the final leave).
+ * Let go of (topic, key). `announce` runs when no replica holds the identity
+ * any more, so its 'leave' has to go out, with the same exceptions as above.
  * @param {any} platform
  * @param {string} topic
  * @param {string} key
- * @param {{ skipInstanceTrack?: boolean, strict?: boolean }} [opts]
+ * @param {{ announce?: (change: PresenceChange) => void }} [opts]
+ * @returns {Promise<{ isLast: boolean }>}
  */
-export async function _clusterPresenceRelease(platform, topic, key, opts = {}) {
-	const store = _roomRedis(platform);
-	const redis = store?.redis;
-	if (!redis || typeof redis.hincrby !== 'function') return { isLast: true };
-	const hKey = store.key(_PRESENCE_KEY_PREFIX + topic);
-	const countField = 'c:' + key;
-	const dataField = 'd:' + key;
-	const isCursor = topic.startsWith(_CURSOR_CONTROL_PREFIX);
-	const flag = isCursor ? _INST_FLAG_CURSOR : _INST_FLAG_PRESENCE;
-	/** @type {{ status: 'skip' | 'claimed' | 'fenced' | 'error', instId?: string, error?: unknown }} */
-	let fence = { status: 'skip' };
-	if (!opts.skipInstanceTrack) {
-		fence = await _instFenceMemberRelease(platform, topic, key, flag);
-		if (fence.status === 'fenced') return { isLast: false, fenced: true };
-		if (fence.status === 'error') {
-			if (opts.strict) throw fence.error;
-			await _instTrackMemberRelease(platform, topic, key, flag, { failed: true });
-			return { isLast: true };
-		}
-	}
-	let canonicalCommitted = false;
-	try {
-		const count = await redis.hincrby(hKey, countField, -1);
-		canonicalCommitted = true;
-		if (count <= 0) {
-			try { await redis.hdel(hKey, countField, dataField); } catch { /* best-effort after hincrby */ }
-			if (fence.status === 'claimed') await _instCompleteFencedMemberRelease(platform, topic, key, flag, /** @type {string} */ (fence.instId));
-			else if (!opts.skipInstanceTrack) await _instTrackMemberRelease(platform, topic, key, flag);
-			return { isLast: true };
-		}
-		if (fence.status === 'claimed') await _instCompleteFencedMemberRelease(platform, topic, key, flag, /** @type {string} */ (fence.instId));
-		else if (!opts.skipInstanceTrack) await _instTrackMemberRelease(platform, topic, key, flag);
-		return { isLast: false };
-	} catch (err) {
-		if (!canonicalCommitted) {
-			if (fence.status === 'claimed') {
-				await _instRestoreFencedMemberRelease(platform, topic, key, flag, /** @type {string} */ (fence.instId));
-			}
-			if (opts.strict) throw err;
-			if (!opts.skipInstanceTrack) await _instTrackMemberRelease(platform, topic, key, flag, { failed: true });
-			// Redis blip: assume last so we publish a leave. A late observer reading
-			// HGETALL might still see the stale field until the next acquire or
-			// recovery resync reconciles it.
-			return { isLast: true };
-		}
-		if (opts.strict) throw err;
-		return { isLast: true };
-	}
+export async function _clusterPresenceRelease(platform, topic, key, { announce } = {}) {
+	const reply = await _setMembership(platform, 'presence', topic, key, 0, {
+		announce: announce && ((reply) => { if (reply[1] === 'last') announce({ version: reply[3] }); })
+	});
+	if (!reply) announce?.({});
+	return { isLast: !reply || reply[1] === 'last' };
 }
 
 /**
@@ -543,7 +450,6 @@ export async function _purgePresenceUser(platform, tenantId, userId, publishLeav
 		ref.cursorKey = null;
 		ref.cursorTopic = null;
 		ref.erasure ??= { presenceDone: false, ownerDone: false, ownerUnconfirmed: false, pending: null };
-		_instScrubMember(ref.platform || platform, storageTopic, matchKey);
 		targets.push({ refKey, ref, topic, storageTopic, cursorPublisher, key: matchKey });
 	}
 	let removed = 0;
@@ -565,16 +471,8 @@ export async function _purgePresenceUser(platform, tenantId, userId, publishLeav
 				let incomplete = false;
 				if (!progress.presenceDone) {
 					try {
-						const store = _roomRedis(storagePlatform);
-						const redis = store?.redis;
-						if (redis && typeof redis.hincrby === 'function') {
-							// HDEL is idempotent even if Redis applied a previous attempt
-							// whose response never reached this process.
-							const count = await redis.hdel(store.key(_PRESENCE_KEY_PREFIX + storageTopic), 'c:' + key, 'd:' + key);
-							if (!Number.isSafeInteger(count) || count < 0) throw new Error('Presence erasure was not confirmed');
-							await _instTrackMemberRelease(storagePlatform, storageTopic, key, cursorPublisher ? _INST_FLAG_CURSOR : _INST_FLAG_PRESENCE, { strict: true });
-						}
-						if (!cursorPublisher) await publish(topic + ':presence', 'leave', { key }, UNSEQUENCED);
+						const erased = _roomStore(storagePlatform) ? await _purgeMembership(storagePlatform, 'presence', storageTopic, key) : null;
+						if (!cursorPublisher) await publish(topic + ':presence', 'leave', _versioned(publishPlatform, { key }, erased?.[3]), UNSEQUENCED);
 						await publish(topic + ':cursors', 'remove', { key }, UNSEQUENCED);
 						progress.presenceDone = true;
 					} catch { incomplete = true; }
@@ -594,7 +492,7 @@ export async function _purgePresenceUser(platform, tenantId, userId, publishLeav
 							let published;
 							_ownerEmit(topic, tenantId, announcement, (wireTopic, event, data, options) => {
 								published = Promise.resolve().then(() => send(wireTopic, event, data, options));
-							});
+							}, publishPlatform);
 							const receipt = await published;
 							if (receipt?.outcome && receipt.outcome !== 'committed') {
 								if (receipt.persisted === true) progress.ownerUnconfirmed = 'delivery';
@@ -662,35 +560,33 @@ export function _presenceRosterEntry(key, data, isSticky) {
  * on recovery instead of serving an empty roster as authoritative).
  * @param {any} platform
  * @param {string} topic
- * @returns {Promise<{ list: Array<{ key: string, data: any }>, failed: boolean }>}
+ * @returns {Promise<{ list: Array<{ key: string, data: any }>, version: number, failed: boolean }>}
  */
 export async function _clusterPresenceRead(platform, topic) {
-	const store = _roomRedis(platform);
-	const redis = store?.redis;
-	if (!redis || typeof redis.hgetall !== 'function') {
+	if (!_roomStore(platform)) {
 		const roster = _presenceByTopic.get(topic);
-		const out = [];
+		const list = [];
 		if (roster) {
 			for (const [key, ref] of roster) {
-				if (ref.data != null) out.push({ key, data: ref.data });
+				if (ref.data != null) list.push({ key, data: ref.data });
 			}
 		}
-		return { list: out, failed: false };
+		return { list, version: 0, failed: false };
 	}
-	const hKey = store.key(_PRESENCE_KEY_PREFIX + topic);
 	try {
-		await _reconcileRoomInstances(platform, topic);
-		const all = await redis.hgetall(hKey);
-		const out = [];
+		const all = await _readRoom(platform, 'presence', topic, async (redis, hash) => {
+			const value = await redis.hgetall(hash);
+			return { index: value['@'], changes: value['+'], value: value['#'] ? value : {} };
+		});
+		const list = [];
 		for (const field of Object.keys(all)) {
 			if (field.length < 3 || field[0] !== 'd' || field[1] !== ':') continue;
-			const key = field.slice(2);
-			try { out.push({ key, data: JSON.parse(all[field]) }); }
+			try { list.push({ key: field.slice(2), data: JSON.parse(all[field]) }); }
 			catch { /* skip corrupt entry */ }
 		}
-		return { list: out, failed: false };
+		return { list, version: Number(all['#']) || 0, failed: false };
 	} catch {
-		return { list: [], failed: true };
+		return { list: [], version: 0, failed: true };
 	}
 }
 
@@ -734,12 +630,10 @@ export async function _clusterPresenceList(platform, topic) {
  * @returns {string | null | Promise<string | null>} why the delta's new values were refused, or null
  */
 export function _clusterPresenceMerge(platform, topic, key, delta) {
-	const store = _roomRedis(platform);
-	const redis = store?.redis;
+	const store = _roomStore(platform);
 	const refKey = topic + '\0' + key;
-	// Same test `_clusterPresenceList` uses to pick the roster it serves.
-	if (!redis || typeof redis.hgetall !== 'function') return _localPresenceMerge(refKey, delta, true);
-	return _mergeRedisPresenceRoster(redis, store.key(_PRESENCE_KEY_PREFIX + topic), key, delta, refKey);
+	if (!store) return _localPresenceMerge(refKey, delta, true);
+	return _mergeRedisPresenceRoster(store.redis, store.key(_PRESENCE_KEY_PREFIX + topic), key, delta, refKey);
 }
 
 /**
@@ -758,11 +652,9 @@ async function _mergeRedisPresenceRoster(redis, hKey, key, delta, refKey) {
 	// other replicas' fields and cap decisions, only for this membership.
 	if (ref && !ref.gone && _presenceRef.get(refKey) === ref) {
 		if (result?.row !== undefined) {
-			try {
-				ref.data = JSON.parse(result.row);
-				const sep = refKey.lastIndexOf('\0');
-				if (sep > 0) _instUpdateMemberData(ref.platform, refKey.slice(0, sep), refKey.slice(sep + 1), ref.data);
-			} catch { /* keep the last valid payload */ }
+			try { ref.data = JSON.parse(result.row); } catch { /* keep the last valid payload */ }
+			const sep = refKey.lastIndexOf('\0');
+			_keepRow(ref.platform, 'presence', refKey.slice(0, sep), refKey.slice(sep + 1), result.row);
 		} else {
 			_localPresenceMerge(refKey, delta, true);
 		}
@@ -815,57 +707,44 @@ function _localPresenceMerge(refKey, delta, stamps) {
 async function _redisPresenceMerge(redis, hKey, key, delta, ref, refKey) {
 	const dataField = 'd:' + key;
 	const countField = 'c:' + key;
-	// Preferred path: a compare-and-set gated on the count field, so a
+	// A compare-and-set gated on the count field, so a
 	// concurrent release cannot leave a phantom data row behind and a
 	// concurrent merge from another replica is never overwritten.
-	if (typeof redis.eval === 'function') {
-		try {
-			// The row this replica last wrote or saw for the member saves the
-			// read on the usual path; a stale one costs one more round.
-			let raw = ref && typeof ref.row === 'string' ? ref.row : await redis.hget(hKey, dataField);
-			for (let attempt = 0; attempt < _PRESENCE_MERGE_ATTEMPTS; attempt++) {
-				if (ref && (ref.gone || _presenceRef.get(refKey) !== ref)) return null;
-				if (raw == null) return null; // no live entry yet: nothing to carry the field
-				const { row, refused } = _mergePresenceRow(raw, delta);
-				// Even an unchanged row or a refusal must validate the cached
-				// input: another replica may have added, removed or replaced fields.
-				const res = await redis.eval(
-					_PRESENCE_MERGE_SCRIPT, 1, hKey, countField, dataField,
-					raw, row, String(_PRESENCE_TTL_SEC)
-				);
-				if (Array.isArray(res)) {
-					raw = res.length > 1 ? String(res[1]) : null;
-					continue;
-				}
-				if (ref && !ref.gone && _presenceRef.get(refKey) === ref) {
-					ref.row = Number(res) === 1 ? row : null;
-				}
-				return Number(res) === 1 ? { row, refused } : null;
-			}
-			return null;
-		} catch { return null; }
-	}
-	// Fallback for a redis without scripting: read, merge, then re-check the
-	// count still exists right before the write to narrow the same race.
-	if (typeof redis.hget !== 'function') return null;
 	try {
-		const raw = await redis.hget(hKey, dataField);
-		if (raw == null) return null; // no live entry yet: nothing to carry the field
-		const { row, refused } = _mergePresenceRow(raw, delta);
-		if (row === raw) return { row, refused };
-		if (typeof redis.hexists === 'function' && !(await redis.hexists(hKey, countField))) return null;
-		if (ref && (ref.gone || _presenceRef.get(refKey) !== ref)) return null;
-		await redis.hset(hKey, dataField, row);
-		try { await redis.expire(hKey, _PRESENCE_TTL_SEC); } catch { /* best-effort */ }
-		return { row, refused };
+		// The row this replica last wrote or saw for the member saves the
+		// read on the usual path; a stale one costs one more round.
+		let raw = ref && typeof ref.row === 'string' ? ref.row : await redis.hget(hKey, dataField);
+		for (let attempt = 0; attempt < _PRESENCE_MERGE_ATTEMPTS; attempt++) {
+			if (ref && (ref.gone || _presenceRef.get(refKey) !== ref)) return null;
+			if (raw == null) return null; // no live entry yet: nothing to carry the field
+			const { row, refused } = _mergePresenceRow(raw, delta);
+			// Even an unchanged row or a refusal must validate the cached
+			// input: another replica may have added, removed or replaced fields.
+			const res = await redis.eval(
+				_PRESENCE_MERGE_SCRIPT, 1, hKey, countField, dataField,
+				raw, row, String(_PRESENCE_TTL_SEC)
+			);
+			if (Array.isArray(res)) {
+				raw = res.length > 1 ? String(res[1]) : null;
+				continue;
+			}
+			if (ref && !ref.gone && _presenceRef.get(refKey) === ref) {
+				ref.row = Number(res) === 1 ? row : null;
+			}
+			return Number(res) === 1 ? { row, refused } : null;
+		}
+		return null;
 	} catch { return null; }
 }
 
-_registerRoomInstanceOps({
-	presenceAcquire: _clusterPresenceAcquire,
-	presenceRelease: _clusterPresenceRelease,
-	presenceRead: _clusterPresenceRead,
-	presenceRosterEntry: _presenceRosterEntry,
-	removeCursorIfDeparted: _removeCursorIfDeparted,
-	ownerReplayPublisher: _ownerReplayPublisher
+_registerRoomSurfaces({
+	readPresence: async (/** @type {any} */ platform, /** @type {string} */ topic, /** @type {{ isSticky: any }} */ { isSticky }) => {
+		const { list, version, failed } = await _clusterPresenceRead(platform, topic);
+		return { value: isSticky ? list.map((entry) => _presenceRosterEntry(entry.key, entry.data, isSticky)) : list, version, failed };
+	},
+	removeCursor: _removeCursorIfDeparted,
+	emitOwner(/** @type {any} */ platform, /** @type {string} */ topic, /** @type {string | null} */ tenantId, /** @type {any} */ change) {
+		const publish = _ownerReplayPublisher(platform);
+		if (publish) _ownerEmit(topic, tenantId, change, publish, platform);
+	}
 });

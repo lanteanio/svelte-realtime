@@ -14,14 +14,26 @@ export function _roomRedis(platform) {
 		: { redis: client, key: rawKey };
 }
 
-// Owner and directory reads and writes must agree on whether to use the
-// shared store or the local Map, even for partial Redis implementations.
+let _warned = false;
+
+// Rosters, owners and lobbies are shared when the client can run scripts in a
+// pipeline, as every ioredis client can. Reads and writes have to agree on it.
 /** @param {any} platform */
-export function _roomHashStore(platform) {
+export function _roomStore(platform) {
 	const store = _roomRedis(platform);
-	const r = store?.redis;
-	return r && typeof r.hincrby === 'function' && typeof r.hgetall === 'function'
-		&& typeof r.hdel === 'function' && typeof r.hget === 'function' ? store : null;
+	if (!store) return null;
+	const { redis } = store;
+	if (typeof redis.eval === 'function' && typeof redis.pipeline === 'function' && typeof redis.hgetall === 'function') return store;
+	if (!_warned) {
+		_warned = true;
+		console.warn(
+			'[svelte-realtime] platform.redis cannot run scripts in a pipeline, so rooms are not shared between servers. Assign the extensions Redis client or an ioredis client.\n' +
+			'  See: https://svti.me/presence'
+		);
+	}
+	return null;
 }
 
+export const _PRESENCE_KEY_PREFIX = '__live-presence:';
 export const _OWNER_KEY_PREFIX = '__live-room-owner:';
+export const _ROOMS_KEY_PREFIX = '__live-rooms:';
