@@ -1,6 +1,6 @@
 # Cron scheduling
 
-Use `live.cron()` to run server-side functions on a schedule and publish results to a topic.
+Use `live.cron()` to run server-side functions on a schedule and publish results to a topic. It has to be exported by name in [a form that the build finds](vite.md#which-exports-count).
 
 ```js
 import { live } from 'svelte-realtime/server';

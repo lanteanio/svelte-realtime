@@ -2354,6 +2354,12 @@ Some development logs include the original error from an application hook, store
 - Message pattern: <code>[svelte-realtime] shortCodes() called without a secret: using a per-process random key.\n  Codes will change on restart and differ across cluster instances until you set one.\n  Pass a stable operator secret:  shortCodes({ secret: process.env.CODE_SECRET })\n  See: https://svti.me/short-codes</code>
 - [src/server.js](../src/server.js) (`console.warn`)
 
+<a id="diagnostic-console-4d16015e71894989"></a>
+### <code>console-4d16015e71894989</code>
+
+- Message pattern: <code>[svelte-realtime] &lt;filePath&gt;: export '&lt;name&gt;' &lt;reason&gt; - skipped\n  See: https://svti.me/rpc</code>
+- [src/vite/scanner.js](../src/vite/scanner.js) (`console.warn`)
+
 <a id="diagnostic-console-4f139a7bdaca135d"></a>
 ### <code>console-4f139a7bdaca135d</code>
 
@@ -2768,12 +2774,6 @@ Some development logs include the original error from an application hook, store
 
 - Message pattern: <code>[svelte-realtime] offline.beforeReplay threw, so the call is dropped as STALE, with the error as the cause of its rejection.&lt;value&gt;</code>
 - [src/client/misc.js](../src/client/misc.js) (`console.warn`)
-
-<a id="diagnostic-console-dee38e08bf4e5342"></a>
-### <code>console-dee38e08bf4e5342</code>
-
-- Message pattern: <code>[svelte-realtime] &lt;filePath&gt;: export '&lt;name&gt;' contains characters not allowed in RPC paths (only a-z, A-Z, 0-9, _ are valid) - skipped\n  See: https://svti.me/rpc</code>
-- [src/vite/scanner.js](../src/vite/scanner.js) (`console.warn`)
 
 <a id="diagnostic-console-df1ed4197e239b8e"></a>
 ### <code>console-df1ed4197e239b8e</code>

@@ -2,7 +2,7 @@
 
 Use `live.effect` to run a server-side handler whenever a source topic
 publishes. The publisher doesn't wait for the handler. An effect has no
-output topic for clients to subscribe to. [Source gap notices](delta-sync.md#external-change-source-gaps)
+output topic for clients to subscribe to. It has to be exported by name in [a form that the build finds](vite.md#which-exports-count). [Source gap notices](delta-sync.md#external-change-source-gaps)
 never trigger effects.
 
 ```js

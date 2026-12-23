@@ -1,7 +1,7 @@
 // @ts-check
 import { parse } from '@babel/parser';
 import { _warnedExports } from './source-cache.js';
-import { _skipNonCode, _readStringLiteral, _hideNonCodeExports, _rememberScan, _locate } from './scanner.js';
+import { _skipNonCode, _readStringLiteral, _hideNonCodeExports, _isStubName, _isValidExportName, _rememberScan, _locate } from './scanner.js';
 import { _parseCallbackSignature, _splitParams } from './extract-types.js';
 import { _validSegmentReVite } from './patterns.js';
 import { _MULTIPLAYER_NAMESPACE_MEMBERS } from '../shared/multiplayer-members.js';
@@ -1805,7 +1805,7 @@ const _COMPLETED_DECLARATIONS = new Set([..._STREAM_KINDS, 'room', 'multiplayer'
 const _TRANSPARENT_SYNTAX = new Set(['ParenthesizedExpression', 'TSAsExpression', 'TSTypeAssertion', 'TSSatisfiesExpression', 'TSNonNullExpression', 'TSInstantiationExpression']);
 
 /** @param {any} node */
-function _unwrapTypedExpression(node) {
+export function _unwrapTypedExpression(node) {
 	while (node && _TRANSPARENT_SYNTAX.has(node.type)) node = node.expression;
 	return node;
 }
@@ -1824,6 +1824,48 @@ function _inlineLiveCallName(call) {
 		if (root?.type === 'Identifier' && root.name === 'live') return 'webhook';
 	}
 	return null;
+}
+
+/**
+ * The callee of a `live` call in the form the patterns look for.
+ * @param {any} call @param {string} kind
+ */
+function _plainCallee(call, kind) {
+	if (kind === 'live' || kind === 'pipe') return kind;
+	const callee = _unwrapTypedExpression(call.callee);
+	return _unwrapTypedExpression(callee.object).type === 'MemberExpression' ? 'live.webhooks.' + callee.property.name : 'live.' + kind;
+}
+
+/** Whether nothing but the server runs what this call declares: a schedule, an effect or an outbound webhook. @param {any} call */
+function _isJob(call) {
+	const kind = _inlineLiveCallName(call);
+	return kind === 'cron' || kind === 'effect' || (kind === 'webhook' && _plainCallee(call, kind).endsWith('.outbound'));
+}
+
+/**
+ * The jobs that evaluating an expression declares. Functions run later, and
+ * what an application's own function makes of a job is up to that function.
+ * @param {any} expression @param {ReturnType<typeof _moduleNames>} names
+ */
+function _jobsIn(expression, { bindings, several }) {
+	/** @type {Set<any>} */
+	const jobs = new Set();
+	const seen = new Set();
+	/** @param {any} node */
+	const visit = (node) => {
+		if (Array.isArray(node)) { for (const child of node) visit(child); return; }
+		if (typeof node?.type !== 'string' || seen.has(node) || node.type.endsWith('Function') || node.type.endsWith('FunctionExpression') || node.type === 'ObjectMethod' || node.type.startsWith('Class')) return;
+		seen.add(node);
+		if (node.type === 'Identifier') visit(bindings.get(node.name) ?? several.get(node.name));
+		else if (node.type === 'MemberExpression') visit(node.object);
+		else if (node.type === 'CallExpression') {
+			if (_isJob(node)) jobs.add(node);
+			else if (_inlineLiveCallName(node) !== null) visit(node.arguments);
+		} else if (node.type === 'ObjectProperty') visit(node.value);
+		else for (const key in node) if (key !== 'loc' && key !== 'typeAnnotation' && typeof node[key] === 'object') visit(node[key]);
+	};
+	visit(expression);
+	return jobs;
 }
 
 /**
@@ -1929,6 +1971,10 @@ function _moduleNames(body) {
 	const bindings = new Map();
 	/** @type {Map<string, ImportedName>} */
 	const imports = new Map();
+	/** Names that hold nothing until something assigns them. */
+	const unset = new Set();
+	/** Functions declared by name. */
+	const functions = new Set();
 	for (const statement of body) {
 		if (statement.type === 'ImportDeclaration' && statement.importKind !== 'type') {
 			for (const spec of statement.specifiers) {
@@ -1940,9 +1986,12 @@ function _moduleNames(body) {
 			continue;
 		}
 		const declaration = statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement;
-		if (declaration?.type !== 'VariableDeclaration' || declaration.kind !== 'const') continue;
+		if (declaration?.type === 'FunctionDeclaration' && declaration.id) functions.add(declaration.id.name);
+		if (declaration?.type !== 'VariableDeclaration') continue;
 		for (const { id, init } of declaration.declarations) {
-			if (id.type === 'Identifier' && init) bindings.set(id.name, init);
+			if (id.type !== 'Identifier') continue;
+			if (!init) unset.add(id.name);
+			else if (declaration.kind === 'const') bindings.set(id.name, init);
 		}
 	}
 	/** @type {Map<string, any[]>} */
@@ -1951,7 +2000,7 @@ function _moduleNames(body) {
 		if (values.length === 1 && values[0]) bindings.set(name, values[0]);
 		else if (values.length > 1) several.set(name, values);
 	}
-	return { bindings, imports, several };
+	return { bindings, imports, several, unset, functions };
 }
 
 /** @typedef {{ from: string, name: string }} ImportedName */
@@ -1992,14 +2041,103 @@ function _possibleValues(expression, names) {
 	return found;
 }
 
+/** The last module parsed. The registry reads its loading plan off the tree that the declarations were read from. */
+let _lastParsed = { source: '', body: /** @type {any[] | null} */ (null) };
+
 /** @param {string} source @returns {any[] | null} */
 function _parseModule(source) {
+	if (_lastParsed.source === source) return _lastParsed.body;
+	let body = null;
 	try {
-		return parse(source, {
+		body = parse(source, {
 			sourceType: 'module', attachComment: false, createParenthesizedExpressions: true,
 			plugins: ['typescript', 'decorators-legacy']
 		}).program.body;
-	} catch { return null; }
+	} catch {}
+	_lastParsed = { source, body };
+	return body;
+}
+
+/** @typedef {{ name: string, local: string, init: any, settled: boolean, statement: any, nameEnd: number }} ExportedValue */
+
+/**
+ * The values that a module exports by name: `export const a = 1`, each further
+ * name of such a line, and `export { a as b }` for a name of the module.
+ * `settled` says that the name never holds another value, `nameEnd` where the
+ * name ends in its declaration, 0 in a list.
+ * @param {any[]} body @param {ReturnType<typeof _moduleNames>} names
+ * @returns {ExportedValue[]}
+ */
+function _exportedNames(body, { bindings, unset }) {
+	/** @type {ExportedValue[]} */
+	const listed = [];
+	/** @type {ExportedValue[]} */
+	const declared = [];
+	for (const statement of body) {
+		if (statement.type !== 'ExportNamedDeclaration' || statement.exportKind === 'type' || statement.source) continue;
+		if (statement.declaration?.type === 'VariableDeclaration') {
+			for (const { id, init } of statement.declaration.declarations) {
+				if (id.type !== 'Identifier' || !init) continue;
+				const own = statement.declaration.kind === 'const' ? init : bindings.get(id.name);
+				declared.push({ name: id.name, local: id.name, init: own ?? init, settled: own !== undefined, statement, nameEnd: id.start + id.name.length });
+			}
+		}
+		for (const spec of statement.specifiers) {
+			if (spec.type !== 'ExportSpecifier' || spec.exportKind === 'type') continue;
+			const init = bindings.get(spec.local.name);
+			if (init && !unset.has(spec.local.name)) listed.push({ name: spec.exported.name ?? spec.exported.value, local: spec.local.name, init, settled: true, statement, nameEnd: 0 });
+		}
+	}
+	return [...declared, ...listed];
+}
+
+/**
+ * The exports that `_exportedNames` cannot give one value: a variable that is
+ * assigned later or more than once, and the parts of a pattern.
+ * @param {any[]} body @param {ReturnType<typeof _moduleNames>} names
+ */
+function _openExports(body, { bindings, several, unset }) {
+	/** @type {Array<{ name: string, value: any, part?: boolean }>} */
+	const found = [];
+	/** @param {string} name @param {string} local */
+	const add = (name, local) => {
+		if (several.has(local)) found.push({ name, value: several.get(local) });
+		else if (unset.has(local)) found.push({ name, value: bindings.get(local) });
+	};
+	for (const statement of body) {
+		if (statement.type !== 'ExportNamedDeclaration' || statement.exportKind === 'type' || statement.source) continue;
+		if (statement.declaration?.type === 'VariableDeclaration') for (const { id, init } of statement.declaration.declarations) {
+			if (id.type === 'Identifier') add(id.name, id.name);
+			else _patternNames(id, name => found.push({ name, value: [init, id], part: true }));
+		}
+		for (const spec of statement.specifiers) if (spec.type === 'ExportSpecifier') add(spec.exported.name ?? spec.exported.value, spec.local.name);
+	}
+	return found;
+}
+
+/**
+ * The expression that each exported name of a module stands for, or null when
+ * the module does not parse.
+ * @param {string} source
+ */
+export function _exportInitializers(source) {
+	const body = _parseModule(source);
+	if (!body) return null;
+	const names = _moduleNames(body), { bindings } = names;
+	return new Map(_exportedNames(body, names).map(({ name, init }) => [name, _followNames(init, bindings)]));
+}
+
+/** What a name of the module stands for, through other names. @param {any} expression @param {Map<string, any>} bindings */
+function _followNames(expression, bindings) {
+	let value = _unwrapTypedExpression(expression);
+	// A longer chain would repeat a name.
+	for (let left = bindings.size; value?.type === 'Identifier' && left > 0 && bindings.has(value.name); left--) value = _unwrapTypedExpression(bindings.get(value.name));
+	return value;
+}
+
+/** Forget the tree of the last module. */
+export function _forgetParsed() {
+	_lastParsed = { source: '', body: null };
 }
 
 /**
@@ -2049,6 +2187,9 @@ export function _moduleExports(source) {
 
 /** @typedef {{ from: number, to: number, start?: number, end?: number, prefix?: string }} StreamEdit */
 
+/** A declaration as the patterns find it, up to the opening parenthesis. */
+const _PLAIN_DECLARATION_RE = /^\s*=\s*(?:live(?:\.\w+)*|pipe)\s*\($/;
+
 /** Does the module import from the app, and export such a name or a wrapped one? @param {string} source */
 function _mayExportImport(source) {
 	return /\bfrom\s*['"](?!svelte-realtime)/.test(source)
@@ -2057,22 +2198,81 @@ function _mayExportImport(source) {
 }
 
 /**
- * Use the same parse for wrapper, transport and default-export checks.
- * Skip parsing plain streams and modules containing only ordinary RPCs.
+ * Which call of an export the scanners get to see: the declaration inside
+ * wrappers that keep its kind, otherwise the outermost call. Null stands for a
+ * namespace that a deprecated export keeps from clients, undefined for a value
+ * that is no `live` call.
+ * @param {any} init @param {any} call @param {string | null} kind @param {string[]} wrappers @param {Map<string, any>} bindings
+ */
+function _shownCall(init, call, kind, wrappers, bindings) {
+	const quiet = wrappers.every(name => name === 'public' || name === 'deprecate');
+	if (kind !== null) {
+		if (kind === 'upload' || wrappers.length === 0 || (quiet && (kind === 'binary' || _isJob(call)))) return call;
+		if (_STREAM_KINDS.has(kind) && !wrappers.includes('live') && !wrappers.includes('volatile')) return call;
+		if (_NON_CALLABLE_KINDS.has(kind) && !_isJob(call) && wrappers.includes('deprecate')) return null;
+	}
+	const outer = _followNames(init, bindings);
+	return _inlineLiveCallName(outer) === null ? undefined : outer;
+}
+
+const _SETTLED_VALUES = new Set(['ArrowFunctionExpression', 'FunctionExpression', 'ObjectExpression', 'ArrayExpression']);
+
+/**
+ * What an expression stands for, through names, keys and indexes of the module.
+ * `open` holds what it is taken from when only running the module tells which
+ * part it is. Nothing at all means that another file or function decides.
+ * @param {any} node @param {ReturnType<typeof _moduleNames>} names @param {number} [left]
+ * @returns {{ value?: any, open?: any }}
+ */
+function _behind(node, names, left = 100) {
+	const value = _unwrapTypedExpression(node);
+	if (!value || left === 0) return {};
+	if (value.type === 'Identifier') {
+		if (names.bindings.has(value.name)) return _behind(names.bindings.get(value.name), names, left - 1);
+		if (names.several.has(value.name)) return { open: names.several.get(value.name) };
+		return names.functions.has(value.name) ? { value } : {};
+	}
+	if (value.type === 'AwaitExpression') return _behind(value.argument, names, left - 1);
+	if (value.type === 'CallExpression') return _inlineLiveCallName(value) === null ? {} : { value };
+	if (_SETTLED_VALUES.has(value.type)) return { value };
+	if (value.type !== 'MemberExpression' && value.type !== 'OptionalMemberExpression') return { open: value };
+	const from = _behind(value.object, names, left - 1), holder = from.value;
+	if (holder?.type !== 'ObjectExpression' && holder?.type !== 'ArrayExpression') return from.open ? from : {};
+	/** @param {any} key @param {boolean} computed */
+	const text = (key, computed) => (key.type === 'Identifier' && !computed ? key.name : key.type === 'StringLiteral' || key.type === 'NumericLiteral' ? String(key.value) : null);
+	const key = text(value.property, value.computed);
+	const parts = holder.elements ?? holder.properties;
+	if (key === null || parts.some((/** @type {any} */ part) => part?.type === 'SpreadElement' || (part?.computed && text(part.key, true) === null))) return { open: holder };
+	if (holder.elements) return holder.elements[Number(key)] ? _behind(holder.elements[Number(key)], names, left - 1) : {};
+	const part = holder.properties.findLast((/** @type {any} */ each) => text(each.key, each.computed) === key);
+	return !part ? {} : part.type === 'ObjectMethod' ? { value: part } : _behind(part.value, names, left - 1);
+}
+
+/** Can the module export the upload, binary function or stream of another one? @param {string} source */
+function _mayHoldEndpoint(source) {
+	return /\b(?:live\s*\.\s*(?:public|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock|binary)|pipe|upload)\b/.test(source)
+		|| _mayExportImport(source);
+}
+
+/**
+ * Read the exports of a live module: what each declares, and how to show it to
+ * the scanners in the one form that they look for.
  * @param {string} source
  * @param {string} [file]
  */
 function _inspectExports(source, file) {
-	const wrapped = /\b(?:live\s*\.\s*(?:public|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock)|pipe)\b/.test(source)
-		&& /\blive\s*\.\s*(?:stream|derived|channel|aggregate|flag|doc|map|array|smooth|public)\b/.test(source);
-	// Parentheses or comments can separate live, the dot and upload.
-	const possibleUpload = source.includes('upload') && /\.\s*(?:upload\b|\/[/*])/.test(source);
-	if (!wrapped && !possibleUpload && !source.includes('default') && !/\blive\s*\.\s*(?:deprecate|binary|room|multiplayer)\b/.test(source)
-		&& !_mayExportImport(source)) return;
+	if (!/\b(?:live|pipe|default)\b/.test(source)) return;
 	const body = _parseModule(source);
 	if (!body) return null;
 	const names = _moduleNames(body);
 	const { bindings } = names;
+	const readsImports = _mayHoldEndpoint(source);
+	/** @type {Map<string, string>} */
+	const locals = new Map();
+	/** The calls that some export already declares, of those that have one path. */
+	const declared = new Set();
+	/** @type {Array<{ name: string, jobs: Set<any>, part?: boolean }>} */
+	const jobs = [];
 	/** @type {UnreadExport[]} */
 	const unread = [];
 	const inFile = file ? ' in ' + file : '';
@@ -2097,6 +2297,21 @@ function _inspectExports(source, file) {
 	const refuseUpload = (wrapper, name) => {
 		throw new Error('[svelte-realtime] ' + (wrapper === 'pipe' ? '' : 'live.') + wrapper + '() cannot wrap live.upload() (export ' + name + inFile + ')\n  See: https://svti.me/uploads');
 	};
+	/**
+	 * Show an export as `export const name = live.kind(...)`. The text of a line
+	 * that begins this way stays as it is.
+	 * @param {ExportedValue} exported @param {any} call @param {string} kind
+	 */
+	const declare = ({ name, local, init, statement, nameEnd }, call, kind) => {
+		const start = _skipBlank(source, call.typeParameters?.end ?? call.callee.end), end = call.end;
+		if (local !== name) locals.set(name, local);
+		const prefix = ' = ' + _plainCallee(call, kind);
+		if (!nameEnd || !/^export\s+const\s+$/.test(source.slice(statement.start, nameEnd - name.length))) {
+			edits.push({ from: statement.end, to: statement.end, prefix: '\nexport const ' + name + prefix, start, end });
+		} else if (!_PLAIN_DECLARATION_RE.test(source.slice(nameEnd, start + 1))) {
+			edits.push({ from: nameEnd, to: init.end, prefix, start, end });
+		}
+	};
 	let hasDefault = false;
 	for (const statement of body) {
 		// Babel also returns TSInterfaceDeclaration here for a type-only default.
@@ -2107,62 +2322,92 @@ function _inspectExports(source, file) {
 				if (spec.exported.type === 'Identifier' ? spec.exported.name === 'default' : spec.exported.value === 'default') hasDefault = true;
 			}
 		}
-		if (statement.type !== 'ExportNamedDeclaration' || statement.declaration?.type !== 'VariableDeclaration') continue;
-		for (const { id, init } of statement.declaration.declarations) {
-			if (id.type !== 'Identifier') continue;
+		if (statement.type === 'ExportDefaultDeclaration') jobs.push({ name: 'default', jobs: _jobsIn(statement.declaration, names) });
+	}
+	for (const { name, value, part } of _openExports(body, names)) jobs.push({ name, jobs: _jobsIn(value, names), part });
+	for (const exported of _exportedNames(body, names)) {
+		const { name, init } = exported;
+		jobs.push({ name, jobs: _jobsIn(init, names) });
+		// The build says elsewhere that $live has no default export.
+		if (name === 'default') continue;
+		/** @type {string[]} */
+		const wrappers = [];
+		const call = _unwrapInlineHandler(init, bindings, wrappers);
+		const kind = _inlineLiveCallName(call);
+		if (readsImports && (kind === null || (kind === 'binary' && wrappers.some(name => name !== 'public' && name !== 'deprecate')))) {
+			const values = _possibleValues(call, names);
+			if (values.length) unread.push({ name, wrapped: wrappers.length > 0, values });
+		}
+		if (wrappers.includes('public') && (!kind || _STREAM_KINDS.has(kind) || kind === 'binary' || kind === 'upload')) {
+			publicMarked = true;
+		}
+		if (kind && _COMPLETED_DECLARATIONS.has(kind)) {
+			const rpc = wrappers.findLast(name => _RPC_WRAPPER_KINDS.has(name));
+			if (rpc) throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER,
+				' (live.' + rpc + '(), export ' + name + inFile + ')'));
+		}
+		let target = exported.settled ? _shownCall(init, call, kind, wrappers, bindings) : undefined;
+		// Neither of these wrappers makes a job callable. The scanners would take it for a call.
+		if (target && kind === null && wrappers.every(name => name === 'public' || name === 'deprecate')) {
+			const behind = _behind(call, names), { value } = behind;
+			const open = behind.open ?? (value?.type === 'ObjectExpression' || value?.type === 'ArrayExpression' ? value : undefined);
 			/** @type {string[]} */
-			const wrappers = [];
-			const call = _unwrapInlineHandler(init, bindings, wrappers);
-			const kind = _inlineLiveCallName(call);
-			if (kind === null || (kind === 'binary' && wrappers.some(name => name !== 'public' && name !== 'deprecate'))) {
-				const values = _possibleValues(call, names);
-				if (values.length) unread.push({ name: id.name, wrapped: wrappers.length > 0, values });
+			const inside = [];
+			if (open) {
+				for (const job of _jobsIn(open, names)) throw _callableJob(name, wrappers[0], _plainCallee(job, /** @type {string} */ (_inlineLiveCallName(job))), file);
 			}
-			if (wrappers.includes('public') && (!kind || _STREAM_KINDS.has(kind) || kind === 'binary' || kind === 'upload')) {
-				publicMarked = true;
+			// The text that the scanners knew before stays as it is, and nothing is added to it.
+			if (open || !value) target = undefined;
+			else if (_isJob(_unwrapInlineHandler(value, bindings, inside)) && !inside.includes('live')) target = null;
+		}
+		if (target === null && exported.nameEnd > 0) edits.push({ from: init.start, to: init.end, prefix: 'void 0' });
+		else if (target) {
+			// A wrapper makes an endpoint of its own out of a stream.
+			const single = target === call && (_isJob(call) || (!wrappers.length && kind !== null && kind !== 'live' && kind !== 'binary' && kind !== 'upload'));
+			// A further name must not leave a wrapped job behind, which would pass for a call.
+			if (single && declared.has(call)) {
+				if (exported.nameEnd > 0) edits.push({ from: init.start, to: init.end, prefix: 'void 0' });
+			} else if (_isValidExportName(name, file ?? 'A live module')) {
+				if (single) declared.add(call);
+				declare(exported, target, /** @type {string} */ (_inlineLiveCallName(target)));
 			}
-			if (kind && _COMPLETED_DECLARATIONS.has(kind)) {
-				const rpc = wrappers.findLast(name => _RPC_WRAPPER_KINDS.has(name));
-				if (rpc) throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER,
-					' (live.' + rpc + '(), export ' + id.name + inFile + ')'));
-				if (wrappers.length && _STREAM_KINDS.has(kind) && !wrappers.includes('live') && !wrappers.includes('volatile')
-					&& init?.start != null && init.end != null) {
-					edits.push({ from: init.start, to: init.end, start: call.start, end: call.end });
-				}
-			}
-			// A schedule, effect, webhook, or namespace is never a callable client RPC, even when deprecated.
-			if (wrappers.includes('deprecate') && kind && _NON_CALLABLE_KINDS.has(kind)
-				&& init?.start != null && init.end != null) {
-				edits.push({ from: init.start, to: init.end, prefix: 'void 0' });
-			}
-			// These wrappers preserve the endpoint's upload/binary transport, so the client still needs its transport stub.
-			if (kind === 'upload') {
-				const refused = wrappers.find(name => !_UPLOAD_WRAPPER_KINDS.has(name));
-				if (refused) refuseUpload(refused, id.name);
-				if (init?.start != null && init.end != null && (call !== init || !source.startsWith('live.upload(', call.start))) {
-					// The scanners expect live.upload(...) even for a parenthesized
-					// callee or explicit type arguments. Keep the original argument list.
-					const open = _skipBlank(source, call.typeParameters?.end ?? call.callee.end);
-					edits.push({ from: init.start, to: init.end, prefix: 'live.upload', start: open, end: call.end });
-				}
-			} else if (kind === 'binary' && wrappers.length && wrappers.every(name => name === 'public' || name === 'deprecate')
-				&& init?.start != null && init.end != null) {
-				edits.push({ from: init.start, to: init.end, start: call.start, end: call.end });
-			}
-			if (kind === 'binary' && _inlineLiveCallName(_unwrapInlineHandler(call.arguments[0], bindings)) === 'upload') refuseUpload(kind, id.name);
-			if (kind === 'binary' || kind === 'upload') assertTarget(call.arguments[0], 'live.' + kind + '(), export ' + id.name);
-			else if (kind === 'stream' || kind === 'derived') assertLoaderTransport(call.arguments[1], 'live.' + kind + '() loader, export ' + id.name);
-			else if (kind === 'room' || kind === 'multiplayer') {
-				const config = _inlineObjectProperties(call.arguments[0]);
-				assertLoaderTransport(config.get('init'), 'live.' + kind + '() loader, export ' + id.name);
-				for (const [name, action] of _inlineObjectProperties(config.get('actions'))) {
-					if (!_validSegmentReVite.test(name)) continue;
-					assertTarget(action, 'live.' + kind + '() action ' + JSON.stringify(name) + ', export ' + id.name);
-				}
+		}
+		if (kind === 'upload') {
+			const refused = wrappers.find(name => !_UPLOAD_WRAPPER_KINDS.has(name));
+			if (refused) refuseUpload(refused, name);
+		}
+		if (kind === 'binary' && _inlineLiveCallName(_unwrapInlineHandler(call.arguments[0], bindings)) === 'upload') refuseUpload(kind, name);
+		if (kind === 'binary' || kind === 'upload') assertTarget(call.arguments[0], 'live.' + kind + '(), export ' + name);
+		else if (kind === 'stream' || kind === 'derived') assertLoaderTransport(call.arguments[1], 'live.' + kind + '() loader, export ' + name);
+		else if (kind === 'room' || kind === 'multiplayer') {
+			const config = _inlineObjectProperties(call.arguments[0]);
+			assertLoaderTransport(config.get('init'), 'live.' + kind + '() loader, export ' + name);
+			for (const [key, action] of _inlineObjectProperties(config.get('actions'))) {
+				if (!_validSegmentReVite.test(key)) continue;
+				assertTarget(action, 'live.' + kind + '() action ' + JSON.stringify(key) + ', export ' + name);
 			}
 		}
 	}
-	return { hasDefault, edits, publicMarked, unread };
+	for (const { name, jobs: held, part } of jobs) {
+		for (const job of held) if (!declared.has(job)) {
+			const own = [...bindings].find(([, init]) => _unwrapInlineHandler(init, bindings) === job)?.[0];
+			throw _unregisteredJob(name, own ?? (part ? '' : name), _plainCallee(job, /** @type {string} */ (_inlineLiveCallName(job))), file);
+		}
+	}
+	return { hasDefault, edits: edits.sort((a, b) => a.from - b.from), publicMarked, unread, locals };
+}
+
+/** @param {string} name @param {string} wrapper @param {string} callee @param {string | undefined} file */
+function _callableJob(name, wrapper, callee, file) {
+	return new Error(`[svelte-realtime] ${file ?? 'A live module'} exports '${name}' with a live.${wrapper}() around a value that can be a ${callee}(), so a page could run the job. ` +
+		`Wrap the handler itself, as in: export const ${name} = live.${wrapper}(live(...))\n  See: https://svti.me/vite`);
+}
+
+/** @param {string} name @param {string} own the name that the job has in the module @param {string} callee @param {string | undefined} file */
+function _unregisteredJob(name, own, callee, file) {
+	const plain = _isStubName(own) ? own : 'nightly';
+	return new Error(`[svelte-realtime] ${file ?? 'A live module'} exports '${name}' with a ${callee}() that cannot be registered, so it would never run. ` +
+		`Export the call by itself, as in: export const ${plain} = ${callee}(...)\n  See: https://svti.me/vite`);
 }
 
 // Copy the same underlying declaration into both views, preserving matching
@@ -2224,7 +2469,8 @@ const _PUBLIC_EXPORT_RE = /export\s+const\s+\w+\s*=\s*live\.public\s*\(/;
  * warning.
  * @param {string} source
  * @param {string} [file]
- * @returns {{ scan: string, text: string, publicMarked: boolean, hasDefault: boolean }}
+ * `locals` gives the name in the module of each export that it has under another.
+ * @returns {{ scan: string, text: string, publicMarked: boolean, hasDefault: boolean, locals?: Map<string, string> }}
  */
 export function _liveSource(source, file) {
 	const inspected = _inspectOnce(source, file);
@@ -2247,5 +2493,5 @@ export function _liveSource(source, file) {
 		text = _applyStreamEdits(source, inspected.edits);
 	}
 	_rememberScan(text, scan);
-	return { scan, text, hasDefault, publicMarked: publicMarked || _PUBLIC_EXPORT_RE.test(scan) };
+	return { scan, text, hasDefault, locals: inspected?.locals, publicMarked: publicMarked || _PUBLIC_EXPORT_RE.test(scan) };
 }

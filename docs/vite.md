@@ -32,6 +32,27 @@ With `typedImports`, RPC and stream types come from the server module. Generated
 - Enable TypeScript's `allowJs` for JSDoc inference. JavaScript without `allowJs` or a matching declaration falls back to `any`.
 - If a type depends on its own generated client, add an explicit return type to the server handler.
 
+## Which exports count
+
+The plugin reads the text of each live module. It finds a declaration that is exported by a name made of letters, digits and underscores, in any of these forms:
+
+<!-- doc-code: ambient names="live, cleanUp, sendMail, save" -->
+```ts
+export const nightly = live.cron('0 3 * * *', 'cleanup', cleanUp);
+export const typed: ReturnType<typeof live.cron> = live.cron('0 4 * * *', 'cleanup', cleanUp);
+export const loose = (live.effect(['orders'], sendMail)) as any;
+
+const store = live(save);
+export { store, store as keep };
+```
+
+- A call can have several names. A stream in a wrapper, such as `live.gate(isAdmin, feed)`, is an endpoint next to `feed` if its topic is a function; two streams cannot have the same fixed topic. A job, and a stream that is only exported again, have the first name.
+- `live.public()` and `live.deprecate()` do not make a job callable. Around a value that another file or a function of your own decides, they count only as `export const name = live.deprecate(value)`. Around a choice that can be a job the build stops.
+- A name that a variable cannot have, such as `delete`, is left out with a warning.
+- A default export is not available through `$live`.
+- Nothing calls a cron job, an effect or an outbound webhook by its name, so a missing one would not show. The build and the dev server therefore stop with an error when such a job is exported in a form that cannot be registered, for example `enabled ? live.cron(...) : null` or a default export. Export the call by itself and decide inside the handler.
+- The plugin reads one file at a time and knows the calls by the name `live`. It does not see a job that a live module only passes on from another file, one that a function of your own returns, or one that is made with `live` under another name, `live['cron']`, in a class, or assigned through a pattern or a loop. Such a job never runs.
+
 ## Generate types before checking the app
 
 Create `scripts/generate-live.mjs`.

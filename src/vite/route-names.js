@@ -33,7 +33,7 @@ export function _routeNames(code, id, liveDir, dir) {
 		if (!filePath) return null;
 	}
 	const rel = relative(base, filePath).split(sep).join('/').replace(/\.[jt]s$/, '');
-	const { scan } = _liveSource(code, `${dir}/${rel}`);
+	const { scan, locals } = _liveSource(code, `${dir}/${rel}`);
 	/** @type {Set<string>} */
 	const names = new Set();
 	for (const pattern of _ROUTE_EXPORTS) {
@@ -41,5 +41,5 @@ export function _routeNames(code, id, liveDir, dir) {
 		for (const match of scan.matchAll(pattern)) names.add(match[1]);
 	}
 	if (names.size === 0) return null;
-	return [`const __liveBegun = ${_NAMES}?.begin(); `, `\n;${_NAMES}?.name(${JSON.stringify(rel)}, { ${[...names].join(', ')} }, __liveBegun);\n`];
+	return [`const __liveBegun = ${_NAMES}?.begin(); `, `\n;${_NAMES}?.name(${JSON.stringify(rel)}, { ${Array.from(names, name => (locals?.has(name) ? `${name}: ${locals.get(name)}` : name)).join(', ')} }, __liveBegun);\n`];
 }

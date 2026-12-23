@@ -27,7 +27,7 @@ const BARE_IMPORT_RE = /\b(?:from|import)\s*\(?\s*['"]([^'"./][^'"]*)['"]/g;
 const GENERATED_IMPORT_RE = /^(?:import|export)\s+(?:[\w$*{},\s]+?\s+from\s+)?'([^'\n]+)';$/gm;
 // The export kinds whose generated code imports more than the realtime
 // client. A module without one is not generated here.
-const RUNTIME_EXPORT_RE = /export\s+const\s+[\w$]+\s*=\s*live\.(?:smooth|doc|map|array|multiplayer|room)\s*\(/;
+const RUNTIME_EXPORT_RE = /\blive\s*\.\s*(?:smooth|doc|map|array|multiplayer|room)\b/;
 
 /**
  * The imports found per live file, kept across dev server restarts in one

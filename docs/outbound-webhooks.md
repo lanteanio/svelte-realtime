@@ -1,6 +1,6 @@
 # Outbound webhooks
 
-Use `live.webhooks.outbound(sources, config)` to forward topic events to Slack, a partner's API or an internal pipeline. Each publish on a topic in `sources` triggers an HTTP POST to the configured endpoint.
+Use `live.webhooks.outbound(sources, config)` to forward topic events to Slack, a partner's API or an internal pipeline. Each publish on a topic in `sources` triggers an HTTP POST to the configured endpoint. It has to be exported by name in [a form that the build finds](vite.md#which-exports-count).
 <!-- doc-code: ambient names="live" -->
 ```js
 // src/live/integrations.js

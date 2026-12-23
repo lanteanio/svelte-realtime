@@ -331,8 +331,12 @@ describe('codegen for wrapped streams', () => {
 		const plugin = createPlugin();
 		const warnings = captureWarns(() => {
 			expect(code(plugin.load('\0live:old', { ssr: false }))).not.toContain('tick');
-			expect(code(plugin.load('\0live:__registry', { ssr: true }))).not.toContain('old/tick');
+			// The server runs the job, as it runs one that is not deprecated.
+			const registry = code(plugin.load('\0live:__registry', { ssr: true }));
+			if (decl.includes('cron')) expect(registry).toContain('__registerCron("old/tick"');
+			else expect(registry).not.toContain('old/tick');
 		});
+		if (decl.includes('cron')) return expect(warnings).toEqual([]);
 		expect(warnings.join()).toContain("exports 'tick' which is not wrapped in live()");
 	});
 

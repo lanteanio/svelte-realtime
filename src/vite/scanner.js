@@ -30,20 +30,28 @@ export function _runtimeImports(source) {
 	return ids;
 }
 
+/** Words that an export list can give as a name, but that no variable of a module can have. */
+const _RESERVED = new Set(('arguments await break case catch class const continue debugger default delete do else enum eval export extends false finally for '
+	+ 'function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try '
+	+ 'typeof var void while with yield').split(' '));
+
+/** Whether a page can import a stub of this name. @param {string} name */
+export const _isStubName = (name) => _validSegmentReVite.test(name) && !/^\d/.test(name) && !_RESERVED.has(name);
+
 /**
- * Check if an export name is a valid RPC path segment. Warn once per name if not.
+ * Check if an export can have a path and a stub under this name. Warn once per name if not.
  * @param {string} name
  * @param {string} filePath
  * @returns {boolean}
  */
 export function _isValidExportName(name, filePath) {
-	if (_validSegmentReVite.test(name)) return true;
+	if (_isStubName(name)) return true;
 	const warnKey = filePath + ':' + name;
 	if (!_warnedExports.has(warnKey)) {
 		_warnedExports.add(warnKey);
-		console.warn(
-			`[svelte-realtime] ${filePath}: export '${name}' contains characters not allowed in RPC paths (only a-z, A-Z, 0-9, _ are valid) - skipped\n  See: https://svti.me/rpc`
-		);
+		const reason = _validSegmentReVite.test(name) ? 'cannot be the name of a variable, which its stub needs'
+			: 'contains characters not allowed in RPC paths (only a-z, A-Z, 0-9, _ are valid)';
+		console.warn(`[svelte-realtime] ${filePath}: export '${name}' ${reason} - skipped\n  See: https://svti.me/rpc`);
 	}
 	return false;
 }

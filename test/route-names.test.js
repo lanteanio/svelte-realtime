@@ -321,6 +321,8 @@ it('names the exports of a live module and nothing else', () => {
 	expect(names('shop.js', one)).toContain('("shop", { charge }, ');
 	expect(names('types.ts', 'export interface A {}\n')).toBe('');
 	expect(names('game.js', 'export const game = live.multiplayer({});\nexport const nightly = live.cron("* * * * *", () => {});\n')).toContain('("game", { game }, ');
+	// An export list can give a name that the module itself does not have.
+	expect(names('shop.js', 'const inner = live(() => 1), job = live.cron("* * * * *", () => {});\nexport { inner as outer, job };\n')).toContain('("shop", { outer: inner }, ');
 	for (const file of ['list.shared.js', '../hooks.ws.js', '../live.js']) expect(names(file, one)).toBe('');
 });
 

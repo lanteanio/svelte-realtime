@@ -1,13 +1,12 @@
 // @ts-check
 import { existsSync, readdirSync, statSync, readFileSync } from 'node:fs';
 import { resolve, relative, sep, posix } from 'node:path';
-import { parse } from '@babel/parser';
 import { _readCached } from './source-cache.js';
 import { _canonicalLiveFile, _respellUnder } from './paths.js';
 import { _runtimeExports } from './hooks-exports.js';
 import { _checkDeclarationOptions } from './check-options.js';
 import { _readStringLiteral, _skipStringContent, _findMatchingBrace, _extractTemplatePattern, _parseArrowReturnTemplate, _warnUnsafeExports, _locate, _findInCode } from './scanner.js';
-import { _extractAggregateWindows, _extractFlagDecl, _extractStreamScope, _liveSource } from './extract-options.js';
+import { _extractAggregateWindows, _extractFlagDecl, _extractStreamScope, _liveSource, _exportInitializers, _forgetParsed, _unwrapTypedExpression } from './extract-options.js';
 import { RPC_EXPORT_PATTERNS, SETUP_CALL_RE, LIVE_EXPORT_RE, STREAM_EXPORT_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, SCOPED_EXPORT_RE, DEPRECATE_EXPORT_RE } from './patterns.js';
 
 /**
@@ -248,69 +247,60 @@ const _plans = new Map();
  * a neighbouring plain stream/channel is never claimed by a broader pattern.
  * @param {string} source
  * @param {string} scan
- * @param {string} file
  * @param {boolean} development
  */
-function projectionPlan(source, scan, file, development) {
+function projectionPlan(source, scan, development) {
 	const names = new Set();
 	for (const form of [LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, DEPRECATE_EXPORT_RE, SCOPED_EXPORT_RE, STREAM_EXPORT_RE, CHANNEL_EXPORT_RE]) {
 		form.lastIndex = 0;
 		for (const match of scan.matchAll(form)) names.add(match[1]);
 	}
 	if (!names.size) return null;
-	let body;
-	try {
-		body = parse(source, { sourceType: 'module', plugins: file.endsWith('.ts') ? ['typescript'] : [], attachComment: false }).program.body;
-	} catch (error) {
-		// HMR loads the edited file separately and restores the previous
-		// handlers on failure. Importing a broken save at registry top level
-		// would also break hooks.ws for every new connection. Keep the eager
-		// fallback for builds and syntax that needs another parser plugin.
-		if (development && error instanceof SyntaxError && !('missingPlugin' in error)) return null;
-		return 'dynamic';
-	}
+	const initializers = _exportInitializers(source);
+	// HMR loads the edited file separately and restores the previous
+	// handlers on failure. Importing a broken save at registry top level
+	// would also break hooks.ws for every new connection. Keep the eager
+	// fallback for builds.
+	if (!initializers) return development ? null : 'dynamic';
 	let plan = null;
-	for (const statement of body) {
-		if (statement.type !== 'ExportNamedDeclaration' || statement.declaration?.type !== 'VariableDeclaration') continue;
-		for (const { id, init } of statement.declaration.declarations) {
-			if (id.type !== 'Identifier' || !names.delete(id.name)) continue;
-			// Inspect the declaration under inline wrappers too. A plain wrapped
-			// stream should stay as lazy as the equivalent direct declaration.
-			// A factory, alias or spread still needs startup evaluation.
-			let call = init;
-			let sawStreamWrapper = false;
-			for (;;) {
-				if (call?.type !== 'CallExpression' || call.arguments.some(arg => arg.type === 'SpreadElement')) return 'dynamic';
-				const kind = liveCallKind(call);
-				if (kind === null) return 'dynamic';
-				if (RPC_ONLY_WRAPPERS.has(kind)) {
-					if (sawStreamWrapper) return 'dynamic';
-					break;
-				}
-				if (kind === 'stream' || kind === 'channel') {
-					const [topic, , options] = call.arguments;
-					const plain = kind === 'channel' || !options || (options.type === 'ObjectExpression' && options.properties.every(property => {
-						if (property.type === 'SpreadElement' || property.computed) return false;
-						const key = property.key.type === 'Identifier' ? property.key.name : property.key.type === 'StringLiteral' ? property.key.value : null;
-						return key !== null && key !== 'transform' && key !== '__proto__';
-					}));
-					if (plain) plan ??= 'owner';
-					else if (topic?.type === 'StringLiteral') plan = 'static';
-					else return 'dynamic';
-					break;
-				}
-				const isFirst = FIRST_ARG_PLAN_WRAPPERS.has(kind);
-				const isSecond = SECOND_ARG_PLAN_WRAPPERS.has(kind);
-				if (!isFirst && !isSecond) return 'dynamic';
-				if (kind === 'pipe' || kind === 'gate') sawStreamWrapper = true;
-				const inner = call.arguments[isSecond ? 1 : 0];
-				if (inner?.type === 'CallExpression') {
-					call = inner;
-					continue;
-				}
-				if (!sawStreamWrapper && (inner?.type === 'ArrowFunctionExpression' || inner?.type === 'FunctionExpression')) break;
-				return 'dynamic';
+	for (const [name, init] of initializers) {
+		if (!names.delete(name)) continue;
+		// Inspect the declaration under inline wrappers too. A plain wrapped
+		// stream should stay as lazy as the equivalent direct declaration.
+		// A factory, alias or spread still needs startup evaluation.
+		let call = init;
+		let sawStreamWrapper = false;
+		for (;;) {
+			if (call?.type !== 'CallExpression' || call.arguments.some(arg => arg.type === 'SpreadElement')) return 'dynamic';
+			const kind = liveCallKind(call);
+			if (kind === null) return 'dynamic';
+			if (RPC_ONLY_WRAPPERS.has(kind)) {
+				if (sawStreamWrapper) return 'dynamic';
+				break;
 			}
+			if (kind === 'stream' || kind === 'channel') {
+				const [topic, , options] = call.arguments;
+				const plain = kind === 'channel' || !options || (options.type === 'ObjectExpression' && options.properties.every(property => {
+					if (property.type === 'SpreadElement' || property.computed) return false;
+					const key = property.key.type === 'Identifier' ? property.key.name : property.key.type === 'StringLiteral' ? property.key.value : null;
+					return key !== null && key !== 'transform' && key !== '__proto__';
+				}));
+				if (plain) plan ??= 'owner';
+				else if (topic?.type === 'StringLiteral') plan = 'static';
+				else return 'dynamic';
+				break;
+			}
+			const isFirst = FIRST_ARG_PLAN_WRAPPERS.has(kind);
+			const isSecond = SECOND_ARG_PLAN_WRAPPERS.has(kind);
+			if (!isFirst && !isSecond) return 'dynamic';
+			if (kind === 'pipe' || kind === 'gate') sawStreamWrapper = true;
+			const inner = _unwrapTypedExpression(call.arguments[isSecond ? 1 : 0]);
+			if (inner?.type === 'CallExpression') {
+				call = inner;
+				continue;
+			}
+			if (!sawStreamWrapper && (inner?.type === 'ArrowFunctionExpression' || inner?.type === 'FunctionExpression')) break;
+			return 'dynamic';
 		}
 	}
 	return names.size ? 'dynamic' : plan;
@@ -384,11 +374,12 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		const { scan, text: source } = _liveSource(raw, `${dir}/${rel}`);
 		let known = _plans.get(filePath);
 		if (known?.raw !== raw || known.development !== development) {
-			known = { raw, development, plan: projectionPlan(raw, scan, filePath, development) };
+			known = { raw, development, plan: projectionPlan(raw, scan, development) };
 			_plans.set(filePath, known);
 		}
 		return { filePath, rel, scan, source, plan: known.plan };
 	});
+	_forgetParsed();
 	const dynamic = modules.some(mod => mod.plan === 'dynamic');
 	const imports = [];
 	for (const { filePath, rel, scan, source, plan } of modules) {
