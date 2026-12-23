@@ -53,7 +53,7 @@ if (reply.confirmed) await actuallyDelete(42);
 
 **Register every handler in every tab**, for example in the root layout. A push to a `userId` or `sessionId` goes only to the newest connection. If that tab never called `onPush`, it drops the request without a reply: `live.push` rejects with `TIMEOUT` and `live.notify` is lost, even if an older tab has the handler. A tab with handlers for other events only answers at once with an error that names the missing event. To reach every open tab, publish to a per-user topic.
 
-The default identifier reads `ws.getUserData()?.user_id ?? ws.getUserData()?.userId`. Override for custom userData shapes:
+The default identifier reads `ws.getUserData()?.user_id ?? ws.getUserData()?.userId`. [Which ids work](#which-ids-work) says what it may contain. Override for custom userData shapes:
 
 ```js
 import { live } from 'svelte-realtime/server';
@@ -95,6 +95,23 @@ Multi-device users see most-recent-connection-wins routing within each instance,
 When the newest connection closes on this instance, the next newest open connection for that `userId` takes over automatically. Note that an older connection can already be dead on the network before the adapter closes it (default `idleTimeout` is 120 seconds); if the newer tab closes during that window, `live.push` targets the dead older connection and rejects with `TIMEOUT` instead of `NOT_FOUND`.
 
 Older connections still receive topic publishes via their own subscriptions; only push routing flips. Anonymous connections (identify returning null/undefined) are silently skipped at registration so they cannot be push targets.
+
+## Which ids work
+
+`live.push`, `live.revoke` and `live.forget` compare user and session ids as text. This is how the id of a connection is registered:
+
+| Id in the user data | Registered as |
+| --- | --- |
+| Number or bigint: `42`, `42n`, `0` | `'42'`, `'42'`, `'0'` |
+| Bytes, such as a `Buffer` or `Uint8Array` of up to 64 bytes | Lowercase hex: `'0a1b'` |
+| Object with its own `toString()`, such as a Mongo `ObjectId` | What `toString()` returns |
+| `null`, `undefined`, `''` or `false` | No id. If both spellings are there, such as `user_id` and `userId`, the other one counts. Without either the connection is anonymous. |
+
+Targets are strings: `live.push({ userId: String(user.id) }, ...)`. The number `5` and the string `'5'` are the same user, so keep numeric ids and text handles apart yourself if your app stores both in one field. Return a string or bigint for ids above 2^53, because JavaScript numbers lose digits there.
+
+An id can have at most 256 characters and no control character, double quote or backslash. A connection with another id, such as `CORP\alice`, is closed with code 1008, because nobody could reach, revoke or erase it. The client does not retry this code. `hooks.open` and `pushHooks.open` throw, so code after them in your own `open` hook does not run. The server reports [`push.identity.refused`](errors.md#diagnostic-push.identity.refused) with the field and the rule, not the id. Map such ids in `upgrade()` or with `identify`.
+
+A [connection registry](#cluster-routing) reads the id itself. Convert bytes and objects to text in its `identify` and `sessionIdentify`. `svelte-adapter-uws-extensions` releases after `0.6.0-next.66` take numbers and bigints as they are. Convert those too with an older release: `id || id === 0 ? String(id) : null`.
 
 ## Routing by session
 

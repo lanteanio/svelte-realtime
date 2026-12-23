@@ -2035,7 +2035,10 @@ export const pushHooks: {
 	 * Register the connection in the push registries. A connection with no
 	 * userId (identify(ws) -> null/undefined) is skipped for userId routing but
 	 * may still register a sessionId (sessionIdentify(ws)), and vice versa - the
-	 * two registries are independent.
+	 * two registries are independent. Numbers, bigints and binary ids register
+	 * under their text. An id that push and revoke cannot name closes the
+	 * connection with 1008, which clients do not retry, is reported as
+	 * `push.identity.refused`, and throws so that your own hook stops.
 	 */
 	open(ws: WebSocket<RegisteredUser>, ctx: { platform: any }): void;
 	/**
@@ -3290,8 +3293,9 @@ export namespace live {
 	 *   from a connecting WebSocket. Defaults to reading
 	 *   `ws.getUserData()?.user_id ?? ws.getUserData()?.userId`. May return
 	 *   `null` / `undefined` for anonymous connections, in which case
-	 *   `pushHooks.open` skips registration. Pass `null` to clear an
-	 *   override and restore the default.
+	 *   `pushHooks.open` skips registration. A finite number, bigint or
+	 *   binary id registers under its text, so the target of user 42 is
+	 *   `'42'`. Pass `null` to clear an override and restore the default.
 	 *
 	 * - `sessionIdentify` - override how `pushHooks.open` extracts the
 	 *   sessionId for `live.push({ sessionId })` / `live.notify({ sessionId })`
@@ -3356,9 +3360,9 @@ export namespace live {
 	 */
 	function configurePush(
 		config:
-			| { identify: ((ws: WebSocket<RegisteredUser>) => string | null | undefined) | null; sessionIdentify?: ((ws: WebSocket<RegisteredUser>) => string | null | undefined) | null; remoteRegistry?: PushRemoteRegistry | null }
-			| { identify?: ((ws: WebSocket<RegisteredUser>) => string | null | undefined) | null; sessionIdentify: ((ws: WebSocket<RegisteredUser>) => string | null | undefined) | null; remoteRegistry?: PushRemoteRegistry | null }
-			| { identify?: ((ws: WebSocket<RegisteredUser>) => string | null | undefined) | null; sessionIdentify?: ((ws: WebSocket<RegisteredUser>) => string | null | undefined) | null; remoteRegistry: PushRemoteRegistry | null }
+			| { identify: ((ws: WebSocket<RegisteredUser>) => string | number | bigint | object | false | null | undefined) | null; sessionIdentify?: ((ws: WebSocket<RegisteredUser>) => string | number | bigint | object | false | null | undefined) | null; remoteRegistry?: PushRemoteRegistry | null }
+			| { identify?: ((ws: WebSocket<RegisteredUser>) => string | number | bigint | object | false | null | undefined) | null; sessionIdentify: ((ws: WebSocket<RegisteredUser>) => string | number | bigint | object | false | null | undefined) | null; remoteRegistry?: PushRemoteRegistry | null }
+			| { identify?: ((ws: WebSocket<RegisteredUser>) => string | number | bigint | object | false | null | undefined) | null; sessionIdentify?: ((ws: WebSocket<RegisteredUser>) => string | number | bigint | object | false | null | undefined) | null; remoteRegistry: PushRemoteRegistry | null }
 			| null
 	): void;
 

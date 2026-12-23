@@ -817,6 +817,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None. The call is answered with the refusal and not retried.',
 		nextAction: 'Check that the client and server builds match and that the module exporting the function is registered. Look for typos in the path or a renamed export.'
 	}),
+	'push.identity.refused': Object.freeze({
+		cause: 'The user id or session id of a new connection, read by `configurePush({ identify, sessionIdentify })` or by default from `user_id` / `userId` and `session_id` / `sessionId`, cannot be used: it is longer than 256 characters, contains a control character, a double quote or a backslash, or is a boolean, an array or another value without a text form.',
+		consequence: 'The connection is closed with WebSocket code 1008, because `live.push`, `live.revoke` and `live.forget` could never name it. Clients do not retry this code.',
+		automaticRecovery: 'None. The next page load is refused again while the id stays the same. The report repeats at most once a minute for each field.',
+		nextAction: 'Read the `field` and `rule` attributes. Return a usable id from `upgrade()`, for example `CORP/alice` instead of `CORP\\alice`, or configure `identify` / `sessionIdentify` to map it.'
+	}),
 	'rpc.path.wrong-kind': Object.freeze({
 		cause: 'A plain JSON call names an upload or a binary endpoint while `maskNotFound` is on. Emitted only in development.',
 		consequence: 'The handler does not run. The caller gets FORBIDDEN or UNAUTHENTICATED, as for an unknown path. With `maskNotFound: false` it gets INVALID_REQUEST with the reason instead.',

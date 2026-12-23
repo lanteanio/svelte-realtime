@@ -20,6 +20,8 @@ Export `init`, `open`, `close` and `shutdown` from the same `realtime()` instanc
 
 For other fields such as `id`, configure `live.configurePush({ identify: ws => ws.getUserData().id })`. Keep those lookups stable for the connection lifetime. After `live.forget()` removes indexed identities, a later revoke looks up only the necessary fields on still-open sockets.
 
+IDs are compared as text, so revoke user 42 with `{ userId: '42' }`. [Which ids work](push.md#which-ids-work) lists the accepted values. A connection with any other ID is closed with code 1008 when it opens.
+
 Unresolvable identities cannot match. At `MAX_PUSH_REGISTRY` tracked connections the server warns once and closes every further identified connection with code 1013 until others close, because it could not revoke a connection it does not track.
 
 Workers sharing `platform.processId` receive commands over a process-local channel after `init` or `open`. Export `init` even on workers without clients. For separate processes configure `realtime({ revocation: { transport } })` everywhere.

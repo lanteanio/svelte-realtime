@@ -7226,6 +7226,15 @@ describe('onSignal()', () => {
 		expect(calls.length).toBe(0);
 	});
 
+	it('listens on the channel of user 0', () => {
+		const calls = [];
+		const unsub = onSignal(0, (event, data) => calls.push([event, data]));
+		simulateTopicMessage('__signal', { event: 'generic', data: 1 });
+		simulateTopicMessage('__signal:0', { event: 'ping', data: 2 });
+		expect(calls).toEqual([['ping', 2]]);
+		unsub();
+	});
+
 	it('subscribes to user-specific signal topic when userId is provided', () => {
 		const calls = [];
 		const unsub = onSignal('user42', (event, data) => {

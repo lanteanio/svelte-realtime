@@ -3,7 +3,10 @@ import { _registerRevocationConnection, _deregisterRevocationConnection, _purgeR
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
 import { _openRpcConnection } from './rpc-admission.js';
-import { _validIdReason, _MAX_USER_ID_LENGTH } from './validate.js';
+import { _validIdReason } from './validate.js';
+import { _scalarId } from './identity.js';
+import { monotonicNow } from '../shared/runtime.js';
+import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _IS_DEV } from './env.js';
 import { state, _closedWs } from './state.js';
 import { _isTenancyEnabled, _resolveTenant } from './tenant.js';
@@ -35,26 +38,26 @@ function _warnCrossTenantPushCollision(kind) {
  * Default identify: read user_id then userId from ws.getUserData().
  * Returns undefined for anonymous connections (skipped by pushHooks.open).
  * @param {any} ws
- * @returns {string | null | undefined}
+ * @returns {any}
  */
 function _defaultPushIdentify(ws) {
 	let data;
 	try { data = ws.getUserData?.(); } catch { return undefined; }
 	if (!data) return undefined;
-	return data.user_id != null ? data.user_id : data.userId;
+	return _firstId(data.user_id, data.userId);
 }
 
 /**
  * Default session identify: read session_id then sessionId from ws.getUserData().
  * Returns undefined for connections that carry no session (skipped by pushHooks.open).
  * @param {any} ws
- * @returns {string | null | undefined}
+ * @returns {any}
  */
 function _defaultPushSessionIdentify(ws) {
 	let data;
 	try { data = ws.getUserData?.(); } catch { return undefined; }
 	if (!data) return undefined;
-	return data.session_id != null ? data.session_id : data.sessionId;
+	return _firstId(data.session_id, data.sessionId);
 }
 
 function _getPushIdentify() {
@@ -63,6 +66,66 @@ function _getPushIdentify() {
 
 function _getPushSessionIdentify() {
 	return state.pushSessionIdentify || _defaultPushSessionIdentify;
+}
+
+/** What an extractor returns for a connection without the id. `user && user.id` can yield false. @param {any} value */
+const _noId = (value) => value == null || value === '' || value === false;
+
+/**
+ * The first alias that holds an id. An empty one must not hide the other,
+ * which the identity key goes on to read.
+ * @param {any} first @param {any} second
+ */
+function _firstId(first, second) {
+	return _noId(first) ? second : first;
+}
+
+/**
+ * The text an extracted id is registered under, the same as in the identity
+ * key: 42, 42n and '42' are one id, and a binary id is its hex form.
+ * @param {any} value
+ * @returns {string | null}
+ */
+function _idText(value) {
+	return _noId(value) ? null : _scalarId(value);
+}
+
+/**
+ * Why a connection with this id cannot be tracked, without the id itself.
+ * @param {any} value @param {string | null} text @param {'userId' | 'sessionId'} field
+ * @returns {{ field: string, rule: string } | null}
+ */
+function _idRefusal(value, text, field) {
+	if (_noId(value)) return null;
+	const rule = text === null
+		? field + ' must be a string, a finite number, a bigint, a binary id of up to 64 bytes or an object with its own toString() (got ' + (Array.isArray(value) ? 'array' : typeof value) + ')'
+		: _validIdReason(text, field);
+	return rule === null ? null : { field, rule };
+}
+
+/** When a refused id was last reported, by field. @type {Map<string, number>} */
+const _refusalReportedAt = new Map();
+
+/**
+ * Close a connection that push, revoke and erase could never name. The next
+ * attempt would carry the same id, so the code is one clients do not retry.
+ * @param {any} ws
+ * @param {{ field: string, rule: string }} refusal
+ */
+function _refuseConnectionId(ws, { field, rule }) {
+	const at = monotonicNow();
+	if (at - (_refusalReportedAt.get(field) ?? -Infinity) >= 60_000) {
+		_refusalReportedAt.set(field, at);
+		emitOperationalEvent({
+			source: 'svelte-realtime', component: 'server.push', event: 'push.identity.refused', severity: 'error', dataClass: 'operational',
+			message: 'A connection was closed with 1008 because of its id: ' + rule + '.',
+			attributes: { field, rule, closeCode: 1008 }
+		});
+	}
+	try {
+		if (typeof ws.end === 'function') ws.end(1008, 'invalid_identity');
+		else if (typeof ws.close === 'function') ws.close(1008, 'invalid_identity');
+	} catch { /* Already closed. */ }
 }
 
 /**
@@ -117,7 +180,7 @@ let _remoteRegistry = null;
  * Other instances reach only connections passed to `registry.hooks.open`, and
  * the `open` and `close` of `realtime()` must stay.
  *
- * @param {{ identify?: ((ws: any) => string | null | undefined) | null, sessionIdentify?: ((ws: any) => string | null | undefined) | null, remoteRegistry?: { request: Function, requestSession?: Function } | null } | null} config
+ * @param {{ identify?: ((ws: any) => string | number | bigint | object | false | null | undefined) | null, sessionIdentify?: ((ws: any) => string | number | bigint | object | false | null | undefined) | null, remoteRegistry?: { request: Function, requestSession?: Function } | null } | null} config
  *
  * @example
  * ```js
@@ -197,7 +260,9 @@ const _liveConfigurePush = function configurePush(config) {
 };
 
 /**
- * Open returns false when strict subscription admission closed the socket.
+ * Open returns false when it closed the socket: strict subscription admission
+ * was unavailable or the registry is full. An id that cannot be tracked
+ * closes the socket too and throws.
  * Keep the public push hook void and bind ingress only for admitted sockets.
  * @param {any} ws
  * @param {{ platform: any }} ctx
@@ -217,19 +282,15 @@ export function _openPushConnection(ws, ctx) {
 
 	// Resolve and validate every identity before changing either registry. A
 	// failed session or tenant lookup must not replace a working user route.
-	const userId = _plainValue(_getPushIdentify()(ws), 'live.configurePush: identify');
-	const sessionId = _plainValue(_getPushSessionIdentify()(ws), 'live.configurePush: sessionIdentify');
-	if (userId != null && userId !== '') {
-		const reason = _validIdReason(userId, 'userId');
-		if (reason !== null) {
-			throw new Error('[svelte-realtime] pushHooks.open: ' + reason + '. identify(ws) must return a non-empty userId string that is safe to embed in a topic name (no control chars / CR / LF / NUL / quotes / backslash, max ' + _MAX_USER_ID_LENGTH + ' chars), or null / undefined for anonymous connections.');
-		}
-	}
-	if (sessionId != null && sessionId !== '') {
-		const reason = _validIdReason(sessionId, 'sessionId');
-		if (reason !== null) {
-			throw new Error('[svelte-realtime] pushHooks.open: ' + reason + '. sessionIdentify(ws) must return a non-empty sessionId string that is safe to embed in a topic name (no control chars / CR / LF / NUL / quotes / backslash, max ' + _MAX_USER_ID_LENGTH + ' chars), or null / undefined for connections without a session.');
-		}
+	const rawUser = _plainValue(_getPushIdentify()(ws), 'live.configurePush: identify');
+	const rawSession = _plainValue(_getPushSessionIdentify()(ws), 'live.configurePush: sessionIdentify');
+	const userId = _idText(rawUser);
+	const sessionId = _idText(rawSession);
+	const refusal = _idRefusal(rawUser, userId, 'userId') ?? _idRefusal(rawSession, sessionId, 'sessionId');
+	if (refusal !== null) {
+		_refuseConnectionId(ws, refusal);
+		// The app's own open hook must not go on with a closed socket.
+		throw new Error('[svelte-realtime] pushHooks.open: ' + refusal.rule + '. The connection was closed with 1008.');
 	}
 	if (!userId && !sessionId) {
 		let tenant = null;
@@ -242,11 +303,11 @@ export function _openPushConnection(ws, ctx) {
 	// Look up the prior newest route before registering so dev cross-tenant
 	// collision checks compare against the route this socket supersedes.
 	const checkCollision = _IS_DEV && _isTenancyEnabled() && !_pushCrossTenantWarnFired;
-	const rawPrevUser = checkCollision && userId != null && userId !== '' ? _latestPushUser(userId) : undefined;
-	const rawPrevSession = checkCollision && sessionId != null && sessionId !== '' ? _latestPushSession(sessionId) : undefined;
+	const rawPrevUser = checkCollision && userId !== null ? _latestPushUser(userId) : undefined;
+	const rawPrevSession = checkCollision && sessionId !== null ? _latestPushSession(sessionId) : undefined;
 	const prevUser = rawPrevUser && rawPrevUser.ws === ws ? rawPrevUser.uPrev : rawPrevUser;
 	const prevSession = rawPrevSession && rawPrevSession.ws === ws ? rawPrevSession.sPrev : rawPrevSession;
-	if (!_registerRevocationConnection(ws, platform, userId || null, sessionId || null, tenantId)) {
+	if (!_registerRevocationConnection(ws, platform, userId, sessionId, tenantId)) {
 		return false;
 	}
 	if (prevUser && prevUser.ws !== ws && prevUser.tenantId !== tenantId) _warnCrossTenantPushCollision('userId');
@@ -276,8 +337,10 @@ export const pushHooks = {
 	/**
 	 * Register the connection in the push registry. Reads identify(ws)
 	 * (defaulting to ws.getUserData()?.user_id / userId) and stores the
-	 * { ws, platform } pair keyed by userId. Anonymous connections
-	 * (identify returning null/undefined) are silently skipped.
+	 * { ws, platform } pair keyed by the text of the userId. Anonymous
+	 * connections (identify returning null/undefined) are silently skipped.
+	 * An id that push and revoke cannot name closes the socket with 1008 and
+	 * throws.
 	 *
 	 * @param {any} ws
 	 * @param {{ platform: any }} ctx
@@ -332,8 +395,8 @@ export function _purgePushUser(tenantId, userId) {
 // Only for sockets still open after their indexed routes were erased.
 /** @param {any} ws @param {'userId' | 'sessionId' | 'tenantId'} field */
 function readLiveIdentity(ws, field) {
-	if (field === 'userId') return _plainValue(_getPushIdentify()(ws), 'live.configurePush: identify') || null;
-	if (field === 'sessionId') return _plainValue(_getPushSessionIdentify()(ws), 'live.configurePush: sessionIdentify') || null;
+	if (field === 'userId') return _idText(_plainValue(_getPushIdentify()(ws), 'live.configurePush: identify'));
+	if (field === 'sessionId') return _idText(_plainValue(_getPushSessionIdentify()(ws), 'live.configurePush: sessionIdentify'));
 	return _isTenancyEnabled() ? _resolveTenant(ws.getUserData?.()) : null;
 }
 
@@ -862,6 +925,7 @@ export function _resetPushRegistry() {
 	state.pushSessionIdentify = null;
 	_remoteRegistry = null;
 	_pushCrossTenantWarnFired = false;
+	_refusalReportedAt.clear();
 }
 
 export function installPush(live) {

@@ -95,7 +95,7 @@ import { _recordRpcMetrics, _rpcClosedSockets, installMetrics } from './server/m
 import { _shouldShed, _resetAdmission, installAdmission } from './server/admission.js';
 export { PRESSURE_REASONS } from './server/admission.js';
 export { BACKGROUND_METRICS } from './server/background-metrics.js';
-import { _getAuthenticatedId, _isIdentityValue, _resetUnusableIdWarning } from './server/identity.js';
+import { _getAuthenticatedId, _isIdentityValue, _resetUnusableIdWarning, _scalarId } from './server/identity.js';
 export { getIdentityKey } from './server/identity.js';
 import { installRevoke, configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_REASONS,
 	_resumeRevocationChannels, _deregisterRevocationConnection, _resetRevocationRegistry } from './server/revoke.js';
@@ -6428,11 +6428,13 @@ export function enableSignals(ws, options) {
 	// An async open hook may resume after the native socket has closed.
 	let userData;
 	try { userData = ws.getUserData(); } catch { return; }
-	const userId = userData?.[idField];
+	const raw = userData?.[idField];
 	// null / undefined = anonymous connection, silently skip (no signal
 	// subscription wired). This preserves the documented pattern of
 	// calling `enableSignals(ws)` unconditionally in the open hook.
-	if (userId === undefined || userId === null) return;
+	if (raw === undefined || raw === null) return;
+	// A number, bigint or binary id signals under its text, as in the identity key.
+	const userId = _scalarId(raw) ?? raw;
 	const reason = _validUserIdReason(userId);
 	if (reason !== null) {
 		throw new Error('[svelte-realtime] enableSignals: ' + reason + '. The userData field "' + idField + '" must be a non-empty string safe to embed in a topic name (no control chars / CR / LF / NUL / quotes / backslash, max ' + _MAX_USER_ID_LENGTH + ' chars), or null / undefined for anonymous connections.');

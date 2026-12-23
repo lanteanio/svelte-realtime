@@ -18,7 +18,7 @@ const unsub = onSignal(currentUser.id, (event, data) => {
 });
 ```
 
-In `src/hooks.ws.js`, keep your `upgrade` authentication and wrap the standard `open` hook. Call it before `enableSignals`. Closed sockets are ignored if asynchronous setup outlives the connection. Invalid user IDs still throw.
+In `src/hooks.ws.js`, keep your `upgrade` authentication and wrap the standard `open` hook. Call it before `enableSignals`. Closed sockets are ignored if asynchronous setup outlives the connection. Signals use the text of the ID, so send to user 42 with `ctx.signal('42', ...)`. Invalid user IDs still throw.
 
 ```js
 import { enableSignals, realtime } from 'svelte-realtime/server';

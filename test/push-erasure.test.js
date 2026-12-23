@@ -129,7 +129,15 @@ describe('push erasure uses registration identity', () => {
 			live.configurePush({ identify: () => 'same', sessionIdentify: () => 'session' });
 			candidate.getUserData = () => { throw new Error('unavailable'); };
 		}
-		expect(() => pushHooks.open(candidate, { platform: strictPlatform })).toThrow();
+		if (mode === 'session') {
+			const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+			candidate.end = vi.fn();
+			expect(() => pushHooks.open(candidate, { platform: strictPlatform })).toThrow(/sessionId contains invalid character/);
+			expect(candidate.end).toHaveBeenCalledExactlyOnceWith(1008, 'invalid_identity');
+			report.mockRestore();
+		} else {
+			expect(() => pushHooks.open(candidate, { platform: strictPlatform })).toThrow();
+		}
 		expect(_latestPushUser('same')?.ws).toBe(original.ws);
 		expect(_latestPushSession('session')?.ws).toBe(original.ws);
 	});

@@ -4841,13 +4841,16 @@ describe('userId validation for system-topic builders', () => {
 		expect(sigPublish).toBeDefined();
 	});
 
-	it('pushHooks.open throws on control-char / quote / oversized userId', () => {
+	it('pushHooks.open closes a connection with a control-char / quote / oversized userId', () => {
 		const platform = mockPlatform();
+		const report = vi.spyOn(console, 'error').mockImplementation(() => {});
 		for (const bad of ['has\nnewline', 'has"quote', 'a'.repeat(300)]) {
 			// default identify reads userData.user_id / userData.userId
-			const ws = mockWs({ user_id: bad });
-			expect(() => pushHooks.open(ws, { platform }), `should reject ${JSON.stringify(bad)}`).toThrow(/pushHooks\.open/);
+			const ws = { ...mockWs({ user_id: bad }), end: vi.fn() };
+			expect(() => pushHooks.open(ws, { platform })).toThrow(/pushHooks\.open: userId/);
+			expect(ws.end, `should reject ${JSON.stringify(bad)}`).toHaveBeenCalledExactlyOnceWith(1008, 'invalid_identity');
 		}
+		report.mockRestore();
 	});
 
 	it('pushHooks.open still skips silently for null / empty (anonymous)', () => {
@@ -4855,11 +4858,6 @@ describe('userId validation for system-topic builders', () => {
 		expect(() => pushHooks.open(mockWs({ user_id: null }), { platform })).not.toThrow();
 		expect(() => pushHooks.open(mockWs({ user_id: '' }), { platform })).not.toThrow();
 		expect(() => pushHooks.open(mockWs({ user_id: undefined }), { platform })).not.toThrow();
-	});
-
-	it('pushHooks.open still throws on non-string types', () => {
-		const platform = mockPlatform();
-		expect(() => pushHooks.open(mockWs({ user_id: 42 }), { platform })).toThrow(/must be a string/);
 	});
 
 	it('enableSignals throws on control-char / quote / oversized userId in userData', () => {
@@ -4872,6 +4870,15 @@ describe('userId validation for system-topic builders', () => {
 	it('enableSignals silently skips for null / undefined (anonymous connection)', () => {
 		expect(() => enableSignals(mockWs({ id: null }))).not.toThrow();
 		expect(() => enableSignals(mockWs({ id: undefined }))).not.toThrow();
+	});
+
+	it('enableSignals subscribes a numeric or binary id under its text', () => {
+		for (const [id, text] of [[0, '0'], [42, '42'], [42n, '42'], [Uint8Array.of(10, 27), '0a1b']]) {
+			const ws = mockWs({ id });
+			enableSignals(ws);
+			expect(ws.getTopics()).toContain('__signal:' + text);
+		}
+		for (const bad of [true, NaN, {}, [7]]) expect(() => enableSignals(mockWs({ id: bad }))).toThrow(/must be a string/);
 	});
 
 	it('enableSignals accepts a clean userId and subscribes to __signal:<id>', () => {
@@ -15778,12 +15785,6 @@ describe('live.push() / pushHooks', () => {
 		expect(() => pushHooks.open(ws, /** @type {any} */ (null))).toThrow(/platform/);
 	});
 
-	it('pushHooks.open throws when identify returns a non-string', () => {
-		const platform = mockPlatform();
-		live.configurePush({ identify: () => /** @type {any} */ (42) });
-		expect(() => pushHooks.open({}, { platform })).toThrow(/string/);
-	});
-
 	it('rejects malformed live.push args with LiveError(VALIDATION)', async () => {
 		await expect(live.push(/** @type {any} */ (null), 'evt')).rejects.toMatchObject({ code: 'VALIDATION' });
 		await expect(live.push(/** @type {any} */ (null), 'evt')).rejects.toThrow(/target/);
@@ -16498,8 +16499,14 @@ describe('live.push() / live.notify() sessionId target', () => {
 
 	it('pushHooks.open validates the sessionId (control chars / oversized)', () => {
 		const platform = mockPlatform();
-		expect(() => pushHooks.open({ getUserData: () => ({ session_id: 'a\nb' }) }, { platform })).toThrow(/pushHooks\.open/);
-		expect(() => pushHooks.open({ getUserData: () => ({ session_id: 'x'.repeat(300) }) }, { platform })).toThrow(/sessionId exceeds maximum length/);
+		const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+		for (const session_id of ['a\nb', 'x'.repeat(300)]) {
+			const ws = { getUserData: () => ({ user_id: 'ada', session_id }), end: vi.fn() };
+			expect(() => pushHooks.open(ws, { platform })).toThrow(/pushHooks\.open: sessionId/);
+			expect(ws.end).toHaveBeenCalledExactlyOnceWith(1008, 'invalid_identity');
+		}
+		expect(report).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('sessionId contains invalid character'));
+		report.mockRestore();
 	});
 });
 

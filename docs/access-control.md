@@ -61,6 +61,8 @@ export const myOrders = live.stream(
 | Empty string, `null`, boolean, plain object | Refused | Refused |
 | Object ID such as a Mongo `ObjectId`, a `Buffer` or a Prisma `Decimal` | Accepted | Never equal to a value from the wire |
 
+`live.push`, `live.revoke` and `live.forget` take the text form of an ID instead: user 42 is `'42'`. See [which ids work](push.md#which-ids-work).
+
 The empty string is refused because `{ id: session?.userId ?? '' }` is a common way to say "no session".
 
 If `ctx.user` holds a string and the argument is a number, convert the argument: `live.access.org({ from: (ctx, id) => String(id) })`. For object IDs, store a string on `ctx.user` in `upgrade()` or compare both sides in your own predicate.

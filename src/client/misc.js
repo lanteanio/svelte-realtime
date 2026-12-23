@@ -1077,7 +1077,7 @@ export function onSignal(userId, callback) {
 		callback = /** @type {(event: string, data: any) => void} */ (/** @type {unknown} */ (userId));
 		userId = '';
 	}
-	const topic = userId ? ('__signal:' + userId) : '__signal';
+	const topic = userId || /** @type {any} */ (userId) === 0 ? ('__signal:' + userId) : '__signal';
 	const store = _conn().on(topic);
 	let initial = true;
 	const unsub = store.subscribe((envelope) => {
