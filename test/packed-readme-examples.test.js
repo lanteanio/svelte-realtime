@@ -86,7 +86,8 @@ export const presence = __stream('room/presence', { merge: 'presence' }, true);
 	for (const name of ['crud', 'latest', 'set', 'presence', 'cursor']) {
 		const snippet = merge(name).find(block => block.language === 'js');
 		const imports = "import { live } from 'svelte-realtime/server';\nimport { db } from './db.mjs';\n";
-		writeFileSync(join(tutorialDir, name + '.mjs'), imports + snippet.content);
+		const complete = snippet.content.includes("from 'svelte-realtime/server'");
+		writeFileSync(join(tutorialDir, name + '.mjs'), (complete ? '' : imports) + snippet.content);
 	}
 
 	const dbFile = join(tutorialDir, 'db.mjs');
@@ -159,12 +160,8 @@ try {
 
 	assert.deepEqual(await activitySub.waitFor((value) => Array.isArray(value)), [{ id: 1, limit: 100 }]);
 	assert.deepEqual(await statsSub.waitFor((value) => value != null), { users: 42, messages: 1337 });
-	await presenceSub.waitFor((value) => Array.isArray(value));
+	assert.deepEqual(await presenceSub.waitFor((value) => Array.isArray(value)), [{ key: 'u1', name: 'Ada' }]);
 	await cursorSub.waitFor((value) => Array.isArray(value));
-
-	await client.call('room/join', 'r1');
-	assert.equal(presenceSub.events.at(-1)?.event, 'join');
-	assert.deepEqual(presenceSub.events.at(-1)?.data, { key: 'u1', name: 'Ada' });
 
 	presence('r1').hydrate(presenceSub.value);
 	assert.match(view(Presence, { data: { roomId: 'r1' } }), /<span>Ada<\/span>/);

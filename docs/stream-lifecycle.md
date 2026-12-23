@@ -1,23 +1,25 @@
 # Stream lifecycle hooks
 
-Use `onSubscribe` and `onUnsubscribe` in stream options to run logic when clients join or leave a stream.
+Use `onSubscribe` and `onUnsubscribe` in stream options to run logic when clients join or leave a stream, for example to run an upstream feed only while somebody watches.
 <!-- doc-code: ambient names="live" -->
 ```js
-export const presence = live.stream('room:lobby', async (ctx) => {
-  return db.presence.list('lobby');
+export const prices = live.stream('prices', async (ctx) => {
+  return db.prices.list();
 }, {
-  merge: 'presence',
+  merge: 'crud',
+  key: 'id',
   onSubscribe(ctx, topic) {
-    ctx.publish(topic, 'join', { key: ctx.user.id, name: ctx.user.name });
+    startUpstreamFeed(topic); // runs for every subscriber, so it does nothing when the feed is on
   },
   onUnsubscribe(ctx, topic, remainingSubscribers) {
-    ctx.publish(topic, 'leave', { key: ctx.user.id });
     if (remainingSubscribers === 0) stopUpstreamFeed(topic);
   }
 });
 ```
 
-`onSubscribe` fires after `ws.subscribe(topic)` and the initial data fetch. `onUnsubscribe` fires in real time when a client unsubscribes from a topic, and also when the WebSocket closes for any remaining topics. Export both hooks from your `hooks.ws.js`:
+Both hooks run once per tab, not once per user. To show who is online, use [room presence](rooms.md) or the [example with a plain stream](merge-strategies.md#presence).
+
+`onSubscribe` fires after `ws.subscribe(topic)` and before the loader runs. `onUnsubscribe` fires in real time when a client unsubscribes from a topic, and also when the WebSocket closes for any remaining topics. Export both hooks from your `hooks.ws.js`:
 
 ```js
 import { realtime } from 'svelte-realtime/server';

@@ -97,23 +97,51 @@ export const increment = live(async (ctx) => {
 
 Keeps a roster from the `join` and `leave` events your app publishes. Items are keyed by `.key`.
 
-An entry stays until your app publishes `leave` for it. Closing the tab does not. To show who is connected, use [room presence](rooms.md), which clears itself when a visitor disconnects.
-<!-- doc-code: ambient names="live" -->
+To show who is online, use [room presence](rooms.md). It lists everybody who is there, counts the tabs of a user, clears itself when a visitor disconnects and works across servers with `platform.redis`.
+
+With a plain stream your app does this itself. The server keeps no list for it: a visitor sees those who came before only if the loader returns them. The hooks run once per tab, so count the tabs and publish `join` for the first one and `leave` after the last one.
+
 ```js
+// src/live/room.js
+import { live } from 'svelte-realtime/server';
+
+// topic -> user id -> name and number of open tabs
+const online = new Map();
+
 export const presence = live.stream(
   (ctx, roomId) => 'presence:' + roomId,
-  async (ctx, roomId) => [],
-  { merge: 'presence' }
+  (ctx, roomId) => Array.from(
+    online.get('presence:' + roomId) ?? [],
+    ([key, { name }]) => ({ key, name })
+  ),
+  {
+    merge: 'presence',
+    onSubscribe(ctx, topic) {
+      const { id, name } = ctx.user;
+      const users = online.get(topic) ?? new Map();
+      online.set(topic, users);
+      const user = users.get(id);
+      if (user) {
+        user.tabs++;
+        return;
+      }
+      users.set(id, { name, tabs: 1 });
+      ctx.publish(topic, 'join', { key: id, name });
+    },
+    onUnsubscribe(ctx, topic) {
+      const { id } = ctx.user;
+      const users = online.get(topic);
+      const user = users?.get(id);
+      if (!user || --user.tabs > 0) return;
+      users.delete(id);
+      if (users.size === 0) online.delete(topic);
+      ctx.publish(topic, 'leave', { key: id });
+    }
+  }
 );
-
-export const join = live(async (ctx, roomId) => {
-  ctx.publish('presence:' + roomId, 'join', { key: ctx.user.id, name: ctx.user.name });
-});
-
-export const leave = live(async (ctx, roomId) => {
-  ctx.publish('presence:' + roomId, 'leave', { key: ctx.user.id });
-});
 ```
+
+This list lives in one process. With several workers or servers, each one would know only its own visitors.
 
 ```svelte
 <script>
