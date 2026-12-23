@@ -851,6 +851,8 @@ describe('stream circuit breaker fallback preserves screen state and recovers', 
 
 		it.each([['a list', {}], ['a list with replay', { replay: true }], ['the latest rows', { merge: 'latest', max: 10 }]])('with events that came before hydrate() while a load was running: %s', async (_name, options) => {
 			await open(options);
+			// The page can hold on to an array that it was given.
+			const first = store.current;
 			let fail = hold();
 			await inFlight(() => { client.rtClient.simulateOffline(); client.rtClient.resumeOnline(); });
 			topic.created({ id: '5' });
@@ -860,6 +862,7 @@ describe('stream circuit breaker fallback preserves screen state and recovers', 
 			await arrived();
 			fail();
 			await shows('1,2,5,6');
+			expect(text(first)).toBe('1,2');
 			// The same between two calls: the rows of the first one count.
 			breaker.reset();
 			s.rows = [{ id: '1' }];

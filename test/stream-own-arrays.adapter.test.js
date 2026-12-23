@@ -111,6 +111,16 @@ describe.each([['at once', false], ['in animation frames', true]])('with events 
 		store.detach();
 	});
 
+	it.each([['leave', { key: 'a' }], ['update', { key: 'b', x: 1 }], ['join', { key: 'd' }]])('finishes an edit whose data makes another one (%s)', async (event, data) => {
+		const store = client.__stream('own/nested-' + event, { merge: 'presence' });
+		const pages = watch(store);
+		store.hydrate([{ key: 'a' }, { key: 'b' }, { key: 'c' }]);
+		store.optimistic('update', { key: 'c', get typing() { store.optimistic(event, data); return true; } });
+		expect(store.current.find(entry => entry.key === 'c').typing).toBe(true);
+		pages.check();
+		pages.stop();
+	});
+
 	it('puts events that waited for the answer on top of rows given to hydrate()', async () => {
 		let gate = null;
 		const d = declare({ merge: 'crud', key: 'id' }, async () => {

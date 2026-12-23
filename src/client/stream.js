@@ -509,21 +509,6 @@ class CrudIndex {
 		return copy;
 	}
 
-	/** @param {CrudIndex} other */
-	copyFrom(other) {
-		this.map = new Map(other.map);
-		if (this.ranks.length < other.len) {
-			let cap = 16;
-			while (cap < other.len) cap *= 2;
-			this.ranks = new Float64Array(cap);
-		}
-		if (other.len > 0) this.ranks.set(other.ranks.subarray(0, other.len));
-		this.len = other.len;
-		this.minRank = other.minRank;
-		this.maxRank = other.maxRank;
-		this.hasDuplicates = other.hasDuplicates;
-	}
-
 	/** @param {any} rows @param {string} keyField @returns {Map<any, number>} */
 	toDenseMap(rows, keyField) {
 		const m = new Map();
@@ -2085,21 +2070,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		return new Map(src);
 	}
 
-	/** @param {any} dst @param {any} src @param {any} value */
-	function _copyIndex(dst, src, value) {
-		if (dst instanceof CrudIndex) {
-			if (src instanceof CrudIndex) { dst.copyFrom(src); return; }
-			dst.rebuild(value, key);
-			return;
-		}
-		if (src instanceof CrudIndex) {
-			rebuildIndex(value, dst, merge, key);
-			return;
-		}
-		dst.clear();
-		if (src) for (const [k, i] of src) dst.set(k, i);
-	}
-
 	/** @param {any} value @param {Map<any, number>} plainMap */
 	function _adoptModelIndex(value, plainMap) {
 		if (merge === 'crud') {
@@ -3160,7 +3130,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	function _recomputeDisplay(reporting = false) {
 		const replayed = _replayQueue();
 		currentValue = replayed.value;
-		_copyIndex(_index, replayed.index, currentValue);
+		_index = replayed.index;
 		_publish(reporting);
 	}
 
@@ -3205,7 +3175,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		// path; callers must only invoke it with an empty queue.
 		assert(_optimisticQueue.length === 0, 'realtime/optimistic.queue.drain-precondition', { queueLen: _optimisticQueue.length });
 		currentValue = _serverValue;
-		if (_serverIndex) _copyIndex(_index, _serverIndex, currentValue);
+		if (_serverIndex) _index = _serverIndex;
 		else _index.clear();
 		_serverValue = null;
 		_serverIndex = null;
@@ -4259,10 +4229,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (response.delta === true && Array.isArray(response.data)) {
 					// Delta rows update the same baseline that _applyMerge writes.
 					// A displayed optimistic create need not exist on the server yet.
-					const deltaIndex = _optimisticQueue.length > 0 ? _serverIndex : _index;
 					_applyBatch((function* () {
 						for (const item of response.data) {
-							yield { event: item._deleted ? 'deleted' : deltaIndex.has(item[key]) ? 'updated' : 'created', data: item };
+							yield { event: item._deleted ? 'deleted' : (_serverIndex ?? _index).has(item[key]) ? 'updated' : 'created', data: item };
 						}
 					})());
 				} else if (response.replay === true && Array.isArray(response.data)) {
@@ -5179,7 +5148,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				throw err;
 			}
 			currentValue = replayed.value;
-			_copyIndex(_index, replayed.index, currentValue);
+			_index = replayed.index;
 			if (enteredQueue) _syncHistoryControls();
 			// The call is out: from here the operation decides how mutate settles.
 			_publish(true);
