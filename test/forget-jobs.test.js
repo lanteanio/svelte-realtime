@@ -568,9 +568,11 @@ describe('in-memory steps stay with their process', () => {
 		other.configureForget(null);
 
 		later();
-		expect(await resumeForgetJobs()).toMatchObject({ completed: 1, results: [{ id: err.job, steps: 'local', status: 'completed' }] });
+		const onForget = vi.fn();
+		expect(await resumeForgetJobs({ onForget })).toMatchObject({ completed: 1, results: [{ id: err.job, steps: 'local', status: 'completed' }] });
 		expect(purge).toHaveBeenCalledTimes(2);
 		expect((await listForgetJobs())[0].local).toBeNull();
+		expect(onForget).not.toHaveBeenCalled();
 	});
 
 	it('retries its own in-memory steps on its own schedule', async () => {
@@ -834,11 +836,16 @@ describe('reconfiguring jobs', () => {
 		setRuntimeEnv({ timers: { setInterval: (cb, _ms, ...a) => setInterval(cb, 5, ...a) } });
 		const jobs = createForgetJobStore();
 		configureForget({ store: partial(), jobs });
-		const err = await live.forget('alice', { tenantId: null }).catch((e) => e);
+		const onForget = vi.fn();
+		const err = await live.forget('alice', { tenantId: null, onForget }).catch((e) => e);
 		const due = vi.spyOn(jobs, 'due');
 		configureForget({ store: durable(), resumeIntervalMs: 1000 });
+		events.length = 0;
 		later();
-		await vi.waitFor(async () => expect((await listForgetJobs())[0]).toMatchObject({ id: err.job, status: 'completed' }));
+		await vi.waitFor(async () => expect((await listForgetJobs())[0]).toMatchObject({ id: err.job, status: 'completed', local: null }));
+		// The hook belongs to the call that failed, and nothing else reports the end.
+		expect(onForget).not.toHaveBeenCalled();
+		expect(events).toEqual([]);
 		configureForget(null);
 		const calls = due.mock.calls.length;
 		await new Promise((r) => setTimeout(r, 30));

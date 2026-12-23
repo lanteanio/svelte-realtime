@@ -125,11 +125,35 @@ For prompt delivery, you can publish an unscoped wake-up on a topic denied to cl
 
 `listForgetJobs({ status, limit })` lists jobs with their status (`pending`, `failed`, `exhausted`, `completed`, `abandoned`), attempt count, timestamps, `retryAt`, total rows removed, last failure code and surfaces, and the in-memory steps this process still owes (`local`). An open job holds the raw user id; a finished one does not.
 
-`resumeForgetJobs({ id, limit, exhausted, onForget })` runs open work again: first the in-memory steps this process owes whose retry time has come (results with `steps: 'local'`), then the jobs whose shared steps are due (`steps: 'shared'`) - failed ones past `retryAt`, with a delay that doubles per attempt from one second up to an hour, and pending ones whose run let its lease expire - earliest due first. With `id` it runs that job whatever its retry time. Run it at startup and on a schedule, or let `configureForget({ resumeIntervalMs })` run it on an interval. A run first claims the job, so a job another live run holds reports `skipped`, and two runs never work on one job together. The stored `cascade` is validated against the job's tenant scope. An existing tenant-scoped job can resume with the original logical document names in `cascade.crdt`, including a literal `@t/` prefix, while `@s/` is reserved (`cascade.sharedCrdt` accepts logical shared document names without `__`, `@t/`, or `@s/`). An untenanted job naming an `@t/` document in `cascade.crdt` fails with `INVALID_REQUEST` and stays listed without running the durable steps.
+`resumeForgetJobs({ id, limit, exhausted, onForget })` runs open work again: first the in-memory steps this process owes whose retry time has come (results with `steps: 'local'`), then the jobs whose shared steps are due (`steps: 'shared'`) - failed ones past `retryAt`, with a delay that doubles per attempt from one second up to an hour, and pending ones whose run let its lease expire - earliest due first. With `id` it runs that job whatever its retry time. Run it at startup and on a schedule, or let `configureForget({ resumeIntervalMs })` run it on an interval. The two differ in what [`onForget` reports](#audit-erasures-that-finish-later). A run first claims the job, so a job another live run holds reports `skipped`, and two runs never work on one job together. The stored `cascade` is validated against the job's tenant scope. An existing tenant-scoped job can resume with the original logical document names in `cascade.crdt`, including a literal `@t/` prefix, while `@s/` is reserved (`cascade.sharedCrdt` accepts logical shared document names without `__`, `@t/`, or `@s/`). An untenanted job naming an `@t/` document in `cascade.crdt` fails with `INVALID_REQUEST` and stays listed without running the durable steps.
 
 A run holds its job under a lease of one minute, renewed every 20 seconds for as long as it goes on, with one renewal in flight at a time; the lease only runs out when the process dies or its renewals stall. A run still going after 15 minutes is reported as `forget.run-overdue`, and again every 15 minutes, by the monotonic clock; it keeps its job, so no second run starts on it. If the run is stuck, abandon the job: `abandonForgetJob(id)` asks the store to cancel the run, and on the process running it also cancels the run at once; elsewhere the run's next renewal answers that it was cancelled. The cancelled run starts no further step, its pending store calls are abandoned (the durable store's `purgeUser` receives an `AbortSignal` it may honor), it rejects with `FORGET_CANCELLED`, and the job ends abandoned. A run that already finished every step completes instead, whichever process abandoned it. This holds for a stalled run whose lease ran out too, as long as no other run claimed the job: the lease is still its own, so it learns of the cancellation at its next renewal or outcome write. The job's user id, audit hash and cascade are deleted as soon as the cancellation is recorded, whether or not the run is still alive. A job whose run died stays listed as `pending`, with nothing user-derived, until the next `resumeForgetJobs` on any process marks it abandoned. Should that happen while the run is only stalled, the run is still told it was cancelled when it wakes, and ends with `FORGET_CANCELLED` even if it had finished every step.
 
 A run that stalls past its lease can find its job taken over: another process claimed it and runs it now. The stalled run's next renewal answers that it no longer holds the lease, and the run just stops: it starts no further shared step, the same `AbortSignal` fires, it records no outcome and abandons nothing, and it rejects with `FORGET_INCOMPLETE`, unless its shared steps had already finished or failed before it learned of the loss, in which case it settles as they did (resolves, or rejects with `FORGET_STORE_FAILED`), still without recording an outcome. The run that holds the lease finishes the shared steps; the stalled run's in-memory steps still belong to its process, which keeps and retries the failed ones as usual. Only `abandonForgetJob` cancels a job.
+
+### Audit erasures that finish later
+
+`onForget` belongs to the call that passed it. If that call rejects, the erasure can still be finished later in the background. Neither the `resumeIntervalMs` timer nor the retries of in-memory steps that each process does by itself then call the hook or emit an event.
+
+To record these completions, leave `resumeIntervalMs` out and run the retries yourself with a hook:
+<!-- doc-code: ambient names="resumeForgetJobs,recordErasure,reportError" -->
+```js
+const timer = setInterval(async () => {
+  try {
+    await resumeForgetJobs({
+      onForget: record => { recordErasure(record).catch(error => reportError(error, record)); }
+    });
+  } catch (error) {
+    reportError(error);
+  }
+}, 30_000);
+```
+
+The hook runs for each job whose shared steps this call completes, never for in-memory steps. The `results` of the call list every job it ran, also those. A completed job does not run again, so if your write fails, keep the record and store it later. The hook can run twice for one erasure when the job store fails to record the completion (`forget.job-unrecorded`).
+
+For in-memory steps save `error.job` whenever `live.forget` rejects. The erasure is finished when `listForgetJobs()` in the same process shows the job as `completed` with `local: null`, and no `forget.local-dropped` event has said that the process gave up on in-memory steps. A listing returns the oldest jobs first, 100 by default and at most 1000 with `limit`. Look up newer references with `get({ id })` of your job store, which shows the status but not the `local` steps. Check within the retention window of the store.
+
+After a restart of that process its memory is gone, and `completed` in a durable store is enough. The in-memory job store loses its jobs with a restart: call `live.forget` again for what was not finished. Your own erasure request has to keep the user ID until then. The audit trail keeps the job reference or `userIdHash`, never the user ID.
 
 ## Jobs that cannot finish
 
@@ -137,7 +161,7 @@ A job whose shared steps fail on 24 runs stops running by itself: it becomes `ex
 
 ## Retention
 
-An open job holds the raw user id, the cascade and the audit hash, because a resume needs them. A completed or abandoned job keeps nothing user-derived: its user id, cascade, step list and audit hash are deleted, leaving the reference, tenant, status, counts and timestamps. The audit trail belongs in your `onForget` hook, under your own retention. A durable store deletes completed and abandoned jobs after a retention window of its own; 30 days is a reasonable upper bound. Keep the window for abandoned jobs well above any run stall you expect: once the record of a job a cancellation abandoned is deleted, a stalled run that wakes is answered `false` by `renew` and reports `FORGET_INCOMPLETE` instead of `FORGET_CANCELLED`. Set `hashKey` whenever jobs are on: without it the audit hash of an open job is an unkeyed SHA-256 that anyone with the store can match against candidate user ids.
+An open job holds the raw user id, the cascade and the audit hash, because a resume needs them. A completed or abandoned job keeps nothing user-derived: its user id, cascade, step list and audit hash are deleted, leaving the reference, tenant, status, counts and timestamps. The audit trail belongs in your `onForget` hook, under your own retention, together with [what finishes later](#audit-erasures-that-finish-later). A durable store deletes completed and abandoned jobs after a retention window of its own; 30 days is a reasonable upper bound. Keep the window for abandoned jobs well above any run stall you expect: once the record of a job a cancellation abandoned is deleted, a stalled run that wakes is answered `false` by `renew` and reports `FORGET_INCOMPLETE` instead of `FORGET_CANCELLED`. Set `hashKey` whenever jobs are on: without it the audit hash of an open job is an unkeyed SHA-256 that anyone with the store can match against candidate user ids.
 
 ## Time bounds
 
