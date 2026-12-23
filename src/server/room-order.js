@@ -1,5 +1,6 @@
 // @ts-check
 import { wallEpoch } from '../shared/runtime.js';
+import { _releasedElsewhere } from './member-fields.js';
 
 // Two servers can publish their changes of one room in another order than Redis
 // made them: the older one then arrives last, and every client keeps it. Each
@@ -38,6 +39,10 @@ let _reload = null;
 
 /** @param {(platform: any, topic: string) => void} reload */
 export function _onRoomReload(reload) { _reload = reload; }
+/** @type {((platform: any, topic: string, key: string, data: any) => void) | null} */
+let _newerData = null;
+/** @param {NonNullable<typeof _newerData>} take gets the data of a member's newest tab, whichever server has it */
+export function _onNewerData(take) { _newerData = take; }
 /** @type {((platform: any, topic: string, event: string, data: any) => void) | null} */
 let _publishHere = null;
 /** @param {(platform: any, topic: string, event: string, data: any) => void} publish */
@@ -84,6 +89,11 @@ export function _takeDelivered(platform, topic) {
 	return count;
 }
 /** @param {object} platform @param {string} topic */
+function _count(platform, topic) {
+	const count = _delivered.get(platform)?.get(topic);
+	if (count !== undefined) _delivered.get(platform)?.set(topic, count + 1);
+}
+/** @param {object} platform @param {string} topic */
 export function _forgetDelivered(platform, topic) { _delivered.get(platform)?.delete(topic); }
 
 /** Collect the changes that are delivered from now on. @param {object} platform @param {string} topic */
@@ -107,7 +117,10 @@ export function _endRoomSnapshot(platform, topic, version) {
 	marks.keys.clear();
 	marks.early.clear();
 	const later = log.filter((change) => change.version > version);
-	for (const { version: at, event, data } of later) marks.keys.set(_keyOf(topic, data), _left(event) ? -at : at);
+	for (const { version: at, event, data } of later) {
+		if (event !== 'update') marks.keys.set(_keyOf(topic, data), _left(event) ? -at : at);
+		else for (const name of Object.keys(data)) if (name !== 'key') marks.keys.set(data.key + '\0' + name, at);
+	}
 	return later;
 }
 
@@ -133,14 +146,14 @@ export function _isRoomTopic(topic) {
  * @returns {{ event: string, data: any, stale: boolean, reload: boolean } | null}
  */
 export function _orderRoomFrame(platform, topic, event, data) {
-	if (data === null || typeof data !== 'object' || typeof data.__roomVersion !== 'number') return null;
+	if (data === null || typeof data !== 'object' || (typeof data.__roomVersion !== 'number' && typeof data.__fieldVersion !== 'number')) return null;
+	if (event === 'update') return _orderFields(platform, topic, data);
 	if (event === RELOAD_EVENT) {
 		_reload?.(platform, topic);
 		return { event, data, stale: true, reload: true };
 	}
 	const { __roomVersion: version, ...rest } = data;
-	const count = _delivered.get(platform)?.get(topic);
-	if (count !== undefined) _delivered.get(platform)?.set(topic, count + 1);
+	_count(platform, topic);
 	const key = _keyOf(topic, data);
 	const marks = _mark(platform, topic, version);
 	const last = marks.keys.get(key) ?? 0;
@@ -153,11 +166,43 @@ export function _orderRoomFrame(platform, topic, event, data) {
 	if (event === 'updated' && (last <= 0 || marks.early.has(key))) marks.early.set(key, rest);
 	else marks.early.delete(key);
 	if (marks.log && marks.log.push({ version, event, data: rest }) > LOG_MAX) marks.log = null;
-	if (Math.abs(marks.at - marks.sweptAt) > KEEP_MS) {
-		for (const [name, old] of marks.keys) if (Math.abs(old) < version - KEEP_MS) { marks.keys.delete(name); marks.early.delete(name); }
-		marks.sweptAt = marks.at;
-	}
+	_sweepKeys(marks, version);
 	return { event, data: rest, stale: false, reload: false };
+}
+
+/** @param {Marks} marks @param {number} version */
+function _sweepKeys(marks, version) {
+	if (Math.abs(marks.at - marks.sweptAt) <= KEEP_MS) return;
+	for (const [name, old] of marks.keys) if (Math.abs(old) < version - KEEP_MS) { marks.keys.delete(name); marks.early.delete(name); }
+	marks.sweptAt = marks.at;
+}
+
+/**
+ * The fields of a member change one by one, and not each change is counted.
+ * @param {any} platform @param {string} topic @param {any} data
+ */
+function _orderFields(platform, topic, data) {
+	const { __roomVersion, __fieldVersion, ...rest } = data;
+	const version = __roomVersion ?? __fieldVersion;
+	if (__roomVersion !== undefined) _count(platform, topic);
+	const marks = _mark(platform, topic, version);
+	const member = marks.keys.get(data.key) ?? 0;
+	let stale = version <= marks.loaded || version < -member;
+	if (!stale) {
+		stale = true;
+		for (const name of Object.keys(rest)) {
+			if (name === 'key' || name === '_p' || name === '_n') continue;
+			const key = data.key + '\0' + name;
+			if (version <= (marks.keys.get(key) ?? 0)) { delete rest[name]; continue; }
+			marks.keys.set(key, version);
+			stale = false;
+			if (name === 'data') _newerData?.(platform, topic.slice(0, -9), data.key, data.data);
+			if (__fieldVersion !== undefined && rest[name] === null) _releasedElsewhere(topic.slice(0, -9) + '\0' + data.key, name, version);
+		}
+		if (!stale && marks.log && marks.log.push({ version, event: 'update', data: rest }) > LOG_MAX) marks.log = null;
+	}
+	_sweepKeys(marks, version);
+	return { event: 'update', data: rest, stale, reload: false };
 }
 
 /** @internal */

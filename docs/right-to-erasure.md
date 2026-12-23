@@ -112,7 +112,7 @@ Use the envelope for rooms owned by the erased user but held only on other worke
 
 Realtime publishes to each room's `:owner` topic through replay. Live subscribers see the successor and resuming clients can retrieve it. `surfaces.ownerSuccessions` counts these updates. The room's `onOwnerChange` hook does not fire for these changes, because the worker that runs the erasure may not have loaded the room.
 
-With `platform.redis`, a tab that is still open on another server does not bring the user back into the lists of a room. A visit that begins after the erasure does. On a Redis Cluster, a join that was sent before the erasure but reaches Redis only after it counts as a new visit.
+With `platform.redis`, a tab that is still open on another server does not bring the user back into the lists of a room. A visit that begins after the erasure does, unless another tab of the user is still open on the same server. On a Redis Cluster, a join that was sent before the erasure but reaches Redis only after it counts as a new visit.
 
 ## Remove shared documents
 

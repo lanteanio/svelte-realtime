@@ -67,7 +67,7 @@ export function _markDegradedSnapshot(ctx) {
 }
 
 /** @typedef {'presence' | 'owner' | 'rooms'} Kind */
-/** @typedef {[any, string, string, number, number?]} Reply */
+/** @typedef {[any, string, string, number, any?]} Reply */
 /**
  * Of the changes Redis counted, `seen` reached our viewers. `counted` is the
  * number at the last look, `behind` tells that some were missing then.
@@ -87,7 +87,7 @@ export function _markDegradedSnapshot(ctx) {
  * `after`. `since` is when Redis took it, on the clock of Redis. `tries` counts
  * its writes.
  * @typedef {{
- *   bucket: Bucket, key: string, count: number, data: string, op: number, sentAs: string,
+ *   bucket: Bucket, key: string, count: number, data: string, fields: (() => HeldFields) | null, stored: HeldFields['stored'] | null, op: number, sentAs: string,
  *   asked: number[], low: number, high: number, began: number, after: number, since: number, tries: number, busy: boolean, restore: boolean, confirmed: boolean,
  *   announce: ((reply: Reply) => void) | null, waiting: Array<(reply: Reply | null) => void>
  * }} Row
@@ -316,7 +316,7 @@ function _restoreRow(inst, row) {
 function _newRow(bucket, key) {
 	/** @type {Row} */
 	const row = {
-		bucket, key, count: 0, data: '', op: 0, sentAs: '', asked: [], low: 0, high: 0, began: 0, after: 0, since: 0, tries: 0,
+		bucket, key, count: 0, data: '', fields: null, stored: null, op: 0, sentAs: '', asked: [], low: 0, high: 0, began: 0, after: 0, since: 0, tries: 0,
 		busy: false, restore: false, confirmed: false, announce: null, waiting: []
 	};
 	bucket.rows.set(key, row);
@@ -330,7 +330,7 @@ function _newRow(bucket, key) {
  * the script, or null when Redis did not answer; the write is then repeated.
  * `announce` runs once, when the write is confirmed.
  * @param {any} platform @param {Kind} kind @param {string} topic @param {string} key @param {number} count
- * @param {{ data?: string, announce?: ((reply: Reply) => void) | null, channel?: string, hasPredicate?: boolean, isSticky?: Function | null, hook?: Function | null }} [opts]
+ * @param {{ data?: string, fields?: () => HeldFields, announce?: ((reply: Reply) => void) | null, channel?: string, hasPredicate?: boolean, isSticky?: Function | null, hook?: Function | null }} [opts]
  * @returns {Promise<Reply | null>}
  */
 export function _setMembership(platform, kind, topic, key, count, opts = {}) {
@@ -355,6 +355,7 @@ export function _setMembership(platform, kind, topic, key, count, opts = {}) {
 	row.confirmed = false;
 	row.announce = opts.announce ?? null;
 	if (opts.data !== undefined) row.data = opts.data;
+	if (opts.fields) row.fields = opts.fields;
 	return new Promise((resolve) => {
 		row.waiting.push(resolve);
 		if (!row.busy) _enqueue(inst, row);
@@ -404,6 +405,7 @@ export async function _purgeMembership(platform, kind, topic, key) {
 		inst.dirty.delete(row);
 		row.data = '';
 		row.announce = null;
+		row.fields = null;
 	}
 	if (row?.busy) await new Promise((resolve) => { row.waiting.push(resolve); });
 	const reply = await new Promise((/** @type {(reply: Reply | null) => void} */ resolve) => {
@@ -411,13 +413,24 @@ export async function _purgeMembership(platform, kind, topic, key) {
 	});
 	if (!bucket.rows.size && !bucket.watched && !bucket.reaping) _dropBucket(inst, bucket);
 	if (!reply) throw new Error('Room erasure was not confirmed');
+	_digests.delete(key);
 	// Who comes back now joins after the erasure.
 	inst.redisTime = Math.max(inst.redisTime, Number(reply[4]) + 1);
 	return reply;
 }
 
+/** Digests of the keys used last. @type {Map<string, string>} */
+const _digests = new Map();
 /** @param {string} key */
-export function _shareField(key) { return 'v:' + createHash('sha1').update(key).digest('hex'); }
+export function _shareField(key) {
+	let field = _digests.get(key);
+	if (field === undefined) {
+		field = 'v:' + createHash('sha1').update(key).digest('hex');
+		if (_digests.size >= 10_000) _digests.clear();
+		_digests.set(key, field);
+	}
+	return field;
+}
 
 /**
  * When the membership began, on the clock of Redis. Until Redis has taken it,
@@ -429,13 +442,18 @@ export function _shareField(key) { return 'v:' + createHash('sha1').update(key).
  */
 const _since = (inst, row) => row.since || (inst.offsets.length && !_isCluster(inst.store.redis) ? Math.ceil(Math.max(row.after, row.began + Math.min(...inst.offsets.map(({ high }) => high)))) : '');
 
+/** What the tabs hold of a member. `stored` runs with the version once Redis has it. @typedef {{ json: string, stored: (version: number) => void }} HeldFields */
+
 /** @param {Instance} inst @param {Row | Purge} job @param {boolean} checked */
 function _writeCommand(inst, job, checked) {
 	const flag = checked ? 1 : 0;
 	if ('purge' in job) return _roomCommand(inst, job.bucket, 'purge', inst.id, job.key, job.op, flag, _shareField(job.key));
 	const from = job.sentAs && job.sentAs !== inst.id ? job.sentAs : '';
+	const held = job.restore && job.count > 0 && job.fields ? job.fields() : null;
+	job.stored = held && held.stored;
 	return _roomCommand(inst, job.bucket, 'set', inst.id, job.key, job.count, job.count > 0 ? job.data : '', job.op, from,
-		_since(inst, job), flag, _shareField(job.key), job.asked.join(), inst.leased && !_isCluster(inst.store.redis) ? inst.leaseEnds : '', job.since ? 'yes' : job.tries > 1 ? 'maybe' : 'no');
+		_since(inst, job), flag, _shareField(job.key), job.asked.join(), inst.leased && !_isCluster(inst.store.redis) ? inst.leaseEnds : '', job.since ? 'yes' : job.tries > 1 ? 'maybe' : 'no',
+		held ? held.json : '');
 }
 
 /** @param {Instance} inst */
@@ -512,6 +530,7 @@ function _settle(inst, row, sent, reply, id) {
 	} else {
 		row.asked = [];
 		if (sent.count > 0 && sent.began === row.began) row.since = Number(reply[4]);
+		row.stored?.(reply[3]);
 		row.low = Math.min(sent.count, row.count);
 		row.high = Math.max(sent.count, row.count);
 		if (current && (id === inst.id || row.count === 0)) {
@@ -534,6 +553,38 @@ function _settle(inst, row, sent, reply, id) {
 	if (!bucket.rows.size && !bucket.watched && !inst.reload.has(bucket) && !inst.signal.has(bucket) && inst.buckets.get(bucket.name) === bucket) _dropBucket(inst, bucket);
 	for (const resolve of sent.waiting) resolve(reply);
 }
+
+/**
+ * Change something of a member this server holds. Null when Redis did not take
+ * it: the whole member is then written again.
+ * @param {any} platform @param {string} topic @param {string} key @param {any[]} command
+ * @returns {Promise<Reply | null>}
+ */
+async function _writeMember(platform, topic, key, ...command) {
+	const inst = _instanceFor(platform);
+	const row = inst?.buckets.get(_PRESENCE_KEY_PREFIX + topic)?.rows.get(key);
+	if (!inst || !row || inst.closing) return null;
+	const [name, ...args] = _roomCommand(inst, row.bucket, ...command);
+	const reply = await Promise.resolve(inst.store.redis[name](...args)).catch(_asError);
+	if (!(reply instanceof Error) && reply[1] !== 'gone') return reply;
+	if (reply instanceof Error) inst.refusal = reply.message;
+	if (row.bucket.rows.get(key) === row && row.count > 0) {
+		_restoreRow(inst, row);
+		_retrySoon(inst);
+	}
+	return null;
+}
+
+/**
+ * Selection and locks the tabs of this server set ([name, value as JSON, bytes]),
+ * released ([name]) or let go of ([name, false]).
+ * @param {any} platform @param {string} topic @param {string} key @param {any[][]} changes @param {number} cap
+ */
+export const _writeFields = (platform, topic, key, changes, cap) =>
+	_writeMember(platform, topic, key, 'fields', _instanceFor(platform)?.id, key, _shareField(key), JSON.stringify(changes), cap);
+
+/** @param {any} platform @param {string} topic @param {string} key @param {string} data */
+export const _writeData = (platform, topic, key, data) => _writeMember(platform, topic, key, 'data', key, data);
 
 /**
  * Hand the owner role from one member to another. Rejects without an answer. A
@@ -647,6 +698,11 @@ async function _reapOnce(inst, bucket, dead) {
 		if (kind === 'owner') { if (reply.length) _announceOwner(inst, topic, bucket.hook, reply, run.host); continue; }
 		for (const [name, count, data, version] of reply) {
 			if (kind === 'rooms') { _announceRoom(inst, bucket, name, count, data, version); continue; }
+			if (count) {
+				const cleared = Object.fromEntries(JSON.parse(data).map((/** @type {string} */ field) => [field, null]));
+				_safePublish(inst.root, topic + ':presence', 'update', _versioned(inst.root, { ...cleared, key: name }, version));
+				continue;
+			}
 			const isCursor = topic.startsWith(_CURSOR_CONTROL_PREFIX);
 			const base = isCursor ? topic.slice(_CURSOR_CONTROL_PREFIX.length) : topic;
 			if (!isCursor) _safePublish(inst.root, base + ':presence', 'leave', _versioned(inst.root, { key: name }, version));
@@ -703,10 +759,11 @@ function _tenantOf(wireTopic) {
  * Give a frame the version of the change it reports, when this server takes it
  * off again before its own viewers see it.
  * @template {Record<string, any>} T
- * @param {any} platform @param {T} data @param {number | undefined} version @returns {T}
+ * @param {any} platform @param {T} data @param {number | undefined} version
+ * @param {'__roomVersion' | '__fieldVersion'} [name] the second for a change Redis does not count @returns {T}
  */
-export function _versioned(platform, data, version) {
-	return version && platform && _isOrdered(_platformRoot(platform) ?? platform) ? { ...data, __roomVersion: Number(version) } : data;
+export function _versioned(platform, data, version, name = '__roomVersion') {
+	return version && platform && _isOrdered(_platformRoot(platform) ?? platform) ? { ...data, [name]: Number(version) } : data;
 }
 
 /** @param {any} platform @param {string} topic @param {string} event @param {any} data */
@@ -854,6 +911,13 @@ async function _check(inst, all) {
 		commands.push(['hmget', key(bucket.name), '@', '+', 'e']);
 		return { low, high };
 	});
+	// Selection and locks are no public fields, so look whether a forget store has
+	// deleted the member they belong to.
+	const holders = due.filter(({ kind }) => kind === 'presence').flatMap((bucket) => {
+		const rows = [...bucket.rows.values()].filter((row) => row.confirmed && row.fields && row.fields().json !== '{}');
+		if (rows.length) commands.push(['hmget', key(bucket.name), ...rows.map((row) => 'c:' + row.key)]);
+		return rows.length ? [{ bucket, rows }] : [];
+	});
 	const refresh = due.filter((bucket) => bucket.expireAt <= now || bucket.expireAt > now + _REFRESH_TTL_MS);
 	for (const bucket of refresh) commands.push(_roomCommand(inst, bucket, 'keep'));
 	const id = inst.id;
@@ -866,6 +930,11 @@ async function _check(inst, all) {
 	for (const bucket of refresh) bucket.expireAt = now + _REFRESH_TTL_MS;
 	if (id !== inst.id) return;
 	const indices = due.map((_, i) => replies[i][0]);
+	const erased = holders.map(({ bucket, rows }, i) => {
+		const gone = rows.filter((row, n) => replies[due.length + i][n] === null && row.confirmed && bucket.rows.get(row.key) === row);
+		return gone.length ? _roomCommand(inst, bucket, 'reap', id, 0, '{}', 0, ...gone.map((row) => _shareField(row.key) + row.key)) : null;
+	}).filter((command) => command !== null);
+	if (erased.length) _throwFirst(await _run(redis, erased));
 	for (let i = 0; i < due.length; i++) _countChanges(inst, due[i], Number(replies[i][1]) || 0);
 	await _each(due.filter((_, i) => {
 		const stored = indices[i] ? JSON.parse(indices[i])[id] ?? 0 : 0;
@@ -1091,6 +1160,9 @@ async function _reloadViews(inst, bucket) {
 	return true;
 }
 
+/** @param {Record<string, any>} entry @param {Record<string, any>} fields null clears one @returns {Record<string, any>} */
+const _withFields = (entry, fields) => Object.fromEntries(Object.entries({ ...entry, ...fields }).filter(([name, value]) => (value !== null || name === 'data') && name !== '_p' && name !== '_n'));
+
 /** Put what went out while a list was read into the list. @param {Kind} kind @param {any} value @param {Array<{ event: string, data: any }>} later */
 function _withLater(kind, value, later) {
 	if (!later.length) return value;
@@ -1099,8 +1171,8 @@ function _withLater(kind, value, later) {
 	const rows = new Map(value.map((/** @type {any} */ row) => [row[field], row]));
 	for (const { event, data } of later) {
 		if (event === 'leave' || event === 'deleted') rows.delete(data[field]);
-		else if (event === 'update') rows.set(data[field], { ...rows.get(data[field]), ...data });
-		else rows.set(data[field], data);
+		else if (event !== 'update') rows.set(data[field], data);
+		else if (rows.has(data[field])) rows.set(data[field], _withFields(rows.get(data[field]), data));
 	}
 	return [...rows.values()];
 }

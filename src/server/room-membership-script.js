@@ -1,11 +1,22 @@
 // @ts-check
 
+/**
+ * Bound on a roster entry's serialized size with its selection and locks: the
+ * entry is served to every late joiner, so a client must not grow it without
+ * limit. A change that shrinks the entry always applies, so a release can never
+ * be pinned by it.
+ */
+export const ENTRY_MAX_BYTES = 16384;
+
 // One room surface (roster, owner role or lobby) is one Redis hash. Beside the
 // public fields (c: / d: of a roster, n: / j: / o / q of an owner, c: / m: of a
 // lobby) it holds:
 //   v:<sha1 of the key>  what each server contributes to that key's count. The
 //                        digest keeps an erased name out of Redis when a forget
 //                        store deletes only the public fields.
+//   f:<the same digest>  selection and locks of a member: name -> {value as JSON,
+//                        servers whose tabs hold it with the last setter last,
+//                        its bytes in the entry}
 //   @                    the sum of what each server contributes
 //   #                    version of the last change. It starts at the time of Redis
 //                        and only grows, so it can run ahead of the clock
@@ -63,10 +74,41 @@ local function stamp()
 end
 -- A server compares this number with the changes that reached its viewers.
 local function visible() redis.call('HINCRBY', h, '+', 1) end
+local function heldIn(field) return 'f:' .. field:sub(3) end
+-- Take a server off a held field. True when that clears it: a lock goes with
+-- its last holder, a selection with the server that set it last.
+local function letGo(held, name, id)
+  local servers, left, last = held[name][2], {}, nil
+  for _, server in ipairs(servers) do
+    if server ~= id then left[#left + 1] = server end
+    last = server
+  end
+  if #left == #servers then return false end
+  held[name][2] = left
+  if #left > 0 and (name ~= 'selection' or last ~= id) then return false end
+  held[name] = nil
+  return true
+end
+local function hold(held, name, id, value, bytes)
+  local servers = {}
+  for _, server in ipairs(held[name] and held[name][2] or {}) do
+    if server ~= id then servers[#servers + 1] = server end
+  end
+  servers[#servers + 1] = id
+  held[name] = {value, servers, bytes}
+end
+-- What the entry takes with its fields. No comma after the last field of one
+-- without other data.
+local function entryBytes(row, held)
+  local n = #row
+  for _, entry in pairs(held) do n = n + entry[3] end
+  return #row == 2 and n > 2 and n - 1 or n
+end
+local function list(names) return #names > 0 and cjson.encode(names) or '' end
 -- Forget what every server holds of a key, and that it was erased now.
 local function erase(field, shares)
   for server, n in pairs(shares) do index(server, -n) end
-  redis.call('HDEL', h, field)
+  redis.call('HDEL', h, field, heldIn(field))
   erased[field:sub(3)] = clock()
 end
 local function prune()
@@ -139,23 +181,26 @@ end
 
 if mode == 'set' then
   local id, k, count, data, op, from, since, checked = ARGV[3], ARGV[4], tonumber(ARGV[5]), ARGV[6], ARGV[7], ARGV[8], tonumber(ARGV[9]), ARGV[10] == '1'
-  local field, asked, ends, known = ARGV[11], ARGV[12], tonumber(ARGV[13]), ARGV[14]
+  local field, asked, ends, known, tabs = ARGV[11], ARGV[12], tonumber(ARGV[13]), ARGV[14], ARGV[15]
   local digest = field:sub(3)
   -- Others may have taken this server for dead already.
   if ends and clock() >= ends then return {0, 'late', '', 0} end
-  local now = redis.call('HMGET', h, '@', field, counts .. k, rows .. k, 'o', 'x', '#')
+  local now = redis.call('HMGET', h, '@', field, counts .. k, rows .. k, 'o', 'x', '#', heldIn(field))
   if not now[7] then
     redis.call('DEL', h)
     now = {}
   end
   peers, erased = decode(now[1]), decode(now[6])
-  local shares, before, row = decode(now[2]), tonumber(now[3]) or 0, now[4]
+  local shares, before, row, held = decode(now[2]), tonumber(now[3]) or 0, now[4], decode(now[8])
   host = now[5]
   -- A server that lost its lease moves what it holds to its new id.
   if from ~= '' and shares[from] then
     index(from, -shares[from])
     index(id, shares[from])
     shares[id], shares[from] = (shares[id] or 0) + shares[from], nil
+    for _, entry in pairs(held) do
+      for i, server in ipairs(entry[2]) do if server == from then entry[2][i] = id end end
+    end
   end
   -- Only the public fields are gone: a forget store has deleted them. When Redis
   -- did not have this membership yet, that was before it began.
@@ -201,8 +246,36 @@ if mode == 'set' then
     redis.call('HSET', h, counts .. k, total)
   end
   store(field, shares)
+  -- What the tabs of this server hold, as a whole: after a failed write, a lost
+  -- hash or a lost lease. A server that lets go of the member holds nothing.
+  local cleared = {}
+  if total == 0 or fresh then held = {} end
+  if tabs ~= '' or count == 0 then
+    local wanted = count > 0 and cjson.decode(tabs) or {}
+    for name in pairs(held) do
+      if not wanted[name] and letGo(held, name, id) then cleared[#cleared + 1] = name end
+    end
+    -- In a fixed order, so the same fields stay when not all of them fit.
+    local names = {}
+    for name in pairs(wanted) do names[#names + 1] = name end
+    table.sort(names)
+    for _, name in ipairs(names) do
+      local value = wanted[name]
+      local servers = held[name] and held[name][2] or {}
+      local listed = false
+      for _, server in ipairs(servers) do listed = listed or server == id end
+      if not held[name] or servers[#servers] == id then
+        local before = held[name]
+        hold(held, name, id, value[1], value[2])
+        -- Set while Redis was away, on several servers.
+        if entryBytes(row or '', held) > ${ENTRY_MAX_BYTES} and (not before or before[3] < value[2]) then held[name] = before end
+      elseif not listed then table.insert(servers, 1, id) end
+    end
+  end
+  if now[8] or next(held) then store(heldIn(field), held) end
+  if #cleared > 0 then visible() end
   if total ~= before and (kind == 'rooms' or (not owner and (total == 0 or fresh))) then visible() end
-  result = {total, status, row or '', version}
+  result = {total, status, row or '', version, 0, list(cleared)}
   local reply = announce(id, op, asked, from)
   reply[5] = clock()
   finish()
@@ -238,6 +311,52 @@ if mode == 'keep' then
   return redis.call('EXPIRE', h, 3600)
 end
 
+-- mode 'fields': selection and locks a tab has set, released or let go of. Each
+-- change is {name, value, bytes}, {name} or {name, false}. New values that make
+-- the entry too large are refused, the rest applies. {name, value, bytes, true}
+-- goes back to what an older tab holds, unless another server has set the field
+-- since. The answer names the fields that change by letting go.
+if mode == 'fields' then
+  local id, k, field, changes, cap = ARGV[3], ARGV[4], ARGV[5], cjson.decode(ARGV[6]), tonumber(ARGV[7])
+  local now = redis.call('HMGET', h, field, counts .. k, rows .. k, heldIn(field))
+  if not now[3] or (tonumber(now[2]) or 0) <= 0 or not decode(now[1])[id] then return {0, 'gone', '', 0} end
+  local held, cleared, status, before = decode(now[4]), {}, '', {}
+  local was = entryBytes(now[3], held)
+  for _, change in ipairs(changes) do
+    local name = change[1]
+    if held[name] and change[2] == nil then held[name] = nil
+    elseif held[name] and change[2] == false and letGo(held, name, id) then cleared[#cleared + 1] = name end
+  end
+  for _, change in ipairs(changes) do
+    local servers = change[4] and held[change[1]] and held[change[1]][2]
+    if change[2] and (not servers or servers[#servers] == id) then
+      if change[4] then cleared[#cleared + 1] = change[1] end
+      before[change[1]] = held[change[1]] or false
+      hold(held, change[1], id, change[2], change[3])
+    end
+  end
+  local is = entryBytes(now[3], held)
+  if is > cap and is > was then
+    status = 'refused'
+    for name, entry in pairs(before) do held[name] = entry or nil end
+  end
+  stamp()
+  store(heldIn(field), held)
+  if #cleared > 0 then visible() end
+  return {1, status, list(cleared), version}
+end
+
+-- mode 'data': what the presence function returned for a newer tab.
+if mode == 'data' then
+  local k, row = ARGV[3], ARGV[4]
+  local now = redis.call('HMGET', h, counts .. k, rows .. k)
+  if (tonumber(now[1]) or 0) <= 0 or now[2] == row then return {0, '', '', 0} end
+  stamp()
+  redis.call('HSET', h, rows .. k, row)
+  visible()
+  return {1, '', '', version}
+end
+
 -- mode 'transfer': with 'ask' it only tells whether the transfer was made.
 if mode == 'transfer' then
   local from, to, id, op, ask = ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7] == '1'
@@ -262,8 +381,8 @@ peers, erased = decode(held[1]), decode(held[2])
 stamp()
 for i = 7, #ARGV do
   local field, k = ARGV[i]:sub(1, 42), ARGV[i]:sub(43)
-  local now = redis.call('HMGET', h, field, counts .. k, rows .. k)
-  local shares, before = decode(now[1]), tonumber(now[2]) or 0
+  local now = redis.call('HMGET', h, field, counts .. k, rows .. k, heldIn(field))
+  local shares, before, held, cleared = decode(now[1]), tonumber(now[2]) or 0, decode(now[4]), {}
   if k == '' or before <= 0 then
     if next(shares) then
       erase(field, shares)
@@ -275,16 +394,20 @@ for i = 7, #ARGV do
       if dead[server] then
         index(server, -n)
         shares[server], found = nil, true
+        for name in pairs(held) do
+          if letGo(held, name, server) then cleared[#cleared + 1] = name end
+        end
       end
     end
     if found then
       local total = sum(shares)
       store(field, shares)
       if total > 0 then redis.call('HSET', h, counts .. k, total)
-      else redis.call('HDEL', h, counts .. k, rows .. k) end
-      if not owner and (total == 0 or kind == 'rooms') then
+      else redis.call('HDEL', h, counts .. k, rows .. k, heldIn(field)) end
+      if now[4] and total > 0 then store(heldIn(field), held) end
+      if not owner and (total == 0 or kind == 'rooms' or #cleared > 0) then
         visible()
-        result[#result + 1] = {k, total, now[3] or '', version}
+        result[#result + 1] = {k, total, kind == 'presence' and total > 0 and list(cleared) or now[3] or '', version}
       end
     end
   end

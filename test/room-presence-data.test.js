@@ -81,11 +81,12 @@ describe.each([['one server', false], ['platform.redis', true]])('presence data 
 		await first.call('app/board/__presence/update', '1', { selection: { start: 1, end: 3 } });
 		await settle();
 		ann.people.events.length = 0;
-		if (shared) redis.state.calls.length = 0;
+		const version = () => redis.data.get('__live-presence:board:1').value.get('#');
+		const before = shared && version();
 		open('app/board', { id: 'bob', name: 'Bob', color: 'red' }, false);
 		await settle(1_000);
 		expect(ann.people.events).toEqual([]);
-		if (shared) expect(redis.state.calls).toEqual(['hget']);
+		if (shared) expect(version()).toBe(before);
 	});
 
 	it.each([
@@ -146,6 +147,24 @@ describe.each([['one server', false], ['platform.redis', true]])('presence data 
 		expect(shows(late).bob).toEqual({ name: 'Robert' });
 	});
 
+	if (shared) it('keeps the newest name when the server of the older tab writes first after Redis came back empty', async () => {
+		const ann = open('app/board', { id: 'ann', name: 'Ann' });
+		open('app/board', { id: 'bob', name: 'Bob' });
+		await settle();
+		// The newer tab is on another server.
+		env.platform.publish('board:1:presence', 'update', { key: 'bob', data: { name: 'Robert' }, __roomVersion: Number(await redis.hget('__live-presence:board:1', '#')) + 1 });
+		await settle();
+		expect(shows(ann).bob).toEqual({ name: 'Robert' });
+		redis.state.down = true;
+		await settle(60_000);
+		redis.flushall();
+		redis.state.down = false;
+		await settle(60_000);
+		const late = open('app/board', { id: 'cid', name: 'Cid' });
+		await settle();
+		expect(shows(late).bob).toEqual({ name: 'Robert' });
+	});
+
 	if (shared) it('writes the newest data again after Redis came back empty', async () => {
 		open('app/board', { id: 'bob', name: 'Bob' });
 		await settle();
@@ -175,6 +194,20 @@ describe.each([['one server', false], ['platform.redis', true]])('presence data 
 		await settle(20_000);
 		expect(ann.people.events.filter(({ event }) => event === 'update').map(({ data }) => data.data)).toEqual([{ name: 'Rob' }]);
 		expect(shows(ann).bob).toEqual({ name: 'Rob' });
+	});
+
+	it('counts the newest data towards the size of the entry', async () => {
+		const ann = open('app/board', { id: 'ann', name: 'Ann' });
+		open('app/board', { id: 'bob', name: 'Bob' });
+		await settle();
+		const tab = open('app/board', { id: 'bob', name: 'b'.repeat(16_000) });
+		await tab.call('app/board/__presence/update', '1', { 'lock:title': true });
+		await settle();
+		await tab.call('app/board/__presence/update', '1', { selection: { text: 's'.repeat(900) } });
+		await settle(1_000);
+		const bob = ann.people.value.find(({ key }) => key === 'bob');
+		expect(bob).toHaveProperty('lock:title', true);
+		expect(bob).not.toHaveProperty('selection');
 	});
 
 	it('shows a new tab its own data at once', async () => {

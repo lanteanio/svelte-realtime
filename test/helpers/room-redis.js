@@ -1,8 +1,7 @@
 // An in-memory Redis for room tests that do not need a server. The scripts are
 // ported to JavaScript line by line. test/room-membership-script.redis.test.js
 // runs both against each other on a real Redis, so they cannot drift apart.
-import { ROOM_MEMBERSHIP, ROOM_LEASES } from '../../src/server/room-membership-script.js';
-import { _PRESENCE_MERGE_SCRIPT } from '../../src/server/presence.js';
+import { ENTRY_MAX_BYTES, ROOM_MEMBERSHIP, ROOM_LEASES } from '../../src/server/room-membership-script.js';
 import { _shareField } from '../../src/server/room-instances.js';
 
 const decode = (raw) => raw ? JSON.parse(raw) : {};
@@ -28,9 +27,25 @@ export function applyMembership(h, args, now) {
 		h.set('#', String(version));
 	};
 	const visible = () => h.set('+', String(Number(h.get('+') ?? 0) + 1));
+	const heldIn = (field) => 'f:' + field.slice(2);
+	const letGo = (held, name, id) => {
+		const servers = held[name][1], left = servers.filter((server) => server !== id);
+		if (left.length === servers.length) return false;
+		held[name][1] = left;
+		if (left.length && (name !== 'selection' || servers.at(-1) !== id)) return false;
+		delete held[name];
+		return true;
+	};
+	const hold = (held, name, id, value, bytes) => { held[name] = [value, [...(held[name]?.[1] ?? []).filter((server) => server !== id), id], bytes]; };
+	const entryBytes = (row, held) => {
+		const own = Buffer.byteLength(row), n = Object.values(held).reduce((sum, entry) => sum + entry[2], own);
+		return own === 2 && n > 2 ? n - 1 : n;
+	};
+	const list = (names) => names.length ? JSON.stringify(names) : '';
 	const erase = (field, shares) => {
 		for (const [server, n] of Object.entries(shares)) index(server, -n);
 		h.delete(field);
+		h.delete(heldIn(field));
 		erased[field.slice(2)] = now;
 	};
 	const prune = () => {
@@ -87,7 +102,7 @@ export function applyMembership(h, args, now) {
 		h.clear();
 	}
 	if (mode === 'set') {
-		const [, , id, key, wanted, data, op, from, since, flag, field, asked, , known] = args;
+		const [, , id, key, wanted, data, op, from, since, flag, field, asked, , known, tabs] = args;
 		const digest = field.slice(2);
 		const count = Number(wanted);
 		peers = decode(h.get('@'));
@@ -96,11 +111,14 @@ export function applyMembership(h, args, now) {
 		const before = Number(h.get(counts + key) ?? 0);
 		let row = h.get(rows + key);
 		host = h.get('o');
+		const kept = h.get(heldIn(field));
+		let held = decode(kept);
 		if (from !== '' && shares[from] !== undefined) {
 			index(from, -shares[from]);
 			index(id, shares[from]);
 			shares[id] = (shares[id] ?? 0) + shares[from];
 			delete shares[from];
+			for (const entry of Object.values(held)) entry[1] = entry[1].map((server) => server === from ? id : server);
 		}
 		if (before <= 0 && Object.keys(shares).length) {
 			const at = erased[digest] ?? 0, fresh = known === 'no' || (known === 'maybe' && !shares[id]);
@@ -140,8 +158,24 @@ export function applyMembership(h, args, now) {
 			h.set(counts + key, String(total));
 		}
 		store(field, shares);
+		const cleared = [];
+		if (total === 0 || fresh) held = {};
+		if (tabs !== '' || count === 0) {
+			const wanted = count > 0 ? JSON.parse(tabs) : {};
+			for (const name of Object.keys(held)) if (!wanted[name] && letGo(held, name, id)) cleared.push(name);
+			for (const name of Object.keys(wanted).sort()) {
+				const [value, bytes] = wanted[name];
+				if (!held[name] || held[name][1].at(-1) === id) {
+					const before = held[name];
+					hold(held, name, id, value, bytes);
+					if (entryBytes(row ?? '', held) > ENTRY_MAX_BYTES && (!before || before[2] < bytes)) { if (before) held[name] = before; else delete held[name]; }
+				} else if (!held[name][1].includes(id)) held[name][1].unshift(id);
+			}
+		}
+		if (kept !== undefined || Object.keys(held).length) store(heldIn(field), held);
+		if (cleared.length) visible();
 		if (total !== before && (kind === 'rooms' || (!owner && (total === 0 || fresh)))) visible();
-		result = [total, status, row ?? '', version];
+		result = [total, status, row ?? '', version, 0, list(cleared)];
 		const reply = announce(id, op, asked, from);
 		reply[4] = now;
 		finish();
@@ -175,6 +209,38 @@ export function applyMembership(h, args, now) {
 		return { reply: h.size ? 1 : 0, ttl: 3600 };
 	}
 
+	if (mode === 'fields') {
+		const [, , id, key, field, wanted, cap] = args;
+		const row = h.get(rows + key);
+		if (row === undefined || !(Number(h.get(counts + key) ?? 0) > 0) || !decode(h.get(field))[id]) return { reply: [0, 'gone', '', 0], ttl };
+		const held = decode(h.get(heldIn(field))), changes = JSON.parse(wanted), cleared = [], before = {};
+		const was = entryBytes(row, held);
+		for (const [name, value] of changes) {
+			if (held[name] && value === undefined) delete held[name];
+			else if (held[name] && value === false && letGo(held, name, id)) cleared.push(name);
+		}
+		for (const [name, value, bytes, back] of changes) if (value && !(back && held[name] && held[name][1].at(-1) !== id)) {
+			if (back) cleared.push(name);
+			before[name] = held[name];
+			hold(held, name, id, value, bytes);
+		}
+		const is = entryBytes(row, held), refused = is > Number(cap) && is > was;
+		if (refused) for (const [name, entry] of Object.entries(before)) { if (entry) held[name] = entry; else delete held[name]; }
+		stamp();
+		store(heldIn(field), held);
+		if (cleared.length) visible();
+		return { reply: [1, refused ? 'refused' : '', list(cleared), version], ttl };
+	}
+
+	if (mode === 'data') {
+		const [, , key, row] = args;
+		if (!(Number(h.get(counts + key) ?? 0) > 0) || h.get(rows + key) === row) return { reply: [0, '', '', 0], ttl };
+		stamp();
+		h.set(rows + key, row);
+		visible();
+		return { reply: [1, '', '', version], ttl };
+	}
+
 	if (mode === 'transfer') {
 		const [, , from, to, id, op, ask] = args;
 		const o = h.get('o'), last = decode(h.get('e'))[id];
@@ -201,21 +267,24 @@ export function applyMembership(h, args, now) {
 			if (Object.keys(shares).length) { erase(field, shares); store('x', erased); }
 			continue;
 		}
+		const held = decode(h.get(heldIn(field))), cleared = [];
 		let found = false;
 		for (const [server, n] of Object.entries(shares)) {
 			if (!dead[server]) continue;
 			index(server, -n);
 			delete shares[server];
 			found = true;
+			for (const name of Object.keys(held)) if (letGo(held, name, server)) cleared.push(name);
 		}
 		if (!found) continue;
 		const total = sum(shares);
 		store(field, shares);
 		if (total > 0) h.set(counts + key, String(total));
-		else { h.delete(counts + key); h.delete(rows + key); }
-		if (!owner && (total === 0 || kind === 'rooms')) {
+		else { h.delete(counts + key); h.delete(rows + key); h.delete(heldIn(field)); }
+		if (h.has(heldIn(field))) store(heldIn(field), held);
+		if (!owner && (total === 0 || kind === 'rooms' || cleared.length)) {
 			visible();
-			result.push([key, total, row ?? '', version]);
+			result.push([key, total, kind === 'presence' && total > 0 ? list(cleared) : row ?? '', version]);
 		}
 	}
 	if (final !== '1') {
@@ -256,7 +325,7 @@ const KEYS = { presence: '__live-presence:', owner: '__live-room-owner:', rooms:
 /** Write what another server holds: a member of a room, or with count 0 its end. */
 export async function otherServer(redis, kind, topic, key, count = 1, { id = 'other-server', data = '{}', leaseMs = 45_000 } = {}) {
 	await redis.eval(ROOM_LEASES, 1, '__live-inst:leases', 'open', id, leaseMs);
-	return redis.eval(ROOM_MEMBERSHIP, 1, KEYS[kind] + topic, kind, 'set', id, key, count, data, Date.now(), '', '', 1, _shareField(key), '', '');
+	return redis.eval(ROOM_MEMBERSHIP, 1, KEYS[kind] + topic, kind, 'set', id, key, count, data, Date.now(), '', '', 1, _shareField(key), '', '', '', '');
 }
 
 /** @param {{ keyPrefix?: string }} [options] with a prefix, the shape of the extensions client */
@@ -342,19 +411,6 @@ export function createRoomRedis({ keyPrefix = '' } = {}) {
 				tidy(key);
 				if (ttl !== null) expire(key, ttl * 1000);
 				return reply;
-			}
-			if (script === _PRESENCE_MERGE_SCRIPT) {
-				const h = hash(key);
-				const [count, field, expected, next, ttl, counted] = args.map(String);
-				if (!h.has(count)) return 0;
-				if (h.get(field) !== expected) return h.has(field) ? [2, h.get(field)] : [2];
-				h.set(field, next);
-				expire(key, Number(ttl) * 1000);
-				if (counted === undefined) return 1;
-				const version = Math.max(Date.now(), Number(h.get('#') ?? 0) + 1);
-				h.set('#', String(version));
-				h.set('+', String(Number(h.get('+') ?? 0) + 1));
-				return [1, version];
 			}
 			throw new Error('ERR unknown script');
 		}

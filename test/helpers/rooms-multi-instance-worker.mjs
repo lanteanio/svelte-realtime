@@ -37,6 +37,16 @@ __register('room/__owner', room.__ownerStream, 'room');
 __register('room/__rooms', room.__roomsStream, 'room');
 __register('room/start', room.__actions.start, 'room');
 __register('room/give', room.__actions.give, 'room');
+const board = live.multiplayer({
+	topic: (ctx, id) => 'board:' + id,
+	topicArgs: 1,
+	init: async () => [],
+	presence: (ctx) => ({ name: ctx.user.id }),
+	typing: true, locks: true, selections: true
+});
+__register('board/__data', board.__dataStream, 'board');
+__register('board/__presence', board.__presenceStream, 'board');
+__register('board/__presence/update', board.__presenceUpdate, 'board');
 
 const rt = realtime({ bus });
 const server = await createTestServer({

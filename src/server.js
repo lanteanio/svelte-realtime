@@ -80,7 +80,7 @@ import { _IS_DEV } from './server/env.js';
 import { _checkOptionNames } from './server/option-names.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from './error-registry.js';
 import { _installTenantSubscribeGate, _createSubscribeHooks, _forgetGuardedTopic } from './server/subscribe-gate.js';
-import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers, _releaseCursorPublisherTopic } from './server/presence.js';
+import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _setMemberFields, _closeCursorPublishers, _releaseCursorPublisherTopic } from './server/presence.js';
 import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConfig, _tenantConfigRegistry, _makeTenantScope, _tenantTopic, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _isTenancyEnabled, _validateScope, _isSharedTopic, _sharedTopic, _assertLogicalSharedTopic, _assertPublishSharedTopic, _assertNotSharedPrefix, _publishShared } from './server/tenant.js';
 import { _parseCron, _cronDateParts, _cronFieldMatch } from './server/cron.js';
 import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _applyTransform, _redactOrDrop, REDACT_DROP, _resolveTransform, _holdTransforms, _resetExpected, _refreshProjectionCache, _resolveRedactor, _installRedactFamilies, _resetRedactReservations, _platformPublish, UNSEQUENCED, _flushDeferredPublishes } from './server/publish-helpers.js';
@@ -194,7 +194,7 @@ import { createShortCode } from './shared/short-code.js';
 import { _report } from './server/reporter.js';
 import { configureDeliveryAuthorization, ensureDeliveryAuthorization, guardDeliveryAuthorization, abandonDeliveryAuthorization, forgetDeliverySubscription } from './server/delivery-authorization.js';
 export { LiveError };
-export { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers };
+export { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceList, _setMemberFields, _closeCursorPublishers };
 
 // The deterministic shared RNG the smooth simulation seeds per command, re-exported
 // so app/game code can draw the same reproducible randomness outside `apply` (world

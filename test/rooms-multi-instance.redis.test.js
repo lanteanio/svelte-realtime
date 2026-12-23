@@ -531,6 +531,39 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 		}
 	}, 30_000);
 
+	it('clears what a closed tab held, but not what a tab on another server holds', async () => {
+		const workerA = await spawnWorker('a', crashTiming);
+		const workerB = await spawnWorker('b', crashTiming);
+		const open = async (worker, id) => {
+			const tab = await connect(worker.wsUrl, id);
+			await tab.subscribe('board/__data', ['tabs']);
+			const people = await tab.subscribe('board/__presence', ['tabs']);
+			return { ...tab, bob: people.find(e => e.key === 'bob'), set: (fields) => tab.call('board/__presence/update', ['tabs', fields]) };
+		};
+		const ann = await open(workerA, 'ann');
+		const here = await open(workerA, 'bob'), there = await open(workerB, 'bob');
+		const range = { start: 1, end: 3 }, plain = { key: 'bob', data: { name: 'bob' } };
+		await here.set({ 'lock:both': true, 'lock:here': true, selection: range, typing: true });
+		await there.set({ 'lock:both': true, 'lock:there': true });
+		for (const worker of [workerA, workerB]) {
+			expect((await open(worker, 'late')).bob).toEqual({ ...plain, 'lock:both': true, 'lock:here': true, 'lock:there': true, selection: range });
+		}
+		const updates = () => ann.frames.filter(f => f.topic === 'board:tabs:presence' && f.event === 'update').map(({ data: { _p, _n, ...data } }) => data);
+		await expect.poll(updates).toHaveLength(2);
+		await here.close();
+		await expect.poll(updates, { timeout: 8_000 }).toHaveLength(3);
+		expect(updates().at(-1)).toEqual({ key: 'bob', 'lock:here': null, selection: null, typing: null });
+		for (const worker of [workerA, workerB]) expect((await open(worker, 'late')).bob).toEqual({ ...plain, 'lock:both': true, 'lock:there': true });
+
+		// The other server dies while bob has a tab here again.
+		await open(workerA, 'bob');
+		await killWorker(workerB);
+		await expect.poll(updates, { timeout: 8_000 }).toHaveLength(4);
+		expect(updates().at(-1)).toEqual({ key: 'bob', 'lock:both': null, 'lock:there': null });
+		expect((await open(workerA, 'late')).bob).toEqual(plain);
+		expect(ann.frames.filter(f => f.event === 'leave' && f.data.key === 'bob')).toEqual([]);
+	}, 40_000);
+
 	it('does not bring an erased user back from a server where a tab is still open', async ({ onTestFinished }) => {
 		const redis = await observeRedis(onTestFinished);
 		const workerA = await spawnWorker('a', { repairMs: 500 });

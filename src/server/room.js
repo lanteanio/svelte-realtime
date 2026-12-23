@@ -9,8 +9,8 @@ import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { _validSegmentRe } from './validate.js';
 import { _IS_DEV } from './env.js';
-import { state, _presenceRef } from './state.js';
-import { _clusterPresenceAcquire, _clusterPresenceReplace, _carrySticky, _removeCursorIfDeparted, _retireCursorPublisher, _clusterPresenceRelease, _clusterPresenceRead, _presenceRosterEntry, _retirePresenceRef, _isImmediatePresenceClose } from './presence.js';
+import { state, _presenceRef, _topicWsCounts } from './state.js';
+import { _clusterPresenceAcquire, _clusterPresenceReplace, _rosterRow, _removeCursorIfDeparted, _retireCursorPublisher, _clusterPresenceRelease, _clusterPresenceRead, _presenceRosterEntry, _retirePresenceRef, _isImmediatePresenceClose } from './presence.js';
 import { _clusterRoomsRead, _stableEnumId, _ENUM_TOPIC_PREFIX } from './rooms-cluster.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot } from './history-compensation.js';
 import { _getSurfaceIdentityKey } from './identity.js';
@@ -21,6 +21,7 @@ import {
 	_setMembership, _platformRoot, _watchRoom, _versioned,
 	_isRoomInstanceShuttingDown, _markDegradedSnapshot, _reloadLater
 } from './room-instances.js';
+import { _endStay, _addHeld, _releaseEnded } from './member-fields.js';
 import { _withReplayTopic } from './replay-routing.js';
 import { _findUnserializableLocation } from './response-serialize.js';
 import { _bindAlarmCtx } from './alarm.js';
@@ -515,18 +516,16 @@ export const _roomRegister = function room(config) {
 	 * @param {any} ctx @param {string} topic @param {string} userId @param {any} member @param {{ data: any, row: string }} next
 	 */
 	const _replaceMemberData = async (ctx, topic, userId, member, next) => {
-		const isSticky = /** @type {any} */ (roomExport).__isStickyKey;
 		const current = () => !member.gone && !member.erasure && _presenceRef.get(topic + '\0' + userId) === member;
 		member.newest = next;
-		let change;
-		try { change = await _clusterPresenceReplace(ctx.platform, topic, userId, next, isSticky); }
-		catch {
+		const change = await _clusterPresenceReplace(ctx.platform, topic, userId, next);
+		if (change === undefined) {
 			// Redis is away. Nobody waits for it: try again until it answers.
 			setTimer(() => { if (member.newest === next && current()) _replaceMemberData(ctx, topic, userId, member, next); }, 5000)?.unref?.();
 			return;
 		}
 		if (!change || !current()) return;
-		ctx._publishWire(topic + ':presence', 'update', _versioned(ctx.platform, { key: userId, data: _presenceRosterEntry(userId, next.data, isSticky).data }, change.version), UNSEQUENCED);
+		ctx._publishWire(topic + ':presence', 'update', _versioned(ctx.platform, { ..._presenceRosterEntry(userId, next.data, /** @type {any} */ (roomExport).__isStickyKey) }, change.version), UNSEQUENCED);
 	};
 
 	// Take the member into the room, or count one more connection of a member who
@@ -546,14 +545,14 @@ export const _roomRegister = function room(config) {
 				ref.retire = null;
 				ref.count++;
 				rememberMember(ctx, ref);
+				_releaseEnded(ref);
 				_presenceRef.delete(refKey);
 				_presenceRef.set(refKey, ref);
 				if (!presenceFn) return;
 				// A failure leaves the data of the other connections.
 				const next = _memberData(ctx);
 				const replaces = next.data && ref.data;
-				const isSticky = /** @type {any} */ (roomExport).__isStickyKey;
-				_presenceClaimResolve(ctx.ws, topic, { key: userId, data: replaces ? _carrySticky(ref.data, next.data, isSticky) : ref.data });
+				_presenceClaimResolve(ctx.ws, topic, { key: userId, data: replaces ? next.data : ref.data });
 				// The subscribe does not wait for the roster.
 				if (replaces) Promise.resolve(ref.joining).then(() => _replaceMemberData(ctx, topic, userId, ref, next)).catch(() => {});
 				return;
@@ -619,7 +618,7 @@ export const _roomRegister = function room(config) {
 		// published (see __isMember): a field update published ahead of it
 		// reaches every client before the entry it belongs to.
 		let joined;
-		const member = { count: 1, timer: null, data: presenceData, platform: ctx.platform, cursors: !!cursorConfig, joining: /** @type {Promise<void> | null} */ (new Promise((r) => { joined = r; })), gone: false };
+		const member = { count: 1, timer: null, data: presenceData, platform: ctx.platform, cursors: !!cursorConfig, joining: /** @type {Promise<void> | null} */ (new Promise((r) => { joined = r; })), gone: false, fields: null, typing: null };
 		_presenceRef.set(refKey, member);
 		rememberMember(ctx, member);
 		try {
@@ -648,7 +647,7 @@ export const _roomRegister = function room(config) {
 					// `topic` is the wire data topic; publish raw (no second prefix).
 					// Shaped like a snapshot entry, so a member reads a joiner's
 					// fields in the same place whichever way the entry arrived.
-					ctx._publishWire(topic + ':presence', 'join', _versioned(ctx.platform, _presenceRosterEntry(userId, member.data ?? presenceData, isSticky), version), UNSEQUENCED);
+					ctx._publishWire(topic + ':presence', 'join', _versioned(ctx.platform, _addHeld(_presenceRosterEntry(userId, member.data ?? presenceData, isSticky), member), version), UNSEQUENCED);
 				},
 				// Another server has the member already, perhaps with older data.
 				differs: () => { if (presenceData) _replaceMemberData(ctx, topic, userId, member, member.newest ?? { data: presenceData, row }).catch(() => {}); }
@@ -727,6 +726,9 @@ export const _roomRegister = function room(config) {
 			const refKey = topic + '\0' + userId;
 
 			const ref = _presenceRef.get(refKey);
+			// A second stream of this tab failed, and the first one goes on.
+			const stays = ctx.ws && _isRollingBack(ctx.ws, topic) && _topicWsCounts.get(topic)?.has(ctx.ws);
+			if (!stays) _endStay(ctx.ws, refKey);
 			if (ctx.ws) {
 				const members = socketMembers.get(ctx.ws);
 				const slots = members?.get(topic);
@@ -749,6 +751,7 @@ export const _roomRegister = function room(config) {
 			// they run side by side, but the 'leave' goes out only after the
 			// succession has published: a client reacting to the departure then
 			// already reads the new owner, never the member who just left.
+			let wasTyping = false;
 			const releaseIdentity = () => {
 				const succession = ownerEnabled
 					? _ownerOnLeave(ctx.platform, topic, userId, onOwnerChange, (change) => _publishOwnerChange(ctx, topic, change)).catch(() => {})
@@ -756,6 +759,10 @@ export const _roomRegister = function room(config) {
 				/** @type {Promise<any> | undefined} */
 				let left;
 				const released = presenceFn || ref.cursors ? _clusterPresenceRelease(ctx.platform, topic, userId, {
+					stays: (cleared, version) => {
+						const fields = Object.fromEntries((wasTyping ? [...cleared, 'typing'] : cleared).map((name) => [name, null]));
+						if (cleared.length || wasTyping) ctx._publishWire(topic + ':presence', 'update', cleared.length ? _versioned(ctx.platform, { ...fields, key: userId }, version) : { ...fields, key: userId }, UNSEQUENCED);
+					},
 					announce: ({ version }) => {
 						left = Promise.resolve(succession).then(() => {
 							if (presenceFn) ctx._publishWire(topic + ':presence', 'leave', _versioned(ctx.platform, { key: userId }, version), UNSEQUENCED);
@@ -783,11 +790,15 @@ export const _roomRegister = function room(config) {
 			// Publish the roster leave only after the final cluster reference goes.
 			if (ctx.ws && (_isImmediatePresenceClose(ctx.ws) || _isRollingBack(ctx.ws, topic))) {
 				if (ref.timer) clearTimer(ref.timer);
+				wasTyping = Boolean(ref.typing);
 				_retirePresenceRef(refKey, ref, releaseIdentity).catch(() => {});
 				return;
 			}
 
-			const retire = () => _retirePresenceRef(refKey, ref, releaseIdentity);
+			const retire = () => {
+				wasTyping = Boolean(ref.typing);
+				return _retirePresenceRef(refKey, ref, releaseIdentity);
+			};
 			ref.retire = retire;
 			ref.timer = setTimer(() => {
 				retire().catch(() => {});
@@ -980,7 +991,7 @@ export const _roomRegister = function room(config) {
 					_reloadLater(ctx.platform, 'presence', dataTopic, { isSticky });
 					if (ctx.ws) _markDegradedSnapshot(ctx);
 				}
-				const roster = isSticky ? stored.map((e) => _presenceRosterEntry(e.key, e.data, isSticky)) : stored;
+				const roster = isSticky ? stored.map((e) => _rosterRow(e, isSticky)) : stored;
 				// First-joiner self delivery: if this socket's paired data-join is
 				// acquiring presence in this same batch, sequence its own entry into
 				// this snapshot - the shared-roster read above can run before that

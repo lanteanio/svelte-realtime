@@ -538,7 +538,8 @@ it.each([
 	expect(member?.data).toEqual({});
 	sender.fire('ordinary/room/fields', [logicalName, { 'lock:title': true }]);
 	await receive(':presence', 'update', 'lock:title', true);
-	expect(member?.data).toMatchObject({ 'lock:title': true });
+	expect(member?.data).toEqual({});
+	expect([...member.fields.keys()]).toEqual(['lock:title']);
 	sender.fire('ordinary/room/react', [logicalName, 'wave']);
 	await receive(':reactions', 'reaction', 'token', 'wave');
 

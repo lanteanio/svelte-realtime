@@ -206,7 +206,7 @@ export const board = live.multiplayer({
 
 ### Typing
 
-`room.typing` lists the user keys of other people who are typing. Toggle your own flag with `room.setTyping(true)` and `room.setTyping(false)`. The roster never persists this flag.
+`room.typing` lists the user keys of other people who are typing. Toggle your own flag with `room.setTyping(true)` and `room.setTyping(false)`. The roster never persists this flag. It ends with the tab that set it, see [Field lifetime](#field-lifetime).
 
 If an effect sets the flag and its cleanup clears it, send both calls through `room.here()` as shown in [The roster view](#the-roster-view).
 
@@ -254,7 +254,7 @@ The server treats anchors as opaque values. The client skips any anchor it canno
 
 `room.locks` maps lock keys to holders (`{ lockKey: holderUserKey }`). Call `room.acquireLock('title')` to announce that you're editing the title and `room.releaseLock('title')` when you finish. These advisory locks let collaborators see who's editing. They never block another caller.
 
-Claims appear on the holder's roster entry, so late joiners see them in the snapshot. When a holder disconnects, the next roster update removes their claims.
+Claims appear on the holder's roster entry, so late joiners see them in the snapshot. A claim ends with the tab that made it, see [Field lifetime](#field-lifetime).
 
 If an effect releases a lock in cleanup, use `room.here()` for both calls. See [The roster view](#the-roster-view).
 
@@ -265,6 +265,16 @@ Send an emote with `room.react('heart', { x, y })`. Use a non-empty token of at 
 Each tap sends a separate reaction. While a join is pending, the view keeps the latest 64 taps in order. `room.reactions` holds a bounded list of recent emotes and drops older ones as new ones arrive.
 
 ## Field lifetime
+
+Typing, a selection and a lock belong to the tab that set them. Five seconds after that tab has closed, lost its connection or left the room, they are cleared for everybody, also when the user is still there with another tab. A reloaded page starts without the fields of the old one.
+
+- A lock that another tab of the same user holds too stays.
+- A selection goes back to the one an older tab on the same server had set.
+- A connection closed for good (4403 or 4410) clears its fields at once.
+- A release from any tab clears the field for all tabs of the user.
+- With `platform.redis`, the selections and locks of a crashed server are cleared together with its members.
+
+The server does not store who is typing. If a tab comes back on another server, or another tab on another server is typing too, the flag can be cleared until the next `room.setTyping(true)`. After a crash it stays until the user types again or leaves.
 
 A held room remembers its last selection, held locks and typing flag and restores them after its data stream rejoins, including after the server's presence grace window expires. Background suspension keeps sending on the live socket without rejoining. Sends made during an outage wait for the confirmed rejoin; a release made while offline wins over the remembered claim.
 

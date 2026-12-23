@@ -4,7 +4,9 @@ import { live } from '../server.js';
 import { _runGuard } from './dispatch.js';
 import { _assertMergeStrategy } from './stream-declaration.js';
 import { _getSurfaceIdentityKey } from './identity.js';
-import { _clusterPresenceMerge, _trackCursorPublisher } from './presence.js';
+import { _releaseMemberFields, _setMemberFields, _trackCursorPublisher } from './presence.js';
+import { _NO_TAB, _beginStay, _hasLeft, _isCurrent, _setTyping, _stayOf } from './member-fields.js';
+import { _versioned } from './room-instances.js';
 import { _presenceRef } from './state.js';
 import { _validateScope, _resolveSurfaceTopic } from './tenant.js';
 import { _IS_DEV } from './env.js';
@@ -37,7 +39,7 @@ export function installMultiplayer(seams) {
 // grow it without limit. A sticky value is a boolean lock flag or a small
 // selection range, so anything larger than this is dropped, and a single
 // delta stamps at most this many sticky fields. The roster merge
-// (_clusterPresenceMerge) additionally caps the accumulated entry size.
+// (_setMemberFields) additionally caps the accumulated entry size.
 const _STICKY_MAX_KEYS = 64;
 const _STICKY_VALUE_MAX_BYTES = 1024;
 const _LOCK_KEY_MAX_BYTES = 128;
@@ -47,11 +49,12 @@ const _EPHEMERAL_MAX_BYTES = 2048;
 
 /**
  * Lock suffixes that would collide with Object.prototype keys or mutate
- * prototypes when projected into client lock maps.
+ * prototypes when projected into client lock maps. Half a surrogate pair has no
+ * UTF-8 form, so Redis could not store the name.
  * @param {string} suffix
  */
 function _isForbiddenLockSuffix(suffix) {
-	return !suffix || suffix === '__proto__' || suffix === 'constructor' || suffix === 'prototype' || suffix in Object.prototype;
+	return !suffix || suffix === '__proto__' || suffix === 'constructor' || suffix === 'prototype' || suffix in Object.prototype || !suffix.isWellFormed();
 }
 
 /**
@@ -363,8 +366,9 @@ export const _multiplayerRegister = function multiplayer(config) {
 	 * @param {Record<string, any>} allowed sanitized presence fields to broadcast
 	 * @param {Set<string> | null} withheld selection / lock fields the roster
 	 *   refused; they are not sent either (see `__presenceUpdate`)
+	 * @param {number} [version] of the write to Redis
 	 */
-	const _publishPresenceField = (ctx, topic, wireTopic, key, allowed, withheld) => {
+	const _publishPresenceField = (ctx, topic, wireTopic, key, allowed, withheld, version) => {
 		const frame = { key };
 		safeAssign(frame, allowed);
 		frame.key = key;
@@ -379,7 +383,7 @@ export const _multiplayerRegister = function multiplayer(config) {
 		// cursor frames, with a stale flag (typing, a lock) as the visible
 		// damage.
 		_stampOrder(frame, ctx);
-		_emitSubtopic(ctx, topic, wireTopic, ':presence', 'update', frame);
+		_emitSubtopic(ctx, topic, wireTopic, ':presence', 'update', version ? _versioned(ctx.platform, frame, version, '__fieldVersion') : frame);
 	};
 
 	if (config.typing || config.locks || config.selections) {
@@ -391,6 +395,8 @@ export const _multiplayerRegister = function multiplayer(config) {
 			const key = _getSurfaceIdentityKey(ctx, isShared);
 			const ok = _mayPublish(ctx, topic, key);
 			if (ok !== true && !(await ok)) return;
+			// Then only releases count, for the other tabs of the user.
+			const left = _hasLeft(ctx.ws, wireTopic);
 			// Allowlist fields per enabled room feature. selection (when selections
 			// are enabled) and declared lock:<k> keys (when locks are enabled) are
 			// sticky; typing (when typing is enabled) is ephemeral. Undeclared or
@@ -408,6 +414,11 @@ export const _multiplayerRegister = function multiplayer(config) {
 			let ephemeralBytes = 0;
 			/** @type {Set<string> | null} */
 			let withheld = null;
+			/** @type {number | undefined} */
+			let version;
+			// Beside `outgoing`, where reading one field is slow after many others.
+			/** @type {boolean | null | undefined} */
+			let typing;
 			if (delta && typeof delta === 'object' && !Array.isArray(delta)) {
 				for (const k of Object.keys(delta)) {
 					if (k === 'key' || k === 'data' || k === '_p' || k === '_n' || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
@@ -417,6 +428,7 @@ export const _multiplayerRegister = function multiplayer(config) {
 						const featureEnabled = isLock ? Boolean(config.locks) : Boolean(config.selections);
 						if (!featureEnabled) continue;
 						const release = val === null;
+						if (left && !release) continue;
 						if (isLock) {
 							const suffix = k.slice(5);
 							// A UTF-16 code unit needs at most three UTF-8 bytes. Ordinary
@@ -476,15 +488,20 @@ export const _multiplayerRegister = function multiplayer(config) {
 						continue;
 					}
 					if (k === 'typing' && config.typing) {
-						if (typeof val !== 'boolean' && val !== null) continue;
+						if ((typeof val !== 'boolean' && val !== null) || (left && val)) continue;
 						if (ephemeralCount >= _EPHEMERAL_MAX_KEYS) continue;
 						const fieldBytes = Buffer.byteLength(k, 'utf8') + (val === null ? 4 : val ? 4 : 5) + 4;
 						if (ephemeralBytes + fieldBytes > _EPHEMERAL_MAX_BYTES) continue;
-						outgoing[k] = val;
+						outgoing[k] = typing = val;
 						ephemeralCount++;
 						ephemeralBytes += fieldBytes;
 					}
 				}
+			}
+			// The roster never stores it, but it has to go with the tab too.
+			if (typing !== undefined) {
+				const tab = _tabOf(ctx, wireTopic, key);
+				if (tab !== null) _setTyping(tab.member, tab.holder, Boolean(typing));
 			}
 			// Persist before the forward publish: the roster entry cap is only known
 			// at the merge, and new values it refuses must stay off the live frame
@@ -494,14 +511,16 @@ export const _multiplayerRegister = function multiplayer(config) {
 				// The roster uses the data stream's wire topic. Ephemeral fields
 				// never need that key.
 				const dataTopic = wireTopic;
-				const refKey = dataTopic + '\0' + key;
-				const member = _presenceRef.get(refKey);
-				if (!member || member.gone) return;
-				const merged = _clusterPresenceMerge(ctx.platform, dataTopic, key, sticky);
-				const refused = merged instanceof Promise ? await merged : merged;
+				const tab = _tabOf(ctx, wireTopic, key);
+				if (tab === null) return;
+				const { member } = tab;
+				const write = _setMemberFields(ctx.platform, dataTopic, key, sticky, tab.holder);
+				const done = write instanceof Promise ? await write : write;
+				const { refused } = done;
+				version = done.version;
 				// Storage can outlive the membership. An old update must not follow
 				// its leave or attach to a new membership with the same identity.
-				if (member.gone || _presenceRef.get(refKey) !== member) return;
+				if (member.gone) return;
 				if (refused !== null) {
 					_warnStickyDrop(refused, 'roster entry');
 					for (const k of Object.keys(sticky)) {
@@ -509,9 +528,42 @@ export const _multiplayerRegister = function multiplayer(config) {
 					}
 				}
 			}
-			_publishPresenceField(ctx, topic, wireTopic, key, outgoing, withheld);
+			_publishPresenceField(ctx, topic, wireTopic, key, outgoing, withheld, version);
 		});
 	}
+
+	/** @typedef {{ wireTopic: string, key: string, member: any, holder: import('./member-fields.js').Holder }} Tab */
+	/** What a connection sent to last, so a stream of updates looks it up once. @type {WeakMap<object, Tab>} */
+	const _lastTab = new WeakMap();
+	/**
+	 * The member of a connection, and its stay in the room. When that has ended for
+	 * good, the fields that only it held are cleared for everybody.
+	 * @param {any} ctx @param {string} wireTopic @param {string} key @returns {Tab | null}
+	 */
+	const _tabOf = (ctx, wireTopic, key) => {
+		const ws = _hasLeft(ctx.ws, wireTopic) ? null : ctx.ws;
+		const last = ws ? _lastTab.get(ws) : undefined;
+		if (last !== undefined && last.wireTopic === wireTopic && last.key === key && !last.member.gone && last.holder.open) return last;
+		const refKey = wireTopic + '\0' + key, member = _presenceRef.get(refKey);
+		if (!member || member.gone) return null;
+		const tab = { wireTopic, key, member, holder: ws ? _stayOf(ws, refKey) ?? _newTab(ctx, refKey, wireTopic, key) : _NO_TAB };
+		if (ws) _lastTab.set(ws, tab);
+		return tab;
+	};
+	/** @param {any} ctx @param {string} refKey @param {string} wireTopic @param {string} key */
+	const _newTab = ({ ws, platform }, refKey, wireTopic, key) => {
+		return _beginStay(ws, refKey, (holder) => {
+			const member = _presenceRef.get(refKey);
+			// While no tab is left, the member itself is about to leave.
+			if (!member || !_isCurrent(refKey, member) || member.count <= 0) return;
+			_releaseMemberFields(platform, wireTopic, key, member, holder).then((change) => {
+				if (!change) return;
+				const frame = { ...change.fields, key };
+				_stampOrder(frame, { ws });
+				_platformPublish(platform, wireTopic + ':presence', 'update', _versioned(platform, frame, change.version), UNSEQUENCED);
+			}).catch(() => {});
+		});
+	};
 
 	// Reactions are ephemeral events, not roster fields: a reaction is a one-off
 	// emote (an emoji at a point), never a sticky value on a presence entry. It

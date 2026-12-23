@@ -8,8 +8,11 @@ import { _ownerPurge, _ownerEmit } from './room-owner.js';
 import { _maybeReplayPublish, _confirmedReplayPublish, _withReplayTopic } from './replay-routing.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import {
-	_setMembership, _purgeMembership, _readRoom, _keepRow, _versioned, _registerRoomSurfaces, _isRoomInstanceShuttingDown
+	_setMembership, _purgeMembership, _readRoom, _keepRow, _writeFields, _writeData, _shareField, _versioned, _registerRoomSurfaces, _isRoomInstanceShuttingDown
 } from './room-instances.js';
+import { ENTRY_MAX_BYTES } from './room-membership-script.js';
+import { _onNewerData } from './room-order.js';
+import { _dropFields, _endStays, _fieldBytes, _addHeld, _sizeOf, _heldForRedis, _hold, _letGo } from './member-fields.js';
 import { hasPlatformCapability } from './platform-contract.js';
 import * as adapterConnection from 'svelte-adapter-uws/connection';
 
@@ -162,6 +165,7 @@ export function _closeCursorPublishers(ws, platform, ctx) {
 	const hold = _adapterMayHold ? _adapterMayHold(ctx) : ctx?.leave !== true && _holdCloseCodes.has(ctx?.code);
 	if (!hold) _immediatePresenceClose.add(ws);
 	_cursorClosedWs.add(ws);
+	_endStays(ws, hold);
 	const slots = _cursorPublishers.get(ws);
 	if (!slots) return;
 	_cursorPublishers.delete(ws);
@@ -208,129 +212,9 @@ export function _presenceRefForTest() {
  * helpers only fire at the local 0<->1 transitions, so a quick reconnect
  * burst on a single replica doesn't churn the shared count.
  */
-const _PRESENCE_TTL_SEC = 3600;
-
-// Bound on a roster entry's serialized size after a sticky merge:
-// the entry is rewritten in full per merge and served verbatim to every
-// late joiner, so a client must not grow it without limit. A merge that
-// SHRINKS the entry always applies, so a release can never be pinned by
-// the cap.
-const _PRESENCE_ENTRY_MAX_BYTES = 16384;
-
-/**
- * Cap check for a sticky merge: the merged entry must stay under the byte
- * bound, unless the merge shrinks the entry (a release must always apply).
- *
- * Measure UTF-8 bytes on both storage paths. JS `.length` counts UTF-16 code
- * units, which undercounts multibyte characters and admits oversized entries.
- *
- * @param {string} curJson serialized entry before the merge
- * @param {string} nextJson serialized entry after the merge
- */
-function _presenceMergeWithinCap(curJson, nextJson) {
-	const nextBytes = Buffer.byteLength(nextJson, 'utf8');
-	return nextBytes <= _PRESENCE_ENTRY_MAX_BYTES || nextBytes <= Buffer.byteLength(curJson, 'utf8');
-}
-
-// Compare-and-set of a roster entry's data field, gated on the entry still
-// being present. KEYS[1] = the roster hash; ARGV = count field, data field,
-// the row the merge was computed from, the merged row, the TTL. Returns 0 (and
-// writes nothing) when the count field is gone, so a release that lands
-// between a read and a write cannot resurrect a phantom data row with no
-// count. Returns 1 after writing. Returns `{2, current}` (or `{2}` when the
-// field is missing) when the row changed since it was read; the caller merges
-// again from `current`. With a sixth argument the change gets the next version of
-// the roster and is counted, as room-membership-script.js does it, and the answer
-// is `{1, version}`.
-//
-// The merge itself runs in JS, never in Lua: lua-cjson re-encodes a decoded
-// row lossily (an empty array becomes `{}`, numbers keep 14 significant
-// digits, `/` is escaped), and the row is the application's presence payload.
-// JSON.parse then JSON.stringify of a row JSON.stringify wrote gives the same
-// bytes back, so only the sticky fields change.
-export const _PRESENCE_MERGE_SCRIPT =
-	"if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then return 0 end\n" +
-	"local raw = redis.call('HGET', KEYS[1], ARGV[2])\n" +
-	"if raw ~= ARGV[3] then if raw then return {2, raw} end return {2} end\n" +
-	"redis.call('HSET', KEYS[1], ARGV[2], ARGV[4])\n" +
-	"redis.call('EXPIRE', KEYS[1], ARGV[5])\n" +
-	"if not ARGV[6] then return 1 end\n" +
-	"local t = redis.call('TIME')\n" +
-	"local version = math.max(t[1] * 1000 + math.floor(t[2] / 1000), (tonumber(redis.call('HGET', KEYS[1], '#')) or 0) + 1)\n" +
-	"redis.call('HSET', KEYS[1], '#', string.format('%.0f', version))\n" +
-	"redis.call('HINCRBY', KEYS[1], '+', 1)\n" +
-	"return {1, version}";
-
-// Bound on compare-and-set rounds per merge. Only the member's own writes
-// (other tabs on other replicas) race a merge, so this is never reached in
-// practice; past it the merge gives up as on a Redis failure.
-const _PRESENCE_MERGE_ATTEMPTS = 8;
-
-/** Why a sticky merge refused the delta's new values. */
-export const _PRESENCE_REFUSED_CAP = 'the roster entry would exceed ' + _PRESENCE_ENTRY_MAX_BYTES + ' bytes serialized';
+/** Why the roster refused a selection or a lock. */
+export const _PRESENCE_REFUSED_CAP = 'the roster entry would exceed ' + ENTRY_MAX_BYTES + ' bytes serialized';
 export const _PRESENCE_REFUSED_PAYLOAD = 'selection and lock fields need an object presence payload';
-
-/**
- * Apply a presence delta into a fresh fast-mode object without `delete`
- * (avoiding V8 dictionary-mode transitions on presence payloads). Fields named
- * `__proto__`, `constructor` or `prototype` are not carried into the result,
- * the same names the roster lift leaves out.
- * @param {Record<string, any>} src
- * @param {Record<string, any>} delta
- * @param {boolean} stamps
- * @returns {Record<string, any>}
- */
-function _applyPresenceDelta(src, delta, stamps) {
-	/** @type {Record<string, any>} */
-	const next = {};
-	for (const k of Object.keys(src)) {
-		if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-		if (Object.prototype.hasOwnProperty.call(delta, k)) {
-			if (delta[k] == null) continue;
-			if (stamps) {
-				next[k] = delta[k];
-				continue;
-			}
-		}
-		next[k] = src[k];
-	}
-	if (stamps) {
-		for (const k of Object.keys(delta)) {
-			if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-			if (delta[k] == null || Object.prototype.hasOwnProperty.call(src, k)) continue;
-			next[k] = delta[k];
-		}
-	}
-	return next;
-}
-
-/**
- * Merge a sticky delta into a serialized roster row. With `stamps` false only
- * the releases apply. Returns the merged row, or the refusal reason: the cap,
- * or a payload that is not a plain object (a string, number, array or null
- * has nowhere to carry a field; the row is left as it is).
- * @param {string} raw
- * @param {Record<string, any>} delta
- * @param {boolean} [stamps]
- * @returns {{ row: string, refused: string | null }}
- */
-function _mergePresenceRow(raw, delta, stamps = true) {
-	let cur;
-	try { cur = JSON.parse(raw); } catch { cur = null; }
-	if (cur === null || typeof cur !== 'object' || Array.isArray(cur)) {
-		return { row: raw, refused: stamps && _hasStamp(delta) ? _PRESENCE_REFUSED_PAYLOAD : null };
-	}
-	const next = _applyPresenceDelta(cur, delta, stamps);
-	const row = JSON.stringify(next);
-	if (!stamps || _presenceMergeWithinCap(raw, row)) return { row, refused: null };
-	return { row: _mergePresenceRow(raw, delta, false).row, refused: _PRESENCE_REFUSED_CAP };
-}
-
-/** @param {Record<string, any>} delta */
-function _hasStamp(delta) {
-	for (const k of Object.keys(delta)) if (delta[k] != null) return true;
-	return false;
-}
 
 /** @typedef {{ version?: number }} PresenceChange */
 
@@ -350,7 +234,7 @@ function _hasStamp(delta) {
  */
 export async function _clusterPresenceAcquire(platform, topic, key, data, { row = JSON.stringify(data ?? null), isSticky, announce, differs } = {}) {
 	const reply = await _setMembership(platform, 'presence', topic, key, 1, {
-		data: row, isSticky,
+		data: row, isSticky, fields: () => _heldForRedis(_presenceRef.get(topic + '\0' + key)),
 		announce: announce && ((reply) => {
 			if (reply[1] === 'first') announce({ version: reply[3] });
 			else if (reply[2] !== row) differs?.();
@@ -366,12 +250,16 @@ export async function _clusterPresenceAcquire(platform, topic, key, data, { row 
  * @param {any} platform
  * @param {string} topic
  * @param {string} key
- * @param {{ announce?: (change: PresenceChange) => void }} [opts]
+ * @param {{ announce?: (change: PresenceChange) => void, stays?: (cleared: string[], version: number) => void }} [opts]
+ * `stays` runs when another replica holds the identity, with the fields nobody holds any more.
  * @returns {Promise<{ isLast: boolean }>}
  */
-export async function _clusterPresenceRelease(platform, topic, key, { announce } = {}) {
+export async function _clusterPresenceRelease(platform, topic, key, { announce, stays } = {}) {
 	const reply = await _setMembership(platform, 'presence', topic, key, 0, {
-		announce: announce && ((reply) => { if (reply[1] === 'last') announce({ version: reply[3] }); })
+		announce: announce && ((reply) => {
+			if (reply[1] === 'last') announce({ version: reply[3] });
+			else stays?.(reply[5] ? JSON.parse(reply[5]) : [], reply[3]);
+		})
 	});
 	if (!reply) announce?.({});
 	return { isLast: !reply || reply[1] === 'last' };
@@ -406,7 +294,7 @@ export function _retirePresenceRef(refKey, ref, release) {
 	if (ref.leaving) return ref.leaving;
 	ref.gone = true;
 	ref.data = null;
-	ref.row = null;
+	_dropFields(ref);
 	ref.cursorKey = null;
 	ref.cursorTopic = null;
 	ref.count = 0;
@@ -455,7 +343,7 @@ export async function _purgePresenceUser(platform, tenantId, userId, publishLeav
 		ref.gone = true;
 		ref.count = 0;
 		ref.data = null;
-		ref.row = null;
+		_dropFields(ref);
 		ref.cursorKey = null;
 		ref.cursorTopic = null;
 		ref.erasure ??= { presenceDone: false, ownerDone: false, ownerUnconfirmed: false, pending: null };
@@ -564,12 +452,22 @@ export function _presenceRosterEntry(key, data, isSticky) {
 }
 
 /**
+ * A row of the stored roster as a subscriber sees it.
+ * @param {Record<string, any>} row @param {((field: string) => boolean) | null | undefined} isSticky
+ */
+export function _rosterRow(row, isSticky) {
+	const entry = _presenceRosterEntry(row.key, row.data, isSticky);
+	for (const name in row) if (name !== 'key' && name !== 'data') entry[name] = row[name];
+	return entry;
+}
+
+/**
  * Read the cluster-wide presence roster for a topic together with whether the
  * Redis read failed (so stream loaders can keep existing client state and retry
  * on recovery instead of serving an empty roster as authoritative).
  * @param {any} platform
  * @param {string} topic
- * @returns {Promise<{ list: Array<{ key: string, data: any }>, version: number, failed: boolean }>}
+ * @returns {Promise<{ list: Array<{ key: string, data: any, [field: string]: any }>, version: number, failed: boolean }>} selection and locks sit beside `data`
  */
 export async function _clusterPresenceRead(platform, topic) {
 	if (!_roomStore(platform)) {
@@ -577,7 +475,7 @@ export async function _clusterPresenceRead(platform, topic) {
 		const list = [];
 		if (roster) {
 			for (const [key, ref] of roster) {
-				if (ref.data != null) list.push({ key, data: ref.data });
+				if (ref.data != null) list.push(_addHeld({ key, data: ref.data }, ref));
 			}
 		}
 		return { list, version: 0, failed: false };
@@ -588,10 +486,20 @@ export async function _clusterPresenceRead(platform, topic) {
 			return { index: value['@'], changes: value['+'], value: value['#'] ? value : {} };
 		});
 		const list = [];
+		const hasFields = Object.keys(all).some((field) => field.startsWith('f:'));
 		for (const field of Object.keys(all)) {
 			if (field.length < 3 || field[0] !== 'd' || field[1] !== ':') continue;
-			try { list.push({ key: field.slice(2), data: JSON.parse(all[field]) }); }
-			catch { /* skip corrupt entry */ }
+			const key = field.slice(2);
+			try {
+				/** @type {Record<string, any>} */
+				const row = { key, data: JSON.parse(all[field]) };
+				const held = hasFields && all['f:' + _shareField(key).slice(2)];
+				if (held) {
+					const fields = JSON.parse(held);
+					for (const name in fields) row[name] = JSON.parse(fields[name][0]);
+				}
+				list.push(/** @type {any} */ (row));
+			} catch { /* skip corrupt entry */ }
 		}
 		return { list, version: Number(all['#']) || 0, failed: false };
 	} catch {
@@ -610,200 +518,131 @@ export async function _clusterPresenceList(platform, topic) {
 
 
 /**
- * Merge a sticky presence delta into both roster stores so either snapshot
- * path (the in-memory _presenceRef iteration or the Redis 'd:'+key JSON field)
- * reflects it for a late joiner. A null delta value deletes the field, which is
- * the release path: releaseLock sends `{ 'lock:<k>': null }` and clearing a
- * selection sends `{ selection: null }`.
- *
- * The caller publishes the forward `update` frame only after the merge completes, so
- * it can leave out what the roster refused. Two refusals exist: the merged
- * entry is capped at `_PRESENCE_ENTRY_MAX_BYTES` serialized, and sticky fields
- * sit beside the presence payload's own fields, so a payload that is not a
- * plain object takes none. Either way the delta keeps only its releases
- * (removing fields never grows an entry, so a release can never be pinned by
- * the cap) and the merge returns the reason; the caller then withholds
- * the delta's new values from the frame, so live members and late joiners
- * agree. An entry only exists once presence has been set, so a missing entry
- * (no live roster row) is a no-op: there is nothing to stamp the field onto. A
- * Redis failure resolves null: the frame still goes out, as it would with no
- * roster to agree with.
- *
- * With `platform.redis` wired the Redis row is the roster late joiners read,
- * so its decision governs and the local copy follows it.
- *
- * @param {any} platform
- * @param {string} topic
- * @param {string} key
- * @param {Record<string, any>} delta
- * @returns {string | null | Promise<string | null>} why the delta's new values were refused, or null
- */
-export function _clusterPresenceMerge(platform, topic, key, delta) {
-	const store = _roomStore(platform);
-	const refKey = topic + '\0' + key;
-	if (!store) return _localPresenceMerge(refKey, delta, true);
-	return _mergeRedisPresenceRoster(store.redis, store.key(_PRESENCE_KEY_PREFIX + topic), key, delta, refKey);
-}
-
-/**
- * Keep the local merge synchronous; only shared storage introduces a lifetime gap.
- * @param {any} redis
- * @param {string} hKey
- * @param {string} key
- * @param {Record<string, any>} delta
- * @param {string} refKey
- * @returns {Promise<string | null>}
- */
-async function _mergeRedisPresenceRoster(redis, hKey, key, delta, refKey) {
-	const ref = _presenceRef.get(refKey);
-	const result = await _redisPresenceMerge(redis, hKey, key, delta, ref, refKey);
-	// A reconnect reads this copy. Follow the accepted Redis row, including
-	// other replicas' fields and cap decisions, only for this membership.
-	if (ref && !ref.gone && _presenceRef.get(refKey) === ref) {
-		if (result?.row !== undefined) {
-			try { ref.data = JSON.parse(result.row); } catch { /* keep the last valid payload */ }
-			const sep = refKey.lastIndexOf('\0');
-			_keepRow(ref.platform, 'presence', refKey.slice(0, sep), refKey.slice(sep + 1), result.row);
-		} else {
-			_localPresenceMerge(refKey, delta, true);
-		}
-	}
-	return result?.refused ?? null;
-}
-
-/**
- * New presence data with the sticky fields a roster row holds.
- * @param {any} held @param {any} data @param {((field: string) => boolean) | null | undefined} isSticky
- */
-export function _carrySticky(held, data, isSticky) {
-	const next = _presenceRosterEntry('', data, isSticky).data;
-	const { key: _key, data: _data, ...sticky } = _presenceRosterEntry('', held, isSticky);
-	return next !== null && typeof next === 'object' && !Array.isArray(next) ? { ...next, ...sticky } : next;
-}
-
-/**
- * Give a member the data of a newer connection. Sticky fields of the row stay.
+ * Set or release selection and locks of a member, for the tab `holder`. A null
+ * releases the field for every tab of the user. The caller publishes the frame
+ * only after this, so it can leave out what the roster refused: values that make
+ * the entry too large, or any value beside data that is no plain object. A
+ * release always applies.
  * @param {any} platform @param {string} topic @param {string} key
- * @param {{ data: any, row: string }} next @param {((field: string) => boolean) | null | undefined} isSticky
- * @returns {Promise<{ version?: number } | null>} null when the roster shows this data already, or has no entry. Rejects when Redis fails
+ * @param {Record<string, any>} delta @param {import('./member-fields.js').Holder} holder
+ * @returns {FieldWrite | Promise<FieldWrite>}
  */
-export async function _clusterPresenceReplace(platform, topic, key, { row }, isSticky) {
-	const refKey = topic + '\0' + key, ref = _presenceRef.get(refKey);
-	if (!ref) return null;
-	const data = JSON.parse(row);
-	const shown = (/** @type {any} */ value) => JSON.stringify(_presenceRosterEntry('', value, isSticky).data);
-	const swap = (/** @type {string} */ raw) => {
-		const held = JSON.parse(raw);
-		return shown(held) === shown(data) ? { row: raw, refused: null, same: true } : { row: JSON.stringify(_carrySticky(held, data, isSticky)), refused: null };
-	};
-	const store = _roomStore(platform);
-	if (!store) {
-		const result = swap(JSON.stringify(ref.data));
-		if (result.same) return null;
-		ref.data = JSON.parse(result.row);
-		return {};
-	}
-	// Another replica can have changed the row, so read it.
-	ref.row = null;
-	const result = await _swapRedisPresenceRow(store.redis, store.key(_PRESENCE_KEY_PREFIX + topic), key, swap, ref, refKey, true);
-	if (ref.gone || _presenceRef.get(refKey) !== ref) return null;
-	if (!result) return null;
-	ref.data = JSON.parse(result.row);
-	_keepRow(platform, 'presence', topic, key, result.row);
-	return result.same ? null : { version: result.version };
-}
-
-/**
- * Merge into the in-process roster entry. With `stamps` false only the
- * releases apply. Returns why the delta's new values were refused, or null.
- * @param {string} refKey
- * @param {Record<string, any>} delta
- * @param {boolean} stamps
- * @returns {string | null}
- */
-function _localPresenceMerge(refKey, delta, stamps) {
-	const ref = _presenceRef.get(refKey);
-	if (!ref || ref.data == null) return null;
-	const data = ref.data;
-	if (typeof data !== 'object' || Array.isArray(data)) {
-		return stamps && _hasStamp(delta) ? _PRESENCE_REFUSED_PAYLOAD : null;
-	}
-	const next = _applyPresenceDelta(data, delta, stamps);
-	if (!stamps) { ref.data = next; return null; }
-	let nextJson, curJson;
-	// `?? null` / `?? ''`: JSON.stringify RETURNS undefined (it does not throw)
-	// for a value whose toJSON yields undefined, and Buffer.byteLength would
-	// then throw out of the merge.
-	try { nextJson = JSON.stringify(next) ?? null; } catch { nextJson = null; }
-	try { curJson = JSON.stringify(data) ?? ''; } catch { curJson = ''; }
-	if (nextJson !== null && _presenceMergeWithinCap(curJson, nextJson)) {
-		ref.data = next;
-		return null;
-	}
-	_localPresenceMerge(refKey, delta, false);
-	return _PRESENCE_REFUSED_CAP;
-}
-
-/**
- * Merge into the Redis roster row ('d:'+key JSON field). Returns the accepted
- * row and any refusal reason (its releases still apply), or null without a row.
- * @param {any} redis
- * @param {string} hKey
- * @param {string} key
- * @param {Record<string, any>} delta
- * @param {any} ref the local membership that issued this merge
- * @param {string} refKey
- * @returns {Promise<{ row: string, refused: string | null } | null>}
- */
-async function _redisPresenceMerge(redis, hKey, key, delta, ref, refKey) {
-	try { return await _swapRedisPresenceRow(redis, hKey, key, (raw) => _mergePresenceRow(raw, delta), ref, refKey); }
-	catch { return null; }
-}
-
-/**
- * Replace a member's Redis row by what `swap` makes of it. Rejects when Redis fails.
- * @param {any} redis @param {string} hKey @param {string} key
- * @param {(raw: string) => { row: string, refused: string | null, same?: boolean }} swap
- * @param {any} ref @param {string} refKey @param {boolean} [counted] every viewer has to hear of it
- * @returns {Promise<{ row: string, refused: string | null, same?: boolean, version?: number } | null>} null without a row
- */
-async function _swapRedisPresenceRow(redis, hKey, key, swap, ref, refKey, counted = false) {
-	const dataField = 'd:' + key;
-	const countField = 'c:' + key;
-	// A compare-and-set gated on the count field, so a
-	// concurrent release cannot leave a phantom data row behind and a
-	// concurrent merge from another replica is never overwritten.
-	// The row this replica last wrote or saw for the member saves the
-	// read on the usual path; a stale one costs one more round.
-	let raw = ref && typeof ref.row === 'string' ? ref.row : await redis.hget(hKey, dataField);
-	for (let attempt = 0; attempt < _PRESENCE_MERGE_ATTEMPTS; attempt++) {
-		if (ref && (ref.gone || _presenceRef.get(refKey) !== ref)) return null;
-		if (raw == null) return null; // no live entry yet: nothing to carry the field
-		const next = swap(raw);
-		if (next.same) return next;
-		// Even an unchanged row or a refusal must validate the cached
-		// input: another replica may have added, removed or replaced fields.
-		const res = await redis.eval(
-			_PRESENCE_MERGE_SCRIPT, 1, hKey, countField, dataField,
-			raw, next.row, String(_PRESENCE_TTL_SEC), ...(counted ? ['1'] : [])
-		);
-		const [done, detail] = Array.isArray(res) ? res : [res, undefined];
-		if (Number(done) === 2) {
-			raw = detail === undefined ? null : String(detail);
-			continue;
+export function _setMemberFields(platform, topic, key, delta, holder) {
+	const member = _presenceRef.get(topic + '\0' + key);
+	if (!member || member.data == null) return _APPLIED;
+	const plain = typeof member.data === 'object' && !Array.isArray(member.data);
+	const shared = Boolean(_roomStore(platform));
+	const before = _entryBytes(member, shared);
+	/** @type {string | null} */
+	let refused = null;
+	let changes = /** @type {any[][]} */ ([]);
+	const undo = [], set = /** @type {import('./member-fields.js').Held[]} */ ([]);
+	for (const name of Object.keys(delta)) {
+		if (delta[name] == null) {
+			member.fields?.delete(name);
+			changes.push([name]);
+		} else if (!plain) refused = _PRESENCE_REFUSED_PAYLOAD;
+		else {
+			const json = JSON.stringify(delta[name]), bytes = _fieldBytes(name, json);
+			/** @type {import('./member-fields.js').Held} */
+			const held = { holder, value: delta[name], bytes };
+			undo.push(_hold(member, name, held));
+			set.push(held);
+			changes.push([name, json, _sizeOf(/** @type {Map<string, any>} */ (member.fields).get(name))]);
 		}
-		if (ref && !ref.gone && _presenceRef.get(refKey) === ref) {
-			ref.row = Number(done) === 1 ? next.row : null;
-		}
-		return Number(done) === 1 ? { ...next, version: Number(detail) } : null;
 	}
-	return null;
+	// Redis decides about the rest, because it knows the fields of the other
+	// servers. While it does not answer, this server must not collect more either.
+	const after = _entryBytes(member, shared);
+	if (after > ENTRY_MAX_BYTES && after > before) {
+		for (const back of undo.splice(0)) back();
+		set.length = 0;
+		refused = _PRESENCE_REFUSED_CAP;
+	}
+	if (!shared) return refused ? { refused } : _APPLIED;
+	if (refused === _PRESENCE_REFUSED_CAP) changes = changes.filter((change) => change.length === 1);
+	if (!changes.length) return { refused };
+	return _writeFields(platform, topic, key, changes, ENTRY_MAX_BYTES).then((reply) => {
+		if (reply?.[1] !== 'refused') {
+			if (reply) for (const held of set) held.version = reply[3];
+			return { refused, version: reply?.[3] };
+		}
+		for (const back of undo) back();
+		return { refused: _PRESENCE_REFUSED_CAP, version: reply[3] };
+	});
 }
+/** @typedef {{ refused: string | null, version?: number }} FieldWrite */
+/** @type {FieldWrite} */
+const _APPLIED = Object.freeze({ refused: null });
+
+/**
+ * What the entry takes with its selection and locks.
+ * @param {any} member @param {boolean} pending only the fields Redis has not confirmed
+ */
+function _entryBytes(member, pending) {
+	member.bytes ??= Buffer.byteLength(JSON.stringify(member.data) ?? 'null');
+	let bytes = member.bytes;
+	if (member.fields) for (const list of member.fields.values()) {
+		if (!pending || list[list.length - 1].version === undefined) bytes += _sizeOf(list);
+	}
+	// No comma after the last field of an entry without other data.
+	return bytes > 2 && member.bytes === 2 ? bytes - 1 : bytes;
+}
+
+/**
+ * A tab has left the room for good: clear what only it held.
+ * @param {any} platform @param {string} topic @param {string} key
+ * @param {any} member @param {import('./member-fields.js').Holder} holder
+ * @returns {Promise<{ fields: Record<string, any>, version?: number } | null>} the fields that change for the viewers
+ */
+export async function _releaseMemberFields(platform, topic, key, member, holder) {
+	const { typing, changes } = _letGo(member, holder);
+	if (!typing && !changes.length) return null;
+	/** @type {Record<string, any>} */
+	const fields = typing ? { typing: null } : {};
+	for (const { name, held } of changes) fields[name] = held ? held.value : null;
+	if (!_roomStore(platform) || !changes.length) return { fields };
+	const reply = await _writeFields(platform, topic, key,
+		changes.map(({ name, held, bytes }) => held ? [name, JSON.stringify(held.value), bytes, true] : [name, false]), ENTRY_MAX_BYTES);
+	if (!reply) return { fields };
+	// A tab on another server can still hold it, or has set it since.
+	const changed = reply[2] ? JSON.parse(reply[2]) : [];
+	for (const { name } of changes) if (!changed.includes(name)) delete fields[name];
+	return Object.keys(fields).length ? { fields, version: reply[3] } : null;
+}
+
+/**
+ * Give a member the data of a newer connection. Selection and locks stay.
+ * @param {any} platform @param {string} topic @param {string} key @param {{ data: any, row: string }} next
+ * @returns {Promise<{ version?: number } | null | undefined>} null when the roster shows this data already, undefined when Redis did not take it
+ */
+export async function _clusterPresenceReplace(platform, topic, key, { data, row }) {
+	const member = _presenceRef.get(topic + '\0' + key);
+	if (!member) return null;
+	const same = JSON.stringify(member.data) === row;
+	member.data = data;
+	member.bytes = undefined;
+	if (!_roomStore(platform)) return same ? null : {};
+	_keepRow(platform, 'presence', topic, key, row);
+	const reply = await _writeData(platform, topic, key, row);
+	if (!reply) return undefined;
+	return reply[0] ? { version: reply[3] } : null;
+}
+
+// A server whose tab is older must not bring its data back after an outage.
+_onNewerData((platform, topic, key, data) => {
+	const member = _presenceRef.get(topic + '\0' + key), row = JSON.stringify(data);
+	if (!member || member.data == null || JSON.stringify(member.data) === row) return;
+	member.data = data;
+	member.bytes = undefined;
+	member.newest = null;
+	_keepRow(platform, 'presence', topic, key, row);
+});
 
 _registerRoomSurfaces({
 	readPresence: async (/** @type {any} */ platform, /** @type {string} */ topic, /** @type {{ isSticky: any }} */ { isSticky }) => {
 		const { list, version, failed } = await _clusterPresenceRead(platform, topic);
-		return { value: isSticky ? list.map((entry) => _presenceRosterEntry(entry.key, entry.data, isSticky)) : list, version, failed };
+		return { value: isSticky ? list.map((entry) => _rosterRow(entry, isSticky)) : list, version, failed };
 	},
 	removeCursor: _removeCursorIfDeparted,
 	emitOwner(/** @type {any} */ platform, /** @type {string} */ topic, /** @type {string | null} */ tenantId, /** @type {any} */ change) {

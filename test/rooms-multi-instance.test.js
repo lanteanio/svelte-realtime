@@ -1328,7 +1328,7 @@ describe('rooms on several servers - erasure', () => {
 
 	it('keeps the time of an erasure when a forget store deletes the name again', async () => {
 		const redis = createRoomRedis(), hash = '__live-presence:lobby:k', field = _shareField('eve');
-		const write = (id, since, known) => redis.eval(ROOM_MEMBERSHIP, 1, hash, 'presence', 'set', id, 'eve', 1, '{}', 1, '', since, 1, field, '', '', known);
+		const write = (id, since, known) => redis.eval(ROOM_MEMBERSHIP, 1, hash, 'presence', 'set', id, 'eve', 1, '{}', 1, '', since, 1, field, '', '', known, '');
 		const now = Date.now();
 		await otherServer(redis, 'presence', 'lobby:k', 'bob');
 		await redis.eval(ROOM_MEMBERSHIP, 1, hash, 'presence', 'purge', 'a', 'eve', 1, 1, field);

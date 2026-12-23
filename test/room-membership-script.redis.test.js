@@ -37,6 +37,7 @@ describe.skipIf(!url)('the in-memory room scripts against real Redis', () => {
 			const servers = ['s1', 's2', 's3'];
 			const names = ['ann', 'bob', 'c:d', 'zoe\u00fc', '__proto__x'];
 			const log = [];
+			const tabFields = () => ['selection', 'lock:a', 'lock:b'].filter(() => next(2));
 			let lastErasure = 1;
 			if (seed % 5 === 0) {
 				// What an older version leaves behind.
@@ -46,14 +47,21 @@ describe.skipIf(!url)('the in-memory room scripts against real Redis', () => {
 				}
 			}
 			for (let step = 0; step < 120; step++) {
-				const roll = next(20);
+				const roll = next(kind === 'presence' ? 30 : 20);
 				let args;
 				if (roll < 13) {
 					const name = pick(names);
 					const id = pick(servers), former = pick(['', '', '', pick(servers)]);
 					args = [kind, 'set', id, name, pick(kind === 'rooms' ? [0, 1, 1, 2, 3] : [0, 1, 1]), '{"n":' + step + '}',
-						pick([step, step, Math.max(0, step - 1)]), former === id ? '' : former, pick(['', '', 1, lastErasure, lastErasure + 1, 9e15]), pick([1, 1, 0]), _shareField(name), pick([step, step + ',' + (step - 1) + ',' + (step - 2)]), pick(['', 9e15, 9e15, 9e15, 1]), pick(['no', 'maybe', 'yes'])];
-				} else if (roll < 14) {
+						pick([step, step, Math.max(0, step - 1)]), former === id ? '' : former, pick(['', '', 1, lastErasure, lastErasure + 1, 9e15]), pick([1, 1, 0]), _shareField(name), pick([step, step + ',' + (step - 1) + ',' + (step - 2)]), pick(['', 9e15, 9e15, 9e15, 1]), pick(['no', 'maybe', 'yes']),
+						kind === 'presence' ? pick(['', '', '{}', JSON.stringify(Object.fromEntries(tabFields().map((field) => [field, ['"' + step + '"', pick([20, 20, 9_000])]])))]) : ''];
+				} else if (roll >= 22) {
+					// What tabs set, release and let go of, with a small limit.
+					const name = pick(names);
+					const changes = tabFields().map((field) => pick([[field, '"' + step + '"', 20], [field, '"' + step + '"', 20], [field], [field, false], [field, '"' + step + '"', 20, true]]));
+					args = [kind, 'fields', pick(servers), name, _shareField(name), JSON.stringify(changes), pick([60, 200])];
+				} else if (roll >= 20) args = [kind, 'data', pick(names), pick(['{}', '{"n":"\u00fc"}'])];
+				else if (roll < 14) {
 					const name = pick(names);
 					args = [kind, 'purge', pick(servers), name, step, pick([1, 1, 0]), _shareField(name)];
 				} else if (roll === 15 && kind === 'owner') args = [kind, 'transfer', pick(names), pick(names), pick(servers), pick([step, step - 1, step - 2]), pick([0, 0, 1])];
@@ -78,9 +86,12 @@ describe.skipIf(!url)('the in-memory room scripts against real Redis', () => {
 				const real = await client.redis.eval(ROOM_MEMBERSHIP, 1, key, ...args);
 				const [seconds, micros] = await client.redis.time();
 				const now = Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
-				if (real.length === 5) { const at = real.pop(); if (args[1] === 'purge') lastErasure = at; }
+				// The time in an answer is near, not the same.
+				const timeOf = (reply) => (args[1] === 'set' || args[1] === 'purge') && reply.length > 4 ? reply.splice(4, 1)[0] : 0;
+				const at = timeOf(real);
+				if (args[1] === 'purge') lastErasure = at || lastErasure;
 				const port = applyMembership(copy, args, now);
-				if (port.reply.length === 5) port.reply.pop();
+				timeOf(port.reply);
 				const where = kind + ' seed ' + seed + ' step ' + step + ' ' + JSON.stringify(log.slice(-4));
 				const stored = await client.redis.hgetall(key);
 				// Both read a clock of their own, a moment apart.
@@ -88,8 +99,12 @@ describe.skipIf(!url)('the in-memory room scripts against real Redis', () => {
 				const versionOf = (reply) => Array.isArray(reply[0]) ? reply.map((row) => row.splice(3, 1, 0)[0]) : reply.splice(3, 1, reply[3] && 1);
 				const [ours, theirs] = [port.reply, real].map((reply) => reply.length ? versionOf(reply) : []);
 				ours.forEach((version, i) => near(version, theirs[i]));
+				// Lua goes through a table in an order of its own.
+				for (const reply of [port.reply, real]) for (const row of Array.isArray(reply) ? [reply, ...reply] : []) {
+					if (Array.isArray(row)) row.forEach((value, i) => { if (/^\["/.test(value)) row[i] = JSON.parse(value).sort(); });
+				}
 				expect(port.reply, where).toEqual(real);
-				const plain = (hash) => Object.fromEntries(Object.entries(hash).map(([field, value]) => [field, /^(?:@|x|e|v:.*)$/.test(field) ? JSON.parse(value) : field === '#' ? '#' : value]));
+				const plain = (hash) => Object.fromEntries(Object.entries(hash).map(([field, value]) => [field, /^(?:@|x|e|[vf]:.*)$/.test(field) ? JSON.parse(value) : field === '#' ? '#' : value]));
 				const [mine, its] = [plain(Object.fromEntries(copy)), plain(stored)];
 				for (const [digest, at] of Object.entries(mine.x ?? {})) { near(at, its.x?.[digest]); mine.x[digest] = its.x[digest]; }
 				for (const [server, change] of Object.entries(mine.e ?? {})) { near(change[2], its.e?.[server]?.[2]); change[2] = its.e[server][2]; }
@@ -102,6 +117,21 @@ describe.skipIf(!url)('the in-memory room scripts against real Redis', () => {
 			}
 		}
 	}, 60_000);
+
+	it('restores the same fields when a server holds more than fits', async () => {
+		const names = ['lock:c', 'selection', 'lock:a', 'lock:zoe', 'lock:b', 'lock:1'];
+		for (let first = 0; first < names.length; first++) {
+			const key = prefix + 'large' + first, copy = new Map();
+			const wanted = Object.fromEntries(names.map((_, i) => [names[(first + i) % names.length], ['"' + i + '"', 9_000]]));
+			const args = ['presence', 'set', 's1', 'bob', 1, '{}', 1, '', '', 1, _shareField('bob'), 1, '', 'no', JSON.stringify(wanted)];
+			await client.redis.eval(ROOM_MEMBERSHIP, 1, key, ...args);
+			applyMembership(copy, args, Date.now());
+			const held = _shareField('bob').replace('v:', 'f:');
+			const stored = JSON.parse(await client.redis.hget(key, held));
+			expect(Object.keys(stored)).toEqual(['lock:1']);
+			expect(JSON.parse(copy.get(held))).toEqual(stored);
+		}
+	});
 
 	it('keeps leases the same way', async () => {
 		const key = prefix + 'leases', copy = new Map();

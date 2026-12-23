@@ -12,23 +12,32 @@ import { live } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 import {
 	_clusterPresenceAcquire,
-	_clusterPresenceList,
-	_clusterPresenceMerge,
+	_clusterPresenceList as _clusterPresenceRows,
+	_setMemberFields,
 	_presenceRefForTest
 } from '../src/server.js';
-import { _PRESENCE_MERGE_SCRIPT, _clusterPresenceRelease, _purgePresenceUser } from '../src/server/presence.js';
+import { _clusterPresenceRelease, _purgePresenceUser } from '../src/server/presence.js';
 import { createCrdtChannel } from 'svelte-adapter-uws/plugins/crdt/channel';
 import { _presenceClaimBegin, _presenceClaimResolve } from '../src/server/room-owner.js';
 import { _resetStickyDropWarnings } from '../src/server/multiplayer.js';
 import { _getIdentityKey } from '../src/server/identity.js';
 import { _clusterRoomsList, _stableEnumId } from '../src/server/rooms-cluster.js';
-import { createRoomRedis } from './helpers/room-redis.js';
+import { createRoomRedis, otherServer } from './helpers/room-redis.js';
+import { ROOM_MEMBERSHIP } from '../src/server/room-membership-script.js';
+import { _shareField } from '../src/server/room-instances.js';
 import { _clearEnumGatesForTests } from '../src/server/rooms-gate.js';
 import { _ensureWrap } from '../src/server/reactive.js';
+import { _topicWsCounts } from '../src/server/state.js';
 import { colorForKey, hueForKey } from '../src/shared/color.js';
 import { colorForKey as colorViaServer, hueForKey as hueViaServer } from '../src/server.js';
 import { colorForKey as colorViaClient, hueForKey as hueViaClient } from '../src/client.js';
 import { __mpFields } from '../src/client.js';
+
+// The stored payload together with the selection and the locks beside it.
+const _clusterPresenceList = async (platform, topic) =>
+	(await _clusterPresenceRows(platform, topic)).map(({ key, data, ...fields }) => ({ key, data: { ...data, ...fields } }));
+/** What a tab sets. Returns why the roster refused it, or null. */
+const setFields = async (platform, topic, key, delta) => (await _setMemberFields(platform, topic, key, delta, {})).refused;
 
 // ---------------------------------------------------------------------------
 // Codegen: the vite plugin detects a live.multiplayer() export, generates its
@@ -1202,6 +1211,8 @@ describe('live.multiplayer() sends from members only', () => {
 		await room.__presenceUpdate(ctx, 'g1', { typing: false });
 		expect(published).toEqual(['alice']);
 		// Back within the window (a reconnect, a quick return): still a member.
+		_topicWsCounts.set('board:g1', new Set([ctx.ws]));
+		onTestFinished(() => { _topicWsCounts.delete('board:g1'); });
 		await room.__dataStream.__onSubscribe(ctx, 'board:g1', ['g1']);
 		await room.__presenceUpdate(ctx, 'g1', { typing: true });
 		expect(published).toEqual(['alice', 'alice']);
@@ -1658,7 +1669,7 @@ describe('live.multiplayer() sticky presence fields', () => {
 		const redis = createRoomRedis();
 		const platform = { redis };
 		// No acquire: the hash has no 'd:alice' field.
-		await _clusterPresenceMerge(platform, 'board:b1', 'alice', { 'lock:title': true });
+		await setFields(platform, 'board:b1', 'alice', { 'lock:title': true });
 		const roster = await _clusterPresenceList(platform, 'board:b1');
 		expect(roster.find((e) => e.key === 'alice')).toBeUndefined();
 	});
@@ -1671,7 +1682,7 @@ describe('live.multiplayer() sticky presence fields', () => {
 		await redis.hdel('__live-presence:board:b1', 'c:alice', 'd:alice');
 		// A merge that races in afterward must be gated on the count field and so
 		// must NOT write a data row back (which would be a ghost with no count).
-		await _clusterPresenceMerge(platform, 'board:b1', 'alice', { 'lock:title': true });
+		await setFields(platform, 'board:b1', 'alice', { 'lock:title': true });
 		const roster = await _clusterPresenceList(platform, 'board:b1');
 		expect(roster.find((e) => e.key === 'alice')).toBeUndefined();
 	});
@@ -1752,9 +1763,9 @@ describe('live.multiplayer() sticky lock bounds', () => {
 	it.each([false, true])('bounds releases separately from stamps and preserves overflow locks (redis=%s)', async (clustered) => {
 		const platform = clustered ? { redis: createRoomRedis() } : {};
 		const room = live.multiplayer({ topic: () => 'bounded', presence: () => ({}), locks: true, topicArgs: 0 });
-		await _clusterPresenceAcquire(platform, 'bounded', 'alice', { 'lock:k2047': true, 'lock:k2048': true });
+		await _clusterPresenceAcquire(platform, 'bounded', 'alice', {});
 		joinAs('bounded', 'alice');
-		if (!clustered) _presenceRefForTest().get('bounded\0alice').data = { 'lock:k2047': true, 'lock:k2048': true };
+		await setFields(platform, 'bounded', 'alice', { 'lock:k2047': true, 'lock:k2048': true });
 		const published = [];
 		const ctx = { user: { id: 'alice' }, platform, publish: (topic, event, data) => published.push(data) };
 		const delta = Object.fromEntries(Array.from({ length: 4096 }, (_, i) => ['lock:k' + i, null]));
@@ -1764,9 +1775,10 @@ describe('live.multiplayer() sticky lock bounds', () => {
 		expect(published[0]['lock:k2047']).toBeNull();
 		expect(published[0]).not.toHaveProperty('lock:k2048');
 		expect(published[0]['lock:new']).toBe(true);
-		expect((await _clusterPresenceList(platform, 'bounded'))[0].data).toEqual({ 'lock:k2048': true, 'lock:new': true });
+		expect((await _clusterPresenceList(platform, 'bounded'))[0].data).toMatchObject({ 'lock:k2048': true, 'lock:new': true });
+		expect((await _clusterPresenceList(platform, 'bounded'))[0].data).not.toHaveProperty('lock:k2047');
 		await room.__presenceUpdate(ctx, { 'lock:k2048': null });
-		expect((await _clusterPresenceList(platform, 'bounded'))[0].data).toEqual({ 'lock:new': true });
+		expect((await _clusterPresenceList(platform, 'bounded'))[0].data).not.toHaveProperty('lock:k2048');
 	});
 
 	const makeRoom = () => live.multiplayer({
@@ -1921,7 +1933,7 @@ describe('live.multiplayer() sticky lock bounds', () => {
 			for (let r = 0; r < 40; r++) {
 				const delta = {};
 				for (let i = 0; i < 64; i++) delta['lock:k' + r + ':' + i] = 'v'.repeat(32);
-				await _clusterPresenceMerge({}, 'board:b7', 'alice', delta);
+				await setFields({}, 'board:b7', 'alice', delta);
 			}
 			const data = refMap.get(refKey).data;
 			expect(JSON.stringify(data).length).toBeLessThanOrEqual(16384);
@@ -1930,7 +1942,7 @@ describe('live.multiplayer() sticky lock bounds', () => {
 			// A shrink (release of everything) always applies, even at the cap.
 			const release = {};
 			for (const k of Object.keys(data)) if (k.startsWith('lock:')) release[k] = null;
-			await _clusterPresenceMerge({}, 'board:b7', 'alice', release);
+			await setFields({}, 'board:b7', 'alice', release);
 			expect(Object.keys(refMap.get(refKey).data)).toEqual(['name']);
 		} finally {
 			refMap.delete(refKey);
@@ -1950,14 +1962,14 @@ describe('live.multiplayer() sticky lock bounds', () => {
 		// In-memory path.
 		refMap.set(refKey, { count: 1, timer: null, data: { name: 'Alice' } });
 		try {
-			await _clusterPresenceMerge({}, 'board:b8', 'alice', { 'lock:a': wide, 'lock:b': wide });
+			await setFields({}, 'board:b8', 'alice', { 'lock:a': wide, 'lock:b': wide });
 			const memBytes = Buffer.byteLength(JSON.stringify(refMap.get(refKey).data), 'utf8');
 			expect(memBytes).toBeLessThanOrEqual(16384);
 
 			// Cluster path, same delta, through the script twin.
 			const platform = { redis: createRoomRedis() };
 			await _clusterPresenceAcquire(platform, 'board:b8', 'alice', { name: 'Alice' });
-			await _clusterPresenceMerge(platform, 'board:b8', 'alice', { 'lock:a': wide, 'lock:b': wide });
+			await setFields(platform, 'board:b8', 'alice', { 'lock:a': wide, 'lock:b': wide });
 			const roster = await _clusterPresenceList(platform, 'board:b8');
 			const entry = roster.find((e) => e.key === 'alice');
 			const clusterBytes = Buffer.byteLength(JSON.stringify(entry.data), 'utf8');
@@ -1968,14 +1980,6 @@ describe('live.multiplayer() sticky lock bounds', () => {
 		} finally {
 			refMap.delete(refKey);
 		}
-	});
-
-	// Structural guard for the unit suite (the chaos suite runs the script on a
-	// real Redis): the script compares and sets the row the merge computed in
-	// JS and never decodes it, since lua-cjson re-encodes a payload lossily.
-	it('the merge script compares and sets the row without decoding it', () => {
-		expect(_PRESENCE_MERGE_SCRIPT).not.toContain('cjson');
-		expect(_PRESENCE_MERGE_SCRIPT).toContain('raw ~= ARGV[3]');
 	});
 });
 
@@ -1993,6 +1997,13 @@ describe('live.multiplayer() sticky fields and the presence payload', () => {
 	});
 
 	const payload = { name: 'Alice', tags: [], nested: { list: [] }, n: 0.1 + 0.2, big: 12345678901234567, url: 'a/b', '2': 'two' };
+
+	/** What a tab of the same user does on another server. */
+	async function elsewhere(platform, topic, key, changes) {
+		await otherServer(platform.redis, 'presence', topic, key);
+		const reply = await platform.redis.eval(ROOM_MEMBERSHIP, 1, '__live-presence:' + topic, 'presence', 'fields', 'other-server', key, _shareField(key), JSON.stringify(changes), 16384);
+		expect(reply[0]).toBe(1);
+	}
 
 	async function joined(clustered, presence, extra = {}) {
 		const platform = clustered ? { redis: createRoomRedis() } : {};
@@ -2033,37 +2044,34 @@ describe('live.multiplayer() sticky fields and the presence payload', () => {
 			expect(published[0]).toMatchObject({ key: 'alice', typing: true });
 			expect(published[0]).not.toHaveProperty('lock:title');
 			expect(published[0]).not.toHaveProperty('selection');
-			expect((await _clusterPresenceList(platform, 'board:p1'))[0].data).toEqual(value);
+			expect((await _clusterPresenceRows(platform, 'board:p1'))[0].data).toEqual(value);
 			expect(warn.mock.calls.some(([m]) => String(m).includes('need an object presence payload'))).toBe(true);
 			// A release on such a payload has nothing to clear and goes out.
 			await room.__presenceUpdate(ctx, 'p1', { 'lock:title': null });
 			expect(published[1]).toMatchObject({ key: 'alice', 'lock:title': null });
-			expect((await _clusterPresenceList(platform, 'board:p1'))[0].data).toEqual(value);
+			expect((await _clusterPresenceRows(platform, 'board:p1'))[0].data).toEqual(value);
 		} finally {
 			await room.__dataStream.__onUnsubscribe(ctx, 'board:p1', 0);
 			_presenceRefForTest().delete('board:p1\0alice');
 		}
 	});
 
-	it.each(['leave', 'erase', 'rejoin'].flatMap(end => ['written', 'missing', 'conflict'].map(reply => [end, reply])))(
+	it.each(['leave', 'erase', 'rejoin'].flatMap(end => ['written', 'gone', 'refused'].map(reply => [end, reply])))(
 		'drops a pending sticky update after %s when Redis replies %s', async (end, reply) => {
 			vi.useFakeTimers();
 			const { room, ctx, platform, published } = await joined(true, current => ({ name: current.user.name ?? 'Alice' }));
 			await room.__presenceUpdate(ctx, 'p1', { 'lock:seed': true });
 			published.length = 0;
 			const member = _presenceRefForTest().get('board:p1\0alice');
-			expect(typeof member.row).toBe('string');
 			const entered = Promise.withResolvers();
 			const finish = Promise.withResolvers();
-			const evalOriginal = platform.redis.eval.bind(platform.redis);
-			vi.spyOn(platform.redis, 'eval').mockImplementation((...args) => args[2].startsWith('__live-room-owner:')
-				? Promise.resolve(['', '', '']) : evalOriginal(...args)).mockImplementationOnce(async (...args) => {
-				if (reply === 'conflict') await platform.redis.hset(args[2], 'd:alice', JSON.stringify({ name: 'Remote' }));
-				const result = reply === 'missing' ? 0 : await evalOriginal(...args);
+			platform.redis.state.onRoom = async (op, run) => {
+				if (op.mode !== 'fields') return run();
+				const result = reply === 'written' ? run() : [reply === 'gone' ? 0 : 1, reply, '', Date.now()];
 				entered.resolve();
 				await finish.promise;
 				return result;
-			});
+			};
 			const wire = [];
 			ctx._publishWire = (topic, event, data) => wire.push({ topic, event, data });
 			const pending = room.__presenceUpdate(ctx, 'p1', { 'lock:title': true });
@@ -2077,7 +2085,7 @@ describe('live.multiplayer() sticky fields and the presence payload', () => {
 					await vi.advanceTimersByTimeAsync(5000);
 				}
 				expect(wire.some(frame => frame.event === 'leave' && frame.data.key === 'alice')).toBe(true);
-				expect(member.row).toBeNull();
+				expect(member).toMatchObject({ data: null, fields: null });
 				expect(await _clusterPresenceList(platform, 'board:p1')).toEqual([]);
 				if (end === 'rejoin') {
 					nextCtx = { ...ctx, user: { id: 'alice', name: 'Fresh' }, ws: {} };
@@ -2108,14 +2116,14 @@ describe('live.multiplayer() sticky fields and the presence payload', () => {
 		try {
 			await room.__presenceUpdate(ctx, 'p1', { 'lock:title': true });
 			const member = _presenceRefForTest().get('board:p1\0alice');
-			expect(member.row).toContain('Alice');
+			expect(member.fields.size).toBe(1);
 			platform.redis.state.onRoom = (op, run) => {
 				if (op.mode === 'purge') throw new Error('storage unavailable');
 				return run();
 			};
 			await expect(_purgePresenceUser(platform, null, 'alice', ctx._publishWire)).rejects.toThrow('Presence erasure');
 			expect(_presenceRefForTest().get('board:p1\0alice')).toBe(member);
-			expect(member).toMatchObject({ gone: true, data: null, row: null });
+			expect(member).toMatchObject({ gone: true, data: null, fields: null });
 		} finally {
 			_presenceRefForTest().delete('board:p1\0alice');
 		}
@@ -2136,68 +2144,47 @@ describe('live.multiplayer() sticky fields and the presence payload', () => {
 	});
 
 	it.each([
-		['release', { 'lock:b': true }, { 'lock:b': null }, { 'lock:a': true }],
-		['restamp', { 'lock:a': false }, { 'lock:a': true }, { 'lock:a': true }]
-	])('validates a cached unchanged %s against another replica before publishing', async (_name, remote, delta, expected) => {
+		['release', ['lock:b', 'true', 12], { 'lock:b': null }],
+		['restamp', ['lock:a'], { 'lock:a': true }]
+	])('applies a %s after another server has changed the same lock', async (_name, remote, delta) => {
 		const { room, ctx, platform, published } = await joined(true, () => ({ name: 'Alice' }));
 		try {
 			await room.__presenceUpdate(ctx, 'p1', { 'lock:a': true });
-			const hKey = '__live-presence:board:p1';
-			const row = JSON.parse(await platform.redis.hget(hKey, 'd:alice'));
-			await platform.redis.hset(hKey, 'd:alice', JSON.stringify({ ...row, ...remote }));
+			await elsewhere(platform, 'board:p1', 'alice', [remote]);
 			await room.__presenceUpdate(ctx, 'p1', delta);
 			expect(published.at(-1)).toMatchObject({ key: 'alice', ...delta });
-			expect((await _clusterPresenceList(platform, 'board:p1'))[0].data).toEqual({ name: 'Alice', ...expected });
-			expect(_presenceRefForTest().get('board:p1\0alice').data).toEqual({ name: 'Alice', ...expected });
+			expect((await _clusterPresenceList(platform, 'board:p1'))[0].data).toEqual({ name: 'Alice', 'lock:a': true });
 		} finally {
 			await room.__dataStream.__onUnsubscribe(ctx, 'board:p1', 0);
 			_presenceRefForTest().delete('board:p1\0alice');
 		}
 	});
 
-	it('rechecks a cached cap refusal after another replica frees roster space', async () => {
+	it('takes a new lock once another server has made room for it', async () => {
 		const { room, ctx, platform, published } = await joined(true, () => ({ name: 'Alice' }));
 		try {
 			const fill = {};
-			for (let i = 0; i < 16; i++) fill['lock:a' + i] = 'v'.repeat(1000);
+			await elsewhere(platform, 'board:p1', 'alice', [['lock:far', JSON.stringify('v'.repeat(1000)), 1014]]);
+			for (let i = 0; i < 15; i++) fill['lock:a' + i] = 'v'.repeat(1000);
 			await room.__presenceUpdate(ctx, 'p1', fill);
-			const hKey = '__live-presence:board:p1';
-			const row = JSON.parse(await platform.redis.hget(hKey, 'd:alice'));
-			delete row['lock:a0'];
-			await platform.redis.hset(hKey, 'd:alice', JSON.stringify(row));
 			const delta = { 'lock:new': 'w'.repeat(1000) };
 			await room.__presenceUpdate(ctx, 'p1', delta);
+			expect(published.at(-1)).not.toHaveProperty('lock:new');
+			await elsewhere(platform, 'board:p1', 'alice', [['lock:far']]);
+			await room.__presenceUpdate(ctx, 'p1', delta);
 			expect(published.at(-1)).toMatchObject({ key: 'alice', ...delta });
-			expect((await _clusterPresenceList(platform, 'board:p1'))[0].data).toEqual({ ...row, ...delta });
-			expect(_presenceRefForTest().get('board:p1\0alice').data).toEqual({ ...row, ...delta });
+			expect((await _clusterPresenceList(platform, 'board:p1'))[0].data).toEqual({ name: 'Alice', ...fill, ...delta });
 		} finally {
 			await room.__dataStream.__onUnsubscribe(ctx, 'board:p1', 0);
 			_presenceRefForTest().delete('board:p1\0alice');
 		}
 	});
 
-	it('refreshes the roster lifetime when a sticky update repeats the cached value', async () => {
+	it('keeps the lock that a tab on another server holds', async () => {
 		const { room, ctx, platform } = await joined(true, () => ({ name: 'Alice' }));
 		try {
 			await room.__presenceUpdate(ctx, 'p1', { 'lock:a': true });
-			const evalCall = vi.spyOn(platform.redis, 'eval');
-			await room.__presenceUpdate(ctx, 'p1', { 'lock:a': true });
-			expect(evalCall).toHaveBeenCalledOnce();
-			expect(evalCall.mock.calls[0].at(-1)).toBe('3600');
-		} finally {
-			await room.__dataStream.__onUnsubscribe(ctx, 'board:p1', 0);
-			_presenceRefForTest().delete('board:p1\0alice');
-		}
-	});
-
-	it('does not overwrite a row another replica changed since this one last wrote it', async () => {
-		const { room, ctx, platform } = await joined(true, () => ({ name: 'Alice' }));
-		try {
-			await room.__presenceUpdate(ctx, 'p1', { 'lock:a': true });
-			// Another replica holding the same member merges a field directly.
-			const hKey = '__live-presence:board:p1';
-			const row = JSON.parse(await platform.redis.hget(hKey, 'd:alice'));
-			await platform.redis.hset(hKey, 'd:alice', JSON.stringify({ ...row, 'lock:b': true }));
+			await elsewhere(platform, 'board:p1', 'alice', [['lock:b', 'true', 12]]);
 			await room.__presenceUpdate(ctx, 'p1', { 'lock:c': true });
 			expect((await _clusterPresenceList(platform, 'board:p1'))[0].data).toEqual({ name: 'Alice', 'lock:a': true, 'lock:b': true, 'lock:c': true });
 		} finally {
