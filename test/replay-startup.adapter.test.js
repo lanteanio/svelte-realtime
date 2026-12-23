@@ -33,7 +33,7 @@ async function start(streams, options, run, platform) {
 	const server = await createTestServer({ handler: { ...hooks, init(ctx) { Object.assign(ctx.platform, { replay }, platform); return hooks.init(ctx); } } });
 	try {
 		await new Promise(resolve => setImmediate(resolve));
-		await run(records.map(record => record.attributes.stream), replay, records);
+		await run(records.map(record => record.attributes.stream), replay, records, server.platform);
 	} finally { await server.close(); restore(); }
 }
 
@@ -65,6 +65,16 @@ it('names the replay streams it cannot tell apart before anything is published',
 		expect(records.slice(6).map(record => record.attributes.stream)).toEqual(['startup/tuned']);
 		expect(['notes:' + id, 'user:u1', 'other:1'].map(topic => replay.since(topic, 0).map(event => event.data))).toEqual([[1], [2], []]);
 	});
+});
+
+it('names them when a shared store takes the place of a local one', async () => {
+	await start({ box: ctx => ctx.user.box }, {}, (reported, replay, records, platform) => {
+		publish('first:1', 'set', 1);
+		expect(reported.concat(records)).toEqual([]);
+		platform.replay = replay;
+		publish('second:1', 'set', 1);
+		expect(records.map(record => record.attributes.stream)).toContain('startup/box');
+	}, { replay: createReplay({ size: 10 }) });
 });
 
 it('stays quiet when the platform stores every publish itself', async () => {

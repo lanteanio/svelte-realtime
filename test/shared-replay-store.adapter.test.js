@@ -72,11 +72,28 @@ const kinds = {
 	stream: () => __register('shared/read', live.public(live.stream('gallery', () => [], { scope: 'shared', replay: true }))),
 	'topic function': () => __register('shared/read', live.public(live.stream((_ctx, room) => 'gallery:' + room, () => [], { scope: 'shared', replay: true }))),
 	'derived stream': () => both(__registerDerived, (live.derived(['source'], () => 1, { topic: 'gallery', scope: 'shared', replay: true }))),
-	aggregate: () => both(__registerAggregate, (live.aggregate('source', { n: { init: () => 0, reduce: n => n + 1 } }, { topic: 'gallery', scope: 'shared', replay: true, forget: 'retain' })))
+	aggregate: () => both(__registerAggregate, (live.aggregate('source', { n: { init: () => 0, reduce: n => n + 1 } }, { topic: 'gallery', scope: 'shared', replay: true, forget: 'retain' }))),
+	'window of an aggregate': () => {
+		const views = live.aggregate('source', { n: { init: () => 0, reduce: n => n + 1 } }, { topic: 'gallery', scope: 'shared', replay: true, forget: 'retain', windows: { total: { type: 'lifetime' } } });
+		__registerAggregate('shared/views', views);
+		__register('shared/read', live.public(views.__windowStreams.total));
+	}
 };
 
 it.each(Object.keys(kinds))('does not start with a shared %s on a store that erases by plain id', async (kind) => {
 	kinds[kind]();
+	await expect(start({ replay: store() })).rejects.toMatchObject(REFUSED);
+});
+
+// A built app loads most live files on demand, so nothing is registered yet.
+const shared = { topic: 'gallery', scope: 'shared', replay: true }, count = { n: { init: () => 0, reduce: n => n + 1 } };
+it.each([
+	['stream', () => live.stream('gallery', () => [], { scope: 'shared', replay: true })],
+	['derived stream', () => live.derived(['source'], () => 1, shared)],
+	['aggregate', () => live.aggregate('source', count, { ...shared, forget: 'retain' })],
+	['window of an aggregate', () => live.aggregate('source', count, { ...shared, forget: 'retain', windows: { total: { type: 'lifetime' } } })]
+])('does not start with a shared %s that is only declared', async (_kind, declare) => {
+	declare();
 	await expect(start({ replay: store() })).rejects.toMatchObject(REFUSED);
 });
 
