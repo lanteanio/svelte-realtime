@@ -165,7 +165,7 @@ describe('a row published on the platform itself', () => {
 		declare();
 		const { platform, rows } = await start();
 		platform.deliverReceived('rows', 'updated', shown());
-		platform.publishBatched([{ topic: 'rows', event: 'updated', data: shown('2'), options: { relay: false, seq: false } }]);
+		(platform.deliverReceivedBatch ?? platform.publishBatched).call(platform, [{ topic: 'rows', event: 'updated', data: shown('2'), options: { relay: false, seq: false } }]);
 		platform.publish('rows', '__notice', raw('3'));
 		platform.publish('rows', 'cleared', null);
 		// One entry that is relayed says the batch was made here.
