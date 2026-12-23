@@ -296,6 +296,16 @@ export function _undoUnguardedSubscribe(platform, ws, topic) {
 	} catch { /* a closed socket holds no membership */ }
 }
 
+/**
+ * The code a client gets for a refused document or smooth subscribe. A hook
+ * that threw decided nothing about access, so the client may ask again.
+ * @param {string} denial
+ */
+export function _denialCode(denial) {
+	if (denial === 'UNAUTHENTICATED') return denial;
+	return denial === 'INTERNAL_ERROR' ? 'UNAVAILABLE' : 'FORBIDDEN';
+}
+
 /** The client-facing message of a `TENANT_GUARD_REQUIRED` refusal; the server-side warning names the fix. */
 export const TENANT_GUARD_CLIENT_MESSAGE = 'Subscribe refused: the server does not route subscribes through its tenant hooks';
 

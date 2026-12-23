@@ -1965,7 +1965,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	if (classOfService && state.admissionConfig) {
 		try {
 			if (_shouldShed(platform, classOfService)) {
-				return { id, ok: false, code: 'OVERLOADED', error: `Stream class '${classOfService}' shed under pressure` };
+				return { id, ok: false, code: 'OVERLOADED', error: `Stream class '${classOfService}' shed under pressure`, reason: 'shed' };
 			}
 		} catch (err) {
 			return { id, ok: false, code: 'INVALID_REQUEST', error: /** @type {Error} */ (err).message };
@@ -2019,7 +2019,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		? _reserveRedactTopic(topic, redact, /** @type {any} */ (fn).__streamOnError || null, ctx) : null;
 	if (settleReplay === false || settleRedact === false) {
 		if (settleReplay) settleReplay(false);
-		return { id, ok: false, code: 'OVERLOADED', error: 'Resolved stream topic limit reached' };
+		return { id, ok: false, code: 'OVERLOADED', error: 'Resolved stream topic limit reached', reason: 'topic_limit' };
 	}
 	// Attribute the topic before the adapter can deliver on it: a frame
 	// published as soon as the subscribe takes effect reaches the delivery
@@ -2087,6 +2087,10 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	}
 	if (_subscribeDenial === 'CONNECTION_CLOSED') {
 		return { id, ok: false, code: 'CONNECTION_CLOSED', error: 'WebSocket closed' };
+	}
+	if (_subscribeDenial === 'INTERNAL_ERROR') {
+		// The adapter's word for a subscribe hook that threw: no decision was made.
+		return { id, ok: false, code: 'UNAVAILABLE', error: 'The subscription could not be checked' };
 	}
 	if (_subscribeDenial) {
 		return { id, ok: false, code: _subscribeDenial, error: _subscribeDenial === 'UNAUTHENTICATED' ? 'Authentication required' : _subscribeDenial === TENANT_GUARD_REQUIRED ? TENANT_GUARD_CLIENT_MESSAGE : 'Access denied' };

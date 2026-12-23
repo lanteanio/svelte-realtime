@@ -21,13 +21,13 @@ export interface RoomEntry<Meta = any> {
  */
 export class RoomsList<Meta = any> {
 	constructor(deps: {
-		stream: { subscribe: (fn: (v: any) => void) => () => void };
+		stream: { subscribe: (fn: (v: any) => void) => () => void; status?: { subscribe: (fn: (v: string) => void) => () => void } };
 		status?: { subscribe: (fn: (v: string) => void) => () => void };
 		list?: (...args: any[]) => Promise<any>;
 	});
 	/** Reactive map of active rooms, keyed by room args (the single arg when there is one, else a JSON-encoded arg tuple). */
 	readonly rooms: Map<string, RoomEntry<Meta>>;
-	/** The connection-status passthrough. */
+	/** The status of the stream behind the view: `connected` with no rooms is an empty lobby, `error` one that did not load. */
 	readonly status: string;
 	/**
 	 * One-shot snapshot of the active rooms without opening a live subscription.

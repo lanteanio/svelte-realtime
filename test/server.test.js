@@ -13333,7 +13333,7 @@ describe('live.stream({ classOfService })', () => {
 		await new Promise((r) => setTimeout(r, 10));
 
 		expect(platform.sent[0].data.ok).toBe(false);
-		expect(platform.sent[0].data.code).toBe('OVERLOADED');
+		expect(platform.sent[0].data).toMatchObject({ code: 'OVERLOADED', reason: 'shed' });
 		// Subscription should NOT have happened
 		expect(ws.isSubscribed('cos/shed')).toBe(false);
 	});

@@ -469,7 +469,8 @@ async function _drainOfflineQueue() {
 						cut = true;
 						return;
 					}
-					if (err && (err.code === 'IDEMPOTENCY_IN_PROGRESS' || err.code === 'IDEMPOTENCY_CAPACITY')) {
+					// `scope` marks a refusal by admission: the call did not run.
+					if (err && (err.code === 'IDEMPOTENCY_IN_PROGRESS' || err.code === 'IDEMPOTENCY_CAPACITY' || (err.code === 'OVERLOADED' && err.scope))) {
 						// The server's hint says when the call can be admitted; without
 						// one the call backs off. Holding the queue longer than the hold
 						// in all would stall every call queued behind it.

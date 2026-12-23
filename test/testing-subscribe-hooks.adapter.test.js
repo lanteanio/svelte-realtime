@@ -168,7 +168,7 @@ describe('createTestEnv({ hooks }) parity with svelte-adapter-uws createTestServ
 		['single allow', true, () => realtime({ tenant, subscribe: () => true }), { res: { ok: true, data: 'snapshot' }, subscribers: 1 }, false],
 		['single deny false', true, () => realtime({ tenant, subscribe: () => false }), { res: { ok: false, code: 'FORBIDDEN' }, subscribers: 0 }, false],
 		['single deny string', true, () => realtime({ tenant, subscribe: () => 'RATE_LIMITED' }), { res: { ok: false, code: 'RATE_LIMITED' }, subscribers: 0 }, false],
-		['single throw', true, () => realtime({ tenant, subscribe: async () => { throw new Error('boom'); } }), { res: { ok: false, code: 'INTERNAL_ERROR' }, subscribers: 0 }, true],
+		['single throw', true, () => realtime({ tenant, subscribe: async () => { throw new Error('boom'); } }), { res: { ok: false, code: 'UNAVAILABLE' }, subscribers: 0 }, true],
 		['batch precedence allow', true, () => realtime({ tenant, subscribe: () => false, subscribeBatch: () => ({}) }), { res: { ok: true, data: 'snapshot' }, subscribers: 1 }, false],
 		['batch own deny', true, () => realtime({ tenant, subscribeBatch: () => ({ board: false }) }), { res: { ok: false, code: 'FORBIDDEN' }, subscribers: 0 }, false],
 		['batch string deny', true, () => realtime({ tenant, subscribeBatch: () => ({ board: 'PLAN_REQUIRED' }) }), { res: { ok: false, code: 'PLAN_REQUIRED' }, subscribers: 0 }, false],
@@ -180,7 +180,7 @@ describe('createTestEnv({ hooks }) parity with svelte-adapter-uws createTestServ
 		['raw batch unreadable getter throws', false, () => {
 			const base = realtime();
 			return { ...base, subscribe: undefined, subscribeBatch: () => ({ board: true, get extra() { throw new Error('getter'); } }) };
-		}, { res: { ok: false, code: 'INTERNAL_ERROR' }, subscribers: 0 }, true],
+		}, { res: { ok: false, code: 'UNAVAILABLE' }, subscribers: 0 }, true],
 		// The in-memory harness exercises exported hooks only. A real adapter
 		// with native prefix gates can verify the same grant without a wrapper.
 		['missing tenant subscribe export', true, () => {

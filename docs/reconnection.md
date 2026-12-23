@@ -22,7 +22,24 @@ Each pending stream buffers up to 1,024 envelopes or an estimated 4 MiB of paylo
 
 If the history still won't fit safely, the stream requests a full snapshot. It retries once immediately, then twice with increasing jittered delays. A refresh on an open socket keeps the stream connected.
 
-Continued overflow releases the subscription and reports `OVERLOADED`. The last accepted state remains visible. Reconnecting allows a fresh attempt.
+Continued overflow releases the subscription and reports `OVERLOADED`. The last accepted state remains visible, and the stream asks again as described below.
+
+## When the server refuses a subscription
+
+A stream asks again by itself when the server had no room for it or could not decide:
+
+| Code | Example |
+| --- | --- |
+| `OVERLOADED` | More streams open at once than [RPC admission](rpc-admission.md) admits, or [load shedding](load-shedding.md) |
+| `UNAVAILABLE` | The server shuts down, or its subscribe hook threw |
+| `SERVICE_UNAVAILABLE` | An open [circuit breaker](circuit-breaker.md) without a `fallback` |
+| `RATE_LIMITED` | A rate limit. The stream waits at least its `retryAfter` |
+
+The first wait is a quarter to half a second. It doubles with each refusal, up to a wait of 15 to 30 seconds, for as long as the view is open. Until a wait passes 4 seconds, `.error` stays `null`. After that `.error` shows the refusal until the stream has loaded. Rows that were on the page stay. A new connection starts over.
+
+If one of these questions gets no answer in time, `.error` shows `TIMEOUT` at once and the stream goes on asking. A first question without an answer ends in `TIMEOUT`.
+
+Other codes, such as `FORBIDDEN` or `INTERNAL_ERROR` from a loader that threw, show at once and end the attempts. So does `OVERLOADED` with `reason: 'topic_limit'`, because [admitted topic names](delta-sync.md) stay until the worker restarts.
 
 ## Out-of-order live frames
 

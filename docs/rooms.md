@@ -206,6 +206,7 @@ How it behaves:
 
 - **Active rooms.** The first subscriber to `game:7` opens the room. The last to leave closes it. The lobby gets a snapshot on subscribe, then live updates to `count` as players join or leave. There is no polling.
 - **`lobby.rooms` is a reactive `Map` keyed by the room args** - the single arg (a `gameId`) when the room takes one, else a JSON-encoded arg tuple. Each value is `{ args, count, meta }`. `lobby.list()` returns a one-shot snapshot array without opening a live subscription (a refresh button, a one-off fetch).
+- **`lobby.status`** is the `status` of the stream behind the lobby. It tells an empty lobby (`connected`) from one that has not loaded (`loading`, `error`).
 - **Browser reads.** Call `list()` in an event handler, in `$effect` or behind `browser` from `$app/environment`. A `+page.server` load cannot read the roster.
 
   During server rendering, `rooms` is an empty `Map` and `list()` resolves to `[]`, even in a universal `+page.js` load. The client takes over on hydration.

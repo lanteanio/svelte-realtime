@@ -43,6 +43,12 @@ export const expensiveSearch = live(async (ctx, query) => {
 Shedding affects new subscriptions and RPC calls. Existing subscribers
 keep receiving updates.
 
+A page whose stream is shed [asks again](reconnection.md#when-the-server-refuses-a-subscription)
+until the pressure is gone, at most every 15 to 30 seconds. Each question
+runs the access check and the rule, not the loader. If the pressure lasts
+longer than a few seconds, `.error` shows `OVERLOADED` with
+`reason: 'shed'` meanwhile.
+
 An array rule matches when it contains `platform.pressure.reason`.
 If several conditions apply, the first one in this precedence order wins.
 

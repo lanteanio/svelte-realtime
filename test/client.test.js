@@ -8750,13 +8750,16 @@ describe('__stream() early attach frame', () => {
 			expect(quiescent.current).toBe(true);
 			expect(topicCallbacks.has(wire)).toBe(false);
 
-			await vi.advanceTimersByTimeAsync(10_000);
+			// From here on it asks slowly, and at once after a reconnect.
+			await vi.advanceTimersByTimeAsync(3999);
 			expect(calls()).toHaveLength(4);
+			await vi.advanceTimersByTimeAsync(4001);
+			expect(calls()).toHaveLength(5);
 
 			simulateStatus('disconnected');
 			simulateStatus('open');
 			await vi.advanceTimersByTimeAsync(100);
-			expect(calls()).toHaveLength(5);
+			expect(calls()).toHaveLength(6);
 			const resumed = calls().at(-1);
 			expect(resumed).not.toHaveProperty('seq');
 			simulateRpcResponse(resumed.id, { ok: true, topic: wire, data: [{ id: 'recovered' }] });

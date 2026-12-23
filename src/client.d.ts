@@ -48,8 +48,11 @@ export class RpcError extends Error {
 	readonly details?: ErrorJsonValue;
 	/** Milliseconds the server asked the caller to wait before retrying. */
 	readonly retryAfter?: number;
-	/** For `OVERLOADED` from RPC admission: the limit that refused the call. */
-	readonly reason?: 'concurrency_limit' | 'queue_full';
+	/**
+	 * For `OVERLOADED`: the RPC admission limit that refused the call, or why a
+	 * stream was refused (`shed` by `classOfService`, `topic_limit`).
+	 */
+	readonly reason?: 'concurrency_limit' | 'queue_full' | 'shed' | 'topic_limit';
 	/** For `OVERLOADED` from RPC admission: where the limit sits; `client` is `rpc.maxPending`. */
 	readonly scope?: 'connection' | 'route' | 'global' | 'client';
 	/** For `PROTOCOL_MISMATCH`: the server's compatibility range and mismatch classification. */
@@ -775,7 +778,7 @@ export function configure(config: {
 	 * @example configure({ auth: true })
 	 */
 	auth?: boolean | string;
-	/** Called when the WebSocket connection opens: the first open after `configure()`, once a hidden tab is visible, and every reconnect, also while hidden. Showing or hiding the tab is not a reconnect. */
+	/** Called when the WebSocket connection opens: the first time after `configure()`, once a hidden tab is shown, and on every reconnect, also in a hidden tab. */
 	onConnect?(): void;
 	/** Called when the WebSocket connection closes. */
 	onDisconnect?(): void;

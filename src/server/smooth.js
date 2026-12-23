@@ -3,7 +3,7 @@ import { live } from '../server.js';
 import { monotonicNow, wallEpoch, setTimer, clearTimer, setImmediateTimer } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
-import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic, _subscribeAnswer } from './subscribe-gate.js';
+import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic, _subscribeAnswer, _denialCode } from './subscribe-gate.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 import { _setResponseFence } from './response-fence.js';
 import { _subscribeTracked, releaseSubscription } from './membership.js';
@@ -3085,7 +3085,7 @@ function _settleCellGrant(rec, tab, key, grant, denial, error, deferred = false)
 		}
 		grant.token = null;
 	}
-	if (denial) error = new LiveError(denial === 'UNAUTHENTICATED' ? denial : 'FORBIDDEN', 'Smooth cell subscribe denied');
+	if (denial) error = new LiveError(_denialCode(denial), 'Smooth cell subscribe denied');
 	if (_smoothClosedWs.has(ws) || _smoothTopics.get(rec.name) !== rec) {
 		_releaseCellTab(rec, tab);
 		return;
@@ -7151,7 +7151,7 @@ export const _smoothRegister = function smooth(config) {
 				}
 				if (denial) {
 					throw new LiveError(
-						denial === 'UNAUTHENTICATED' ? 'UNAUTHENTICATED' : 'FORBIDDEN',
+						_denialCode(denial),
 						'smooth topic subscribe denied: ' + denial
 					);
 				}

@@ -73,17 +73,18 @@ export class RoomsList {
 
 	/**
 	 * @param {{
-	 *   stream: { subscribe: (fn: (v: any) => void) => () => void },
+	 *   stream: { subscribe: (fn: (v: any) => void) => () => void, status?: { subscribe: (fn: (v: string) => void) => () => void } },
 	 *   status?: { subscribe: (fn: (v: string) => void) => () => void },
 	 *   list?: (...args: any[]) => Promise<any>
 	 * }} deps - `stream` is the export's enumeration stream (a crud store keyed by
-	 *   topic), `status` the optional connection-status passthrough, `list` the
-	 *   one-shot snapshot RPC.
+	 *   topic), `status` the connection status when it is not the one of `stream`,
+	 *   `list` the one-shot snapshot RPC.
 	 */
 	constructor(deps) {
 		this.#list = typeof deps.list === 'function' ? deps.list : null;
 		this.#unsubs.push(deps.stream.subscribe((v) => { this.#entries = Array.isArray(v) ? v : []; }));
-		if (deps.status) this.#unsubs.push(deps.status.subscribe((v) => { this.#status = v; }));
+		const status = deps.status ?? deps.stream.status;
+		if (status) this.#unsubs.push(status.subscribe((v) => { this.#status = v; }));
 	}
 
 	/** Reactive `Map<roomKey, { args, count, meta }>` of the active rooms. */

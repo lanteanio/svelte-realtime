@@ -850,7 +850,7 @@ describe('relay gap markers', () => {
 		off();
 	});
 
-	it.each(['recover', 'exhaust', 'release', 'forbidden'])('bounds retries of a busy targeted snapshot (%s)', async mode => {
+	it.each(['recover', 'exhaust', 'release', 'forbidden'])('spaces out retries of a busy targeted snapshot (%s)', async mode => {
 		const { ws, off, value } = await loadedStream();
 		runtime.setRuntimeEnv({ rng: { float: () => 0.5 } });
 		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -877,8 +877,19 @@ describe('relay gap markers', () => {
 				refuse();
 			}
 		}
-		await vi.advanceTimersByTimeAsync(15000);
-		expect(requests()).toHaveLength(total);
+		if (mode === 'exhaust') {
+			// The view is open, so it goes on asking, further and further apart.
+			for (const wait of [6000, 12000, 22500, 22500]) {
+				await vi.advanceTimersByTimeAsync(wait - 1);
+				expect(requests()).toHaveLength(total);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(requests()).toHaveLength(++total);
+				refuse();
+			}
+		} else {
+			await vi.advanceTimersByTimeAsync(15000);
+			expect(requests()).toHaveLength(total);
+		}
 		if (mode === 'recover') expect(value()).toEqual([{ id: 8 }]);
 		if (mode !== 'release') off();
 	});
@@ -902,7 +913,7 @@ describe('relay gap markers', () => {
 		}
 		if (mode !== 'recover') {
 			const before = requests().length;
-			await vi.advanceTimersByTimeAsync(15000);
+			await vi.advanceTimersByTimeAsync(mode === 'exhaust' ? 5999 : 15000);
 			expect(requests()).toHaveLength(before);
 			expect(store.status.current).toBe('error');
 			store.hydrate([{ id: 3 }]);
@@ -1199,5 +1210,165 @@ describe('relay gap markers', () => {
 				expect(store.current.map(row => row.id)).toEqual([50]);
 			}
 		} finally { off(); }
+	});
+});
+
+// With randomness at one half the waits are 1.5 times 250, 500, 1000, 2000, 4000 ... ms.
+describe('a subscribe the server refuses for the moment', () => {
+	const busy = { ok: false, code: 'OVERLOADED', error: 'busy' };
+	const now = () => MockWebSocket.sockets.at(-1);
+	const asked = () => subscribes(now(), 'items/list');
+	const reply = (data) => answer(now(), asked().at(-1), { topic: 'items', merge: 'crud', key: 'id', ...data });
+	/** The next question leaves after exactly `wait` ms. */
+	async function asksAfter(wait) {
+		const before = asked().length;
+		await vi.advanceTimersByTimeAsync(wait - 1);
+		expect(asked()).toHaveLength(before);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(asked()).toHaveLength(before + 1);
+		return asked().at(-1);
+	}
+	async function mounted(epoch) {
+		const stream = await loadedStream(epoch);
+		runtime.setRuntimeEnv({ rng: { float: () => 0.5 } });
+		vi.useFakeTimers();
+		return stream;
+	}
+	const reload = async () => { sourceGap(now()); await vi.advanceTimersByTimeAsync(0); };
+
+	it('shows live events meanwhile and still loads in full', async () => {
+		const { off, value } = await mounted(17);
+		await reload();
+		reply(busy);
+		now().receive({ topic: 'items', event: 'created', data: { id: 9 }, seq: 9, epoch: 17 });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(value().map((row) => row.id)).toEqual([1, 9]);
+		const request = await asksAfter(375);
+		expect(request.seq).toBeUndefined();
+		reply({ ok: true, data: [{ id: 8 }, { id: 9 }], seq: 9, epoch: 17 });
+		expect(value().map((row) => row.id)).toEqual([8, 9]);
+		off();
+	});
+
+	it('shows live events again after more arrived than it can keep', async () => {
+		const { off, value } = await mounted(17);
+		await reload();
+		for (let id = 100; id < 1200; id++) now().receive({ topic: 'items', event: 'created', data: { id }, seq: id, epoch: 17 });
+		reply(busy);
+		now().receive({ topic: 'items', event: 'created', data: { id: 1200 }, seq: 1200, epoch: 17 });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(value().map((row) => row.id)).toEqual([1, 1200]);
+		// Another notice during the wait leads to a reload like the first one.
+		await reload();
+		reply(busy);
+		now().receive({ topic: 'items', event: 'created', data: { id: 1201 }, seq: 1201, epoch: 17 });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(value().map((row) => row.id)).toEqual([1, 1200, 1201]);
+		off();
+	});
+
+	it.each(['a new connection', 'a new view', 'an answer without changes'])('starts over with short waits after %s', async (what) => {
+		const { ws, off, store } = await mounted(17);
+		let stop = off;
+		await reload();
+		for (const wait of [375, 750, 1500]) { reply(busy); await asksAfter(wait); }
+		if (what === 'a new connection') {
+			ws.serverClose(1006);
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(now()).not.toBe(ws);
+		} else if (what === 'a new view') {
+			stop();
+			await vi.advanceTimersByTimeAsync(0);
+			stop = store.subscribe(() => {});
+			await vi.advanceTimersByTimeAsync(0);
+		} else {
+			reply({ ok: true, data: [], unchanged: true, version: 1 });
+			await reload();
+		}
+		reply(busy);
+		await asksAfter(375);
+		stop();
+	});
+
+	it('subscribes at once on every connection after one that answered', async () => {
+		const { off } = await mounted();
+		for (let drop = 0; drop < 5; drop++) {
+			const before = now();
+			before.serverClose(1006);
+			while (now() === before) await vi.advanceTimersByTimeAsync(100);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(asked()).toHaveLength(1);
+			reply(busy);
+		}
+		off();
+	});
+
+	it('shows a question without an answer at once, with live events, and goes on asking', async () => {
+		const { off, store, value } = await mounted(17);
+		await reload();
+		reply(busy);
+		await asksAfter(375);
+		expect(store.error.current).toBe(null);
+		await vi.advanceTimersByTimeAsync(30000);
+		expect(store.error.current).toMatchObject({ code: 'TIMEOUT' });
+		now().receive({ topic: 'items', event: 'created', data: { id: 9 } });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(value().map((row) => row.id)).toEqual([1, 9]);
+		await asksAfter(750);
+		reply({ ok: true, data: [{ id: 2 }] });
+		expect([store.error.current, value()]).toEqual([null, [{ id: 2 }]]);
+		off();
+	});
+
+	it.each(['refused', 'not answered'])('keeps long waits after three questions about a hole were %s', async (how) => {
+		const { off, store } = await mounted(17);
+		now().receive({ topic: 'items', event: 'created', data: { id: 9 }, seq: 9, epoch: 17 });
+		const end = () => how === 'refused' ? reply(busy) : vi.advanceTimersByTimeAsync(30000);
+		await asksAfter(225);
+		for (const wait of [1500, 2500, 4500]) { await end(); await asksAfter(wait); }
+		await end();
+		expect(store.error.current).toMatchObject({ code: how === 'refused' ? 'OVERLOADED' : 'TIMEOUT' });
+		expect((await asksAfter(6000)).seq).toBe(7);
+		off();
+	});
+
+	it('counts as settled while it shows its error', async () => {
+		const { off, store } = await mounted();
+		const seen = [];
+		const stop = client.quiescent.subscribe((v) => { seen.push(v); });
+		await reload();
+		reply({ ...busy, retryAfter: 5000 });
+		expect(store.status.current).toBe('error');
+		expect(seen.splice(0).at(-1)).toBe(true);
+		await asksAfter(5125);
+		reply(busy);
+		expect(seen).toEqual([]);
+		store.hydrate([{ id: 5 }]);
+		await vi.advanceTimersByTimeAsync(0);
+		for (const wait of [1500, 2500, 4500]) { reply(busy); await asksAfter(wait); }
+		reply(busy);
+		expect(client.quiescent.current).toBe(true);
+		stop(); off();
+	});
+
+	it('keeps to retryAfter while the page shows the fallback of a breaker', async () => {
+		const { off, value } = await mounted();
+		await reload();
+		reply({ ok: true, data: [], degraded: true, degradedRetry: true });
+		await asksAfter(2250);
+		reply({ ...busy, code: 'RATE_LIMITED', retryAfter: 20000 });
+		expect(value()).toEqual([{ id: 1 }]);
+		await asksAfter(21500);
+		off();
+	});
+
+	it('waits for a very long retryAfter', async () => {
+		const { off } = await mounted();
+		await reload();
+		reply({ ...busy, retryAfter: 1e12 });
+		const before = asked().length;
+		await vi.advanceTimersByTimeAsync(60000);
+		expect(asked()).toHaveLength(before);
+		off();
 	});
 });

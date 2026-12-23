@@ -11,7 +11,7 @@ import { erasureDone, isBeforeErasure, isErasing, lastErasure, learnDocErasure, 
 import { CALL_ONE_WAY, ON_CALL_REFUSED } from './registration.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
-import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic, _subscribeAnswer } from './subscribe-gate.js';
+import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic, _subscribeAnswer, _denialCode } from './subscribe-gate.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { _subscribeTracked, trackedUnsubscribe } from './membership.js';
@@ -1636,7 +1636,7 @@ export function _crdtRegister(kind, config) {
 				if (denial) {
 					if (denial === 'FORBIDDEN' || denial === 'UNAUTHENTICATED') observeSyncRefusal(ctx, name);
 					throw new LiveError(
-						denial === 'UNAUTHENTICATED' ? 'UNAUTHENTICATED' : 'FORBIDDEN',
+						_denialCode(denial),
 						'document topic subscribe denied: ' + denial
 					);
 				}

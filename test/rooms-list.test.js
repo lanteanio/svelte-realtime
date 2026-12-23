@@ -57,6 +57,17 @@ describe('RoomsList room key derivation', () => {
 		}
 	});
 
+	it('reports the status of its stream, so an empty lobby differs from one that did not load', () => {
+		const stream = { ...makeStream(), status: makeStream('loading') };
+		const lobby = new RoomsList({ stream });
+		expect(lobby.status).toBe('loading');
+		stream.status.set('error');
+		expect(lobby.status).toBe('error');
+		lobby.destroy();
+		stream.status.set('connected');
+		expect(lobby.status).toBe('error');
+	});
+
 	it('preserves single-arg and topic keys and drops malformed empty entries', () => {
 		const stream = makeStream([
 			{ topic: 'game:7', args: ['7'], count: 1, meta: { name: 'g7' } },

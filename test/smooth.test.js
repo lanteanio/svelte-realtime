@@ -352,6 +352,14 @@ describe('live.smooth sync', () => {
 		}
 	});
 
+	it.each([['INTERNAL_ERROR', 'UNAVAILABLE'], [false, 'FORBIDDEN'], ['UNAUTHENTICATED', 'UNAUTHENTICATED']])('answers a subscribe hook that ends in %s with %s', async (denial, code) => {
+		const { name } = declareShape();
+		const platform = wirePlatform();
+		platform.subscribeHook = () => denial;
+		const res = await call(mockWs({ id: 'u1' }), platform, name + '/shape/__smooth/sync', ['r1']);
+		expect(res).toMatchObject({ ok: false, code });
+	});
+
 	it('subscribes the socket, ensures the entity, and returns the catalog basis', async () => {
 		const { name } = declareShape();
 		const ws = mockWs({ id: 'u1' });

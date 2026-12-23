@@ -1189,6 +1189,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_setReconnecting();
 		} else {
 			_replaced = null;
+			// The status store tells nobody about a second error in a row.
+			if (_status === 'error') _trackInFlight(false);
 			_status = 'error';
 			_statusStore.set('error');
 		}
@@ -3710,6 +3712,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let _fallbackRetries = 0;
 	/** @type {any} */
 	let _fallbackTimer = null;
+	/** From this many on, a refused subscribe waits long enough to show its error. */
+	const _SLOW_RETRIES = 4;
+	const _REFUSED_CODES = ['OVERLOADED', 'UNAVAILABLE', 'RATE_LIMITED', 'SERVICE_UNAVAILABLE'];
 	const _FALLBACK_RETRY_CODES = ['SERVICE_UNAVAILABLE', 'INTERNAL_ERROR', 'INTERNAL', 'LOCK_EXECUTION_TIMEOUT', 'UNAVAILABLE', 'OVERLOADED', 'RATE_LIMITED', 'TIMEOUT'];
 
 	/**
@@ -3812,16 +3817,47 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_fallbackRetries = 0;
 	}
 
-	/** After 1.5 to 3 seconds first, later each time, at most 30 seconds apart. */
-	function _scheduleFallbackRetry() {
+	/**
+	 * After one to two times `first`, later each time, at most 30 seconds apart
+	 * unless the server asks for more. Returns the wait, 0 when nothing can ask.
+	 */
+	function _scheduleFallbackRetry(first = 1500, retryAfter = 0) {
 		_cancelFallbackRetry();
-		if (!subCount || !clientState.socketUp || _closedForGoodNow()) return;
-		const delay = Math.min(1500 * 2 ** _fallbackRetries++, 15000);
+		if (!subCount || !clientState.socketUp || _closedForGoodNow()) return 0;
+		const delay = Math.min(first * 2 ** _fallbackRetries++, 15000);
+		const wait = Math.min(Math.max(delay, retryAfter) + delay * randomFloat(), 2147483647);
 		_fallbackTimer = setTimer(() => {
 			_fallbackTimer = null;
-			if (fetching || _gapTimer !== null || _overflowRetryTimer !== null) _scheduleFallbackRetry();
+			if (fetching || _gapTimer !== null || _overflowRetryTimer !== null) _scheduleFallbackRetry(first);
 			else fetchAndSubscribe();
-		}, delay + delay * randomFloat());
+		}, wait);
+		return wait;
+	}
+
+	/**
+	 * The server had no room for this subscribe, or could not decide it. Ask again
+	 * for as long as the view is open. A short wait stays invisible, a longer one
+	 * shows the error until the stream loads, and so does a question that nobody
+	 * answered after a refusal.
+	 * @param {any} err @param {boolean} reload the refused request asked for a full snapshot
+	 */
+	function _retryRefused(err, reload) {
+		const unanswered = err?.code === 'TIMEOUT' && _fallbackRetries > 0;
+		if ((!unanswered && !_REFUSED_CODES.includes(err?.code)) || err.reason === 'topic_limit') return false;
+		const wait = _scheduleFallbackRetry(250, err.retryAfter);
+		if (wait === 0) return false;
+		// An answer proves the socket: the next one can subscribe at once.
+		if (!unanswered) _reconnectAttempts = 0;
+		if (reload && topicUnsub && currentValue !== undefined) {
+			// The socket still receives this topic: go on showing its events on
+			// the rows of the page, which stay out of date until the reload.
+			if (bufferWeight < 0) resetBuffer();
+			initialLoaded = true;
+			_drainBuffer();
+			_resnapshotOwed = true;
+		}
+		if (unanswered || wait > 4000) _setError(err);
+		return true;
 	}
 
 	/**
@@ -3844,7 +3880,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		initialLoaded = true;
 		_drainBuffer();
 		_finishSubscribe();
-		_scheduleFallbackRetry();
+		_scheduleFallbackRetry(1500, err.retryAfter);
 		return true;
 	}
 
@@ -3892,6 +3928,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_releaseTopicSubscription();
 		_jitter.clear();
 		_setError(new RpcError('OVERLOADED', `Stream '${path}' could not keep up during subscribe`));
+		_scheduleFallbackRetry(4000);
 	}
 
 	function _finishSubscribe() {
@@ -3932,8 +3969,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		}
 		_setPhase('attaching');
 		fetching = true;
-		// A resnapshot over a healthy socket keeps its connected status.
-		if (!_fallbackPending) _trackInFlight(true);
+		// A resnapshot over a healthy socket keeps its connected status. One
+		// more question of a stream that shows its error is not loading either.
+		if (!_fallbackPending && (_fallbackRetries === 0 || _status !== 'error')) _trackInFlight(true);
 		// Frames received before this subscribe must not land after its
 		// answer, and an answer need not carry them again (a channel resends
 		// nothing): apply them now, so a resume starts after them.
@@ -4005,8 +4043,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			const late = new RpcError('TIMEOUT', `Stream '${path}' timed out after ${formatTimeout(timeout)}`);
 			if (_continueFallback(late)) return;
 			if (!_retryResume(late)) {
+				if (resumeRetries === 3) _fallbackRetries = _SLOW_RETRIES;
 				_stopResume();
-				_setError(late);
+				if (!_retryRefused(late, request.seq === undefined && request.version === undefined)) _setError(late);
 			}
 		}, timeout);
 
@@ -4166,6 +4205,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					_drainBuffer();
 					if (initialLoaded) { resuming = false; resumeRetries = 0; }
 					_finishSubscribe();
+					_endFallback();
 					return;
 				}
 
@@ -4318,16 +4358,18 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// A server can answer a subscribe with CONNECTION_CLOSED too, on a
 				// socket that stays open.
 				if (_retryResume(err)) return;
+				if (resumeRetries === 3) _fallbackRetries = _SLOW_RETRIES;
 				_stopResume();
 				const retryable = _hydratingPage ? err?.code !== 'FORBIDDEN' && err?.code !== 'UNAUTHENTICATED' : err?.code === 'UNAVAILABLE';
 				if (retrySnapshot && retryable && _snapshotRetries > 0 && subCount > 0 &&
 					clientState.socketUp && !_closedForGoodNow() && _gapTimer === null) {
 					const delay = 1000 * (1 << (3 - _snapshotRetries--));
+					_fallbackRetries = _SLOW_RETRIES;
 					_onGapMarker({ event: 'gap', j: 1000 }, delay);
 					return;
 				}
 				if (clientState.terminated && err && err.code === 'CONNECTION_CLOSED') _closedForGood();
-				else _setError(err instanceof RpcError ? err : new RpcError('STREAM_ERROR', err?.message || 'Stream failed'));
+				else if (!_retryRefused(err, request.seq === undefined && request.version === undefined)) _setError(err instanceof RpcError ? err : new RpcError('STREAM_ERROR', err?.message || 'Stream failed'));
 			},
 			timer,
 			false,
@@ -4394,7 +4436,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_releaseTopicSubscription();
 		_cancelFallbackRetry();
 		_cancelOverflowRetry();
-		_overflowRetries = 0;
+		_overflowRetries = _fallbackRetries = 0;
 		if (statusUnsub) {
 			statusUnsub();
 			statusUnsub = null;
@@ -4630,7 +4672,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (attaching || fetching || (initialLoaded && !droppedBeforeOpen)) return;
 			}
 			if (subCount > 0) {
-				_overflowRetries = 0;
+				_overflowRetries = _fallbackRetries = 0;
 				_setReconnecting();
 				_cancelReconnect();
 				const token = _reconnectToken;

@@ -9,6 +9,8 @@ export function formatTimeout(ms) {
 
 const _OVERLOAD_REASONS = new Set(['concurrency_limit', 'queue_full']);
 const _OVERLOAD_SCOPES = new Set(['connection', 'route', 'global']);
+// Refusals of a stream subscribe that no admission scope stands for.
+const _STREAM_REFUSALS = new Set(['shed', 'topic_limit']);
 
 /**
  * Typed error for RPC failures.
@@ -32,7 +34,9 @@ export class RpcError extends Error {
 					try {
 						const reasonDesc = Object.getOwnPropertyDescriptor(metadata, 'reason');
 						const scopeDesc = Object.getOwnPropertyDescriptor(metadata, 'scope');
-						if (reasonDesc && 'value' in reasonDesc && scopeDesc && 'value' in scopeDesc
+						if (reasonDesc && 'value' in reasonDesc && _STREAM_REFUSALS.has(reasonDesc.value)) {
+							/** @type {any} */ (this).reason = reasonDesc.value;
+						} else if (reasonDesc && 'value' in reasonDesc && scopeDesc && 'value' in scopeDesc
 							&& _OVERLOAD_REASONS.has(reasonDesc.value) && _OVERLOAD_SCOPES.has(scopeDesc.value)) {
 							/** @type {any} */ (this).reason = reasonDesc.value;
 							/** @type {any} */ (this).scope = scopeDesc.value;

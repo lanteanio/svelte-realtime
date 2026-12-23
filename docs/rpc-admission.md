@@ -72,7 +72,7 @@ A refused call runs nothing and holds nothing: no guard, no middleware, no handl
 { "id": "17", "ok": false, "code": "OVERLOADED", "error": "The call queue is full", "reason": "queue_full", "scope": "global" }
 ```
 
-On the client it rejects with `RpcError` code `OVERLOADED` carrying `reason` and `scope`. Retry only calls that are safe to repeat, after a backoff; an idempotency key makes a mutation safe to repeat.
+On the client it rejects with `RpcError` code `OVERLOADED` carrying `reason` and `scope`. Retry only calls that are safe to repeat, after a backoff; an idempotency key makes a mutation safe to repeat. Streams [ask again](reconnection.md#when-the-server-refuses-a-subscription) by themselves, and the [offline queue](offline-queue.md#retrying-a-busy-server) keeps a refused call.
 
 ### Calls to a module that is still loading
 

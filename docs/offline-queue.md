@@ -123,7 +123,7 @@ A tab that replays another tab's entry sends the result or public error details 
 
 Each persisted call carries an idempotency key. The queue creates one if needed. Wrap server handlers in [`live.idempotent`](idempotency.md) so a replay can receive the previous result. Choose the slot and TTL with the [storage limits](capacity.md) in mind.
 
-`IDEMPOTENCY_IN_PROGRESS` and `IDEMPOTENCY_CAPACITY` keep the stored row, key and pending caller.
+`IDEMPOTENCY_IN_PROGRESS`, `IDEMPOTENCY_CAPACITY` and an `OVERLOADED` from [RPC admission](rpc-admission.md) keep the stored row, key and pending caller. An `OVERLOADED` that a handler throws itself fails the call.
 
 The queue pauses without invoking a conflict or replay-error callback. It waits for `retryAfter` with a one-second minimum. Without a hint, the delay starts at one second and doubles up to five minutes. A reconnect retries immediately.
 

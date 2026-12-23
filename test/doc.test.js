@@ -266,6 +266,14 @@ describe('live.doc sync', () => {
 		}
 	});
 
+	it.each([['INTERNAL_ERROR', 'UNAVAILABLE'], [false, 'FORBIDDEN'], ['UNAUTHENTICATED', 'UNAUTHENTICATED']])('answers a subscribe hook that ends in %s with %s', async (denial, code) => {
+		const { name } = declareBoard();
+		const platform = wirePlatform();
+		platform.subscribeHook = () => denial;
+		const res = await call(mockWs({ id: 'u1' }), platform, name + '/board/__doc/sync', ['r1', []]);
+		expect(res).toMatchObject({ ok: false, code });
+	});
+
 	it('widens a boolean guard and enforces a record guard', async () => {
 		const { name } = declareBoard({ guard: () => true });
 		const res = await call(mockWs({ id: 'u1' }), wirePlatform(), name + '/board/__doc/sync', ['r1', []]);

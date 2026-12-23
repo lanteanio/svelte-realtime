@@ -1190,7 +1190,8 @@ export interface StreamOptions<
 	 * Class of service for pressure-aware shedding. Names a class registered
 	 * via `live.admission({ classes })`. When the adapter reports pressure
 	 * matching the class's rule, new subscribes to this stream are rejected
-	 * with `OVERLOADED`. Existing subscribers are unaffected.
+	 * with `OVERLOADED`, and their pages ask again until the pressure is
+	 * gone. Existing subscribers are unaffected.
 	 *
 	 * @example
 	 * ```js

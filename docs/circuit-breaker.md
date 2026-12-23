@@ -47,7 +47,7 @@ On a stream, the fallback fills a page that has nothing to show yet. It never re
 - `.load()` returns the fallback, so a page that runs `load()` again passes it to `hydrate()`. Rows that were on the page come back after one round trip, if the fallback is the same each time. See [SSR hydration](ssr-hydration.md).
 - `loadMore()` rejects with `SERVICE_UNAVAILABLE` and changes nothing, so it can be called again.
 - A reload through `invalidateOn` and a recomputation of `live.derived` publish nothing while the breaker holds them back. They run again on the server at the same intervals, so the change still reaches open pages. A `staleAfterMs` reload runs again after its usual time.
-- Without a `fallback` the subscription fails with `SERVICE_UNAVAILABLE`, and a failed reload waits for its next trigger.
+- Without a `fallback` the subscription is refused with `SERVICE_UNAVAILABLE`. The stream [asks again](reconnection.md#when-the-server-refuses-a-subscription) and shows the error if that takes longer than a few seconds. A failed reload waits for its next trigger.
 
 This applies to a breaker around the loader, also through `pipe()`, `live.validated()` or the `init` of a room. A breaker that the loader calls for one part of its answer, such as `{ orders, recommendations: [] }`, returns its fallback with the other, fresh parts and nothing is repeated.
 
