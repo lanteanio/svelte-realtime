@@ -6,8 +6,9 @@ import { vi } from 'vitest';
  * the process survives. `source` registers handlers with the exports of
  * src/server.js, which it finds as `rt`, and may set `handler`.
  * @param {string} source
+ * @param {string} [mode] its NODE_ENV
  */
-export async function startChildServer(source) {
+export async function startChildServer(source, mode = 'production') {
 	const child = spawn(process.execPath, ['--input-type=module', '--eval', `
 		import { createTestServer } from 'svelte-adapter-uws/testing';
 		import * as rt from './src/server.js';
@@ -15,7 +16,7 @@ export async function startChildServer(source) {
 		${source}
 		const server = await createTestServer({ handler });
 		console.log('URL ' + server.wsUrl);
-	`], { env: { ...process.env, NODE_ENV: 'production', NODE_OPTIONS: '--unhandled-rejections=strict' }, stdio: ['ignore', 'pipe', 'pipe'] });
+	`], { env: { ...process.env, NODE_ENV: mode, NODE_OPTIONS: '--unhandled-rejections=strict' }, stdio: ['ignore', 'pipe', 'pipe'] });
 	let output = '';
 	child.stdout.on('data', chunk => { output += chunk; });
 	child.stderr.on('data', chunk => { output += chunk; });

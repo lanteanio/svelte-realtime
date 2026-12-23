@@ -40,7 +40,30 @@ Other events can help explain missing results.
 
 When error text, a topic or a path is available as a string, these
 diagnostics use a worker-local reference. You can group repeat failures
-on that worker without logging the original text.
+on that worker without logging the original text. The events about a live
+module that does not load name its path, such as `jobs/cleanup`.
+
+### Finding the line of an error
+
+An event says what failed, not where it was thrown. In development
+(`NODE_ENV` is not `production`) the stack of the error follows on the
+console. This covers calls, binary calls, uploads, derived streams, effects,
+cron jobs, the `leader` of `configureCron`, a direct call that returns its
+fallback, and a live module that does not load. A `LiveError` of a call is an
+expected answer and has no stack here. Only the stack is printed, no other field of the error, and once
+per error object. It goes to the console also when a sink takes the events.
+The sink does not receive it.
+
+In production an `onError` receives the original error with its stack:
+
+| Failure | Who hears of it |
+|---|---|
+| call, stream, binary call, upload, a live module that a call loads | `onError` of [`createMessage` or `handleRpc`](#onerror-hook) |
+| derived stream, effect, cron job | the [standalone `onError`](#standalone-onerror) |
+| direct call that returns its fallback | `onError` in the options of that call |
+| `leader` of `configureCron`, a live module that is loaded at the start | nobody, only the events `cron.leader.failed` and `lazy.registration.failed`, which carry no error text |
+
+For the last row, run the app with `NODE_ENV=development` to see the stack.
 
 ## Reporters that fail
 

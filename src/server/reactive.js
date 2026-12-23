@@ -25,7 +25,7 @@ import { _gateAggregate, _cohortAdd } from './differential-privacy.js';
 import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advanceAggregateGeneration, _advanceLocalAggregateGeneration, _captureAggregateCoordinator, _missingAggregateGenerationStore } from './aggregate-generation.js';
 import { _enumGates, _enumGateIntercept, _enumGateInterceptBatch } from './rooms-gate.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
-import { emitRuntimeFailure } from './runtime-failure.js';
+import { emitRuntimeFailure, printDevStack } from './runtime-failure.js';
 import { _isRetiredLifecyclePlatform, _isShuttingDown } from './lifecycle.js';
 import { _cancelRetry, _retriesFailure, _runTracked, _scheduleRetry, _trackFallback } from './breaker.js';
 import { _derivedScope, _matchesDerivedScope } from './derived-topic.js';
@@ -1963,6 +1963,7 @@ async function _runDerived(entry, platform, run, frame) {
 			message: 'A derived stream recomputation failed; later source events may retry it.',
 			attributes: { topic: entry.topic, error: diagnosticErrorMessage(err), help: 'https://svti.me/derived' }
 		});
+		printDevStack(err);
 	} finally {
 		frame.active = false;
 		if (entry.running === run) {
@@ -2474,6 +2475,7 @@ function _reportEffectFailure(err, path) {
 		severity: 'error',
 		dataClass: 'application',
 		message: 'A reactive effect handler failed.',
-		attributes: { error: diagnosticErrorMessage(err) }
+		attributes: { effect: path, error: diagnosticErrorMessage(err) }
 	});
+	printDevStack(err);
 }

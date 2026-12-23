@@ -7,6 +7,7 @@
 import { MAX_RPC_BATCH_CALLS } from '../shared/rpc-limits.js';
 import { isPage } from '../shared/merge.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
+import { printDevStack } from './runtime-failure.js';
 import { getRuntimeEnv, monotonicNow, randomUuid } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { _handlerOf } from './stream-declaration.js';
@@ -117,6 +118,7 @@ async function _resolveForCall(path, requestId) {
 				message: 'A live module failed to load; the call received an internal error.',
 				attributes: { path, requestId, error: diagnosticError(err), help: 'https://svti.me/errors' }
 			});
+			printDevStack(err);
 		}
 		return { failure: { ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error' }, error: err };
 	}
@@ -1496,6 +1498,7 @@ function _reportRpcError(path, requestId, err) {
 			help: 'https://svti.me/errors'
 		}
 	});
+	printDevStack(err);
 }
 
 /**
@@ -2955,6 +2958,7 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 						help: 'https://svti.me/binary'
 					}
 				});
+			printDevStack(err);
 			_respond(ws, platform, id, { ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error' }, requestId, path);
 		}
 	} finally {
@@ -3282,6 +3286,7 @@ export async function __directCall(path, args, platform, options) {
 			message: 'A direct live-function call failed and returned its configured fallback.',
 			attributes: { path, error: diagnosticError(err) }
 		});
+		if (!(err instanceof LiveError)) printDevStack(err);
 		_report(options, 'onError', err);
 		return fallback;
 	} finally {

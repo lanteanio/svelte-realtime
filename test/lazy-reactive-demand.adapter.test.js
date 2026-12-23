@@ -457,8 +457,9 @@ it('delivers to the watchers of other modules when one never finishes loading, a
 		expect(seen).toEqual([1, 2]);
 		expect(inFlightCount()).toBe(1);
 		await vi.advanceTimersByTimeAsync(60000);
-		const [stalled] = reports.filter(record => record.event === 'lazy.registration.stalled');
-		expect(stalled).toMatchObject({ attributes: { path: `hang/a_${serial}` }, message: expect.stringContaining('Every call waits for it') });
+		const stalled = reports.filter(record => record.event === 'lazy.registration.stalled');
+		expect(stalled).toHaveLength(1);
+		expect(stalled[0]).toMatchObject({ attributes: { path: `hang/a_${serial}` }, message: expect.stringContaining('Every call waits for it') });
 		expect(inFlightCount()).toBe(0);
 	} finally { vi.useRealTimers(); }
 });

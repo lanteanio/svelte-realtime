@@ -16,6 +16,7 @@ import { _getAuthenticatedId } from './identity.js';
 import { _checkRegistryRateLimit } from './rate-limit.js';
 import { hasPlatformCapability } from './platform-contract.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
+import { printDevStack } from './runtime-failure.js';
 import { _serializationError, _reportUnserializableResponse } from './response-serialize.js';
 import { _report } from './reporter.js';
 
@@ -1326,6 +1327,7 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 					message: 'An upload handler failed; the client received an internal error.',
 					attributes: { path, error: diagnosticErrorMessage(err), help: 'https://svti.me/uploads' }
 				});
+				printDevStack(err);
 				_respondUpload(ws, platform, streamId, { ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error' });
 			}
 		} else {

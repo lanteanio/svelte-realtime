@@ -58,14 +58,14 @@ it('continues teardown after scheduler and handler failures without inspecting t
 it('keeps resolving the lazy queue and reports the final configuration check separately', async () => {
 	const lazy = await import('../src/server/lazy.js');
 	const later = vi.fn();
-	lazy._queueLazy({ type: 'cron', path: marker, loader: fail });
+	lazy._queueLazy({ type: 'cron', path: 'jobs/nightly', loader: fail });
 	lazy._queueLazy({ type: 'cron', path: 'later', loader: later });
 	lazy._setAfterLazyResolve(fail);
 	await Promise.all([lazy._resolveAllLazy(), lazy._resolveAllLazy()]);
 	expect(later).toHaveBeenCalledOnce();
 	expect(events()).toEqual(['lazy.registration.failed', 'lazy.configuration.failed']);
 	expect(records[0].message).toContain('REALTIME-ERR-LAZY-REGISTRATION');
-	expect(records[0].attributes.path.ref).toMatch(/^path:[\w-]{16}$/);
+	expect(records[0].attributes.path).toBe('jobs/nightly');
 	expect(records[0].attributes.error.ref).toBe(records[1].attributes.error.ref);
 });
 

@@ -14,7 +14,7 @@ import { CALL_PATH } from './registration.js';
 import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
 import { _afterInit, _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
-import { emitRuntimeFailure } from './runtime-failure.js';
+import { emitRuntimeFailure, printDevStack } from './runtime-failure.js';
 import { _assertPlainOption, _plainValue } from './plain-value.js';
 import { _report } from './reporter.js';
 
@@ -506,6 +506,7 @@ export async function _tickCron(_at, epoch) {
 				message: 'A cron handler failed; the scheduler remains active.',
 				attributes: { path: '*', error: diagnosticErrorMessage(err), help: 'https://svti.me/cron' }
 			});
+			printDevStack(err);
 			return;
 		}
 	}
@@ -537,6 +538,7 @@ export async function _tickCron(_at, epoch) {
 				component: 'server.cron', event: 'cron.leader.failed', severity: 'error',
 				message: 'The configureCron leader function threw. This cron tick was skipped.'
 			}, { error: err });
+			printDevStack(err);
 			if (state.metricsInstruments) state.metricsInstruments.cronCount.inc({ path: '*', status: 'leader-error' });
 		}
 		if (!isLeader && !leaderFailed) {
@@ -696,6 +698,7 @@ export async function _tickCron(_at, epoch) {
 					message: 'A cron handler failed; the scheduler remains active.',
 					attributes: { path, error: diagnosticErrorMessage(err), help: 'https://svti.me/cron' }
 				});
+				printDevStack(err);
 			} finally {
 				if (ran) {
 					_bgInflight('cron', -1);

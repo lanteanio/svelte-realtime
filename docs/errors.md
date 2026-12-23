@@ -341,7 +341,7 @@ Message patterns show the literal text the runtime prints. `<name>` stands for a
 - Cause: Loading a lazily registered live module threw while the server resolved its deferred cron, derived, effect, webhook, aggregate or room-action registrations, or loaded a module that calls `live.middleware()`, `live.rateLimits()` or `live.admission()`.
 - Consequence: That path stays unregistered or only partly registered for the life of the process: when the failure comes after some registration steps (a derived stream registered as a function but not as derived, some room actions but not the rest), those steps stay. A missing cron never runs, a missing derived stream or effect never reacts, and calls to missing room actions answer NOT_FOUND. Other lazy registrations still resolve. When the module calls `live.middleware()`, its check is missing, so every call answers UNAVAILABLE. Missing rate limits and admission rules do not apply.
 - Automatic recovery: The queue continues with later registrations. It does not retry the failed entry.
-- Next action: Check that your lazy modules load and register in the deployed environment. When every call is refused, the event names the file and the error message in plain text. Otherwise the path and error references correlate repeat failures within one worker. Fix the module and restart the server. Call `live.middleware()` in `src/hooks.ws.js`, where a failure stops the start.
+- Next action: Check that your lazy modules load and register in the deployed environment. The `path` attribute names the export. When every call is refused, the event names the file and the error message in plain text. Otherwise the error text is not logged in production, and the error reference only correlates repeat failures within one worker. In development the stack of the error follows. `onError` is not called. Fix the module and restart the server. Call `live.middleware()` in `src/hooks.ws.js`, where a failure stops the start.
 - Runtime help: `https://github.com/lanteanio/svelte-realtime/blob/main/docs/errors.md#realtime-err-lazy-registration`
 - Packaged reference: `docs/errors.md#realtime-err-lazy-registration`
 - Runtime sources: [`src/server/lazy.js`](../src/server/lazy.js)
@@ -1402,7 +1402,7 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Cause: Loading a lazily registered live module threw while the server resolved its deferred cron, derived, effect, webhook, aggregate or room-action registrations, or loaded a module that calls `live.middleware()`, `live.rateLimits()` or `live.admission()`.
 - Consequence: That path stays unregistered or only partly registered for the life of the process: when the failure comes after some registration steps (a derived stream registered as a function but not as derived, some room actions but not the rest), those steps stay. A missing cron never runs, a missing derived stream or effect never reacts, and calls to missing room actions answer NOT_FOUND. Other lazy registrations still resolve. When the module calls `live.middleware()`, its check is missing, so every call answers UNAVAILABLE. Missing rate limits and admission rules do not apply.
 - Automatic recovery: The queue continues with later registrations. It does not retry the failed entry.
-- Next action: Check that your lazy modules load and register in the deployed environment. When every call is refused, the event names the file and the error message in plain text. Otherwise the path and error references correlate repeat failures within one worker. Fix the module and restart the server. Call `live.middleware()` in `src/hooks.ws.js`, where a failure stops the start.
+- Next action: Check that your lazy modules load and register in the deployed environment. The `path` attribute names the export. When every call is refused, the event names the file and the error message in plain text. Otherwise the error text is not logged in production, and the error reference only correlates repeat failures within one worker. In development the stack of the error follows. `onError` is not called. Fix the module and restart the server. Call `live.middleware()` in `src/hooks.ws.js`, where a failure stops the start.
 - Owning sources: [src/server/lazy.js](../src/server/lazy.js)
 
 <a id="diagnostic-lazy.registration.stalled"></a>
@@ -1414,7 +1414,7 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Cause: The import of a live module has not finished after 60 seconds, usually because of a top-level `await`.
 - Consequence: Every call waits for it, up to 4 MiB of calls for a connection and 64 MiB for the worker. Further calls get `OVERLOADED`. Its streams, effects, webhooks, aggregates and jobs are not active, and events published meanwhile are lost for them. The `path` attribute names the file.
 - Automatic recovery: The calls go on and the module becomes active if its import finishes later.
-- Next action: Find the top-level `await` that does not settle and give it a timeout, or move the work into a function.
+- Next action: Find the top-level `await` that does not settle in the module that the `path` attribute names. Give it a timeout, or move the work into a function.
 - Owning sources: [src/server/lazy.js](../src/server/lazy.js)
 
 <a id="diagnostic-middleware.registered.late"></a>
@@ -1570,7 +1570,7 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Cause: A `live.effect` handler throws or rejects while running for a publish on one of its watched source topics.
 - Consequence: The side effect for that publish did not complete. The publish itself and delivery to subscribers are not affected. The global `onError` handler, if set, receives the error with path 'effect'.
 - Automatic recovery: None for the failed event; it is not retried. The effect stays registered and runs again on the next publish to its source topic.
-- Next action: Fix the effect handler using the `error` attribute. Make the effect idempotent or add your own retry if a missed run matters. Effects run on every replica, so leader-gate side effects that must run once.
+- Next action: Fix the handler that the `effect` attribute names, using the `error` attribute. Make the effect idempotent or add your own retry if a missed run matters. Effects run on every replica, so leader-gate side effects that must run once.
 - Owning sources: [src/server/reactive.js](../src/server/reactive.js)
 
 <a id="diagnostic-reactive.effect.overflow"></a>
@@ -2889,6 +2889,7 @@ Some development logs include the original error from an application hook, store
 - Message pattern: <code>[svelte-realtime] &lt;value&gt;</code>
 - [src/client/multiplayer-rpc.js](../src/client/multiplayer-rpc.js) (`console.warn`)
 - [src/server/multiplayer.js](../src/server/multiplayer.js) (`console.warn`)
+- [src/server/runtime-failure.js](../src/server/runtime-failure.js) (`console.error`)
 
 <a id="diagnostic-console-fd513f887587622a"></a>
 ### <code>console-fd513f887587622a</code>

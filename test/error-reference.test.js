@@ -274,12 +274,15 @@ describe('registry-backed diagnostics', () => {
 			_lazyQueue.push({ type: 'cron', path: 'jobs/nightly', loader: async () => { throw new Error('module boom'); } });
 			await _resolveAllLazy();
 			const definition = realtimeErrorDefinition(REALTIME_ERROR_IDS.LAZY_REGISTRATION);
-			expect(errSpy).toHaveBeenCalledTimes(1);
+			// The event, and in development the stack of the error.
+			expect(errSpy).toHaveBeenCalledTimes(2);
+			expect(errSpy.mock.calls[1][0]).toMatch(/^\[svelte-realtime\] Error: module boom\n +at /);
 			expect(errSpy.mock.calls[0]).toHaveLength(1);
 			const [line] = errSpy.mock.calls[0];
 			expect(line).toContain('event=' + definition.event);
 			expect(line).toContain(realtimeErrorMessage(definition.id, ' a live module.'));
-			expect(line).not.toMatch(/jobs\/nightly|module boom/);
+			expect(line).toContain('jobs/nightly');
+			expect(line).not.toContain('module boom');
 		} finally {
 			errSpy.mockRestore();
 			_lazyQueue.length = 0;

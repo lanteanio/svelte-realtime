@@ -5,7 +5,7 @@ import { _validSegmentRe } from './validate.js';
 import { setTimer, clearTimer, microtask } from '../shared/runtime.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
-import { emitRuntimeFailure } from './runtime-failure.js';
+import { emitRuntimeFailure, printDevStack } from './runtime-failure.js';
 import { isNativeError } from 'node:util/types';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
@@ -260,12 +260,15 @@ async function _loadLazy(item, active, generation) {
 					' a live module that calls live.middleware(). Every call is refused, because its check is missing. If the module needs something your init hook prepares, a call loaded it before init had finished. Fix the module, or call live.middleware() in src/hooks.ws.js.'),
 				attributes: { path, error: diagnosticErrorMessage(err) }
 			});
+			printDevStack(err);
 			return;
 		}
 		emitRuntimeFailure({
 			component: 'server.lazy', event: 'lazy.registration.failed', severity: 'error',
-			message: realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION, ' a live module.')
-		}, { path, error: err });
+			message: realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION, ' a live module.'),
+			attributes: { path }
+		}, { error: err });
+		printDevStack(err);
 	} finally {
 		clearTimer(stalled);
 		if (generation === _lazyGeneration) {

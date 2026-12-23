@@ -425,7 +425,7 @@ export const EVENT_GUIDANCE = Object.freeze({
 		cause: 'The import of a live module has not finished after 60 seconds, usually because of a top-level `await`.',
 		consequence: 'Every call waits for it, up to 4 MiB of calls for a connection and 64 MiB for the worker. Further calls get `OVERLOADED`. Its streams, effects, webhooks, aggregates and jobs are not active, and events published meanwhile are lost for them. The `path` attribute names the file.',
 		automaticRecovery: 'The calls go on and the module becomes active if its import finishes later.',
-		nextAction: 'Find the top-level `await` that does not settle and give it a timeout, or move the work into a function.'
+		nextAction: 'Find the top-level `await` that does not settle in the module that the `path` attribute names. Give it a timeout, or move the work into a function.'
 	}),
 	'reactive.early-events.dropped': Object.freeze({
 		cause: 'Live modules were still loading and more than 10,000 events, 64 MB of data or 20,000 topics waited for them, or the server stopped first. An aggregate that reads its reset generation keeps up to 10,000 events of its own, and all of them together 64 MB.',
@@ -707,7 +707,7 @@ export const EVENT_GUIDANCE = Object.freeze({
 		cause: 'A `live.effect` handler throws or rejects while running for a publish on one of its watched source topics.',
 		consequence: 'The side effect for that publish did not complete. The publish itself and delivery to subscribers are not affected. The global `onError` handler, if set, receives the error with path \'effect\'.',
 		automaticRecovery: 'None for the failed event; it is not retried. The effect stays registered and runs again on the next publish to its source topic.',
-		nextAction: 'Fix the effect handler using the `error` attribute. Make the effect idempotent or add your own retry if a missed run matters. Effects run on every replica, so leader-gate side effects that must run once.'
+		nextAction: 'Fix the handler that the `effect` attribute names, using the `error` attribute. Make the effect idempotent or add your own retry if a missed run matters. Effects run on every replica, so leader-gate side effects that must run once.'
 	}),
 	'rpc.binary-header.parse-failed': Object.freeze({
 		cause: 'A frame starting with the binary RPC marker has a header that is not valid JSON or cannot be decoded. Emitted only in development (`NODE_ENV` not \'production\').',
