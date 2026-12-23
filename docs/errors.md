@@ -928,10 +928,10 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 <a id="live-error-update-too-complex"></a>
 ### `UPDATE_TOO_COMPLEX`
 
-- Cause: A CRDT update exceeds the adapter authority's structural complexity limits (such as 4,096 structs in one client transaction or 256 concurrent inserts targeting the same position on adapter builds that enforce those caps).
+- Cause: One client update changes so many separate places in long arrays of plain values that Yjs would copy more than 134,217,728 of them, for example deleting every other one of 20,000 numbers. `svelte-adapter-uws` releases after `0.6.0-next.99` have this limit.
 - Consequence: The authority refuses the update and leaves accepted state intact. RPC callers receive UPDATE_TOO_COMPLEX with `limit` and `actual` in `params`. A mounted writer receives the refusal in `lastRefusal`.
 - Automatic recovery: The mounted writer discards the refused local replica and reloads accepted state so subsequent edits build on accepted clocks.
-- Next action: Split large imports and bulk mutations into smaller transactions. Edits made while disconnected or before the first sync upload as one update, whatever their transactions.
+- Next action: Split such a change into several transactions while connected, or keep the records in a map keyed by id. Edits made while disconnected or before the first sync upload as one update, whatever their transactions.
 - Message patterns: <code>Document update exceeds its complexity limit</code>
 - Owning sources: [src/server/crdt.js](../src/server/crdt.js)
 

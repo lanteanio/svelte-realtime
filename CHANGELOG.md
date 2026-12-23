@@ -62,6 +62,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Changed
 
 - With `svelte-adapter-uws` later than 0.6.0-next.99, `realtime({ authorizeWireSubscribe: false })` alone does not let clients subscribe on their own behind an `upgrade` hook. Without a subscribe hook of the app, set `websocket.authorizeWireSubscribe: false` on the adapter too. See [raw client subscriptions](docs/multi-tenancy.md#allow-raw-client-subscriptions).
+- The [document limits](docs/shared-documents.md) no longer name a limit of 4,096 items per update, which newer `svelte-adapter-uws` versions do not have. They say what `UPDATE_TOO_COMPLEX` stands for now, and that `live.doc` cannot change it.
 - The README marks `svelte-adapter-ws` and `svelte-adapter-bunserve` as early versions that are not recommended before their 0.6.0.
 - [Manual setup](docs/manual-setup.md) says how to replace `@sveltejs/adapter-node`, and that plain WebSockets need only the adapter.
 - The [upgrade guide](docs/0.6-upgrade.md#promotion-and-rollback) says that pages opened on 0.6 have to be loaded again after a rollback to an older server.

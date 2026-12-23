@@ -32,7 +32,7 @@ const CLIENT_REACTIVITY = resolve(import.meta.dirname, '../node_modules/svelte/s
 const runeProbeRoot = resolve(import.meta.dirname, '__doc_structural_refusal_rune__');
 
 const DEFAULT_MAX_ROOT_TYPES = 1024;
-const DEFAULT_MAX_UPDATE_STRUCTS = 4096;
+const MAX_UPDATE_STRUCTS = 4096;
 
 /** Compile the shipped document runes for the browser and import them. */
 async function loadDocRunes() {
@@ -64,7 +64,13 @@ function buildStructuralRuntime() {
 		documentBudget: realCrdtReplica.features?.documentBudget === true,
 		CrdtAuthorityError: realCrdtReplica.CrdtAuthorityError
 	};
-	if (realCrdtReplica.features?.rootTypesLimit) return baseMod;
+	if (realCrdtReplica.features?.rootTypesLimit) {
+		// The authority has no item limit of its own, so these tests set one.
+		return {
+			...baseMod,
+			createCrdtAuthority: (options = {}) => realCrdtReplica.createCrdtAuthority({ ...options, maxUpdateStructs: MAX_UPDATE_STRUCTS })
+		};
+	}
 
 	const collectRoots = (u8, into) => {
 		const decoded = Y.decodeUpdate(u8);
@@ -128,10 +134,10 @@ function buildStructuralRuntime() {
 					try {
 						const incomingRoots = new Set();
 						const structs = collectRoots(u8, incomingRoots);
-						if (source !== 'cluster' && structs > DEFAULT_MAX_UPDATE_STRUCTS) {
+						if (source !== 'cluster' && structs > MAX_UPDATE_STRUCTS) {
 							return {
 								ok: false, applied: false, bytes: null,
-								code: 'UPDATE_TOO_COMPLEX', limit: DEFAULT_MAX_UPDATE_STRUCTS, actual: structs
+								code: 'UPDATE_TOO_COMPLEX', limit: MAX_UPDATE_STRUCTS, actual: structs
 							};
 						}
 						let existing = rootsByTopic.get(topic);
