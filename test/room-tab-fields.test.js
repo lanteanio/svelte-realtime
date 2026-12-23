@@ -652,6 +652,51 @@ describe('fields of a closed tab on several servers', () => {
 		bob.disconnect();
 	});
 
+	it.each([['Redis was away', false], ['this server lost its lease', true]])('keeps a lock that fits after %s, although an older tab here still holds larger values', async (_name, lease) => {
+		const ann = open('ann'), first = open('bob', false), second = open('bob', false);
+		await settle();
+		const large = Object.fromEntries(Array.from({ length: 17 }, (_, i) => ['lock:a' + i, 'v'.repeat(900)]));
+		await first.set(large);
+		await elsewhere(Object.keys(large).map((name) => [name, 'true', 14]));
+		await otherServer(redis, 'presence', 'board:1', 'bob', 1, { leaseMs: 600_000 });
+		await second.set({ 'lock:mine': 'm'.repeat(1_000) });
+		await settle();
+		expect(await late('before')).toHaveProperty('lock:mine');
+		if (lease) redis.data.delete('__live-inst:leases');
+		else redis.state.down = true;
+		await settle(60_000);
+		redis.state.down = false;
+		await settle(60_000);
+		const stored = await late();
+		expect(stored).toHaveProperty('lock:mine', 'm'.repeat(1_000));
+		expect(shown(ann)).toEqual(stored);
+	});
+
+	it('ends a lock with its tab that did not fit after an outage and was set again before Redis answered', async () => {
+		const bob = open('bob');
+		open('bob', false);
+		await settle();
+		await bob.set(locks(17, 'v'.repeat(900)));
+		redis.state.down = true;
+		await bob.set({ 'lock:zoe': 'z'.repeat(900) });
+		await settle(3_000);
+		let restores = 0;
+		redis.state.onRoom = async (op, run) => {
+			const reply = await run();
+			if (op.mode === 'set' && ++restores === 1) await new Promise((resolve) => setTimeout(resolve, 2_000));
+			return reply;
+		};
+		redis.state.down = false;
+		while (!restores) await settle(100);
+		bob.set({ 'lock:v0': null });
+		bob.set({ 'lock:zoe': 'z'.repeat(900) });
+		await settle(10_000);
+		expect(await late()).toHaveProperty('lock:zoe');
+		bob.disconnect();
+		await settle(6_000);
+		expect(await late('later')).toEqual(BOB);
+	});
+
 	it('keeps 16 KB when a tab closes after an outage and an older one held larger values', async () => {
 		const ann = open('ann'), first = open('bob', false), second = open('bob', false), third = open('bob', false);
 		await settle();

@@ -33,7 +33,7 @@ const _left = new WeakMap();
  */
 export function _hasLeft(ws, wireTopic, key) {
 	const left = ws ? _left.get(ws) : undefined;
-	return left !== undefined && (left === null || left.has(wireTopic + '\0' + key)) && !_topicWsCounts.get(wireTopic)?.has(ws);
+	return left !== undefined && !_topicWsCounts.get(wireTopic)?.has(ws) && (left === null || left.has(wireTopic + '\0' + key));
 }
 /** @param {any} ws @param {string} refKey */
 function _noteLeft(ws, refKey) {
@@ -184,32 +184,22 @@ export function _addHeld(entry, member) {
 }
 
 /**
- * The same for Redis: name -> [value as JSON, bytes]. `stored` notes the version
- * once Redis has them. A member can hold more than `max` bytes after an outage.
- * What Redis had before goes first, and the rest is let go of, because the next
- * outage would add to it.
- * @param {any} member @param {number} max
+ * The same for Redis: name -> [value as JSON, bytes]. `stored` runs once Redis
+ * has them, with the version and the names that did not fit. Those are let go
+ * of, because the next outage would add to them.
+ * @param {any} member
  */
-export function _heldForRedis(member, max) {
+export function _heldForRedis(member) {
 	/** @type {Record<string, [string, number]>} */
 	const out = {};
-	/** @type {Held[]} */
-	const sent = [];
-	/** @type {Array<[string, Held[]]>} */
-	const over = [];
-	if (member?.fields) for (const known of [true, false]) for (const [name, list] of member.fields) {
-		const held = list[list.length - 1], bytes = _sizeOf(list);
-		if ((held.version !== undefined) !== known) continue;
-		if (bytes > max) { over.push([name, list]); continue; }
-		max -= bytes;
-		out[name] = [JSON.stringify(held.value), bytes];
-		sent.push(...list);
-	}
+	/** @type {Map<string, Held[]>} */
+	const sent = new Map(member?.fields);
+	for (const [name, list] of sent) out[name] = [JSON.stringify(list[list.length - 1].value), _sizeOf(list)];
 	return {
 		json: JSON.stringify(out),
-		stored(/** @type {number} */ version) {
-			for (const held of sent) held.version = version;
-			for (const [name, list] of over) if (member.fields?.get(name) === list) member.fields.delete(name);
+		stored(/** @type {number} */ version, /** @type {string} */ refused) {
+			for (const list of sent.values()) for (const held of list) held.version = version;
+			if (refused) for (const name of JSON.parse(refused)) if (member.fields?.get(name) === sent.get(name)) member.fields.delete(name);
 		}
 	};
 }

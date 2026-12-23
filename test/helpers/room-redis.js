@@ -158,7 +158,7 @@ export function applyMembership(h, args, now) {
 			h.set(counts + key, String(total));
 		}
 		store(field, shares);
-		const cleared = [];
+		const cleared = [], refused = [];
 		if (total === 0 || fresh) held = {};
 		if (tabs !== '' || count === 0) {
 			const wanted = count > 0 ? JSON.parse(tabs) : {};
@@ -168,14 +168,14 @@ export function applyMembership(h, args, now) {
 				if (!held[name] || held[name][1].at(-1) === id) {
 					const before = held[name];
 					hold(held, name, id, value, bytes);
-					if (entryBytes(row ?? '', held) > ENTRY_MAX_BYTES && (!before || before[2] < bytes)) { if (before) held[name] = before; else delete held[name]; }
+					if (entryBytes(row ?? '', held) > ENTRY_MAX_BYTES && (!before || before[2] < bytes)) { if (before) held[name] = before; else { delete held[name]; refused.push(name); } }
 				} else if (!held[name][1].includes(id)) held[name][1].unshift(id);
 			}
 		}
 		if (kept !== undefined || Object.keys(held).length) store(heldIn(field), held);
 		if (cleared.length) visible();
 		if (total !== before && (kind === 'rooms' || (!owner && (total === 0 || fresh)))) visible();
-		result = [total, status, row ?? '', version, 0, list(cleared)];
+		result = [total, status, row ?? '', version, 0, list(cleared), list(refused)];
 		const reply = announce(id, op, asked, from);
 		reply[4] = now;
 		finish();

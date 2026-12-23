@@ -251,6 +251,24 @@ describe.each([['one server', false], ['platform.redis', true]])('presence data 
 		for (const tab of [ann, late]) expect(shows(tab).bob).toEqual({ name: 'Robert' });
 	});
 
+	if (shared) it('takes over a newer name from another server after it has stored one of its own', async () => {
+		const ann = open('app/board', { id: 'ann', name: 'Ann' });
+		open('app/board', { id: 'bob', name: 'Bob' });
+		await settle();
+		open('app/board', { id: 'bob', name: 'Robert' }, false);
+		await settle(100);
+		env.platform.publish('board:1:presence', 'update', { key: 'bob', data: { name: 'Bobby' }, __roomVersion: Number(await redis.hget('__live-presence:board:1', '#')) + 1 });
+		await settle();
+		redis.state.down = true;
+		await settle(60_000);
+		redis.flushall();
+		redis.state.down = false;
+		await settle(60_000);
+		const late = open('app/board', { id: 'cid', name: 'Cid' });
+		await settle();
+		for (const tab of [ann, late]) expect(shows(tab).bob).toEqual({ name: 'Bobby' });
+	});
+
 	if (shared) it('keeps a selection the presence function returned', async () => {
 		const start = { start: 0 };
 		env.register('app', { picks: live.multiplayer({

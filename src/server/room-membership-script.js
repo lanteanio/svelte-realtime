@@ -248,7 +248,7 @@ if mode == 'set' then
   store(field, shares)
   -- What the tabs of this server hold, as a whole: after a failed write, a lost
   -- hash or a lost lease. A server that lets go of the member holds nothing.
-  local cleared = {}
+  local cleared, refused = {}, {}
   if total == 0 or fresh then held = {} end
   if tabs ~= '' or count == 0 then
     local wanted = count > 0 and cjson.decode(tabs) or {}
@@ -268,14 +268,17 @@ if mode == 'set' then
         local before = held[name]
         hold(held, name, id, value[1], value[2])
         -- Set while Redis was away, on several servers.
-        if entryBytes(row or '', held) > ${ENTRY_MAX_BYTES} and (not before or before[3] < value[2]) then held[name] = before end
+        if entryBytes(row or '', held) > ${ENTRY_MAX_BYTES} and (not before or before[3] < value[2]) then
+          held[name] = before
+          if not before then refused[#refused + 1] = name end
+        end
       elseif not listed then table.insert(servers, 1, id) end
     end
   end
   if now[8] or next(held) then store(heldIn(field), held) end
   if #cleared > 0 then visible() end
   if total ~= before and (kind == 'rooms' or (not owner and (total == 0 or fresh))) then visible() end
-  result = {total, status, row or '', version, 0, list(cleared)}
+  result = {total, status, row or '', version, 0, list(cleared), list(refused)}
   local reply = announce(id, op, asked, from)
   reply[5] = clock()
   finish()

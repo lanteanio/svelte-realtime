@@ -234,10 +234,7 @@ export const _PRESENCE_REFUSED_PAYLOAD = 'selection and lock fields need an obje
  */
 export async function _clusterPresenceAcquire(platform, topic, key, data, { row = JSON.stringify(data ?? null), isSticky, announce, differs } = {}) {
 	const reply = await _setMembership(platform, 'presence', topic, key, 1, {
-		data: row, isSticky, fields: () => {
-			const member = _presenceRef.get(topic + '\0' + key);
-			return _heldForRedis(member, ENTRY_MAX_BYTES - (member ? _entryOverhead(member) : 0));
-		},
+		data: row, isSticky, fields: () => _heldForRedis(_presenceRef.get(topic + '\0' + key)),
 		announce: announce && ((reply) => {
 			if (reply[1] === 'first') announce({ version: reply[3] });
 			else if (reply[2] !== row) differs?.();
@@ -578,17 +575,13 @@ export function _setMemberFields(platform, topic, key, delta, holder) {
 /** @type {FieldWrite} */
 const _APPLIED = Object.freeze({ refused: null });
 
-/** @param {any} member @returns {number} */
-const _dataBytes = (member) => member.bytes ??= Buffer.byteLength(JSON.stringify(member.data) ?? 'null');
-/** What the entry takes beside its fields. No comma after the last one of an entry without other data. @param {any} member */
-const _entryOverhead = (member) => _dataBytes(member) === 2 ? 1 : member.bytes;
-
 /**
  * What the entry takes with its selection and locks.
  * @param {any} member @param {boolean} pending only the fields Redis has not confirmed
  */
 function _entryBytes(member, pending) {
-	let bytes = _dataBytes(member);
+	member.bytes ??= Buffer.byteLength(JSON.stringify(member.data) ?? 'null');
+	let bytes = member.bytes;
 	if (member.fields) for (const list of member.fields.values()) {
 		if (!pending || list[list.length - 1].version === undefined) bytes += _sizeOf(list);
 	}

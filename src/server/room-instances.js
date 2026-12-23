@@ -442,7 +442,7 @@ export function _shareField(key) {
  */
 const _since = (inst, row) => row.since || (inst.offsets.length && !_isCluster(inst.store.redis) ? Math.ceil(Math.max(row.after, row.began + Math.min(...inst.offsets.map(({ high }) => high)))) : '');
 
-/** What the tabs hold of a member. `stored` runs with the version once Redis has it. @typedef {{ json: string, stored: (version: number) => void }} HeldFields */
+/** What the tabs hold of a member. `stored` runs once Redis has it, with the version and the names that did not fit, as JSON. @typedef {{ json: string, stored: (version: number, refused: string) => void }} HeldFields */
 
 /** @param {Instance} inst @param {Row | Purge} job @param {boolean} checked */
 function _writeCommand(inst, job, checked) {
@@ -530,7 +530,7 @@ function _settle(inst, row, sent, reply, id) {
 	} else {
 		row.asked = [];
 		if (sent.count > 0 && sent.began === row.began) row.since = Number(reply[4]);
-		row.stored?.(reply[3]);
+		row.stored?.(reply[3], reply[6]);
 		row.low = Math.min(sent.count, row.count);
 		row.high = Math.max(sent.count, row.count);
 		if (current && (id === inst.id || row.count === 0)) {
