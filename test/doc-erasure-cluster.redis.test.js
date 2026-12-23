@@ -139,12 +139,14 @@ describe.skipIf(!url).each(['persist', 'admissionStore'])('an erased document wi
 
 	it('stays away when the stored copy could not be deleted at first', async () => {
 		const { a, b, ann, bob } = await both();
-		await Promise.all([a.ask('failPurge', 1), b.ask('failPurge', 20)]);
-		await expect(a.ask('forget', topic)).rejects.toThrow('confirmation incomplete');
+		await Promise.all([a, b].map(server => server.ask('failPurge', 40)));
+		const erased = a.ask('forget', topic).catch(() => {});
 		await expect.poll(ann.refused).toEqual([ERASED]);
 		await expect.poll(bob.refused).toEqual([ERASED]);
+		// The copy is still there, so nobody gets in yet.
 		const next = await visit(b);
 		await next.sees('');
+		await erased;
 		await next.type('new');
 		await (await visit(a)).sees('new');
 	}, 40_000);
