@@ -39,7 +39,7 @@ let _reload = null;
 
 /** @param {(platform: any, topic: string) => void} reload */
 export function _onRoomReload(reload) { _reload = reload; }
-/** @type {((platform: any, topic: string, key: string, data: any) => void) | null} */
+/** @type {((platform: any, topic: string, key: string, data: any, version: number) => void) | null} */
 let _newerData = null;
 /** @param {NonNullable<typeof _newerData>} take gets the data of a member's newest tab, whichever server has it */
 export function _onNewerData(take) { _newerData = take; }
@@ -196,7 +196,7 @@ function _orderFields(platform, topic, data) {
 			if (version <= (marks.keys.get(key) ?? 0)) { delete rest[name]; continue; }
 			marks.keys.set(key, version);
 			stale = false;
-			if (name === 'data') _newerData?.(platform, topic.slice(0, -9), data.key, data.data);
+			if (name === 'data') _newerData?.(platform, topic.slice(0, -9), data.key, data.data, version);
 			if (__fieldVersion !== undefined && rest[name] === null) _releasedElsewhere(topic.slice(0, -9) + '\0' + data.key, name, version);
 		}
 		if (!stale && marks.log && marks.log.push({ version, event: 'update', data: rest }) > LOG_MAX) marks.log = null;

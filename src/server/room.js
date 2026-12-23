@@ -525,6 +525,7 @@ export const _roomRegister = function room(config) {
 			return;
 		}
 		if (!change || !current()) return;
+		member.sent = change.version;
 		ctx._publishWire(topic + ':presence', 'update', _versioned(ctx.platform, { ..._presenceRosterEntry(userId, next.data, /** @type {any} */ (roomExport).__isStickyKey) }, change.version), UNSEQUENCED);
 	};
 

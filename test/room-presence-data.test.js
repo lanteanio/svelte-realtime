@@ -196,6 +196,80 @@ describe.each([['one server', false], ['platform.redis', true]])('presence data 
 		expect(shows(ann).bob).toEqual({ name: 'Rob' });
 	});
 
+	if (shared) it('keeps the newest name when Redis goes away right after it took the one before', async () => {
+		const ann = open('app/board', { id: 'ann', name: 'Ann' });
+		open('app/board', { id: 'bob', name: 'Bob' });
+		await settle();
+		let writes = 0;
+		redis.state.onRoom = async (op, run) => {
+			if (op.mode !== 'data') return run();
+			if (++writes === 1) {
+				const reply = run();
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				return reply;
+			}
+			if (writes > 2) return run();
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			redis.state.down = true;
+			throw new Error('Connection is closed.');
+		};
+		open('app/board', { id: 'bob', name: 'Robert' }, false);
+		open('app/board', { id: 'bob', name: 'Bobby' }, false);
+		await settle(20_000);
+		expect(redis.state.down).toBe(true);
+		redis.state.down = false;
+		await settle(60_000);
+		const late = open('app/board', { id: 'cid', name: 'Cid' });
+		await settle();
+		for (const tab of [ann, late]) expect(shows(tab).bob).toEqual({ name: 'Bobby' });
+	});
+
+	if (shared) it('takes over the data of a newer tab on another server', async () => {
+		const ann = open('app/board', { id: 'ann', name: 'Ann' });
+		const bob = open('app/board', { id: 'bob', name: 'b'.repeat(16_000) });
+		await settle();
+		await bob.call('app/board/__presence/update', '1', { 'lock:title': 'v'.repeat(900) });
+		await settle();
+		expect(ann.people.value.find(({ key }) => key === 'bob')).not.toHaveProperty('lock:title');
+		redis.state.down = true;
+		open('app/board', { id: 'bob', name: 'c'.repeat(16_000) }, false);
+		await settle(100);
+		await bob.call('app/board/__presence/update', '1', { 'lock:title': 'v'.repeat(900) });
+		env.platform.publish('board:1:presence', 'update', { key: 'bob', data: { name: 'Robert' }, __roomVersion: Date.now() + 1 });
+		await settle(20_000);
+		// The large name does not count any more.
+		await bob.call('app/board/__presence/update', '1', { 'lock:title': 'v'.repeat(900) });
+		await settle();
+		expect(ann.people.value.find(({ key }) => key === 'bob')).toHaveProperty('lock:title');
+		redis.state.down = false;
+		// Neither the tab that waited for Redis nor a restore brings the older data back.
+		await settle(60_000);
+		redis.flushall();
+		await settle(120_000);
+		const late = open('app/board', { id: 'cid', name: 'Cid' });
+		await settle();
+		for (const tab of [ann, late]) expect(shows(tab).bob).toEqual({ name: 'Robert' });
+	});
+
+	if (shared) it('keeps a selection the presence function returned', async () => {
+		const start = { start: 0 };
+		env.register('app', { picks: live.multiplayer({
+			topic: (ctx, id) => 'picks:' + id, topicArgs: 1, init: async () => [], selections: true,
+			presence: (ctx) => ({ name: ctx.user.name, selection: start })
+		}) });
+		const ann = open('app/picks', { id: 'ann', name: 'Ann' });
+		open('app/picks', { id: 'bob', name: 'Bob' });
+		await settle();
+		open('app/picks', { id: 'bob', name: 'Robert' });
+		await settle(100);
+		redis.flushall();
+		await settle(120_000);
+		const late = open('app/picks', { id: 'cid', name: 'Cid' });
+		await settle();
+		expect(late.people.value.find(({ key }) => key === 'bob')).toEqual({ key: 'bob', data: { name: 'Robert' }, selection: start });
+		expect(shows(ann).bob).toEqual({ name: 'Robert' });
+	});
+
 	it('counts the newest data towards the size of the entry', async () => {
 		const ann = open('app/board', { id: 'ann', name: 'Ann' });
 		open('app/board', { id: 'bob', name: 'Bob' });

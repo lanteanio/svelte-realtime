@@ -174,7 +174,7 @@ describe.each([['one server', false], ['platform.redis', true]])('fields of a cl
 		expect(await late()).toEqual(BOB);
 	});
 
-	it.each(['closes', 'closes without having joined', 'leaves the room'])('sets nothing for a tab that %s while the guard of the room still runs', async (how) => {
+	it.each(['closes', 'closes without having joined', 'closes, was in another room and not joined', 'leaves the room'])('sets nothing for a tab that %s while the guard of the room still runs', async (how) => {
 		env.register('app', { board: live.multiplayer({
 			topic: (ctx, id) => 'board:' + id, topicArgs: 1, init: async () => [], typing: true, locks: true, selections: true,
 			guard: () => new Promise((resolve) => setTimeout(resolve, 300)),
@@ -182,6 +182,7 @@ describe.each([['one server', false], ['platform.redis', true]])('fields of a cl
 		}) });
 		const ann = open('ann'), first = how.endsWith('joined') ? env.connect({ id: 'bob' }) : open('bob');
 		first.set ??= (fields) => first.call('app/board/__presence/update', '1', fields);
+		if (how.includes('another')) first.subscribe('app/board/__data', '2');
 		await settle(1_000);
 		const socket = sockets.get('bob');
 		open('bob', false);
@@ -272,6 +273,44 @@ describe.each([['one server', false], ['platform.redis', true]])('fields of a cl
 		await settle(10_000);
 		expect(frames(ann).filter(([, data]) => data.typing)).toEqual([]);
 		expect(await late()).toEqual(BOB);
+	});
+
+	it.each([['and never joined this room', 1], ['twenty other rooms', 20]])('takes the fields of a second tab that has left %s', async (_name, rooms) => {
+		const ann = open('ann');
+		open('bob');
+		await settle();
+		const other = env.connect({ id: 'bob' });
+		for (let i = 0; i < rooms; i++) {
+			other.subscribe('app/board/__data', 'other-' + i);
+			await settle();
+			env.platform.unsubscribe(sockets.get('bob'), 'board:other-' + i);
+			await settle();
+		}
+		await other.call('app/board/__presence/update', '1', { typing: true, 'lock:title': true });
+		await settle();
+		expect(shown(ann)).toEqual({ ...BOB, typing: true, 'lock:title': true });
+		other.disconnect();
+		await settle(6_000);
+		expect(await late()).toEqual(BOB);
+	});
+
+	it.each([['ignores a new field from a tab that has just left the room', false, false], ['takes a new field from a tab that left the room before twenty others', true, true]])('%s', async (_name, before, taken) => {
+		const ann = open('ann');
+		open('bob');
+		await settle();
+		const other = env.connect({ id: 'bob' });
+		const visit = async (room) => {
+			other.subscribe('app/board/__data', room);
+			await settle();
+			env.platform.unsubscribe(sockets.get('bob'), 'board:' + room);
+			await settle();
+		};
+		if (before) await visit('1');
+		for (let i = 0; i < 20; i++) await visit('other-' + i);
+		if (!before) await visit('1');
+		await other.call('app/board/__presence/update', '1', { 'lock:title': true });
+		await settle();
+		expect(shown(ann)).toEqual(taken ? { ...BOB, 'lock:title': true } : BOB);
 	});
 
 	it('takes an entry of exactly 16 KB beside empty data', async () => {
@@ -585,6 +624,86 @@ describe('fields of a closed tab on several servers', () => {
 		const size = Buffer.byteLength(JSON.stringify({ ...data, ...fields }));
 		expect(size).toBeGreaterThan(15_000);
 		expect(size).toBeLessThanOrEqual(16384);
+	});
+
+	const size = (entry) => Buffer.byteLength(JSON.stringify(Object.fromEntries(Object.entries(entry).filter(([, value]) => value !== null))));
+	const locks = (count, value) => Object.fromEntries(Array.from({ length: count }, (_, i) => ['lock:' + value[0] + i, value]));
+
+	it('collects no more with every outage', async () => {
+		const ann = open('ann'), bob = open('bob');
+		await settle();
+		await bob.set({ 'lock:zero': true });
+		for (let outage = 0; outage < 4; outage++) {
+			redis.state.down = true;
+			for (let i = 0; i < 30; i++) await bob.set({ ['lock:' + (9 - outage) + '-' + i]: 'v'.repeat(900) });
+			await settle(1_000);
+			expect(size(shown(ann))).toBeLessThanOrEqual(33_000);
+			redis.state.down = false;
+			await settle(60_000);
+			const { fields } = _presenceRef.get('board:1\0bob');
+			expect([...fields.values()].flat().reduce((sum, held) => sum + held.bytes, 0)).toBeLessThanOrEqual(16_384);
+			const stored = await late('late' + outage);
+			expect(size(stored)).toBeLessThanOrEqual(16_500);
+			expect(shown(ann)).toEqual(stored);
+			// What was there before the outages goes first.
+			expect(stored).toHaveProperty('lock:zero', true);
+			expect(stored).toHaveProperty('lock:9-0');
+		}
+		bob.disconnect();
+	});
+
+	it('keeps 16 KB when a tab closes after an outage and an older one held larger values', async () => {
+		const ann = open('ann'), first = open('bob', false), second = open('bob', false), third = open('bob', false);
+		await settle();
+		const large = locks(12, 'v'.repeat(900));
+		await first.set(large);
+		await second.set(Object.fromEntries(Object.keys(large).map((name) => [name, true])));
+		await settle();
+		redis.state.down = true;
+		await settle(60_000);
+		redis.flushall();
+		redis.state.down = false;
+		await settle(60_000);
+		await third.set(locks(12, 'w'.repeat(900)));
+		await settle();
+		second.disconnect();
+		await settle(6_000);
+		for (const entry of [await late(), shown(ann)]) expect(entry).toEqual({ ...BOB, ...large });
+	});
+
+	it('counts the largest value of the tabs that are left when the newest one closes', async () => {
+		const ann = open('ann'), first = open('bob', false), second = open('bob', false), third = open('bob', false);
+		await settle();
+		const large = locks(12, 'v'.repeat(900)), names = Object.keys(large);
+		await first.set(large);
+		await second.set(Object.fromEntries(names.map((name) => [name, true])));
+		await third.set(Object.fromEntries(names.map((name) => [name, 3])));
+		third.disconnect();
+		await settle(6_000);
+		const fourth = open('bob', false);
+		await settle();
+		await fourth.set(locks(12, 'w'.repeat(900)));
+		await settle();
+		second.disconnect();
+		await settle(6_000);
+		for (const entry of [await late(), shown(ann)]) expect(entry).toEqual({ ...BOB, ...large });
+	});
+
+	it('shows what is stored when the values of an older tab do not fit any more', async () => {
+		const ann = open('ann'), first = open('bob', false), second = open('bob', false), third = open('bob', false);
+		await settle();
+		const large = locks(12, 'v'.repeat(900)), names = Object.keys(large);
+		await first.set(large);
+		await second.set(Object.fromEntries(names.map((name) => [name, true])));
+		await elsewhere(names.map((name) => [name, 'true', 14]));
+		await elsewhere(names.map((name) => [name, false]));
+		await third.set(locks(12, 'w'.repeat(900)));
+		await settle();
+		second.disconnect();
+		await settle(6_000);
+		const stored = await late();
+		expect(size(stored)).toBeLessThanOrEqual(16_500);
+		expect(shown(ann)).toEqual(stored);
 	});
 
 	it('refuses a lock whose name is half a surrogate pair, and keeps storing the others', async () => {

@@ -396,7 +396,7 @@ export const _multiplayerRegister = function multiplayer(config) {
 			const ok = _mayPublish(ctx, topic, key);
 			if (ok !== true && !(await ok)) return;
 			// Then only releases count, for the other tabs of the user.
-			const left = _hasLeft(ctx.ws, wireTopic);
+			const left = _hasLeft(ctx.ws, wireTopic, key);
 			// Allowlist fields per enabled room feature. selection (when selections
 			// are enabled) and declared lock:<k> keys (when locks are enabled) are
 			// sticky; typing (when typing is enabled) is ephemeral. Undeclared or
@@ -541,7 +541,7 @@ export const _multiplayerRegister = function multiplayer(config) {
 	 * @param {any} ctx @param {string} wireTopic @param {string} key @returns {Tab | null}
 	 */
 	const _tabOf = (ctx, wireTopic, key) => {
-		const ws = _hasLeft(ctx.ws, wireTopic) ? null : ctx.ws;
+		const ws = _hasLeft(ctx.ws, wireTopic, key) ? null : ctx.ws;
 		const last = ws ? _lastTab.get(ws) : undefined;
 		if (last !== undefined && last.wireTopic === wireTopic && last.key === key && !last.member.gone && last.holder.open) return last;
 		const refKey = wireTopic + '\0' + key, member = _presenceRef.get(refKey);

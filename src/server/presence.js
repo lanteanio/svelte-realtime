@@ -234,7 +234,10 @@ export const _PRESENCE_REFUSED_PAYLOAD = 'selection and lock fields need an obje
  */
 export async function _clusterPresenceAcquire(platform, topic, key, data, { row = JSON.stringify(data ?? null), isSticky, announce, differs } = {}) {
 	const reply = await _setMembership(platform, 'presence', topic, key, 1, {
-		data: row, isSticky, fields: () => _heldForRedis(_presenceRef.get(topic + '\0' + key)),
+		data: row, isSticky, fields: () => {
+			const member = _presenceRef.get(topic + '\0' + key);
+			return _heldForRedis(member, ENTRY_MAX_BYTES - (member ? _entryOverhead(member) : 0));
+		},
 		announce: announce && ((reply) => {
 			if (reply[1] === 'first') announce({ version: reply[3] });
 			else if (reply[2] !== row) differs?.();
@@ -575,13 +578,17 @@ export function _setMemberFields(platform, topic, key, delta, holder) {
 /** @type {FieldWrite} */
 const _APPLIED = Object.freeze({ refused: null });
 
+/** @param {any} member @returns {number} */
+const _dataBytes = (member) => member.bytes ??= Buffer.byteLength(JSON.stringify(member.data) ?? 'null');
+/** What the entry takes beside its fields. No comma after the last one of an entry without other data. @param {any} member */
+const _entryOverhead = (member) => _dataBytes(member) === 2 ? 1 : member.bytes;
+
 /**
  * What the entry takes with its selection and locks.
  * @param {any} member @param {boolean} pending only the fields Redis has not confirmed
  */
 function _entryBytes(member, pending) {
-	member.bytes ??= Buffer.byteLength(JSON.stringify(member.data) ?? 'null');
-	let bytes = member.bytes;
+	let bytes = _dataBytes(member);
 	if (member.fields) for (const list of member.fields.values()) {
 		if (!pending || list[list.length - 1].version === undefined) bytes += _sizeOf(list);
 	}
@@ -605,9 +612,10 @@ export async function _releaseMemberFields(platform, topic, key, member, holder)
 	const reply = await _writeFields(platform, topic, key,
 		changes.map(({ name, held, bytes }) => held ? [name, JSON.stringify(held.value), bytes, true] : [name, false]), ENTRY_MAX_BYTES);
 	if (!reply) return { fields };
-	// A tab on another server can still hold it, or has set it since.
+	// A tab on another server can still hold it, or has set it since. When the
+	// older values are too large together, Redis keeps what it had.
 	const changed = reply[2] ? JSON.parse(reply[2]) : [];
-	for (const { name } of changes) if (!changed.includes(name)) delete fields[name];
+	for (const { name, held } of changes) if (!changed.includes(name) || (held && reply[1] === 'refused')) delete fields[name];
 	return Object.keys(fields).length ? { fields, version: reply[3] } : null;
 }
 
@@ -629,10 +637,11 @@ export async function _clusterPresenceReplace(platform, topic, key, { data, row 
 	return reply[0] ? { version: reply[3] } : null;
 }
 
-// A server whose tab is older must not bring its data back after an outage.
-_onNewerData((platform, topic, key, data) => {
+// A server whose tab is older must not bring its data back after an outage. A
+// frame of our own can arrive after a newer tab has joined here, so it is no news.
+_onNewerData((platform, topic, key, data, version) => {
 	const member = _presenceRef.get(topic + '\0' + key), row = JSON.stringify(data);
-	if (!member || member.data == null || JSON.stringify(member.data) === row) return;
+	if (!member || member.data == null || version <= member.sent || JSON.stringify(member.data) === row) return;
 	member.data = data;
 	member.bytes = undefined;
 	member.newest = null;

@@ -23,13 +23,27 @@ const GRACE_MS = 5000;
 
 /** @type {WeakMap<object, Map<string, Holder>>} connection -> member -> its stay */
 const _stays = new WeakMap();
-/** Connections that have left a room or are closed. @type {WeakSet<object>} */
-const _left = new WeakSet();
+/** Rooms a connection has left last, so a send that was on its way still counts as one from there. */
+const LEFT_MAX = 16;
+/** Connection -> members it was, or null once it is closed. @type {WeakMap<object, Set<string> | null>} */
+const _left = new WeakMap();
 /**
  * Whether the connection has left the room. Nothing would end what it sets now.
- * @param {any} ws @param {string} wireTopic
+ * @param {any} ws @param {string} wireTopic @param {string} key
  */
-export const _hasLeft = (ws, wireTopic) => ws ? _left.has(ws) && !_topicWsCounts.get(wireTopic)?.has(ws) : false;
+export function _hasLeft(ws, wireTopic, key) {
+	const left = ws ? _left.get(ws) : undefined;
+	return left !== undefined && (left === null || left.has(wireTopic + '\0' + key)) && !_topicWsCounts.get(wireTopic)?.has(ws);
+}
+/** @param {any} ws @param {string} refKey */
+function _noteLeft(ws, refKey) {
+	let left = _left.get(ws);
+	if (left === null) return;
+	if (!left) _left.set(ws, left = new Set());
+	left.delete(refKey);
+	left.add(refKey);
+	if (left.size > LEFT_MAX) left.delete(/** @type {string} */ (left.values().next().value));
+}
 
 /** The stay of a connection, once it has one. @param {any} ws @param {string} refKey */
 export const _stayOf = (ws, refKey) => _stays.get(ws)?.get(refKey);
@@ -64,7 +78,7 @@ function _end(holder, wait) {
  * @param {any} ws @param {string} refKey
  */
 export function _endStay(ws, refKey) {
-	if (ws) _left.add(ws);
+	if (ws) _noteLeft(ws, refKey);
 	const stays = ws && _stays.get(ws);
 	const holder = stays?.get(refKey);
 	if (!holder) return;
@@ -74,7 +88,7 @@ export function _endStay(ws, refKey) {
 
 /** The connection is closed. @param {any} ws @param {boolean} wait */
 export function _endStays(ws, wait) {
-	_left.add(ws);
+	_left.set(ws, null);
 	const stays = _stays.get(ws);
 	if (!stays) return;
 	_stays.delete(ws);
@@ -171,20 +185,33 @@ export function _addHeld(entry, member) {
 
 /**
  * The same for Redis: name -> [value as JSON, bytes]. `stored` notes the version
- * once Redis has them.
- * @param {any} member
+ * once Redis has them. A member can hold more than `max` bytes after an outage.
+ * What Redis had before goes first, and the rest is let go of, because the next
+ * outage would add to it.
+ * @param {any} member @param {number} max
  */
-export function _heldForRedis(member) {
+export function _heldForRedis(member, max) {
 	/** @type {Record<string, [string, number]>} */
 	const out = {};
 	/** @type {Held[]} */
 	const sent = [];
-	if (member?.fields) for (const [name, list] of member.fields) {
-		const held = list[list.length - 1];
-		out[name] = [JSON.stringify(held.value), _sizeOf(list)];
+	/** @type {Array<[string, Held[]]>} */
+	const over = [];
+	if (member?.fields) for (const known of [true, false]) for (const [name, list] of member.fields) {
+		const held = list[list.length - 1], bytes = _sizeOf(list);
+		if ((held.version !== undefined) !== known) continue;
+		if (bytes > max) { over.push([name, list]); continue; }
+		max -= bytes;
+		out[name] = [JSON.stringify(held.value), bytes];
 		sent.push(...list);
 	}
-	return { json: JSON.stringify(out), stored: (/** @type {number} */ version) => { for (const held of sent) held.version = version; } };
+	return {
+		json: JSON.stringify(out),
+		stored(/** @type {number} */ version) {
+			for (const held of sent) held.version = version;
+			for (const [name, list] of over) if (member.fields?.get(name) === list) member.fields.delete(name);
+		}
+	};
 }
 
 /** Stays that ended while no tab was left. The member came back, so they end now. @param {any} member */
