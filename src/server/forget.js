@@ -328,6 +328,48 @@ export function configureForget(config) {
 }
 
 /**
+ * By job, what opens the documents again that it erases. They stay closed on
+ * this worker until the job is over: pages sync again as soon as a document is
+ * dropped, and would load a stored copy that a failed `purgeUser` left behind.
+ * @type {Map<string, { open: () => void, jobs: any }>}
+ */
+const _closedDocuments = new Map();
+/** @type {any} */
+let _closedTimer = null;
+/** Another process can finish the job, and tells nobody. */
+const _CLOSED_CHECK_MS = 30_000;
+
+/** @param {string} id */
+function _openDocuments(id) {
+	_closedDocuments.get(id)?.open();
+	_closedDocuments.delete(id);
+	if (_closedDocuments.size > 0) return;
+	if (_closedTimer !== null) clearIntervalTimer(_closedTimer);
+	_closedTimer = null;
+}
+
+function _armClosedTimer() {
+	if (_closedTimer !== null || _closedDocuments.size === 0) return;
+	_closedTimer = setIntervalTimer(() => { for (const id of _closedDocuments.keys()) void _openIfOver(id); }, _CLOSED_CHECK_MS);
+	_closedTimer?.unref?.();
+}
+
+/** @param {string} id */
+async function _openIfOver(id) {
+	const closed = _closedDocuments.get(id);
+	const local = _localJobs.get(id);
+	if (!closed || _running.has(id) || ['crdtDocs', 'durable'].some((step) => local?.open.has(step) || local?.blocked.has(step))) return;
+	// Nobody finishes the jobs of a store that is not configured any more.
+	if (closed.jobs === _forgetJobs) {
+		try {
+			const job = await _bounded(closed.jobs.get({ id }));
+			if (job && job.status !== 'completed' && job.status !== 'abandoned') return;
+		} catch { return; }
+	}
+	if (_closedDocuments.get(id) === closed && !_running.has(id)) _openDocuments(id);
+}
+
+/**
  * How often to run `resumeForgetJobs()` by itself, or null (the default).
  * @type {number | null}
  */
@@ -354,6 +396,8 @@ export function _stopForgetTimers() {
 	_localTimer = null;
 	if (_resumeTimer !== null) clearIntervalTimer(_resumeTimer);
 	_resumeTimer = null;
+	if (_closedTimer !== null) clearIntervalTimer(_closedTimer);
+	_closedTimer = null;
 }
 
 /**
@@ -365,6 +409,7 @@ export function _restartForgetTimers() {
 	_stopForgetTimers();
 	_armLocalTimer();
 	_armResumeTimer();
+	_armClosedTimer();
 }
 
 /**
@@ -636,6 +681,7 @@ async function _applyClusterIntent(intent, worker, progress) {
 		else if (progress.steps.has('crdtDocs') && shared.includes('durable')) progress.steps.add('durable');
 		progress.holders = _newHolders();
 		progress.stores = { durable: _forgetStore, webhook: state.webhookDeadLetter };
+		progress.open = closeDuringErasure(_documentNames(tenantId, cascade));
 	}
 	const failure = { failedSurfaces: [], doneSurfaces: [], rowsAffected: 0, surfaces: {} };
 	_enterInFlight();
@@ -647,6 +693,8 @@ async function _applyClusterIntent(intent, worker, progress) {
 		progress.rowsAffected += failure.rowsAffected;
 		Object.assign(progress.surfaces, failure.surfaces);
 	}
+	// Pages sync again at once. Until the stored copy is deleted they would load it.
+	if (!progress.steps.has('crdtDocs') && !progress.steps.has('durable')) progress.open();
 	if (progress.steps.size) throw new Error('Unconfirmed erasure steps');
 }
 
@@ -814,6 +862,10 @@ async function _runErasure(jobs, job, run, onForget) {
 		let erased = null;
 		/** @type {any} */
 		let error = null;
+		if (job?.local.includes('crdtDocs') && job.shared.includes('durable')) {
+			_closedDocuments.set(job.id, { open: closeDuringErasure(_documentNames(tenantId, cascade)), jobs });
+			_armClosedTimer();
+		}
 		try {
 			erased = await _erase(userId, tenantId, cascade, jobId, failure, plan, holders,
 				job === null ? undefined : controller.signal, job === null ? undefined : lease.signal, aggregateErasure);
@@ -877,6 +929,7 @@ async function _runErasure(jobs, job, run, onForget) {
 			}
 		}
 		if (error !== null) throw _withJob(error, jobId);
+		if (jobId !== null) _openDocuments(jobId);
 		const { surfaces, rowsAffected } = /** @type {{ surfaces: Record<string, number>, rowsAffected: number }} */ (erased);
 		const at = wallEpoch();
 
@@ -886,6 +939,7 @@ async function _runErasure(jobs, job, run, onForget) {
 	} finally {
 		stopRenewing?.();
 		if (jobId !== null && _running.get(jobId)?.controller === controller) _running.delete(jobId);
+		if (jobId !== null) void _openIfOver(jobId);
 		_exitInFlight();
 	}
 }
@@ -1466,6 +1520,7 @@ export function _resetForget() {
 	_clearForgetConfig();
 	// Tests use this to stand for a new process: no memory of earlier runs.
 	_localJobs.clear();
+	for (const id of _closedDocuments.keys()) _openDocuments(id);
 	_refused.clear();
 	_stopForgetTimers();
 }
@@ -1487,6 +1542,7 @@ function _clearForgetConfig() {
 		_localJobs.delete(key);
 		_reportLocal('forget.local-dropped', key, entry.attempts, 'reset');
 	}
+	for (const id of _closedDocuments.keys()) _openDocuments(id);
 	_restartForgetTimers();
 }
 
@@ -1757,6 +1813,8 @@ export async function abandonForgetJob(id) {
 	const local = _localJobs.delete(id);
 	if (local) _armLocalTimer();
 	const jobs = _forgetJobs;
+	// A run that is cancelled opens them when it ends.
+	if (running === undefined) _openDocuments(id);
 	if (jobs === null) return local || running !== undefined;
 	try {
 		// Without the run id, so a job a run of this process holds is

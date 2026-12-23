@@ -108,7 +108,6 @@ describe.skipIf(!url).each(['persist', 'admissionStore'])('an erased document wi
 		const { a, b, ann, bob } = await both();
 		const away = await visit(a);
 		away.socket.close();
-		await a.ask('remove', topic);
 		expect(await a.ask('forget', topic)).toMatchObject({ ok: true, surfaces: { crdtDocs: 2 } });
 		await expect.poll(ann.refused).toEqual([ERASED]);
 		await expect.poll(bob.refused).toEqual([ERASED]);
@@ -124,7 +123,6 @@ describe.skipIf(!url).each(['persist', 'admissionStore'])('an erased document wi
 	it('takes nothing from a server that has not dropped it yet', async () => {
 		const { a, b, ann, bob } = await both();
 		await b.ask('leave');
-		await a.ask('remove', topic);
 		const erased = a.ask('forget', topic);
 		await expect.poll(ann.refused).toEqual([ERASED]);
 		// The other server is asked for its copy now, and sends an edit.
@@ -139,10 +137,20 @@ describe.skipIf(!url).each(['persist', 'admissionStore'])('an erased document wi
 		await (await visit(b)).sees('new');
 	}, 40_000);
 
+	it('stays away when the stored copy could not be deleted at first', async () => {
+		const { a, b, ann } = await both();
+		await Promise.all([a, b].map(server => server.ask('failPurge', 1)));
+		await expect(a.ask('forget', topic)).rejects.toThrow('confirmation incomplete');
+		await expect.poll(ann.refused).toEqual([ERASED]);
+		const next = await visit(b);
+		await next.sees('');
+		await next.type('new');
+		await (await visit(a)).sees('new');
+	}, 40_000);
+
 	it('stays away and can be edited when one server starts again', async () => {
 		const { a, b, ann, bob } = await both();
 		ann.socket.close();
-		await a.ask('remove', topic);
 		await a.ask('forget', topic);
 		bob.socket.close();
 		const here = await visit(a);

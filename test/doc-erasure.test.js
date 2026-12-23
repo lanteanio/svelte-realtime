@@ -1,11 +1,11 @@
 // When a worker takes a copy of an erased document for an old one: by time,
 // after many erasures, from other workers, and when the shared store fails.
 
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
-import { live, configureForget, setOperationalEventSink, _prepareHmr, _resetCrdt } from '../src/server.js';
+import { live, abandonForgetJob, configureForget, createForgetJobStore, resumeForgetJobs, setOperationalEventSink, _prepareHmr, _resetCrdt } from '../src/server.js';
 import { _crdtDecls, _drainCrdtOnClose, _purgeCrdtDocs } from '../src/server/crdt.js';
-import { closeDuringErasure, isBeforeErasure, lastErasure, learnDocErasure, markDocsErased, distrustFor, newErasureTime, shareDocErasures, syncTime } from '../src/server/doc-erasure.js';
+import { closeDuringErasure, isBeforeErasure, isErasing, lastErasure, learnDocErasure, markDocsErased, distrustFor, newErasureTime, shareDocErasures, syncTime } from '../src/server/doc-erasure.js';
 import { _closedWs } from '../src/server/state.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 import { mockPlatform } from './helpers/mock-platform.js';
@@ -207,6 +207,95 @@ it('gives up on a sync whose erasure takes too long', async () => {
 	} finally { vi.useRealTimers(); }
 	open();
 	await board.__docSync(visitor(mockPlatform(), 'ann'), EMPTY, 1);
+});
+
+describe('a stored copy that could not be deleted', () => {
+	/** An erasure whose `purgeUser` failed, and a page that wants to open the document. */
+	async function failed() {
+		let copy = null, away = true;
+		const store = { async purgeUser() { if (away) throw new Error('away'); copy = null; return 1; } };
+		const jobs = createForgetJobStore();
+		configureForget({ store, jobs });
+		const load = vi.fn(() => copy);
+		const board = live.doc({ topic: 'board', guard: () => true, persist: { load, store() {} } });
+		const doc = new Y.Doc();
+		doc.getMap('root').set('from', 'ann');
+		copy = Y.encodeStateAsUpdate(doc);
+		const { job } = await erase('board').catch(error => error);
+		const opens = async () => {
+			const seen = new Y.Doc();
+			Y.applyUpdate(seen, Buffer.from((await board.__docSync(visitor(mockPlatform(), 'bob'), EMPTY, 1)).diff, 'base64'));
+			return seen.getMap('root').toJSON();
+		};
+		/** Resolves with 'closed' while the sync only waits. */
+		const tried = async () => {
+			const opened = opens().catch(error => error.message);
+			const state = await Promise.race([opened, new Promise(done => setTimeout(done, 50, 'closed'))]);
+			return { state, opened };
+		};
+		return { job, jobs, store, load, tried, back: () => { away = false; } };
+	}
+	const later = () => { now += 24 * 60 * MINUTE; };
+
+	it('is not opened before a later run has deleted it', async () => {
+		const { job, load, tried, back } = await failed();
+		const { state, opened } = await tried();
+		expect(state).toBe('closed');
+		later();
+		expect(await resumeForgetJobs({ id: job })).toMatchObject({ failed: 1 });
+		expect((await tried()).state).toBe('closed');
+		expect(load).not.toHaveBeenCalled();
+		back();
+		later();
+		expect(await resumeForgetJobs({ id: job })).toMatchObject({ completed: 1 });
+		expect(await opened).toEqual({});
+	});
+
+	it.each([
+		['its job is abandoned', ({ job }) => abandonForgetJob(job)],
+		['the settings are cleared', () => { configureForget(null); }]
+	])('is opened again when %s', async (_when, end) => {
+		const erasure = await failed();
+		expect((await erasure.tried()).state).toBe('closed');
+		await end(erasure);
+		expect((await erasure.tried()).state).toEqual({ from: 'ann' });
+	});
+
+	it('is opened when another process has finished the job', async () => {
+		vi.useFakeTimers();
+		try {
+			const { job, jobs } = await failed();
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(isErasing('board')).toBe(true);
+			later();
+			await jobs.claim({ id: job, runId: 'other', leaseMs: 1000 });
+			await jobs.complete({ id: job, runId: 'other', rowsAffected: 1 });
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(isErasing('board')).toBe(false);
+			expect(vi.getTimerCount()).toBe(0);
+		} finally { vi.useRealTimers(); }
+	});
+});
+
+it('forgets to ask again for a document that is dropped meanwhile', async () => {
+	vi.useFakeTimers();
+	try {
+		const relay = { onMessage: vi.fn(), relayUpdate: vi.fn(), requestSync: vi.fn(), sendSyncReply: vi.fn() };
+		const platform = Object.assign(mockPlatform(), { crdt: relay });
+		const board = live.doc({ topic: 'board', guard: () => true });
+		const ann = visitor(platform, 'ann');
+		await board.__docSync(ann, EMPTY, 1);
+		const [key] = relay.requestSync.mock.calls[0];
+		await erase('board');
+		await board.__docSync(ann, EMPTY, 1);
+		relay.onMessage.mock.calls[0][0].onUpdate(key, 'board', EMPTY);
+		await erase('board');
+		await board.__docSync(ann, EMPTY, 1);
+		relay.requestSync.mockClear();
+		now += MINUTE;
+		await vi.advanceTimersByTimeAsync(MINUTE);
+		expect(relay.requestSync).not.toHaveBeenCalled();
+	} finally { vi.useRealTimers(); }
 });
 
 it('asks the other workers again for what it did not believe after an erasure of each worker for itself', async () => {

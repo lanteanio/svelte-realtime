@@ -3,7 +3,7 @@
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createCrdtCluster } from 'svelte-adapter-uws-extensions/redis/crdt';
-import { __register, createRedisDocAdmissionStore, createRedisForgetClusterStore, live, realtime, startForgetCluster } from '../../src/server.js';
+import { __register, configureForget, createRedisDocAdmissionStore, createRedisForgetClusterStore, live, realtime, startForgetCluster } from '../../src/server.js';
 
 const [worker, namespace, keyPrefix] = process.argv.slice(2);
 const redis = createRedisClient({ url: process.env.REDIS_URL, keyPrefix, autoShutdown: false });
@@ -21,6 +21,13 @@ declare('persist', { topic: (_ctx, id) => 'persist:' + id, persist: {
 	async store(topic, bytes) { await redis.redis.set(copy(topic), Buffer.from(bytes).toString('base64')); }
 } });
 
+// Each server deletes the stored copies once its own replica is gone.
+let failures = 0;
+configureForget({ store: { async purgeUser() {
+	if (failures-- > 0) throw new Error('Database is away');
+	return redis.redis.del(...['admissionStore:d', 'persist:d'].flatMap(topic => [admissionStore.key(topic), copy(topic)]));
+} } });
+
 const handler = realtime();
 const server = await createTestServer({ handler: { ...handler, init(ctx) {
 	ctx.platform.crdt = crdt;
@@ -34,8 +41,8 @@ const commands = {
 		});
 	},
 	leave: () => member?.close(),
+	failPurge(times) { failures = times; },
 	forget: topic => live.forget('ann', { tenantId: null, cascade: { crdt: [topic] } }),
-	remove: topic => redis.redis.del(admissionStore.key(topic), copy(topic)),
 	stored: topic => redis.redis.exists(admissionStore.key(topic), copy(topic)),
 	async stop() {
 		await member?.close();

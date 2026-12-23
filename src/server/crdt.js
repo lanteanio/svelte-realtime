@@ -165,7 +165,7 @@ export function _setCrdtRuntime(mod) {
  * re-attaches by key. The mutable `current` config is swapped on re-attach so
  * edited persist hooks and knobs take effect against the LIVE replicas (the
  * authority reads its hooks through a facade over `current`).
- * @type {Map<string, { key: string, authority: any, codec: any, prefix: string, platform: any, current: any, generations: Map<string, { refs: number, erasure: import('./doc-erasure.js').DocErasure, slots: Set<{ ws: any, mounts: Set<number> }>, asks?: boolean, saved?: string }>, admissions: Map<string, any>, writes: Map<string, Set<Promise<any>>>, waiting: Set<string>, accessByWs: WeakMap<any, CrdtAccessMap> }>}
+ * @type {Map<string, { key: string, authority: any, codec: any, prefix: string, platform: any, current: any, generations: Map<string, { refs: number, erasure: import('./doc-erasure.js').DocErasure, slots: Set<{ ws: any, mounts: Set<number> }>, asks?: boolean, saved?: string }>, lost?: Map<string, Set<any>>, admissions: Map<string, any>, writes: Map<string, Set<Promise<any>>>, waiting: Set<string>, accessByWs: WeakMap<any, CrdtAccessMap> }>}
  */
 export const _crdtDecls = new Map();
 
@@ -456,7 +456,6 @@ function _askPeersIn(rec, topic, generation, wait) {
 	if (wait === Infinity || generation.asks) return;
 	generation.asks = true;
 	setTimer(() => {
-		generation.asks = false;
 		const crdt = rec.platform?.crdt;
 		if (rec.generations.get(topic) !== generation || typeof crdt?.requestSync !== 'function' || _writesEnded()) return;
 		// The coordinator reports a failed send by itself.
@@ -541,9 +540,22 @@ function _retireDoc(rec, name, erased = false) {
 	const generation = rec.generations?.get(name);
 	rec.generations?.delete(name);
 	const dropped = rec.authority.drop(name);
-	// Pages that have an erased document open discard their copy and sync again.
-	if (erased && generation) for (const { ws, mounts } of generation.slots) for (const mountId of mounts) _sendErased(rec, ws, name, mountId);
+	const slots = rec.lost?.get(name) ?? new Set();
+	if (generation) for (const slot of generation.slots) { slots.add(slot); slot.generation.slots = slots; }
+	// Pages that have an erased document open discard their copy and sync again,
+	// also when the store has lost it before.
+	if (erased) {
+		rec.lost?.delete(name);
+		for (const { ws, mounts } of slots) for (const mountId of mounts) _sendErased(rec, ws, name, mountId);
+	} else if (slots.size > 0) (rec.lost ??= new Map()).set(name, slots);
 	return dropped;
+}
+
+/** @param {any} held */
+function _dropSlot(held) {
+	const { rec, name, generation } = held;
+	generation.slots.delete(held);
+	if (generation.slots.size === 0 && rec.lost?.get(name) === generation.slots) rec.lost.delete(name);
 }
 
 const ERASED = 'Reopen the document after erasure';
@@ -562,7 +574,7 @@ function _crdtRelease(rec, ws, name) {
 	if (docs) docs.delete(rec.key + '\u0000' + name);
 	const acc = rec.accessByWs.get(ws);
 	if (acc) acc.delete(name);
-	held?.generation.slots.delete(held);
+	if (held) _dropSlot(held);
 	if (held && rec.generations.get(name) === held.generation) {
 		releaseGeneration(rec, name, held.generation);
 		rec.authority.release(name);
@@ -689,7 +701,7 @@ export function _drainCrdtOnClose(ws) {
 		const { rec, name, generation } = held;
 		const acc = rec.accessByWs.get(ws);
 		if (acc) acc.delete(name);
-		generation.slots.delete(held);
+		_dropSlot(held);
 		if (rec.generations.get(name) === generation) {
 			releaseGeneration(rec, name, generation);
 			rec.authority.release(name);
@@ -1553,6 +1565,7 @@ export function _crdtRegister(kind, config) {
 			// copy and brings it back with its next connection.
 			if (!blank && syncedAt !== null && heldAtStart.mounts.has(mountId)) throw new LiveError('UNAVAILABLE', ERASED);
 			docs.delete(wsKey);
+			_dropSlot(heldAtStart);
 			rec.accessByWs.get(ctx.ws)?.delete(name);
 			heldAtStart = undefined;
 		}

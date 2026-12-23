@@ -413,6 +413,18 @@ it('keeps what was typed into a large document that is erased while it loads', a
 	await expect.poll(() => text(board.stored())).toBe('draft');
 }, 20_000);
 
+it('also leaves an idle page whose document the store has lost before', async () => {
+	const board = setup('admissionStore');
+	const { bob, ann } = await written(board);
+	board.lose();
+	await ann.type(' and more');
+	await sleep(200);
+	expect({ text: bob.text, stored: board.stored() }).toEqual({ text: 'secret', stored: undefined });
+	await board.erase();
+	await expect.poll(() => bob.text).toBe('');
+	await clean(board);
+});
+
 it('leaves the copy in a page alone when only the store lost the document', async () => {
 	const board = setup('admissionStore');
 	const { bob } = await written(board);

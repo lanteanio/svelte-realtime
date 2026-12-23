@@ -105,7 +105,7 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 		if (!Array.isArray(pending)) throw unanswered();
 		const owed = new Set(pending.map(intent => intent.id));
 		// A lost record reply can leave a completed entry in memory.
-		for (const id of progress.keys()) if (!owed.has(id)) progress.delete(id);
+		for (const id of progress.keys()) if (!owed.has(id)) { progress.get(id).open?.(); progress.delete(id); }
 		let failed;
 		for (const intent of pending) {
 			if (closing) throw incomplete();
@@ -176,6 +176,7 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 		try {
 			await running?.catch(() => {});
 			await Promise.all(Array.from(progress.values(), state => state.applying));
+			for (const state of progress.values()) state.open?.();
 			await store.leave(worker, incarnation);
 		} finally {
 			if (current === member) current = undefined;
