@@ -25,7 +25,7 @@ Use `configure()` on the client to react to WebSocket connection state changes.
 </script>
 ```
 
-Call `configure()` once at app startup. `onConnect` fires when the connection opens: the first time when `configure()` ran before the socket opened, and after every reconnect. In a hidden tab the first `onConnect` waits until the tab becomes visible. A reconnect while the tab is hidden fires `onConnect` at once and sends queued offline calls in the background. Hiding or showing the tab over the same socket fires nothing.
+Call `configure()` once at app startup. `onConnect` fires when the connection opens: the first time, if `configure()` ran before that, and after every reconnect. In a hidden tab the first `onConnect` waits until the tab is shown. A reconnect in a hidden tab fires it at once and sends the calls of the [offline queue](offline-queue.md). Hiding or showing a tab whose socket stays open fires nothing.
 
 | Option | Description |
 |---|---|

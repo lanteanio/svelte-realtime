@@ -250,12 +250,14 @@ export function configure(config) {
 		const conn = _conn();
 		_configListenerAttached = true;
 		let awaitingFirstOpen = true;
+		let hasBeenUp = false;
 		/** @type {string | null} */
 		let prevStatus = null;
 		conn.status.subscribe((s) => {
 			const prev = prevStatus;
 			prevStatus = s;
 			if (prev === null) {
+				hasBeenUp = s === 'open' || s === 'suspended';
 				awaitingFirstOpen = s !== 'open';
 				if (s === 'disconnected' || s === 'failed') clientState.isOffline = true;
 				return;
@@ -268,12 +270,15 @@ export function configure(config) {
 				const notify = s === 'open'
 					? awaitingFirstOpen || prev !== 'suspended' || recovered
 					: !awaitingFirstOpen && recovered;
+				hasBeenUp = true;
 				if (s === 'open') awaitingFirstOpen = false;
 				clientState.isOffline = false;
 				if (notify) _callConnectionHook('onConnect');
 				if (_OFFLINE_BUILD && (notify || recovered)) _drainOfflineQueue();
 			} else if (s === 'disconnected' || s === 'failed') {
-				awaitingFirstOpen = false;
+				// A failed attempt before any socket came up still waits for the
+				// first visible open.
+				if (hasBeenUp) awaitingFirstOpen = false;
 				clientState.isOffline = true;
 				_cancelRedrain();
 				_callConnectionHook('onDisconnect');
