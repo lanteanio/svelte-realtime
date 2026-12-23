@@ -733,7 +733,7 @@ const _liveForget = async function forget(userId, opts) {
 	if (coordinate) {
 		_enterInFlight();
 		try {
-			const result = await _coordinateForget({ userId, tenantId, cascade }, _sharedSteps());
+			const result = await _coordinateForget({ userId, tenantId, cascade }, _sharedSteps(), _documentNames(tenantId, cascade));
 			const at = wallEpoch();
 			_notifyForget(onForget, userIdHash, tenantId, cascade, result, at);
 			return { ok: true, at, ...result };

@@ -33,15 +33,21 @@ const running = new Map();
 /** @param {string} name */
 const digest = (name) => createHash('sha256').update('document-erasure:' + name).digest('base64url');
 
-/** @param {string} key @param {DocErasure} erasure */
+/**
+ * A later erasure always ends later too, also when the clock of the server
+ * that asked for the one before was ahead: pages that synced in between hold
+ * what it erases.
+ * @param {string} key @param {DocErasure} erasure
+ */
 function remember(key, { at, all, until }) {
-	const known = erasures.get(key);
+	const known = erasures.get(key) ?? { at: 0, all: 0, until: 0 };
 	erasures.delete(key);
-	erasures.set(key, { at: Math.max(at, known?.at ?? 0), all: Math.max(all, known?.all ?? 0), until: Math.max(until, known?.until ?? 0) });
+	erasures.set(key, { at: Math.max(at, known.at), all: Math.max(all, known.all), until: Math.max(until, at > known.at ? known.until + 1 : known.until) });
 	if (erasures.size <= MAX_ERASURES) return;
 	const [oldest, forgotten] = /** @type {[string, DocErasure]} */ (erasures.entries().next().value);
 	erasures.delete(oldest);
-	if (!shared) floor = Math.max(floor, forgotten.until);
+	// The shared store has the others.
+	if (!shared || forgotten.at !== forgotten.all) floor = Math.max(floor, forgotten.until);
 }
 
 /** The last erasure of a document that this worker knows of, with times 0 for none. @param {string} name @returns {DocErasure} */
@@ -63,10 +69,26 @@ export const sharesDocErasures = () => shared !== null;
  * @param {number} [requested] when every worker was asked to do it, omitted for an erasure of this worker alone
  */
 export async function markDocsErased(names, requested) {
-	const at = requested ?? wallEpoch(), until = Math.max(at + MARGIN_MS, wallEpoch());
-	const keys = names.map(digest);
-	for (const key of keys) remember(key, { at, all: requested ?? 0, until });
-	if (shared && requested !== undefined && keys.length > 0 && await shared.markErased(keys, { at, until }) !== true) throw new Error('Document erasure was not recorded');
+	const untilFrom = (/** @type {number} */ at) => Math.max(at + MARGIN_MS, wallEpoch());
+	if (requested === undefined) {
+		for (const name of names) {
+			const at = nextAfter(name);
+			remember(digest(name), { at, all: 0, until: untilFrom(at) });
+		}
+		return;
+	}
+	const keys = names.map(digest), until = untilFrom(requested);
+	for (const key of keys) remember(key, { at: requested, all: requested, until });
+	if (shared && keys.length > 0 && await shared.markErased(keys, { at: requested, until }) !== true) throw new Error('Document erasure was not recorded');
+}
+
+/** A time for a new erasure, later than the last one. @param {string} name */
+const nextAfter = (name) => Math.max(wallEpoch(), lastErasure(name).at + 1);
+
+/** One time for an erasure of these documents on every worker. @param {string[]} names */
+export async function newErasureTime(names) {
+	if (shared) await Promise.all(names.map(learnDocErasure));
+	return names.reduce((at, name) => Math.max(at, nextAfter(name)), wallEpoch());
 }
 
 /** Resolves with undefined when `work` takes too long. @template T @param {Promise<T>} work @returns {Promise<T | undefined>} */
@@ -102,14 +124,15 @@ export function isBeforeErasure(name, synced, blank) {
 }
 
 /**
- * Whether content from a peer can be from before an erasure: the peer has not
- * dropped the document yet. After an erasure of single workers the peer may
- * never do so, or have started later and not know, so that is believed for a
- * while only.
+ * For how many milliseconds content from a peer may be from before an
+ * erasure, because the peer has not dropped the document yet. After an
+ * erasure of single workers the peer may never do so, or have started later
+ * and not know, so that is assumed for a while only.
  * @param {DocErasure} here @param {number} there the last erasure the replica of the peer comes after
  */
-export function mayPredateErasure(here, there) {
-	return there < here.at && ((shared !== null && there < here.all) || wallEpoch() < here.at + MARGIN_MS);
+export function distrustFor(here, there) {
+	if (there >= here.at) return 0;
+	return shared !== null && there < here.all ? Infinity : Math.max(0, here.at + MARGIN_MS - wallEpoch());
 }
 
 /** Keep documents closed on this worker until the returned function is called. @param {string[]} names */

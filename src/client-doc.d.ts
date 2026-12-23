@@ -138,7 +138,7 @@ export function _acquireDoc(
 		syncDoc: (
 			stateVector: number[],
 			mountId: number,
-			callSync: (stateVector: number[] | null, mountId: number, part?: { token: string; part: number }) => Promise<any>
+			callSync: (stateVector: number[] | null, mountId: number, part?: { token: string; part: number }, syncedAt?: number | null) => Promise<any>
 		) => Promise<any>
 	) => unknown,
 	status?: Readable<string>

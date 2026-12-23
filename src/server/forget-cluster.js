@@ -1,10 +1,10 @@
 import { workerData } from 'node:worker_threads';
-import { randomUuid, setTimer, clearTimer, monotonicNow, wallEpoch } from '../shared/runtime.js';
+import { randomUuid, setTimer, clearTimer, monotonicNow } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { _setForgetClusterActive, _issueAggregateErasure } from './aggregate-generation.js';
 import { _currentEvaluation, _isShuttingDown, _isViteDev, _onRelease } from './lifecycle.js';
 import { _endDocWrites } from './crdt.js';
-import { shareDocErasures } from './doc-erasure.js';
+import { newErasureTime, shareDocErasures } from './doc-erasure.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 
 const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
@@ -242,7 +242,7 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 	}
 }
 
-export async function _coordinateForget(run, shared) {
+export async function _coordinateForget(run, shared, documents) {
 	const member = current;
 	if (!member?.ready) {
 		throw incomplete(undefined, undefined, left
@@ -252,7 +252,6 @@ export async function _coordinateForget(run, shared) {
 	const { worker, store, slots, incarnation, timeoutMs, pollIntervalMs } = member;
 	const id = randomUuid();
 	let workers = Object.fromEntries(slots.map(slot => [slot, { status: 'pending' }]));
-	run.at = wallEpoch();
 	try { run.cascade = snapshot(run.cascade); }
 	catch { throw new LiveError('INVALID_REQUEST', 'live.forget: cluster cascade must contain only JSON data'); }
 	const deadline = monotonicNow() + timeoutMs;
@@ -260,6 +259,7 @@ export async function _coordinateForget(run, shared) {
 	try {
 		const token = await bounded(_issueAggregateErasure(), remaining());
 		if (token) run.aggregateErasure = token;
+		run.at = await bounded(newErasureTime(documents), remaining());
 		if (!member.ready || !remaining()) throw incomplete();
 		if (await bounded(store.begin(worker, incarnation, { id, origin: worker, run, shared }), remaining()) !== true) throw incomplete();
 		let local = member.drain().catch(() => {});

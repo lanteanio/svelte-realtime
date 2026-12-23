@@ -135,7 +135,12 @@ describe.skipIf(!url)('durable Redis cluster erasure', () => {
 		const [one, two, never] = [...'abc'].map(letter => letter.repeat(43));
 		expect(await store.markErased([one, two], { at: 5, until: 1_800_000_060_000 })).toBe(true);
 		await Promise.all([store.markErased([one], { at: 9, until: 10 }), other.markErased([one], { at: 7, until: 1_800_000_060_001 })]);
-		expect(await other.erasure(one)).toEqual({ at: 9, until: 1_800_000_060_001 });
+		const { at, until } = await other.erasure(one);
+		expect([at, until >= 1_800_000_060_001 && until <= 1_800_000_060_003]).toEqual([9, true]);
+		await store.markErased([one], { at: 9, until: 12 });
+		expect(await other.erasure(one)).toEqual({ at: 9, until });
+		await store.markErased([one], { at: 10, until: 12 });
+		expect(await other.erasure(one)).toEqual({ at: 10, until: until + 1 });
 		expect(await other.erasure(two)).toEqual({ at: 5, until: 1_800_000_060_000 });
 		expect(await other.erasure(never)).toBeNull();
 		const many = Array.from({ length: 1201 }, (_, i) => String(i).padStart(43, '0'));

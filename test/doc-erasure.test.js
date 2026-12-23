@@ -3,8 +3,10 @@
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
-import { live, configureForget, setOperationalEventSink, _resetCrdt } from '../src/server.js';
-import { isBeforeErasure, lastErasure, learnDocErasure, markDocsErased, mayPredateErasure, shareDocErasures, syncTime } from '../src/server/doc-erasure.js';
+import { live, configureForget, setOperationalEventSink, _prepareHmr, _resetCrdt } from '../src/server.js';
+import { _drainCrdtOnClose, _purgeCrdtDocs } from '../src/server/crdt.js';
+import { isBeforeErasure, lastErasure, learnDocErasure, markDocsErased, distrustFor, newErasureTime, shareDocErasures, syncTime } from '../src/server/doc-erasure.js';
+import { _closedWs } from '../src/server/state.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
@@ -39,7 +41,30 @@ it('refuses copies up to a minute after the erasure, and none that was synced he
 it('never moves an erasure back', async () => {
 	await markDocsErased(['a'], START + 5);
 	await markDocsErased(['a'], START);
+	await markDocsErased(['a'], START + 5);
 	expect(lastErasure('a')).toEqual({ at: START + 5, all: START + 5, until: START + 5 + MINUTE });
+	// A worker that comes to it late may have synced pages until now.
+	await markDocsErased(['b'], START - 5 * MINUTE);
+	expect(lastErasure('b').until).toBe(START);
+});
+
+it.each([false, true])('refuses pages from between two erasures when the first server was ahead (shared store: %s)', async (shares) => {
+	const store = memory();
+	if (shares) shareDocErasures(store);
+	now += 30_000;
+	await markDocsErased(['a'], shares ? await newErasureTime(['a', 'b']) : undefined);
+	const between = syncTime('a');
+	now -= 29_000;
+	expect(isBeforeErasure('a', between, false)).toBe(false);
+	if (shares) {
+		const again = await newErasureTime(['b', 'a']);
+		expect(again).toBe(START + 30_001);
+		expect(await newErasureTime(['b'])).toBe(now);
+		// Every worker marks it once.
+		for (let worker = 0; worker < 3; worker++) await markDocsErased(['a'], again);
+	} else await markDocsErased(['a'], undefined);
+	expect(isBeforeErasure('a', between, false)).toBe(true);
+	expect(lastErasure('a')).toMatchObject({ at: START + 30_001, until: START + 30_001 + MINUTE });
 });
 
 it('forgets no erasure silently when there are too many', async () => {
@@ -56,6 +81,15 @@ it('asks the shared store for what it forgot or never saw', async () => {
 	const store = memory();
 	shareDocErasures(store);
 	const names = Array.from({ length: 50_001 }, (_, i) => 'doc' + i);
+	await markDocsErased(['here'], undefined);
+	expect(store.markErased).not.toHaveBeenCalled();
+	await markDocsErased(names.slice(0, 49_999), START);
+	expect(isBeforeErasure('other', START, false)).toBe(false);
+	// The store does not have what this worker erased for itself.
+	await markDocsErased(names.slice(49_999), START);
+	expect(isBeforeErasure('here', START, false)).toBe(true);
+	_resetCrdt();
+	shareDocErasures(store);
 	await markDocsErased(names, START);
 	expect(isBeforeErasure('other', START, false)).toBe(false);
 	expect(isBeforeErasure('doc0', START, false)).toBe(false);
@@ -78,20 +112,116 @@ it('asks the shared store for what it forgot or never saw', async () => {
 it('believes a peer that has not dropped the document only when it never will', async () => {
 	await markDocsErased(['a'], undefined);
 	const alone = lastErasure('a');
-	expect([mayPredateErasure(alone, 0), mayPredateErasure(alone, START), mayPredateErasure(alone, START + 1), mayPredateErasure(lastErasure('b'), START)]).toEqual([true, false, false, false]);
+	now += 1000;
+	expect([0, START, START + 1].map(at => distrustFor(alone, at))).toEqual([MINUTE - 1000, 0, 0]);
+	expect(distrustFor(lastErasure('b'), START)).toBe(0);
 	now += MINUTE;
-	expect(mayPredateErasure(alone, 0)).toBe(false);
+	expect(distrustFor(alone, 0)).toBe(0);
 
 	shareDocErasures(memory());
 	await markDocsErased(['c'], now);
 	const cluster = lastErasure('c');
 	now += 60 * MINUTE;
-	expect([mayPredateErasure(cluster, 0), mayPredateErasure(cluster, cluster.at)]).toEqual([true, false]);
+	expect([0, cluster.at].map(at => distrustFor(cluster, at))).toEqual([Infinity, 0]);
 	// Each worker erases for itself later on: the peer has another time for it.
 	await markDocsErased(['c'], undefined);
 	const both = lastErasure('c');
 	now += MINUTE;
-	expect([mayPredateErasure(both, 0), mayPredateErasure(both, cluster.at)]).toEqual([true, false]);
+	expect([0, cluster.at].map(at => distrustFor(both, at))).toEqual([Infinity, 0]);
+});
+
+const EMPTY = [0];
+const visitor = (platform, id) => ({ platform, ws: mockWs({ id }), user: { id }, abortSignal: new AbortController().signal });
+const erase = (...crdt) => live.forget('ann', { tenantId: null, cascade: { crdt } });
+
+it('tells each page once, and none that has closed the document or its connection', async () => {
+	const board = live.doc({ topic: (_ctx, id) => 'board' + id, topicArgs: 1, guard: () => true });
+	const platform = mockPlatform();
+	const [ann, bob, eve] = ['ann', 'bob', 'eve'].map(id => visitor(platform, id));
+	for (const [who, mount] of [[ann, 1], [ann, 2], [ann, 3], [bob, 1], [eve, 1]]) await board.__docSync(who, '1', EMPTY, mount);
+	await board.__docSync(ann, '1', EMPTY, 1);
+	await board.__docClose(ann, '1', 3);
+	await board.__docClose(eve, '1', 1);
+	_drainCrdtOnClose(bob.ws);
+	await erase('board1');
+	expect(platform.sent.map(({ ws, data }) => [ws === ann.ws, data.mountId])).toEqual([[true, 1], [true, 2]]);
+	// Open again, only the new mount is told.
+	platform.sent.length = 0;
+	await board.__docSync(ann, '1', EMPTY, 4);
+	await erase('board1');
+	expect(platform.sent.map(({ data }) => data.mountId)).toEqual([4]);
+});
+
+it('fails the erasure when the shared store does not take it, and does not repeat it for new content', async () => {
+	const store = memory();
+	shareDocErasures(store);
+	const board = live.doc({ topic: 'board', guard: () => true });
+	await board.__docSync(visitor(mockPlatform(), 'ann'), EMPTY, 1);
+	store.markErased.mockRejectedValueOnce(new Error('down'));
+	await expect(_purgeCrdtDocs(['board'], undefined, undefined, START)).rejects.toThrow('down');
+	expect(await _purgeCrdtDocs(['board'], undefined, undefined, START)).toBe(0);
+
+	const holders = { done: new Set(), failed: new Set(), never: new Set(), known: new Set(), scoped: false };
+	await _purgeCrdtDocs(['board'], holders, undefined, START + 1);
+	store.markErased.mockClear();
+	await _purgeCrdtDocs(['board'], { ...holders, scoped: true }, undefined, START + 2);
+	expect(store.markErased).not.toHaveBeenCalled();
+});
+
+it.each([
+	['mount', (board, ann) => board.__docClose(ann, 1), 'Document mount closed during sync'],
+	['connection', (_board, ann) => { _closedWs.add(ann.ws); }, 'WebSocket closed during document sync'],
+	['declaration', () => { _prepareHmr(); live.doc({ topic: 'board', guard: () => true }); }, 'Document declaration changed; retry sync']
+])('opens nothing for a %s that ended while the shared store was asked', async (_what, end, message) => {
+	const store = memory(), answer = Promise.withResolvers();
+	store.erasure.mockReturnValue(answer.promise);
+	shareDocErasures(store);
+	const load = vi.fn(() => null);
+	const board = live.doc({ topic: 'board', guard: () => true, persist: { load, store() {} } });
+	const ann = visitor(mockPlatform(), 'ann');
+	const synced = board.__docSync(ann, EMPTY, 1).catch(error => error.message);
+	await expect.poll(() => store.erasure.mock.calls.length).toBe(1);
+	await end(board, ann);
+	answer.resolve(null);
+	expect(await synced).toBe(message);
+	expect(load).not.toHaveBeenCalled();
+});
+
+it('asks the other workers again for what it did not believe after an erasure of each worker for itself', async () => {
+	vi.useFakeTimers();
+	try {
+		const relay = { onMessage: vi.fn(), relayUpdate: vi.fn(), requestSync: vi.fn(), sendSyncReply: vi.fn() };
+		const platform = Object.assign(mockPlatform(), { crdt: relay });
+		const board = live.doc({ topic: 'board', guard: () => true, persist: { load: () => null, store() {} } });
+		const ann = visitor(platform, 'ann');
+		await board.__docSync(ann, EMPTY, 1);
+		const [key] = relay.requestSync.mock.calls[0];
+		await erase('board');
+		await board.__docSync(ann, EMPTY, 1);
+		const [tagged] = relay.requestSync.mock.calls[1];
+		expect(tagged).toBe('\0' + START + '\0' + key);
+		const [{ hasTopic, onUpdate, onSyncRequest, onSyncReply }] = relay.onMessage.mock.calls[0];
+		const doc = new Y.Doc();
+		doc.getMap('root').set('from', 'peer');
+		const content = Array.from(Y.encodeStateAsUpdate(doc));
+		const read = async () => {
+			const seen = new Y.Doc();
+			Y.applyUpdate(seen, Buffer.from((await board.__docSync(ann, EMPTY, 1)).diff, 'base64'));
+			return seen.getMap('root').toJSON();
+		};
+		onUpdate(key, 'board', content);
+		onSyncReply(key, 'board', content);
+		expect(await read()).toEqual({});
+		expect([key, tagged, '\0' + (START + 1) + '\0' + key].map(asked => hasTopic(asked, 'board'))).toEqual([false, true, false]);
+		now += MINUTE;
+		await vi.advanceTimersByTimeAsync(MINUTE);
+		expect(relay.requestSync.mock.calls.slice(2)).toEqual([[tagged, 'board', expect.anything()]]);
+		onSyncReply(key, 'board', content);
+		expect(await read()).toEqual({ from: 'peer' });
+		// A worker that has dropped it later gets the content under the name it has here, and will not take it.
+		onSyncRequest('\0' + (START + 1) + '\0' + key, 'board', EMPTY, 'other');
+		expect(relay.sendSyncReply.mock.calls.map(([name]) => name)).toEqual([tagged]);
+	} finally { vi.useRealTimers(); }
 });
 
 it('opens an empty page but keeps a copy waiting while the shared store fails', async () => {

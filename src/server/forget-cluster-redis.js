@@ -117,7 +117,7 @@ end
 return {'ok'}
 `;
 
-// Neither time of a document ever goes back.
+// Neither time of a document ever goes back, and a later erasure ends later.
 const MARK = `
 for i = 3, #ARGV do
   local known = redis.call('HGET', KEYS[1], ARGV[i])
@@ -125,7 +125,9 @@ for i = 3, #ARGV do
   if known then
     local a, u = known:match('^(%d+) (%d+)$')
     if not a then return redis.error_reply('FORGET_CLUSTER invalid document erasure') end
-    at, till = math.max(at, tonumber(a)), math.max(till, tonumber(u))
+    a, u = tonumber(a), tonumber(u)
+    if at > a then u = u + 1 end
+    at, till = math.max(at, a), math.max(till, u)
   end
   redis.call('HSET', KEYS[1], ARGV[i], string.format('%.0f %.0f', at, till))
 end

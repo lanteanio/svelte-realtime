@@ -23,6 +23,7 @@ const { createTestServer } = await import('svelte-adapter-uws/testing');
 const { connect } = await import('svelte-adapter-uws/client');
 const { createCrdtChannel } = await import('svelte-adapter-uws/plugins/crdt/channel');
 const { live, realtime, configureForget, __register, _prepareHmr, _resetCrdt } = await import('../src/server.js');
+const { shareDocErasures } = await import('../src/server/doc-erasure.js');
 const { __rpc, status } = await import('../src/client.js');
 const { _generateClientStubs } = await import('../src/vite/codegen-client.js');
 
@@ -116,7 +117,8 @@ function setup(kind = 'persist', options = {}) {
 	const client = generatedClient(prefix);
 	const topic = (id = 'd') => prefix + ':' + id;
 	return {
-		declare, topic,
+		client, declare, topic,
+		lose: (id) => stored.delete(topic(id)),
 		stored: (id) => stored.get(topic(id)),
 		/** The document in the page. */
 		async open(id = 'd') {
@@ -351,22 +353,75 @@ it('tells nobody about an erasure who may not open the document', async () => {
 	expect(stranger.refusals()).toEqual([]);
 });
 
-it('opens only after the erasure has deleted the stored copy', async () => {
+it.each(['before', 'after'])('opens only after the erasure has deleted the stored copy, when it begins %s the sync', async (order) => {
 	const board = setup();
-	const { bob } = await written(board);
+	const { bob, ann } = await written(board);
 	const deleting = Promise.withResolvers(), started = Promise.withResolvers();
 	let deleted = false;
+	const reader = await board.visit();
+	const asked = Promise.withResolvers(), answer = Promise.withResolvers();
+	let early;
+	if (order === 'after') {
+		bob.doc.destroy();
+		ann.ws.close();
+		await sleep(100);
+		shareDocErasures({ markErased: async () => true, erasure: () => { asked.resolve(); return answer.promise; } });
+		early = reader.sync();
+		await asked.promise;
+	}
 	configureForget({ store: { async purgeUser() { started.resolve(); await deleting.promise; deleted = true; return 1; } } });
 	const erased = live.forget('ann', { tenantId: null, cascade: { crdt: [board.topic()] } });
 	await started.promise;
-	const reader = await board.visit();
+	answer.resolve(null);
 	let answered = false;
-	const synced = reader.sync().then((reply) => { answered = true; return reply; });
+	const synced = (early ?? reader.sync()).then((reply) => { answered = true; return reply; });
 	await sleep(100);
 	expect({ answered, deleted }).toEqual({ answered: false, deleted: false });
 	deleting.resolve();
 	expect(await synced).toMatchObject({ ok: true });
 	expect(deleted).toBe(true);
 	await erased;
-	await expect.poll(() => bob.doc.synced).toBe(true);
+	if (order === 'before') await expect.poll(() => bob.doc.synced).toBe(true);
 });
+
+it('keeps what was typed into a large document that is erased while it loads', async () => {
+	const board = setup('persist', { maxDocumentBytes: 4_000_000 });
+	const ann = await board.visit();
+	await ann.sync();
+	for (let i = 0; i < 45; i++) {
+		const before = Y.encodeStateVector(ann.doc);
+		ann.doc.getText('body').insert(0, 'x'.repeat(30_000));
+		await ann.call('update', Array.from(Y.encodeStateAsUpdate(ann.doc, before)), 1);
+	}
+	await expect.poll(() => text(board.stored()).length).toBe(1_350_000);
+	const loading = Promise.withResolvers(), erased = Promise.withResolvers();
+	lossy.link.inbound = (event, deliver) => {
+		if (typeof event.data !== 'string' || !event.data.includes('"part":1')) return deliver();
+		lossy.link.inbound = null;
+		loading.resolve();
+		void erased.promise.then(() => deliver({ data: event.data.replace('"part":1', '"part":9') }));
+	};
+	const doc = board.client.doc('d');
+	opened.push(() => doc.destroy());
+	const body = doc.text('body');
+	body.insert(0, 'draft');
+	await loading.promise;
+	await board.erase();
+	erased.resolve();
+	await expect.poll(() => doc.synced, { timeout: 5000 }).toBe(true);
+	expect(body.value).toBe('draft');
+	await expect.poll(() => text(board.stored())).toBe('draft');
+}, 20_000);
+
+it('leaves the copy in a page alone when only the store lost the document', async () => {
+	const board = setup('admissionStore');
+	const { bob } = await written(board);
+	board.lose();
+	bob.type(' and mine');
+	await sleep(1500);
+	expect({ text: bob.text, refusal: bob.doc.lastRefusal }).toEqual({ text: 'secret and mine', refusal: null });
+	page.simulateOffline();
+	await sleep(100);
+	await online(bob);
+	await expect.poll(() => text(board.stored())).toBe('secret and mine');
+}, 20_000);
