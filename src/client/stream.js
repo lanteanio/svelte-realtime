@@ -2037,6 +2037,18 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	/**
+	 * The rows of an event that replaces the list. The array belongs to whoever
+	 * made the event, and another store on the topic gets the same one. Later
+	 * events edit the list in place, so they need an array of their own.
+	 * @param {any} data
+	 * @param {any} index
+	 */
+	function _ownRows(data, index) {
+		const rows = _prepareAndIndex(data, index, true);
+		return rows === data && merge !== 'set' && Array.isArray(rows) ? rows.slice() : rows;
+	}
+
+	/**
 	 * Rebuild a (value, index) pair using the closure's merge / key.
 	 * @param {any} value
 	 * @param {any} index
@@ -2423,7 +2435,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 		if (event === 'refreshed') {
 			if (!local) max = _configuredMax;
-			value = _prepareAndIndex(data, index, true);
+			value = _ownRows(data, index);
 			if (!local) _presenceSeeded.clear();
 			return { value, replaced: true, modified: true };
 		}
@@ -2435,12 +2447,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			return { value: modified ? rows : value, replaced: false, modified };
 		} else if (merge === 'latest') {
 			if (!Array.isArray(value)) value = [];
+			const replaced = max > 0 && value.length >= max;
+			if (replaced) value = value.slice(value.length - max + 1);
 			value.push(data);
-			if (value.length > max) {
-				value = value.slice(-max);
-				return { value, replaced: true, modified: true };
-			}
-			return { value, replaced: false, modified: true };
+			return { value, replaced, modified: true };
 		} else if (merge === 'presence') {
 			if (event !== 'set' && (data == null || typeof data !== 'object' || data.key === undefined)) {
 				_warnMissingKey();
@@ -2539,7 +2549,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					_presenceFieldOrder.clear();
 					_presenceSeeded.clear();
 				}
-				value = _prepareAndIndex(data, index, true);
+				value = _ownRows(data, index);
 				return { value, replaced: true, modified: true };
 			}
 			const limited = max && value.length > max ? _limitRows(value) : value;
@@ -2571,7 +2581,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				}
 			} else if (event === 'set') {
 				if (!local) _cursorOrder.clear();
-				value = _prepareAndIndex(data, index, true);
+				value = _ownRows(data, index);
 				return { value, replaced: true, modified: true };
 			}
 			const limited = max && value.length > max ? _limitRows(value) : value;
@@ -2640,13 +2650,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					if (!result.modified) return null;
 					base.value = result.value;
 					const row = base.value[base.index.get(rowKey)];
-					const visible = frame ? _frameValue : currentValue.slice();
+					const visible = frame ? _frameValue : currentValue;
 					if (slot === undefined) {
 						rollback.row(envelope.event, rowKey);
 						_index.set(rowKey, visible.length);
 						visible.push(row);
 					} else visible[slot] = row;
-					if (!frame) currentValue = visible;
 					return true;
 				}
 				// A server update can confirm a row introduced by a local create,
@@ -2815,10 +2824,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (frame) {
 			if (result.replaced) _frameDeletes.count = 0;
 			_latestHead = 0;
-			// A replacement supplied by a caller can itself be a published
-			// snapshot. Later keyed or append events in this batch mutate it.
-			const borrowed = result.replaced && merge !== 'set' && (envelope.event === 'refreshed' || envelope.event === 'set');
-			_frameValue = borrowed && Array.isArray(result.value) ? result.value.slice() : result.value;
+			_frameValue = result.value;
 		} else currentValue = result.value;
 		if (!result.modified) return null;
 		return result.replaced;
@@ -3307,6 +3313,13 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** @param {boolean} reporting */
 	function _publishFrame(reporting) {
 		_foldCursorFrames();
+		if (!_takeFrame()) return;
+		if (_optimisticQueue.length > 0) _recomputeDisplay(reporting);
+		else _publish(reporting);
+	}
+
+	/** Make the rows of the frame the current ones. @returns {boolean} whether anything has changed */
+	function _takeFrame() {
 		const changed = _frameChanged;
 		if (changed && _optimisticQueue.length === 0) {
 			if (_frameDeletes.count && Array.isArray(_frameValue)) _compactCrud(_frameValue, _index, _frameDeletes);
@@ -3323,9 +3336,21 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_framePage = undefined;
 			_replacePage(page);
 		}
-		if (!changed) return;
-		if (_optimisticQueue.length > 0) _recomputeDisplay(reporting);
-		else _publish(reporting);
+		return changed;
+	}
+
+	/**
+	 * Apply the events of an answer, or those that waited for it, like the events
+	 * of one frame. The caller publishes the result.
+	 * @param {Iterable<any>} events
+	 */
+	function _applyBatch(events) {
+		_beginFrame();
+		try {
+			for (const envelope of events) if (_applyMerge(envelope, true) !== null) _frameChanged = true;
+		} finally {
+			_takeFrame();
+		}
 	}
 
 	/** @param {{ event: string, data: any }} envelope */
@@ -3391,18 +3416,36 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (_useRAF && (_frameCount || _cursorFrames !== null)) _applyWaitingFrames(true);
 	}
 
+	/** The unpublished copy that `_applyNow` edits. @type {any[] | null} */
+	let _edited = null;
+
 	/**
 	 * Apply one event to the store and publish.
 	 * @param {{ event: string, data: any }} envelope
 	 * @param {any} [manual] - the rollback state for an immediate local edit
 	 */
 	function _applyNow(envelope, manual = null) {
-		const replaced = _applyMerge(envelope, false, manual);
-		if (replaced === null) return;
+		const shown = currentValue;
+		// A getter in the data can make another edit, which continues on the copy.
+		const isNested = _edited !== null && shown === _edited;
+		// The page can keep the array it was given, so an edit takes a copy. These
+		// events make a new array anyway.
+		const copy = !isNested && _optimisticQueue.length === 0 && Array.isArray(shown) && merge !== 'set' && envelope.event !== 'refreshed'
+			&& !(merge === 'latest' && max > 0 && shown.length >= max) ? shown.slice() : null;
+		if (copy) currentValue = _edited = copy;
+		let changed = false;
+		try { changed = _applyMerge(envelope, false, manual) !== null; }
+		finally {
+			if (copy) {
+				_edited = null;
+				if (!changed && currentValue === copy) currentValue = shown;
+			}
+		}
+		if (!changed) return;
+		if (isNested && Array.isArray(currentValue)) currentValue = currentValue.slice();
 		if (_optimisticQueue.length > 0) {
 			_recomputeDisplay();
 		} else {
-			if (!replaced && Array.isArray(currentValue)) currentValue = currentValue.slice();
 			store.set(currentValue);
 			_recordHistory();
 		}
@@ -3769,10 +3812,13 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** Put the rows back if hydrate() was given this fallback. @param {any} fallback */
 	function _restoreReplaced(fallback) {
 		if (!_replaced) return;
-		const { given, value, hasMore, cursor, later, undo, running } = _replaced;
+		const { given, hasMore, cursor, later, undo, running } = _replaced;
+		let { value } = _replaced;
 		_replaced = null;
 		// The `data` of a page is missing on a fallback that is not one.
 		if (given !== undefined && !sameData(given, _prepareRows(fallback))) return;
+		// The page has shown this array.
+		if (Array.isArray(value)) value = value.slice();
 		if (_optimisticQueue.length > 0) {
 			_serverValue = _prepareAndIndex(value, /** @type {Map<any, number>} */ (_serverIndex));
 			_serverChangedInQueue = true;
@@ -3889,15 +3935,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (buffer.length === 0) return;
 		// The page has them now, so a later local change comes after them.
 		if (_replaced !== null) _replaced.waiting = 0;
-		for (const evt of buffer) {
-			if (_applicationSeq !== undefined && evt.seq !== undefined && !_acceptApplication(evt)) continue;
-			_applyMerge(evt);
-		}
+		_applyBatch(buffer.filter(evt => _applicationSeq === undefined || evt.seq === undefined || _acceptApplication(evt)));
 		if (_optimisticQueue.length > 0) _recomputeDisplay();
-		else {
-			if (Array.isArray(currentValue)) currentValue = currentValue.slice();
-			store.set(currentValue);
-		}
+		else store.set(currentValue);
 		resetBuffer();
 	}
 
@@ -4220,19 +4260,14 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					// Delta rows update the same baseline that _applyMerge writes.
 					// A displayed optimistic create need not exist on the server yet.
 					const deltaIndex = _optimisticQueue.length > 0 ? _serverIndex : _index;
-					for (const item of response.data) {
-						if (item._deleted) {
-							_applyMerge({ event: 'deleted', data: item });
-						} else {
-							const exists = deltaIndex.has(item[key]);
-							_applyMerge({ event: exists ? 'updated' : 'created', data: item });
+					_applyBatch((function* () {
+						for (const item of response.data) {
+							yield { event: item._deleted ? 'deleted' : deltaIndex.has(item[key]) ? 'updated' : 'created', data: item };
 						}
-					}
+					})());
 				} else if (response.replay === true && Array.isArray(response.data)) {
-					for (const evt of events) {
-						if (applicationAnswer && evt.seq !== undefined) _rememberApplication(evt);
-						_applyMerge(evt);
-					}
+					if (applicationAnswer) for (const evt of events) if (evt.seq !== undefined) _rememberApplication(evt);
+					_applyBatch(events);
 				} else if (keepsValue) {
 					// Channels have no loader and answer with an empty placeholder, and
 					// degraded snapshots indicate a transient shared-store read failure
@@ -4308,15 +4343,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 							}
 						}
 					}
-					for (const evt of buffer) {
-						if (_applicationSeq !== undefined && evt.seq !== undefined && !_acceptApplication(evt)) continue;
-						if (included?.has(evt.seq)) continue;
-						if (replacedTo >= 0 && Number.isSafeInteger(evt.seq) && evt.seq <= replacedTo) continue;
-						_applyMerge(evt);
-					}
+					_applyBatch(buffer.filter(evt => {
+						if (_applicationSeq !== undefined && evt.seq !== undefined && !_acceptApplication(evt)) return false;
+						return !included?.has(evt.seq) && !(replacedTo >= 0 && Number.isSafeInteger(evt.seq) && evt.seq <= replacedTo);
+					}));
 					if (_optimisticQueue.length > 0) _recomputeDisplay();
 					else {
-						if (Array.isArray(currentValue)) currentValue = currentValue.slice();
 						store.set(currentValue);
 						_recordHistory();
 					}
