@@ -99,12 +99,18 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 		const gone = new AbortController();
 		child.once('exit', code => gone.abort(new Error('Worker ' + slot + ' exited with code ' + code)));
 		const receive = () => once(child, 'message', { signal: AbortSignal.any([gone.signal, AbortSignal.timeout(10_000)]) });
-		async function request(op, value) {
-			const response = receive();
-			child.send({ op, value });
-			const [message] = await response;
-			if (message.error) throw new Error(message.error.message);
-			return message.result;
+		let last = Promise.resolve();
+		// One at a time: an answer does not say what it belongs to.
+		function request(op, value) {
+			const answer = last.catch(() => {}).then(async () => {
+				const response = receive();
+				child.send({ op, value });
+				const [message] = await response;
+				if (message.error) throw new Error(message.error.message);
+				return message.result;
+			});
+			last = answer;
+			return answer;
 		}
 		const handle = { child, wsUrl: '', request };
 		workers.push(handle);
@@ -562,6 +568,68 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 		expect(updates().at(-1)).toEqual({ key: 'bob', 'lock:both': null, 'lock:there': null });
 		expect((await open(workerA, 'late')).bob).toEqual(plain);
 		expect(ann.frames.filter(f => f.event === 'leave' && f.data.key === 'bob')).toEqual([]);
+	}, 40_000);
+
+	it('gives up what a tab held when it closes, and everything with the last tab, on one server and on two', async () => {
+		const workerA = await spawnWorker('a');
+		const workerB = await spawnWorker('b');
+		const range = { start: 1, end: 3 };
+		const place = async (room, second) => {
+			const open = async (worker, id, join = true) => {
+				const tab = await connect(worker.wsUrl, id);
+				if (join) await tab.subscribe('board/__data', [room]);
+				const seen = {};
+				for (const kind of ['presence', 'owner', 'cursors']) seen[kind] = await tab.subscribe('board/__' + kind, [room]);
+				const frames = (kind) => tab.frames.filter(f => f.topic === 'board:' + room + ':' + kind).map(({ event, data: { _p, _n, ...data } }) => [event, data]);
+				return { ...tab, seen, of: (kind) => frames(kind).filter(([, data]) => data.key === 'bob'), set: (fields) => tab.call('board/__presence/update', [room, fields]) };
+			};
+			const bobs = (seen) => ({ entry: seen.presence.filter(({ key }) => key === 'bob'), host: seen.owner.key, cursors: seen.cursors.length });
+			const plain = { key: 'bob', data: { name: 'bob' } };
+			const first = await open(workerA, 'bob');
+			const other = await open(second, 'bob');
+			const ann = await open(workerB, 'ann');
+			await other.set({ 'lock:body': true });
+			await first.set({ 'lock:title': true, 'lock:body': true, selection: range, typing: true });
+			await first.call('board/__cursor/move', [room, { x: 1, y: 2 }]);
+			const order = first.call('shop/order', ['order-' + room]);
+			await expect.poll(() => ann.of('cursors')).toHaveLength(1);
+			await expect.poll(async () => [...await workerA.request('orders'), ...await workerB.request('orders')]).toContain('order-' + room);
+			order.catch(() => {});
+			first.socket.close(1000, 'bye');
+
+			// The open tab gets the result of the call that the closed one began.
+			expect(await other.call('shop/order', ['order-' + room])).toMatchObject({ ok: true, data: { id: 'order-' + room, by: 'a' } });
+			await expect.poll(() => ann.of('presence').at(-1), { timeout: 8_000 }).toEqual(['update', { key: 'bob', 'lock:title': null, selection: null, typing: null }]);
+			expect(ann.of('presence').filter(([event]) => event === 'leave')).toEqual([]);
+			expect(ann.of('cursors').map(([event]) => event)).toEqual(['update']);
+			expect(ann.of('owner')).toEqual([]);
+			for (const worker of [workerA, workerB]) {
+				expect(bobs((await open(worker, 'late', false)).seen)).toEqual({ entry: [{ ...plain, 'lock:body': true }], host: 'bob', cursors: 0 });
+			}
+
+			// The page is loaded again and has not set anything yet.
+			other.socket.close(1000, 'bye');
+			const page = await open(second, 'bob');
+			await expect.poll(() => ann.of('presence').at(-1), { timeout: 8_000 }).toEqual(['update', { key: 'bob', 'lock:body': null }]);
+			for (const worker of [workerA, workerB]) {
+				expect(bobs((await open(worker, 'late', false)).seen)).toEqual({ entry: [plain], host: 'bob', cursors: 0 });
+			}
+
+			page.socket.close(1000, 'bye');
+			await expect.poll(() => ann.of('presence').at(-1), { timeout: 8_000 }).toEqual(['leave', { key: 'bob' }]);
+			await expect.poll(() => ann.of('cursors').at(-1)).toEqual(['remove', { key: 'bob' }]);
+			for (const worker of [workerA, workerB]) {
+				expect(bobs((await open(worker, 'late', false)).seen)).toEqual({ entry: [], host: 'ann', cursors: 0 });
+			}
+			const changes = [...await workerA.request('ownerChanges'), ...await workerB.request('ownerChanges')].filter(({ topic }) => topic === 'board:' + room);
+			expect(changes).toEqual([
+				{ topic: 'board:' + room, previous: null, owner: 'bob', reason: 'claimed' },
+				{ topic: 'board:' + room, previous: 'bob', owner: 'ann', reason: 'succeeded' }
+			]);
+		};
+		await Promise.all([place('one', workerA), place('two', workerB)]);
+		const orders = [...await workerA.request('orders'), ...await workerB.request('orders')];
+		expect(orders.sort()).toEqual(['order-one', 'order-two']);
 	}, 40_000);
 
 	it('does not bring an erased user back from a server where a tab is still open', async ({ onTestFinished }) => {

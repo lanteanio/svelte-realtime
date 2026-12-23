@@ -3,6 +3,7 @@
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
+import { createIdempotencyStore } from 'svelte-adapter-uws-extensions/redis/idempotency';
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
 import { __register, live, realtime } from '../../src/server.js';
 import { _setRoomInstanceTimingForTests } from '../../src/server/room-instances.js';
@@ -42,11 +43,23 @@ const board = live.multiplayer({
 	topicArgs: 1,
 	init: async () => [],
 	presence: (ctx) => ({ name: ctx.user.id }),
-	typing: true, locks: true, selections: true
+	typing: true, locks: true, selections: true, cursors: true,
+	owner: true,
+	onOwnerChange: change => ownerChanges.push(change)
 });
 __register('board/__data', board.__dataStream, 'board');
 __register('board/__presence', board.__presenceStream, 'board');
 __register('board/__presence/update', board.__presenceUpdate, 'board');
+__register('board/__owner', board.__ownerStream, 'board');
+__register('board/__cursors', board.__cursorStream, 'board');
+__register('board/__cursor/move', board.__cursorMove, 'board');
+
+const orders = [];
+__register('shop/order', live.idempotent({ keyFrom: (ctx, id) => id, store: createIdempotencyStore(redis) }, async (ctx, id) => {
+	orders.push(id);
+	await new Promise((resolve) => setTimeout(resolve, 1_000));
+	return { id, by: slot };
+}), 'shop');
 
 const rt = realtime({ bus });
 const server = await createTestServer({
@@ -75,6 +88,10 @@ process.on('message', async ({ op, value }) => {
 		if (op === 'forget') {
 			await live.forget(value, { scope: 'worker' });
 			process.send({ result: 'forgotten' });
+			return;
+		}
+		if (op === 'orders') {
+			process.send({ result: orders });
 			return;
 		}
 		if (op === 'ownerChanges') {

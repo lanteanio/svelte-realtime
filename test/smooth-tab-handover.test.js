@@ -754,10 +754,9 @@ describe.skipIf(!process.env.REDIS_URL)('live.smooth multi-tab handover across t
 			|| bob.frames.slice(bobBefore).some((f) => f.event === 'cell-batch' && f.data?.entries?.some((e) => e.key === 'ann' && e.data?.x === 25)));
 
 		// Bob never saw Ann removed
-		const bobRemoves = bob.frames.slice(bobBefore).filter((f) =>
-			(f.event === 'remove' && f.data?.key === 'ann')
-			|| (f.event === 'cell-batch' && f.data?.entries?.some((e) => e.key === 'ann' && e.remove)));
-		expect(bobRemoves).toEqual([]);
+		const removesAnn = (f) => (f.event === 'remove' && f.data?.key === 'ann')
+			|| (f.event === 'cell-batch' && f.data?.entries?.some((e) => e.key === 'ann' && e.remove));
+		expect(bob.frames.slice(bobBefore).filter(removesAnn)).toEqual([]);
 
 		// Tab1 also receives Bob's updates
 		const tab1Before = tab1.frames.length;
@@ -768,5 +767,23 @@ describe.skipIf(!process.env.REDIS_URL)('live.smooth multi-tab handover across t
 		const ownerState = await owner.inspect(fullTopic, 'ann');
 		expect(ownerState.entityState).toEqual({ x: 25, y: 0 });
 		expect(ownerState.handoversSize).toBe(0);
+
+		// What somebody who comes now gets, on each server
+		const annOnBoth = async () => {
+			const seen = [];
+			for (const { url } of [owner, edge]) {
+				const late = await connectClient(url, 'late');
+				const { data } = await late.rpc('sync', [room, { __smoothView: late.viewId }]);
+				seen.push(data.states.find((s) => s.key === 'ann')?.state);
+				await late.close();
+			}
+			return seen;
+		};
+		expect(await annOnBoth()).toEqual([{ x: 25, y: 0 }, { x: 25, y: 0 }]);
+
+		// The last tab takes the entity with it
+		await tab1.close();
+		await until(() => bob.frames.slice(bobBefore).some(removesAnn));
+		expect(await annOnBoth()).toEqual([undefined, undefined]);
 	}, 20000);
 });
