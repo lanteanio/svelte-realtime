@@ -132,6 +132,7 @@ A page keeps its own copy of a document, and that copy must not bring the conten
 
 - **Connected pages** clear their view when the replica is dropped and sync again. `lastRefusal` has the code `UNAVAILABLE` and the message `Reopen the document after erasure`.
 - **Pages that were offline** are refused when they sync again and start over in the same way. What they wrote offline into the erased document is lost, because it cannot be separated from the old content.
+- **Pages that were still loading the document** keep what was typed into them so far.
 - **Pages built with an earlier version** do not tell the server when they last synced. Once a document was erased, their copy is refused at every reconnect unless it is empty. Reload them.
 - Other documents keep their offline edits.
 

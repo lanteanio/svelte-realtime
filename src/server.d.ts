@@ -6552,9 +6552,8 @@ export interface ForgetClusterStore {
 	get(id: string): Promise<ForgetClusterStatus | null>;
 	/**
 	 * Keep an erasure for each document digest, durably and without expiry. Of
-	 * the stored and the new times keep the later ones. When `at` is later than
-	 * the stored one, `until` has to end up later too, by 1 if need be. Do both
-	 * atomically. Resolve `true` when all are stored. Without this method and `erasure`, a worker that starts after
+	 * the stored and the new times keep the later ones, atomically.
+	 * Resolve `true` when all are stored. Without this method and `erasure`, a worker that starts after
 	 * an erasure does not refuse pages from before it.
 	 */
 	markErased?(digests: string[], erasure: ForgetClusterDocErasure): Promise<boolean>;

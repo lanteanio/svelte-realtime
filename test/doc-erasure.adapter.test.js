@@ -417,9 +417,11 @@ it('leaves the copy in a page alone when only the store lost the document', asyn
 	const board = setup('admissionStore');
 	const { bob } = await written(board);
 	board.lose();
-	bob.type(' and mine');
+	bob.type(' and');
+	await sleep(300);
+	bob.type(' mine');
 	await sleep(1500);
-	expect({ text: bob.text, refusal: bob.doc.lastRefusal }).toEqual({ text: 'secret and mine', refusal: null });
+	expect({ text: bob.text, refusal: bob.doc.lastRefusal, stored: board.stored() }).toEqual({ text: 'secret and mine', refusal: null, stored: undefined });
 	page.simulateOffline();
 	await sleep(100);
 	await online(bob);

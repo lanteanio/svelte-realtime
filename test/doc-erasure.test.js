@@ -4,8 +4,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import { live, configureForget, setOperationalEventSink, _prepareHmr, _resetCrdt } from '../src/server.js';
-import { _drainCrdtOnClose, _purgeCrdtDocs } from '../src/server/crdt.js';
-import { isBeforeErasure, lastErasure, learnDocErasure, markDocsErased, distrustFor, newErasureTime, shareDocErasures, syncTime } from '../src/server/doc-erasure.js';
+import { _crdtDecls, _drainCrdtOnClose, _purgeCrdtDocs } from '../src/server/crdt.js';
+import { closeDuringErasure, isBeforeErasure, lastErasure, learnDocErasure, markDocsErased, distrustFor, newErasureTime, shareDocErasures, syncTime } from '../src/server/doc-erasure.js';
 import { _closedWs } from '../src/server/state.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 import { mockPlatform } from './helpers/mock-platform.js';
@@ -57,19 +57,24 @@ it.each([false, true])('refuses pages from between two erasures when the first s
 	now -= 29_000;
 	expect(isBeforeErasure('a', between, false)).toBe(false);
 	if (shares) {
+		// Also asked by a worker that has not heard of the first one.
+		const { until } = lastErasure('a');
+		_resetCrdt();
+		shareDocErasures(store);
 		const again = await newErasureTime(['b', 'a']);
 		expect(again).toBe(START + 30_001);
 		expect(await newErasureTime(['b'])).toBe(now);
 		// Every worker marks it once.
 		for (let worker = 0; worker < 3; worker++) await markDocsErased(['a'], again);
+		expect(until).toBe(between);
 	} else await markDocsErased(['a'], undefined);
 	expect(isBeforeErasure('a', between, false)).toBe(true);
 	expect(lastErasure('a')).toMatchObject({ at: START + 30_001, until: START + 30_001 + MINUTE });
 });
 
-it('forgets no erasure silently when there are too many', async () => {
+it.each([undefined, START])('forgets no erasure silently when there are too many (asked of all workers: %s)', async (requested) => {
 	const names = Array.from({ length: 50_001 }, (_, i) => 'doc' + i);
-	await markDocsErased(names, undefined);
+	await markDocsErased(names, requested);
 	expect(names.every(name => isBeforeErasure(name, START, false))).toBe(true);
 	expect(isBeforeErasure('doc0', syncTime('doc0'), false)).toBe(false);
 	expect(isBeforeErasure('other', START, false)).toBe(true);
@@ -143,6 +148,8 @@ it('tells each page once, and none that has closed the document or its connectio
 	await board.__docClose(ann, '1', 3);
 	await board.__docClose(eve, '1', 1);
 	_drainCrdtOnClose(bob.ws);
+	const [{ generations }] = _crdtDecls.values();
+	expect([...generations.get('board1').slots].map(({ ws }) => ws)).toEqual([ann.ws]);
 	await erase('board1');
 	expect(platform.sent.map(({ ws, data }) => [ws === ann.ws, data.mountId])).toEqual([[true, 1], [true, 2]]);
 	// Open again, only the new mount is told.
@@ -185,6 +192,21 @@ it.each([
 	answer.resolve(null);
 	expect(await synced).toBe(message);
 	expect(load).not.toHaveBeenCalled();
+});
+
+it('gives up on a sync whose erasure takes too long', async () => {
+	const load = vi.fn(() => null);
+	const board = live.doc({ topic: 'board', guard: () => true, persist: { load, store() {} } });
+	const open = closeDuringErasure(['board']);
+	vi.useFakeTimers();
+	try {
+		const synced = expect(board.__docSync(visitor(mockPlatform(), 'ann'), EMPTY, 1)).rejects.toMatchObject({ code: 'UNAVAILABLE', message: 'Document is being erased; retry sync' });
+		await vi.advanceTimersByTimeAsync(5000);
+		await synced;
+		expect(load).not.toHaveBeenCalled();
+	} finally { vi.useRealTimers(); }
+	open();
+	await board.__docSync(visitor(mockPlatform(), 'ann'), EMPTY, 1);
 });
 
 it('asks the other workers again for what it did not believe after an erasure of each worker for itself', async () => {
@@ -244,6 +266,7 @@ it('opens an empty page but keeps a copy waiting while the shared store fails', 
 		expect(events).toEqual([['doc.erasure.unknown', 'warn']]);
 		// A page that has it open here needs no answer.
 		store.erasure.mockClear();
+		await board.__docSync(page('eve'), EMPTY, 1);
 		await board.__docSync(bob, copy, 1, null, START);
 		expect(store.erasure).not.toHaveBeenCalled();
 		store.erasure.mockResolvedValue({ at: START, until: START + MINUTE });

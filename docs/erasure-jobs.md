@@ -96,6 +96,8 @@ Check `await cluster.status(error.job)` before starting another job. A lost writ
 
 To leave without stopping the process, stop serving and drain writers before `await cluster.close()`. Never replace a live or merely disconnected process. Startup rejects if catch-up cannot complete, names the open job and gives the slot back. Correct the cause before allowing traffic. Changing the roster requires quiescing the deployment, completing open work, retiring old processes and using a fresh namespace.
 
+The clocks of the servers have to agree within a minute, or a page can bring back an erased document. While the store cannot be reached, pages that hold a copy cannot open a document on a new connection, also one that was never erased. They keep their edits and send them once the store is back. Empty pages open, reported as [`doc.erasure.unknown`](errors.md#diagnostic-doc.erasure.unknown).
+
 Keep writes fenced until all confirmations arrive. Erase application data, including durable document and aggregate snapshots, before restoring state. Receipts cover the configured workers and framework surfaces. They cannot detect an omitted replica or prevent application code from restoring stale data. Supply a custom `ForgetClusterStore` only if it preserves the same durable admission, immutable roster, ownership checks, ordered pending reads, deduplication and receipt guarantees. Implement the optional `markErased` and `erasure` too: without them each worker remembers erased documents in memory only.
 
 ## Worker jobs

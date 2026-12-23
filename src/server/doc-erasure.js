@@ -33,16 +33,11 @@ const running = new Map();
 /** @param {string} name */
 const digest = (name) => createHash('sha256').update('document-erasure:' + name).digest('base64url');
 
-/**
- * A later erasure always ends later too, also when the clock of the server
- * that asked for the one before was ahead: pages that synced in between hold
- * what it erases.
- * @param {string} key @param {DocErasure} erasure
- */
+/** @param {string} key @param {DocErasure} erasure */
 function remember(key, { at, all, until }) {
 	const known = erasures.get(key) ?? { at: 0, all: 0, until: 0 };
 	erasures.delete(key);
-	erasures.set(key, { at: Math.max(at, known.at), all: Math.max(all, known.all), until: Math.max(until, at > known.at ? known.until + 1 : known.until) });
+	erasures.set(key, { at: Math.max(at, known.at), all: Math.max(all, known.all), until: Math.max(until, known.until) });
 	if (erasures.size <= MAX_ERASURES) return;
 	const [oldest, forgotten] = /** @type {[string, DocErasure]} */ (erasures.entries().next().value);
 	erasures.delete(oldest);
@@ -82,7 +77,12 @@ export async function markDocsErased(names, requested) {
 	if (shared && keys.length > 0 && await shared.markErased(keys, { at: requested, until }) !== true) throw new Error('Document erasure was not recorded');
 }
 
-/** A time for a new erasure, later than the last one. @param {string} name */
+/**
+ * A time for a new erasure, later than the last one also when the clock of the
+ * server that asked for that one was ahead. Pages that synced in between hold
+ * what is erased now.
+ * @param {string} name
+ */
 const nextAfter = (name) => Math.max(wallEpoch(), lastErasure(name).at + 1);
 
 /** One time for an erasure of these documents on every worker. @param {string[]} names */
