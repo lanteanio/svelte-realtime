@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createCircuitBreaker } from 'svelte-adapter-uws-extensions/breaker';
 import {
 	live,
 	LiveError,
+	__directCall,
 	createMessage,
 	realtime,
 	__register,
@@ -557,6 +558,8 @@ describe('stream circuit breaker fallback preserves screen state and recovers', 
 			unsubs.shift()();
 			await until(() => server.platform.subscribers('first-view') === 0, 'subscription released after recovery');
 			tripOpen(breaker);
+			// A load that the breaker already lets through must not end the questions.
+			dbDown = true;
 			unsubs.push(store.subscribe((v) => { rows = v; }));
 			const asked = client.clientDelays.length;
 			await until(() => client.clientDelays.length > asked, 'a question is due');
@@ -710,6 +713,618 @@ describe('stream circuit breaker fallback preserves screen state and recovers', 
 			client?.close();
 			await server.close();
 		}
+	});
+
+	describe.each(['a list', 'a page', 'a page whose fallback is a page', 'an object', 'a list with a replay cursor'])('keeps %s when load() runs again while the breaker is open', (shape) => {
+		const paged = shape.startsWith('a page'), fallback = shape === 'an object' ? { available: false } : shape === 'a page whose fallback is a page' ? { data: [], hasMore: false } : [];
+		let server, client, breaker, rows, store, shown, unsub, path;
+		const text = (value) => (Array.isArray(value) ? value.map((r) => r.id + (r.v ?? '')).join() : JSON.stringify(value));
+		/** What the page passes to hydrate() after `.load()` ran on the server. */
+		const pageData = async () => {
+			const value = JSON.parse(JSON.stringify(await __directCall(path, [], server.platform, {})));
+			return paged ? value.data : value;
+		};
+		const visit = () => { unsub = store.subscribe((value) => { shown.push(text(value)); }); };
+		const waitFor = (expected) => until(() => shown.at(-1) === expected, expected + ', shown: ' + shown.join(' | '));
+
+		beforeEach(async () => {
+			const { vi } = await import('vitest');
+			vi.resetModules();
+			breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60_000 });
+			rows = shape === 'an object' ? { available: true, n: 1 } : [{ id: '1' }, { id: '2' }];
+			path = 'again/' + shape.replaceAll(' ', '');
+			const load = async (ctx) => (!paged ? rows : ctx.cursor === 'next' ? { data: [{ id: '9' }], hasMore: false, cursor: null } : { data: rows, hasMore: true, cursor: 'next' });
+			__register(path, live.stream(path, live.breaker({ breaker, name: 'database', fallback }, load), {
+				merge: shape === 'an object' ? 'set' : 'crud', ...(shape.endsWith('cursor') && { replay: true })
+			}), 'again');
+			server = await createTestServer({ handler: realtime() });
+			client = await createClient(server.wsUrl, { accelerate: true });
+			store = client.rtClient.__stream(path, {});
+			shown = [];
+			visit();
+			await waitFor(text(rows));
+		});
+		const finish = async () => { unsub?.(); client?.close(); await server.close(); };
+		const real = () => (shape === 'an object' ? '{"available":true,"n":1}' : '1,2');
+
+		it('after invalidateAll(), twice in a row, and shows the current rows after the outage', async () => {
+			try {
+				tripOpen(breaker);
+				const { hasMore } = store;
+				for (let i = 0; i < 2; i++) { store.hydrate(await pageData()); await sleep(5); }
+				await waitFor(real());
+				expect(store.hasMore).toBe(hasMore);
+				expect(hasMore).toBe(paged);
+				store.hydrate(await pageData());
+				await waitFor(real());
+				rows = shape === 'an object' ? { available: true, n: 2 } : [...rows, { id: '3' }];
+				breaker.reset();
+				await waitFor(text(rows));
+				if (!paged) return;
+				await store.loadMore();
+				expect(shown.at(-1)).toBe('1,2,3,9');
+			} finally { await finish(); }
+		}, 15000);
+
+		it('after leaving the page and coming back', async () => {
+			try {
+				tripOpen(breaker);
+				unsub();
+				await sleep(20);
+				store.hydrate(await pageData());
+				visit();
+				await waitFor(real());
+				expect(store.hasMore).toBe(paged);
+			} finally { await finish(); }
+		}, 15000);
+
+		it('after a reconnect whose onConnect loads the page data again', async () => {
+			try {
+				let again = 0;
+				client.rtClient.configure({ onConnect: async () => { store.hydrate(await pageData()); again++; } });
+				tripOpen(breaker);
+				client.rtClient.simulateOffline();
+				client.rtClient.resumeOnline();
+				await until(() => again === 1, 'onConnect');
+				await waitFor(real());
+				await sleep(30);
+				expect(shown.at(-1)).toBe(real());
+				expect(store.hasMore).toBe(paged);
+			} finally { await finish(); }
+		}, 15000);
+
+		if (shape !== 'an object') it('with the events that arrived in between', async () => {
+			try {
+				tripOpen(breaker);
+				const topic = server.platform.topic(path);
+				store.hydrate(await pageData());
+				topic.updated({ id: '1', v: 'b' });
+				await sleep(0);
+				topic.created({ id: '5' });
+				await until(() => shown.at(-1)?.includes('5'), 'the event');
+				expect(shown.at(-1).split(',').sort().join()).toBe('1b,2,5');
+			} finally { await finish(); }
+		}, 15000);
+	});
+
+	describe('puts the rows back that load() replaced during an outage', () => {
+		let server, client, breaker, s, store, shown, unsub, topic;
+		const text = (value) => (Array.isArray(value) ? value.map((r) => r.id + (r.v ?? '')).join() : JSON.stringify(value));
+		const shows = (expected) => until(() => shown.at(-1) === expected, expected + ', shown: ' + shown.slice(-6).join(' | '));
+		/** The frames sent so far have arrived: an answer on the same socket comes after them. */
+		const arrived = () => client.rtClient.__rpc('replaced/ping')();
+		/** The loader waits until the returned function lets it fail, which opens the breaker. */
+		const hold = () => {
+			let fail;
+			s.gate = new Promise((_, reject) => { fail = () => { s.gate = null; reject(new Error('db down')); }; });
+			s.gate.catch(() => {});
+			return () => fail();
+		};
+		const inFlight = async (action) => {
+			const before = s.asked;
+			action();
+			await until(() => s.asked > before, 'the reload');
+		};
+		async function open(options = {}, rows = [{ id: '1' }, { id: '2' }], topicOf = 'replaced/list') {
+			const { vi } = await import('vitest');
+			vi.resetModules();
+			breaker = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60_000 });
+			s = { rows, gate: null, asked: 0, user: 'a' };
+			__register('replaced/list', live.stream(topicOf, live.breaker({ breaker, name: 'database', fallback: [] }, async (ctx) => {
+				s.asked++;
+				if (s.gate) await s.gate;
+				return typeof s.rows === 'function' ? s.rows(ctx) : s.rows;
+			}), { merge: 'crud', ...options }), 'replaced');
+			__register('replaced/ping', live(() => 1), 'replaced');
+			// The server sends the row of a write before it answers the call.
+			__register('replaced/write', live((ctx, event, row) => { topic[event](row); }), 'replaced');
+			server = await createTestServer({ handler: { ...realtime(), upgrade: () => ({ id: s.user }) } });
+			client = await createClient(server.wsUrl, { accelerate: true });
+			store = client.rtClient.__stream('replaced/list', {});
+			topic = server.platform.topic('replaced/list');
+			shown = [];
+			unsub = store.subscribe((value) => { shown.push(text(value)); });
+			await shows(text(typeof rows === 'function' ? rows({ user: { id: s.user } }) : rows));
+		}
+		const write = (event, row) => client.rtClient.__rpc('replaced/write')(event, row);
+		afterEach(async () => { vi.unstubAllGlobals(); unsub?.(); client?.close(); await server?.close(); });
+
+		it.each([['a list', {}], ['a list with replay', { replay: true }], ['the latest rows', { merge: 'latest', max: 10 }]])('with events that came before hydrate() while a load was running: %s', async (_name, options) => {
+			await open(options);
+			let fail = hold();
+			await inFlight(() => { client.rtClient.simulateOffline(); client.rtClient.resumeOnline(); });
+			topic.created({ id: '5' });
+			await arrived();
+			store.hydrate([]);
+			topic.created({ id: '6' });
+			await arrived();
+			fail();
+			await shows('1,2,5,6');
+			// The same between two calls: the rows of the first one count.
+			breaker.reset();
+			s.rows = [{ id: '1' }];
+			await shows('1');
+			fail = hold();
+			await inFlight(() => store.hydrate([{ id: '1' }, { id: '3' }]));
+			topic.created({ id: '7' });
+			await arrived();
+			store.hydrate([]);
+			topic.created({ id: '8' });
+			await arrived();
+			fail();
+			await shows('1,3,7,8');
+		}, 15000);
+
+		it('once, when load() returns the same fallback after a change on the page', async () => {
+			await open();
+			tripOpen(breaker);
+			store.hydrate([]);
+			await store.mutate(async () => {}, { event: 'created', data: { id: 's' } });
+			store.hydrate([]);
+			await shows('1,2,s');
+		}, 15000);
+
+		it.each([['a missing page', undefined, false], ['a missing page and a change', undefined, true], ['the fallback and a change', [], true]])('but not over page data that came after %s', async (_name, first, change) => {
+			await open();
+			const fail = hold();
+			await inFlight(() => store.hydrate(first));
+			// The page data can then be what the page shows by now.
+			if (change) await store.mutate(async () => {}, { event: 'created', data: { id: '7' } });
+			store.hydrate([{ id: '7' }]);
+			await arrived();
+			fail();
+			await until(() => breaker.state === 'broken', 'the breaker');
+			await arrived();
+			await sleep(50);
+			expect(shown.at(-1)).toBe('7');
+		}, 15000);
+
+		it.each([
+			['many events', (n) => ({ id: '2', v: 'x' + n }), 1100, false],
+			['large events', (n) => ({ id: '2', v: n, pad: 'x'.repeat(200_000) }), 25, false],
+			['many events before hydrate()', (n) => ({ id: '2', v: 'x' + n }), 1100, true]
+		])('but not when too much came in between: %s', async (_name, row, count, early) => {
+			await open();
+			const fail = hold();
+			await inFlight(() => (early ? store.hydrate([{ id: '1' }]) : store.hydrate([])));
+			topic.deleted({ id: '1' });
+			for (let i = 0; i < count; i++) { topic.updated(row(i)); if (i % 100 === 99 || count < 100) await arrived(); }
+			await arrived();
+			if (early) store.hydrate([]);
+			const before = shown.length;
+			fail();
+			await until(() => breaker.state === 'broken', 'the breaker');
+			await arrived();
+			await sleep(50);
+			// Row 1 is deleted and row 2 has changed: the old rows must not return.
+			expect(shown.slice(before).filter((value) => value !== '')).toEqual([]);
+			s.rows = [{ id: '2', v: 'now' }];
+			breaker.reset();
+			await shows('2now');
+		}, 15000);
+
+		it('with local edits made in between, which can still be taken back', async () => {
+			await open();
+			tripOpen(breaker);
+			store.hydrate([]);
+			const undoKept = store.optimistic('created', { id: 'q' });
+			const undoGone = store.optimistic('created', { id: 'r' });
+			undoGone();
+			await store.mutate(async () => {}, { event: 'created', data: { id: 's' } });
+			await store.mutate(async () => {}, (rows) => [...rows, { id: 't' }]);
+			await expect(store.mutate(async () => { throw new Error('no'); }, { event: 'created', data: { id: 'u' } })).rejects.toThrow('no');
+			expect(shown.at(-1)).toBe('q,s,t');
+			await until(() => shown.at(-1).startsWith('1,2'), 'the rows');
+			expect(shown.at(-1).split(',').sort().join()).toBe('1,2,q,s,t');
+			undoKept();
+			expect(shown.at(-1).split(',').sort().join()).toBe('1,2,s,t');
+		}, 15000);
+
+		it('under the rows of the server when a mutate() from in between has settled', async () => {
+			await open({}, [{ id: '1', v: 1 }, { id: '2' }]);
+			const fail = hold();
+			await inFlight(() => store.hydrate([]));
+			await store.mutate(() => write('updated', { id: '1', v: 5 }), { event: 'updated', data: { id: '1', v: 0 } });
+			await store.mutate(() => write('created', { id: 's', v: 7 }), { event: 'created', data: { id: 's', v: 0 } });
+			await store.mutate(() => write('updated', { id: '2', v: 3 }), (rows) => rows.map((row) => (row.id === '2' ? { ...row, v: 1 } : row)));
+			topic.created({ id: 'o', v: 9 });
+			await arrived();
+			store.optimistic('created', { id: 'o', v: 0 });
+			fail();
+			await shows('15,23,s7,o9');
+		}, 15000);
+
+		it('under a function change that did not fit the fallback or has been confirmed since', async () => {
+			await open({}, [{ id: '1', v: 1 }, { id: '2', v: 1 }]);
+			const fail = hold(), finish = [];
+			await inFlight(() => store.hydrate([]));
+			const add = (id, n) => (rows) => {
+				const at = rows.findIndex((row) => row.id === id);
+				if (n > 1) rows[at] = { ...rows[at], v: rows[at].v + n };
+				else return rows.map((row) => (row.id === id ? { ...row, v: row.v + n } : row));
+			};
+			vi.stubGlobal('reportError', () => {});
+			const runs = [store.mutate(() => new Promise((resolve) => { finish.push(resolve); }), add('1', 1)), store.mutate(async () => {}, () => { throw new Error('never fits'); }).catch(() => {})];
+			topic.updated({ id: '1', v: 2 });
+			await arrived();
+			fail();
+			await shows('12,21');
+			finish[0]();
+			await Promise.all(runs);
+			expect(shown.at(-1)).toBe('12,21');
+		}, 15000);
+
+		it('with the change of a mutate() that the fallback had no row for', async () => {
+			await open({}, [{ id: '1', v: 1 }]);
+			vi.stubGlobal('reportError', () => {});
+			let finish;
+			const running = store.mutate(() => new Promise((resolve) => { finish = resolve; }), (rows) => { rows[0] = { ...rows[0], v: rows[0].id.length + 10 }; });
+			expect(shown.at(-1)).toBe('111');
+			// This one lost its row long before. It has been reported and stays hidden.
+			const report = vi.fn();
+			vi.stubGlobal('reportError', report);
+			topic.created({ id: '2' });
+			await shows('111,2');
+			let finishLost;
+			const lost = store.mutate(() => new Promise((resolve) => { finishLost = resolve; }), (rows) => { rows[1] = { id: rows[1].id, v: 'x' }; });
+			topic.deleted({ id: '2' });
+			await shows('111');
+			tripOpen(breaker);
+			store.hydrate([]);
+			await until(() => shown.includes(''), 'the fallback');
+			await shows('111');
+			// Once for the lost row and once for the change that the fallback had no row for.
+			expect(report).toHaveBeenCalledTimes(2);
+			finish();
+			finishLost();
+			await Promise.all([running, lost]);
+			expect(shown.at(-1)).toBe('111');
+			// One that throws on the rows does not end the stream.
+			const fail = hold();
+			breaker.reset();
+			await inFlight(() => store.hydrate([]));
+			await store.mutate(async () => {}, (rows) => { if (rows.length > 0) throw new Error('not empty'); return [{ id: '4' }]; });
+			await store.mutate(async () => {}, { event: 'created', data: { id: '6' } });
+			fail();
+			await shows('111,6');
+		}, 15000);
+
+		it('with local edits from before, which can still be taken back', async () => {
+			await open();
+			const undoCreate = store.optimistic('created', { id: 'q' }), undoDelete = store.optimistic('deleted', { id: '1' }), undoEarly = store.optimistic('created', { id: 'r' });
+			expect(shown.at(-1)).toBe('2,q,r');
+			const fail = hold();
+			await inFlight(() => store.hydrate([]));
+			undoEarly();
+			expect(shown.at(-1)).toBe('');
+			fail();
+			await shows('2,q');
+			undoCreate();
+			undoDelete();
+			expect(shown.at(-1)).toBe('1,2');
+		}, 15000);
+
+		it.each([
+			['crud', (o) => [o('created', { id: 'q', v: 1 }), o('updated', { id: 'q', v: 2 }), o('created', { id: 'r' }), o('created', { id: 's' })], '1,2,q2,r,s,5,6', '1,2,q1,r,s,5,6'],
+			['crud', (o) => [o('deleted', { id: '1' }), o('created', { id: '1', v: 9 })], '2,19,5,6', '2,5,6'],
+			['latest', (o) => [o('push', { id: 'q' }), o('push', { id: 'r' })], '1,2,q,r,5,6', '1,2,q,5,6']
+		])('with local edits in their order while events wait: %s, %#', async (merge, edits, expected, undone) => {
+			await open({ merge, ...(merge === 'latest' && { max: 20 }) });
+			const fail = hold();
+			await inFlight(() => { client.rtClient.simulateOffline(); client.rtClient.resumeOnline(); });
+			for (const id of ['5', '6']) topic.publish(merge === 'latest' ? 'push' : 'created', { id });
+			await arrived();
+			const undo = edits(store.optimistic);
+			store.hydrate([]);
+			fail();
+			await shows(expected);
+			undo[1]();
+			expect(shown.at(-1)).toBe(undone);
+		}, 15000);
+
+		it('with a local edit of a row that an event brought before the reload started', async () => {
+			await open();
+			const fail = hold(), before = s.asked;
+			const runtime = await import('../src/client-runtime.js');
+			runtime.setRuntimeEnv({ timers: { set: (cb, ms, ...args) => setTimeout(cb, ms || 150, ...args), clear: (id) => clearTimeout(id) } });
+			store.hydrate([]);
+			topic.created({ id: '5' });
+			await shows('5');
+			const undo = store.optimistic('updated', { id: '5', v: 9 });
+			expect(shown.at(-1)).toBe('59');
+			expect(s.asked).toBe(before);
+			await until(() => s.asked > before, 'the reload');
+			fail();
+			await shows('1,2,59');
+			undo();
+			expect(shown.at(-1)).toBe('1,2,5');
+		}, 15000);
+
+		it.each([
+			['updated', { id: '5', v: 9 }, '59', '1,2,59'],
+			['deleted', { id: '5' }, '', '1,2']
+		])('with a local edit of a row that came with a refused reload: %s', async (event, row, page, expected) => {
+			await open();
+			tripOpen(breaker);
+			client.rtClient.simulateOffline();
+			client.rtClient.resumeOnline();
+			await until(() => client.clientDelays.length > 0, 'the fallback answer');
+			let refuse;
+			s.gate = new Promise((_resolve, reject) => { refuse = () => reject(new LiveError('RATE_LIMITED', 'later')); });
+			s.gate.catch(() => {});
+			breaker.reset();
+			await inFlight(() => store.hydrate([]));
+			topic.created({ id: '5', v: 1 });
+			await arrived();
+			expect(shown.at(-1)).toBe('');
+			const before = s.asked;
+			refuse();
+			const fail = hold();
+			await shows('51');
+			await until(() => s.asked > before, 'the next reload');
+			const undo = store.optimistic(event, row);
+			expect(shown.at(-1)).toBe(page);
+			fail();
+			await shows(expected);
+			undo();
+			expect(shown.at(-1)).toBe('1,2,51');
+		}, 15000);
+
+		it('under the row of the server when hydrate() asked again before the mutate() settled', async () => {
+			await open({}, [{ id: '1', v: 1 }]);
+			const fail = hold();
+			await inFlight(() => { client.rtClient.simulateOffline(); client.rtClient.resumeOnline(); });
+			let finish;
+			const running = store.mutate(() => new Promise((resolve) => { finish = resolve; }), { event: 'updated', data: { id: '1', v: 0 } });
+			topic.updated({ id: '1', v: 5 });
+			await arrived();
+			store.hydrate([]);
+			await sleep(20);
+			finish();
+			await running;
+			fail();
+			await shows('15');
+		}, 15000);
+
+		it('when hydrate() gets the same array again after an edit', async () => {
+			await open();
+			tripOpen(breaker);
+			const data = [];
+			store.hydrate(data);
+			store.optimistic('created', { id: 'q' });
+			await shows('1,2,q');
+			expect(data).toEqual([]);
+			unsub();
+			await sleep(20);
+			store.hydrate(data);
+			shown.length = 0;
+			unsub = store.subscribe((value) => { shown.push(text(value)); });
+			await shows('1,2,q');
+		}, 15000);
+
+		it('with a function change that only fits them, also when it has settled by then', async () => {
+			await open({}, [{ id: '1', v: 1 }]);
+			vi.stubGlobal('reportError', () => {});
+			const fail = hold();
+			let finish;
+			const running = store.mutate(() => new Promise((resolve) => { finish = resolve; }), (rows) => { rows[0] = { id: rows[0].id, v: 7 }; });
+			await inFlight(() => store.hydrate([]));
+			finish();
+			await running;
+			fail();
+			await shows('17');
+		}, 15000);
+
+		it('with a local edit on a list that was as empty as the fallback', async () => {
+			await open({}, []);
+			tripOpen(breaker);
+			const undo = store.optimistic('created', { id: 'q' });
+			unsub();
+			await sleep(20);
+			store.hydrate([]);
+			unsub = store.subscribe((value) => { shown.push(text(value)); });
+			await until(() => client.clientDelays.length > 0, 'the fallback answer');
+			await shows('q');
+			undo();
+			expect(shown.at(-1)).toBe('');
+		}, 15000);
+
+		it('with an edit that nobody can take back any more, which then costs nothing', async () => {
+			await open();
+			const held = [];
+			let collected;
+			vi.stubGlobal('FinalizationRegistry', class { constructor(callback) { collected = callback; } register(_function, handle) { held.push(handle); } });
+			tripOpen(breaker);
+			store.optimistic('created', { id: 'q' });
+			store.hydrate([]);
+			store.optimistic('created', { id: 'r' });
+			const undo = store.optimistic('created', { id: 's' });
+			collected(held[0]);
+			collected(held[1]);
+			await shows('1,2,q,r,s');
+			expect(held.map((handle) => handle.entry.fixed)).toEqual([true, true, false]);
+			undo();
+			expect(shown.at(-1)).toBe('1,2,q,r');
+		}, 15000);
+
+		it('but not the rows of another topic', async () => {
+			await open({}, (ctx) => [{ id: 'of-' + ctx.user.id }], (ctx) => 'replaced/of-' + ctx.user.id);
+			expect(shown.at(-1)).toBe('of-a');
+			tripOpen(breaker);
+			s.user = 'b';
+			shown.length = 0;
+			client.rtClient.simulateOffline();
+			client.rtClient.resumeOnline();
+			store.hydrate([]);
+			await until(() => client.clientDelays.length > 0, 'the fallback answer');
+			await sleep(50);
+			expect(shown.at(-1)).toBe('');
+			expect(shown.slice(shown.indexOf('')).filter(Boolean)).toEqual([]);
+			breaker.reset();
+			await shows('of-b');
+		}, 15000);
+
+		it.each([['waiting for the answer', false, (rows) => rows], ['shown at once', true, (rows) => rows], ['a page, shown at once', true, (data) => ({ data, hasMore: false })]])('with a list that the server replaced in between, and each later event once: %s', async (_name, early, form) => {
+			await open({ merge: 'latest', max: 10 });
+			const fail = hold(), before = s.asked;
+			if (early) {
+				// The reload starts later, so the page gets the events first.
+				const runtime = await import('../src/client-runtime.js');
+				runtime.setRuntimeEnv({ timers: { set: (cb, ms, ...args) => setTimeout(cb, ms || 150, ...args), clear: (id) => clearTimeout(id) } });
+			}
+			store.hydrate([]);
+			if (!early) await until(() => s.asked > before, 'the reload');
+			topic.publish('refreshed', form([{ id: '4' }]));
+			topic.publish('push', { id: '5' });
+			await arrived();
+			if (early) await shows('4,5');
+			expect(s.asked).toBe(early ? before : before + 1);
+			await until(() => s.asked > before, 'the reload');
+			shown.length = 0;
+			fail();
+			await until(() => shown.length > 0, 'the answer');
+			expect(shown.at(-1)).toBe('4,5');
+			topic.publish('push', { id: '6' });
+			await shows('4,5,6');
+		}, 15000);
+
+		it('not after an undo() in between', async () => {
+			await open();
+			store.enableHistory();
+			store.optimistic('created', { id: '3' });
+			const fail = hold();
+			await inFlight(() => store.hydrate([]));
+			store.undo();
+			expect(shown.at(-1)).toBe('1,2');
+			fail();
+			await until(() => client.clientDelays.length > 0, 'the fallback answer');
+			await sleep(30);
+			expect(shown.at(-1)).toBe('1,2');
+		}, 15000);
+
+		it('not after a redo() in between', async () => {
+			await open();
+			store.enableHistory();
+			topic.created({ id: '3' });
+			await shows('1,2,3');
+			store.undo();
+			const fail = hold();
+			await inFlight(() => store.hydrate([]));
+			store.redo();
+			expect(shown.at(-1)).toBe('1,2,3');
+			fail();
+			await until(() => client.clientDelays.length > 0, 'the fallback answer');
+			await sleep(30);
+			expect(shown.at(-1)).toBe('1,2,3');
+		}, 15000);
+
+		it.each([['a paused history', 2], ['more rows than the history takes', 250]])('with nothing of the partial list to redo(): %s', async (name, count) => {
+			const rows = Array.from({ length: count }, (_, i) => ({ id: String(i) }));
+			await open({}, rows);
+			store.enableHistory();
+			const fail = hold();
+			await inFlight(() => store.hydrate([]));
+			store.optimistic('created', { id: 'p' });
+			if (name === 'a paused history') store.pauseHistory();
+			fail();
+			await shows([...rows.map((row) => row.id), 'p'].join());
+			expect(store.canRedo).toBe(false);
+		}, 15000);
+
+		it('under a mutate() that is still running', async () => {
+			await open();
+			tripOpen(breaker);
+			let finish;
+			const done = store.mutate(() => new Promise((resolve) => { finish = resolve; }), { event: 'created', data: { id: 'm' } });
+			store.hydrate([]);
+			topic.created({ id: '5' });
+			await until(() => shown.at(-1).startsWith('1,2'), 'the rows');
+			expect(shown.at(-1)).toBe('1,2,5,m');
+			finish();
+			await done;
+			expect(shown.at(-1)).toBe('1,2,5,m');
+		}, 15000);
+
+		it('without the partial list as a step of undo()', async () => {
+			await open();
+			store.enableHistory();
+			const fail = hold();
+			await inFlight(() => store.hydrate([]));
+			store.optimistic('created', { id: '5' });
+			expect(shown.at(-1)).toBe('5');
+			fail();
+			await shows('1,2,5');
+			// The partial list was no step, and a further change is undone to the full one.
+			store.optimistic('created', { id: '6' });
+			const steps = [];
+			while (store.canUndo) { store.undo(); steps.push(shown.at(-1)); }
+			expect([...new Set(steps)]).toEqual(['1,2,5', '1,2']);
+		}, 15000);
+
+		it('but not after a reload that failed for good', async () => {
+			await open();
+			s.gate = Promise.reject(new LiveError('FORBIDDEN', 'no'));
+			s.gate.catch(() => {});
+			await inFlight(() => store.hydrate([]));
+			await until(() => store.phase.current === 'failed', 'the failure');
+			tripOpen(breaker);
+			client.rtClient.simulateOffline();
+			client.rtClient.resumeOnline();
+			await until(() => store.phase.current === 'attached', 'the fallback answer');
+			await sleep(30);
+			expect(shown.at(-1)).toBe('');
+		}, 15000);
+
+		it('but not once a load has answered or the stream has ended', async () => {
+			await open();
+			// The page data is right: the reload confirms the empty list.
+			s.rows = [];
+			await inFlight(() => store.hydrate([]));
+			await arrived();
+			await sleep(20);
+			tripOpen(breaker);
+			client.rtClient.simulateOffline();
+			client.rtClient.resumeOnline();
+			await until(() => client.clientDelays.length > 0, 'the fallback answer');
+			await sleep(30);
+			expect(shown.at(-1)).toBe('');
+			breaker.reset();
+			s.rows = [{ id: '1' }];
+			await shows('1');
+			// A session that is over takes its rows with it.
+			client.rtClient.configure({ resumeGraceMs: 0 });
+			const fail = hold();
+			store.hydrate([]);
+			unsub();
+			await sleep(20);
+			fail();
+			tripOpen(breaker);
+			shown.length = 0;
+			unsub = store.subscribe((value) => { shown.push(text(value)); });
+			await shows('');
+			await sleep(50);
+			expect(shown.filter((value) => value?.includes('1'))).toEqual([]);
+		}, 15000);
 	});
 
 	it('isolates inner body breakers, room degraded snapshots, room init breakers, no-fallback breakers, and plain RPCs', async () => {

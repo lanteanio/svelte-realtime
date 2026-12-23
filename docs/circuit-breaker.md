@@ -44,6 +44,7 @@ The first refusal after registration or an admitted operation emits one `breaker
 
 On a stream, the fallback fills a page that has nothing to show yet. It never replaces what is on the screen: a page with rows keeps them, together with `hasMore` and its place in the list. The stream stays `connected` and asks again by itself, first after about 2 seconds and later at most 30 seconds apart, until the loader answers. While the breaker is open, these questions do not run the loader. A load that the breaker lets through as a test and that fails gets the same answer, and its error still reaches `onError`.
 
+- `.load()` returns the fallback, so a page that runs `load()` again passes it to `hydrate()`. Rows that were on the page come back after one round trip, if the fallback is the same each time. See [SSR hydration](ssr-hydration.md).
 - `loadMore()` rejects with `SERVICE_UNAVAILABLE` and changes nothing, so it can be called again.
 - A reload through `invalidateOn` and a recomputation of `live.derived` publish nothing while the breaker holds them back. They run again on the server at the same intervals, so the change still reaches open pages. A `staleAfterMs` reload runs again after its usual time.
 - Without a `fallback` the subscription fails with `SERVICE_UNAVAILABLE`, and a failed reload waits for its next trigger.

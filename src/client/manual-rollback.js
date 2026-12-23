@@ -3,7 +3,7 @@ import { microtask } from '../client-runtime.js';
 
 /** @typedef {{event: string, data: any}} Change */
 /** @typedef {{rows: Map<any, any>, order: Map<any, number>}} KeyedSnapshot */
-/** @typedef {{change: Change | null, key: any, arrival: number, position: number, fixed: boolean, whole: boolean, seeded: boolean, snapshot?: KeyedSnapshot}} Entry */
+/** @typedef {{change: Change | null, key: any, arrival: number, position: number, fixed: boolean, whole: boolean, seeded: boolean, handle: any, snapshot?: KeyedSnapshot}} Entry */
 /** @typedef {{onEmpty?: () => void, rowVersion?: string | null}} ManualRollbackOptions */
 
 /**
@@ -66,14 +66,9 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 		return true;
 	}
 
-	const finalizers = typeof FinalizationRegistry === 'function'
-		? new FinalizationRegistry(entry => { finalize(/** @type {Entry} */ (entry)); })
-		: null;
-
 	/** @param {Entry | null | undefined} entry */
 	function remove(entry) {
 		if (!entry || !edits.delete(entry)) return false;
-		finalizers?.unregister(entry);
 		if (entry.fixed) fixedCount--;
 		else liveCount--;
 		if (entry.whole) {
@@ -283,6 +278,8 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 			return !needsDisplay && !wholeCount && !byKey.has(key) && (slot !== undefined || (!max && !removals));
 		},
 		hasLocalCreate,
+		/** The edits in order, each with its handle. */
+		pending: () => Array.from(edits, ({ change, handle }) => ({ change, handle })),
 		/** @param {Change} change @param {any} key @param {object} handle @param {boolean} present */
 		add(change, key, handle, present) {
 			const isWhole = merge !== 'set' && (change.event === 'refreshed' ||
@@ -301,7 +298,7 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 					rank = last - 1;
 				}
 				/** @type {Entry} */
-				const entry = { change, key: undefined, arrival: arrivals, position: rank, fixed: false, whole: true, seeded: false };
+				const entry = { change, key: undefined, arrival: arrivals, position: rank, fixed: false, whole: true, seeded: false, handle };
 				if (keyed) {
 					const snapshot = { rows: new Map(), order: new Map() };
 					if (Array.isArray(change.data)) {
@@ -319,7 +316,6 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 				edits.add(entry);
 				liveCount++;
 				wholeCount++;
-				finalizers?.register(handle, entry, entry);
 				return entry;
 			}
 			if (merge === 'crud') {
@@ -342,11 +338,10 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 			}
 			if (rank === undefined || !present) rank = position();
 			const seeded = merge === 'presence' && change.event === 'update' && !present;
-			const entry = { change, key, arrival: arrivals, position: rank, fixed: false, whole: false, seeded };
+			const entry = { change, key, arrival: arrivals, position: rank, fixed: false, whole: false, seeded, handle };
 			edits.add(entry);
 			liveCount++;
 			if (keyed) indexAdd(entry);
-			finalizers?.register(handle, entry, entry);
 			return entry;
 		},
 		/** Keep the accepted rows' positions through insertion, eviction and deletion. */
@@ -509,6 +504,12 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 			return model;
 		}
 	};
+}
+
+/** Nobody holds the function that takes this edit back any more. @param {any} handle */
+export function settleHandle(handle) {
+	handle.discarded = true;
+	handle.owner?.finalize(handle.entry);
 }
 
 /** @param {string | undefined} event */

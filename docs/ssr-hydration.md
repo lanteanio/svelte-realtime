@@ -34,6 +34,8 @@ The page can be older than a live update. If its data differs from the attached 
 
 Page data has no replay or pagination cursor. Hydrating a released stream during `resumeGraceMs` makes the next subscription load in full, even with `replay: true`. For a [paginated stream](pagination.md), pass the first page's `.data` to `hydrate()`. If the rows change, `loadMore()` waits for the new first-page cursor and loads page two. A request that was waiting on the previous list is made again for the new one.
 
+While a [`live.breaker`](circuit-breaker.md#streams-during-an-outage) around the loader is open, `.load()` returns its `fallback`. The first visit shows it. If the stream had rows on the page, they are gone for one round trip and come back when the server says that it answered with the fallback. Use a `fallback` that is the same each time: the client recognizes it by its content, and one that contains a time or a random value replaces the rows until the outage is over. Local edits stay with them, and so do the events from that round trip. If more than 1,024 of them or 4 MiB arrive, the rows would be out of date, so the fallback stays until the outage is over.
+
 Guards still run during `.load()` calls. Pass `{ user }` as the second argument if your guard or init function needs user data.
 
 ## Dynamic streams

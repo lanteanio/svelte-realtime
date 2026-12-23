@@ -255,7 +255,7 @@ import { mergeKeyField, rebuildIndex, dedupeRows, isPage, isStaleRow, limitRows,
 import { sanitizeRowData, hasReservedKey } from '../shared/safe-assign.js';
 import { now, monotonicNow, randomFloat, setTimer, clearTimer, microtask } from '../client-runtime.js';
 import { createJitterDispatch } from './jitter-dispatch.js';
-import { createManualRollbacks } from './manual-rollback.js';
+import { createManualRollbacks, settleHandle } from './manual-rollback.js';
 import { envelopeWeight, WAITING_WEIGHT_MAX } from './payload-weight.js';
 
 const _MAX_SAFE_RANK = 9007199254740000;
@@ -1188,6 +1188,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			&& (_status === 'connected' || _status === 'reconnecting')) {
 			_setReconnecting();
 		} else {
+			_replaced = null;
 			_status = 'error';
 			_statusStore.set('error');
 		}
@@ -1899,6 +1900,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** @type {ReturnType<typeof createManualRollbacks> | null} */
 	let _manualRollbacks = null;
 	let _manualSnapshot = 0;
+	/** Tells when the app has dropped the function that takes an edit back. @type {FinalizationRegistry<any> | undefined} */
+	let _rollbacks;
 	function _replaceManualSnapshot() {
 		_manualRollbacks?.clear();
 		_manualSnapshot++;
@@ -3047,6 +3050,50 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	/**
+	 * Add the change of a mutate() that has succeeded to the server state, which
+	 * the page shows when no other one runs.
+	 * @param {any} change
+	 */
+	function _commitChange(change) {
+		const manual = _manualRollbacks, queued = _serverIndex !== null;
+		let model;
+		if (!manual) {
+			if (queued) {
+				_serverValue = _applyChange(_serverValue, /** @type {Map<any, number>} */ (_serverIndex), change);
+				_serverChangedInQueue = true;
+			} else currentValue = _applyChange(currentValue, _index, change);
+			return;
+		}
+		if (typeof change !== 'function') {
+			// The tracker owns the baseline. Admitting the event
+			// again against its display consumes publisher marks twice.
+			model = _trackManualMerge(change, null, false, true);
+			if (!model) return;
+		} else {
+			const base = manual.base;
+			const prior = base.value;
+			base.value = _applyChange(prior, base.index, change);
+			const replaced = merge === 'set' || !Array.isArray(base.value);
+			if (!replaced && merge === 'latest') {
+				manual.append(Math.max(0, (base.value?.length ?? 0) - (prior?.length ?? 0)));
+			} else if (!replaced) {
+				manual.reindex(prior);
+				for (const changed of (_diffKeys(prior, base.value)?.keys() ?? [])) manual.confirm(changed);
+			}
+			model = replaced ? { value: base.value, index: new Map(base.index) } : manual.display();
+			if (replaced || !manual.active || !manual.hasLive) _replaceManualSnapshot();
+		}
+		if (queued) {
+			_serverValue = model.value;
+			_serverIndex = _adoptModelIndex(model.value, model.index);
+			_serverChangedInQueue = true;
+		} else {
+			currentValue = model.value;
+			_rebuildIndex();
+		}
+	}
+
+	/**
 	 * Replay the in-flight queue against a fresh copy of `_serverValue`,
 	 * skipping `serverConfirmed` and `hidden` entries. Returns the resulting
 	 * (value, index) pair. Caller writes them into `currentValue` / `_index`.
@@ -3471,6 +3518,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			}
 			_lastSourceGap = null;
 			if (_hiddenAt !== null) _hiddenAt = now();
+			if (_replaced !== null) _rememberChange(envelope);
 			if (!initialLoaded) bufferBeforeAnswer(envelope);
 			else if (_lastReplayEpoch !== undefined) _receiveCounted(envelope);
 			else if (_applicationSeq === undefined || envelope.seq === undefined || _acceptApplication(envelope)) _jitter.dispatch(envelope);
@@ -3570,6 +3618,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (topicUnsub) { topicUnsub(); topicUnsub = null; }
 			_lastSourceGap = null;
 			resetBuffer();
+			// Another topic is another list, such as the one of another user.
+			_replaced = null;
 		}
 		topic = nextTopic || null;
 		if (!topic) { _stopGapListener(); return; }
@@ -3662,6 +3712,94 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let _fallbackTimer = null;
 	const _FALLBACK_RETRY_CODES = ['SERVICE_UNAVAILABLE', 'INTERNAL_ERROR', 'INTERNAL', 'LOCK_EXECUTION_TIMEOUT', 'UNAVAILABLE', 'OVERLOADED', 'RATE_LIMITED', 'TIMEOUT'];
 
+	/**
+	 * What hydrate() took from the page while the stream was live. `.load()`
+	 * returns the fallback of an open breaker like any other value, and only
+	 * the marked answer to the reload tells what `given` was. `later` holds what
+	 * the page got since: events of the server, local edits with their handle and
+	 * changes of a finished mutate(). The last `waiting` of them are events that
+	 * wait for the answer. `undo` is the last step before, `running`
+	 * says of each mutate() at that time whether its change was hidden.
+	 * @type {{ given: any, value: any, hasMore: boolean, cursor: any, later: { change: any, manual: any, committed: boolean }[], waiting: number, weight: number, undo: any, running: Map<any, boolean> } | null}
+	 */
+	let _replaced = null;
+
+	/** @param {any} given @param {any} value @param {{ change: any, handle: any }[]} edits local ones that `value` lacks */
+	function _rememberReplaced(given, value, edits) {
+		// Live events write into the array on the page.
+		if (Array.isArray(given)) given = given.slice();
+		// The rows before still count when nothing took their place, or only what
+		// the page was given, with its changes or as page data once more.
+		if (_replaced && (value === undefined || sameData(_replaced.given, given) || sameData(value, given))) _replaced.given = given;
+		else if (value !== undefined && bufferWeight >= 0 && (edits.length > 0 || !sameData(value, given))) {
+			// A load that is in flight has not put its events into the rows yet.
+			_replaced = { given, value, hasMore: _hasMore, cursor: _cursor, later: [], waiting: 0, weight: 0, undo: _history[_historyIndex], running: new Map(_optimisticQueue.map(entry => [entry, entry.hidden])) };
+			for (const { change, handle } of edits) _rememberChange(change, handle);
+			for (const event of buffer) _rememberChange(event);
+		}
+	}
+
+	/**
+	 * Something for the rows that may come back, within the limits of `buffer`.
+	 * With a part of it lost they would be out of date and do not come back. The
+	 * page has a local change at once, but not the events that wait for an answer:
+	 * those come after it and can confirm it, also when another request took over.
+	 * @param {any} change @param {any} [manual] @param {boolean} [committed]
+	 */
+	function _rememberChange(change, manual = null, committed = false) {
+		const page = _replaced;
+		if (page === null) return;
+		// The page appends live events to the rows of a replacement.
+		const { data } = change;
+		if (Array.isArray(data)) change = { ...change, data: data.slice() };
+		else if (isPage(data) && Array.isArray(data.data)) change = { ...change, data: { ...data, data: data.data.slice() } };
+		const local = manual !== null || committed;
+		if (initialLoaded) page.waiting = 0;
+		else if (!local) page.waiting++;
+		page.later.splice(page.later.length - (local ? page.waiting : 0), 0, { change, manual, committed });
+		page.weight += typeof change === 'function' ? 64 : envelopeWeight(change, WAITING_WEIGHT_MAX);
+		if (page.later.length > _PRE_ANSWER_MAX || page.weight > WAITING_WEIGHT_MAX) _replaced = null;
+	}
+
+	/** Put the rows back if hydrate() was given this fallback. @param {any} fallback */
+	function _restoreReplaced(fallback) {
+		if (!_replaced) return;
+		const { given, value, hasMore, cursor, later, undo, running } = _replaced;
+		_replaced = null;
+		// The `data` of a page is missing on a fallback that is not one.
+		if (given !== undefined && !sameData(given, _prepareRows(fallback))) return;
+		if (_optimisticQueue.length > 0) {
+			_serverValue = _prepareAndIndex(value, /** @type {Map<any, number>} */ (_serverIndex));
+			_serverChangedInQueue = true;
+			// What a change does was read off the rows that stood in for these.
+			for (const entry of _optimisticQueue) {
+				if (!running.get(entry)) entry.hidden = false;
+				if (!running.has(entry)) entry.touched = entry.pendingKeys = undefined;
+			}
+			_replayQueue();
+		} else currentValue = _prepareAndIndex(value, _index);
+		_presenceFieldOrder.clear();
+		_presenceSeeded.clear();
+		_cursorOrder.clear();
+		_replaceManualSnapshot();
+		_replacePage({ hasMore, cursor });
+		const step = _history.lastIndexOf(undo);
+		_history.length = step + 1;
+		_setHistoryIndex(step);
+		for (const { change, manual, committed } of later) {
+			if (committed) {
+				// One that throws here either did so before or misses a row.
+				try { _commitChange(change); } catch {}
+				continue;
+			}
+			// The handle can still take the edit back.
+			if (manual) { manual.snapshot = _manualSnapshot; manual.owner = manual.entry = null; }
+			_applyMerge(change, false, manual);
+			if (manual?.discarded) manual.owner?.finalize(manual.entry);
+		}
+		resetBuffer();
+	}
+
 	function _cancelFallbackRetry() {
 		if (_fallbackTimer === null) return;
 		clearTimer(_fallbackTimer);
@@ -3713,6 +3851,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** Apply the events that arrived while an answer without a value was due. */
 	function _drainBuffer() {
 		if (buffer.length === 0) return;
+		// The page has them now, so a later local change comes after them.
+		if (_replaced !== null) _replaced.waiting = 0;
 		for (const evt of buffer) {
 			if (_applicationSeq !== undefined && evt.seq !== undefined && !_acceptApplication(evt)) continue;
 			_applyMerge(evt);
@@ -4001,6 +4141,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (response.key) key = response.key;
 				if (merge !== prevMerge || key !== prevKey) _syncIndexKind(true);
 				if (response.prepend !== undefined) prepend = response.prepend;
+				if (response.degradedRetry === true) _restoreReplaced(response.data);
+				else _replaced = null;
 				const keepsValue = (response.channel || response.degraded)
 					&& (_optimisticQueue.length > 0 ? _serverValue : currentValue) !== undefined;
 				const incrementalReply = response.unchanged === true || keepsValue
@@ -4313,6 +4455,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 */
 	function _resetSession() {
 		_endFallback();
+		_replaced = null;
 		_stopResume();
 		holeWait = _HOLE_WAIT_MS;
 		askedAfter = Infinity;
@@ -4790,9 +4933,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		optimistic(event, data) {
 			_drainReceivedFrames();
 			_devtoolsStreamEvent(path, event, data);
-			const manual = { snapshot: _manualSnapshot, cancelled: false, owner: null, entry: null };
+			const manual = { snapshot: _manualSnapshot, cancelled: false, owner: null, entry: null, discarded: false };
+			_rememberChange({ event, data }, manual);
 			_applyNow({ event, data }, manual);
-			return () => {
+			const rollback = () => {
 				if (manual.cancelled) return;
 				_drainReceivedFrames();
 				manual.cancelled = true;
@@ -4816,6 +4960,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					store.set(currentValue);
 				}
 			};
+			// The handle stays the same when its edit moves to another tracker.
+			if (typeof FinalizationRegistry === 'function') (_rollbacks ??= new FinalizationRegistry(settleHandle)).register(rollback, manual);
+			return rollback;
 		},
 
 		/**
@@ -4976,7 +5123,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				const idx = _optimisticQueue.indexOf(entry);
 				if (idx >= 0) _optimisticQueue.splice(idx, 1);
 				// A change hidden after it threw on a replay is not applied either.
-				if (success && !entry.serverConfirmed && !entry.superseded && !entry.hidden) {
+				const applies = success && !entry.serverConfirmed && !entry.superseded;
+				// It can throw on the page data and still fit the rows before.
+				if (applies && !(entry.hidden && _replaced?.running.get(entry))) _rememberChange(entry.change, null, true);
+				if (applies && !entry.hidden) {
 					// A function change that throws on the server state is left
 					// out of it: the stream shows what the server sent until its
 					// events carry the committed change. It throws on its draft,
@@ -4984,36 +5134,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					// rows it changed in place before throwing are shared with the
 					// server state and stay changed.
 					try {
-						const manual = _manualRollbacks;
-						if (!manual) {
-							_serverValue = _applyChange(_serverValue, /** @type {Map<any, number>} */ (_serverIndex), entry.change);
-							_serverChangedInQueue = true;
-						} else if (typeof entry.change !== 'function') {
-							// The tracker owns the baseline. Admitting the event
-							// again against its display consumes publisher marks twice.
-							const model = _trackManualMerge(entry.change, null, false, true);
-							if (model) {
-								_serverValue = model.value;
-								_serverIndex = _adoptModelIndex(model.value, model.index);
-								_serverChangedInQueue = true;
-							}
-						} else {
-							const base = manual.base;
-							const prior = base.value;
-							base.value = _applyChange(prior, base.index, entry.change);
-							const replaced = merge === 'set' || !Array.isArray(base.value);
-							if (!replaced && merge === 'latest') {
-								manual.append(Math.max(0, (base.value?.length ?? 0) - (prior?.length ?? 0)));
-							} else if (!replaced) {
-								manual.reindex(prior);
-								for (const changed of (_diffKeys(prior, base.value)?.keys() ?? [])) manual.confirm(changed);
-							}
-							const model = replaced ? { value: base.value, index: new Map(base.index) } : manual.display();
-							_serverValue = model.value;
-							_serverIndex = _adoptModelIndex(model.value, model.index);
-							_serverChangedInQueue = true;
-							if (replaced || !manual.active || !manual.hasLive) _replaceManualSnapshot();
-						}
+						_commitChange(entry.change);
 					} catch (err) {
 						_reportMutateError('the optimistic change threw when applied to the server state, so it is not shown until the server publishes it', err);
 					}
@@ -5261,13 +5382,17 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// An optimistic delete can hide a row the server has already sent.
 				const baseline = _manualRollbacks ? _manualRollbacks.base.value
 					: _optimisticQueue.length ? _serverValue : currentValue;
+				const edits = _manualRollbacks ? _manualRollbacks.pending() : [];
 				_replaceManualSnapshot();
-				const rows = _prepareRows(initialData);
+				// Edits and events change the array on the page. The app keeps its own.
+				const rows = _prepareRows(Array.isArray(initialData) ? initialData.slice() : initialData);
 				// A gap clears the cursors before its replacement loader answers or fails.
 				const hasBaseline = initialLoaded || _lastSeq !== null || _lastVersion !== undefined
 					|| _hasMore || _cursor != null || _loadingMore !== null
 					|| ((fetching || _resnapshotOwed || topicUnsub) && currentValue !== undefined);
-				if (_inGracePeriod || (!_channel && hasBaseline && !sameData(baseline, rows))) {
+				const reload = _inGracePeriod || (!_channel && hasBaseline && !sameData(baseline, rows));
+				if (reload || _replaced !== null) _rememberReplaced(rows, baseline, edits);
+				if (reload) {
 					// Page data carries no replay position. A full load in flight
 					// already covers the change, but a pending resume cannot.
 					_hydratingPage = true;
@@ -5337,6 +5462,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (_historyIndex <= 0) return;
 			_setHistoryIndex(_historyIndex - 1);
 			_replaceManualSnapshot();
+			_replaced = null;
 			currentValue = Array.isArray(_history[_historyIndex])
 				? [..._history[_historyIndex]]
 				: _history[_historyIndex];
@@ -5364,6 +5490,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (_historyIndex >= _history.length - 1) return;
 			_setHistoryIndex(_historyIndex + 1);
 			_replaceManualSnapshot();
+			_replaced = null;
 			currentValue = Array.isArray(_history[_historyIndex])
 				? [..._history[_historyIndex]]
 				: _history[_historyIndex];
