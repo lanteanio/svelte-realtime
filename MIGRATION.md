@@ -217,17 +217,7 @@ Code that uses `$store === undefined` for loading and otherwise treats the value
 
 1. **Apps without a custom `wrapWithReplay` proxy:** the framework now Just Works. Cron-published events to replay-eligible topics get buffered automatically; reconnecting clients see missed events on resume. No action required; this fixes the silent bug.
 
-2. **Apps with a custom `wrapWithReplay` proxy:** the framework's auto-routing runs alongside the user proxy's routing and DOUBLE-WRITES to Redis. To preserve old behavior, mark the proxy with `[WRAPPED_FOR_REPLAY] = true` so the framework defers entirely:
-
-   ```js
-   import { WRAPPED_FOR_REPLAY } from 'svelte-realtime/server';
-
-   function wrapWithReplay(p) {
-       const wrapped = new Proxy(p, { /* ...your intercepts... */ });
-       wrapped[WRAPPED_FOR_REPLAY] = true; // explicit opt-out
-       return wrapped;
-   }
-   ```
+2. **Apps with a custom `wrapWithReplay` proxy:** the framework's auto-routing runs alongside the user proxy's routing and DOUBLE-WRITES to Redis. To preserve old behavior, mark the wrapper with `[WRAPPED_FOR_REPLAY] = true` so the framework defers entirely. [Keep your own replay wrapper](docs/delta-sync.md#keep-your-own-replay-wrapper) has a complete one to copy.
 
    Or drop the wrap entirely (recommended -- the framework now owns the same job). Most bespoke `wrapWithReplay` proxies were doing exactly what the framework now does built-in: matching topics against a regex and routing to `replay.publish`. The framework's registry-from-declaration approach is more precise (topics are sourced from `live.stream({ replay: true })`, not regex patterns) and removes the asymmetry between seams.
 

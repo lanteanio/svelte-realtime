@@ -8126,5 +8126,9 @@ export function introspect(options?: { handlers?: boolean; topics?: boolean }): 
 /** Current assertion counts keyed by stable assertion category. */
 export function getAssertionCounters(): Map<string, number>;
 
-/** Marks a platform wrapper that already routes publishes through replay. */
+/**
+ * Marks a platform wrapper whose own `publish` stores replay events. Realtime
+ * then stores nothing itself and sends every event of `ctx.publish`,
+ * `ctx.batch` and `ctx.publishBatched` through that `publish`, one by one.
+ */
 export const WRAPPED_FOR_REPLAY: unique symbol;

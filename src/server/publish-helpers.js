@@ -17,6 +17,7 @@ import { _isPromised } from './plain-value.js';
 import { createTopicReservations, topicFamily } from './topic-reservations.js';
 import { _report } from './reporter.js';
 import { _hasRedactingOwners, _ownerCovers, _ownerRedaction } from './topic-owners.js';
+import { _observeWrapperPublish } from './replay-outcome.js';
 
 /** Framework frames do not use an adapter worker's local sequence counter. */
 export const UNSEQUENCED = Object.freeze({ seq: false });
@@ -55,8 +56,11 @@ export function _noteTopicPublish(topic) {
 export function _platformPublish(platform, topic, event, data, options) {
 	_assertPublishNames(topic, event);
 	_noteTopicPublish(topic);
-	try { return _sendProjected(platform, topic, event, data, options); }
+	let result;
+	try { result = _sendProjected(platform, topic, event, data, options); }
 	catch (err) { throw _publishRefusal(err, topic, event, data); }
+	if (result !== null && typeof result === 'object') _observeWrapperPublish(platform, result);
+	return result;
 }
 
 /**

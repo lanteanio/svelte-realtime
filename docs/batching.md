@@ -54,7 +54,7 @@ Both respect `replay`, `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`,
 
 Entries using `replay`, `coalesceBy` or `jitterMs` follow those paths in order. Other consecutive entries share a native or wire batch. The adapter sends one frame if all interested local subscribers support batching and receive the same events.
 
-On platforms without native `publishBatched`, `ctx.publishBatched` falls back to `ctx.batch` or individual publishes. This drops the batch's `compress` option and each entry's wire-batch `coalesceKey`.
+On platforms without native `publishBatched`, `ctx.publishBatched` falls back to `ctx.batch` or individual publishes. This drops the batch's `compress` and `onCommit` options and each entry's wire-batch `coalesceKey`. The same goes for a platform wrapper that [stores replay events itself](delta-sync.md#keep-your-own-replay-wrapper).
 
 <!-- doc-code: ambient names="live" -->
 ```js

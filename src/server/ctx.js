@@ -11,6 +11,7 @@ import { _IS_DEV } from './env.js';
 import { _ctxHelpersCache, _topicVolatile, _topicInvalidationWatch, _watchedTopics, _lazyWatchers, _topicCoalesce, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish } from './replay-routing.js';
 import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _transformRow, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED, _hasRedactors, _sendProjected, _sendProjectedBatch, _sendProjectedBatched, _projectEvent, _isPageEvent, _pageOf, _noteTopicPublish, _watchesSilence } from './publish-helpers.js';
+import { WRAPPED_FOR_REPLAY, _observeWrapperPublish } from './replay-outcome.js';
 import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendRemaining } from './publish-guard.js';
 import { _reactiveHops, _runAtHop, _wireCopy, mayBeWatched } from './reactive-hops.js';
 import { _validUserIdReason } from './validate.js';
@@ -527,8 +528,18 @@ export function _getCtxHelpers(platform) {
 		let pending = null;
 		/** @type {PublishRun | null} */
 		let newest = null;
-		const _hasBatched = hasPlatformCapability(platform, 'publishBatched');
-		const _hasBatch = hasPlatformCapability(platform, 'batch');
+		// A wrapper that stores replay events does it in its own publish. The
+		// batch methods it hands on would pass that by.
+		const _ownsReplay = !!(/** @type {any} */ (platform)?.[WRAPPED_FOR_REPLAY]);
+		const _hasBatched = !_ownsReplay && hasPlatformCapability(platform, 'publishBatched');
+		const _hasBatch = !_ownsReplay && hasPlatformCapability(platform, 'batch');
+		// Like the framework's own store: a handler that returns ctx.publish()
+		// answers with true, not with the buffer's receipt.
+		const _handedOver = (/** @type {any} */ result) => {
+			if (result === null || typeof result !== 'object') return result;
+			_observeWrapperPublish(platform, result);
+			return true;
+		};
 		const _hasSendCoalesced = hasPlatformCapability(platform, 'sendCoalesced');
 		const _hasNativeRelay = hasPlatformCapability(platform, 'relayCoalesced');
 		const _sendBatched = (entries) => { _sendProjectedBatched(platform, entries); };
@@ -570,8 +581,10 @@ export function _getCtxHelpers(platform) {
 			if (jittered && _wouldReplayPublish(platform, topic, logical)) finalOptions = { ...finalOptions, seq: false };
 			if (jittered || !_hasBatched) {
 				if (pending !== null) _flushBatch();
-				try { return _sendProjected(platform, topic, event, data, finalOptions); }
+				let result;
+				try { result = _sendProjected(platform, topic, event, data, finalOptions); }
 				catch (err) { throw _publishRefusal(err, topic, event, data); }
+				return _ownsReplay ? _handedOver(result) : result;
 			}
 			const opts = finalOptions != null && typeof finalOptions === 'object' ? { ...finalOptions } : finalOptions;
 			// Only the adapter can admit a clustered sequence, or judge an option
@@ -1079,8 +1092,10 @@ export function _getCtxHelpers(platform) {
 				}
 				const topic = '__signal:' + userId;
 				_assertPublishNames(topic, event);
-				try { return _sendProjected(platform, topic, event, data, UNSEQUENCED); }
+				let result;
+				try { result = _sendProjected(platform, topic, event, data, UNSEQUENCED); }
 				catch (err) { throw _publishRefusal(err, topic, event, data); }
+				return _ownsReplay ? _handedOver(result) : result;
 			},
 			batch: (messages) => _dispatchBatch(messages, null, 'ctx.batch', false, undefined),
 			publishBatched: (messages, options) => _dispatchBatch(messages, null, 'ctx.publishBatched', true, options),

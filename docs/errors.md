@@ -1703,7 +1703,7 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Consequence: The outcome identifies what the buffer could confirm. A sequence refusal is delivered live once per event and omitted from the buffer, with the event reported at most once per refusal streak. A degraded write may have reached local subscribers without a durable row. A fanout-failed write was stored but may have reached only some subscribers.
 - Automatic recovery: For sequence refusals, Realtime delivers the event live and routes sparse or incomplete resumes to `delta.fromSeq`. For all other failures, Realtime does not repeat the write or broadcast; a durability-first backend can refuse the write, while an availability-first backend can perform its own local fallback.
 - Next action: For `REPLAY_SEQ_NOT_INCREASING`, concurrent writers are expected to route gaps through `delta.fromSeq`; for `REPLAY_SEQ_MODE`, retire or replace legacy counter-numbered replay buffers when convenient. For other outcomes, inspect the backing store, repair retention for `retention-failed`, or reconcile the application event before retrying an `indeterminate` result.
-- Owning sources: [src/server/replay-routing.js](../src/server/replay-routing.js)
+- Owning sources: [src/server/replay-outcome.js](../src/server/replay-outcome.js), [src/server/replay-routing.js](../src/server/replay-routing.js)
 
 <a id="diagnostic-revocation.transport.subscribe-failed"></a>
 ### `revocation.transport.subscribe-failed`

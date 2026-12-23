@@ -12958,6 +12958,76 @@ describe('auto-replay routing', () => {
 		expect(platform.published.length).toBe(1);
 	});
 
+	describe('a marked wrapper on a platform with batch methods', () => {
+		/** Run a handler on a wrapper that stores what it is asked to publish. */
+		async function emit(handler, answer = () => true, eligible = topic => topic.startsWith('news')) {
+			const platform = mockContractPlatform();
+			const frames = [];
+			platform.publish = (topic, event, data, options) => { frames.push({ topic, event, data, options }); return true; };
+			platform.batch = vi.fn();
+			platform.publishBatched = vi.fn();
+			const stored = [];
+			platform.replay = { publish: (_platform, topic, event, data, options) => { stored.push({ topic, event, data, options }); return answer(); } };
+			const wrapped = Object.create(platform);
+			wrapped[WRAPPED_FOR_REPLAY] = true;
+			wrapped.publish = (topic, event, data, options) => eligible(topic)
+				? platform.replay.publish(platform, topic, event, data)
+				: platform.publish(topic, event, data, options);
+			__register('wrapper/news', live.stream('news', async () => [], { merge: 'crud', key: 'id', replay: true }));
+			__register('wrapper/emit', live(async ctx => handler(ctx)));
+			handleRpc(mockWs(), toArrayBuffer({ rpc: 'wrapper/emit', id: 'r1', args: [] }), wrapped);
+			await vi.waitFor(() => expect(platform.sent.some(m => m.event === 'r1')).toBe(true));
+			await new Promise(resolve => setTimeout(resolve, 10));
+			expect(platform.batch).not.toHaveBeenCalled();
+			expect(platform.publishBatched).not.toHaveBeenCalled();
+			return { stored: stored.map(entry => entry.data.id), frames, reply: platform.sent.find(m => m.event === 'r1').data };
+		}
+
+		it('stores every event of publish, batch and publishBatched once, in order', async () => {
+			const { stored, frames, reply } = await emit(ctx => {
+				const answer = ctx.publish('news', 'created', { id: 1 });
+				ctx.publish('news', 'created', { id: 2 }, { seq: false });
+				ctx.batch([{ topic: 'news', event: 'created', data: { id: 3 } }, { topic: 'other', event: 'created', data: { id: 4 }, options: { compress: true } }]);
+				ctx.publishBatched([{ topic: 'news', event: 'created', data: { id: 5 } }], { compress: true });
+				ctx.batch(() => { ctx.publish('news', 'created', { id: 6 }); });
+				ctx.publishBatched([]);
+				return answer;
+			}, async () => ({ outcome: 'committed', persisted: true, broadcasted: true }));
+			expect(stored).toEqual([1, 2, 3, 5, 6]);
+			expect(frames).toEqual([{ topic: 'other', event: 'created', data: { id: 4 }, options: { compress: true } }]);
+			// The caller learns that the event was handed over, not what the buffer answered.
+			expect(reply).toMatchObject({ ok: true, data: true });
+		});
+
+		it.each([
+			['rejects', async () => { throw new Error('redis away'); }, ['indeterminate']],
+			['resolves with a failed write', async () => ({ outcome: 'storage-rejected', persisted: false, broadcasted: false }), ['storage-rejected']],
+			['answers with a failed write at once', () => ({ outcome: 'degraded', persisted: true, broadcasted: true }), ['degraded']],
+			['resolves with an answer nobody can read', async () => ({ get outcome() { throw new Error('lazy'); } }), ['indeterminate']],
+			['resolves with a boolean', async () => false, []],
+			['is stored', async () => ({ outcome: 'committed', persisted: true, broadcasted: false }), []]
+		])('reports a write nobody waits for that %s', async (_label, answer, outcomes) => {
+			const unhandled = vi.fn();
+			const seen = [];
+			process.on('unhandledRejection', unhandled);
+			const restore = setOperationalEventSink(record => { if (record.event === 'replay.publish.incomplete') seen.push(record.attributes.outcome); });
+			try {
+				await emit(ctx => { ctx.publish('news', 'created', { id: 1 }); return 'ok'; }, answer);
+				expect(seen).toEqual(outcomes);
+				// Throttled publishes reach the wrapper on the framework's own path.
+				await emit(ctx => { ctx.publishThrottled('news', 'created', { id: 1 }, 5); return 'ok'; }, answer);
+				expect(seen).toEqual([...outcomes, ...outcomes]);
+				const { reply } = await emit(ctx => ctx.signal('news-reader', 'ping', { id: 1 }), answer, topic => topic.startsWith('__signal:'));
+				expect(reply).toMatchObject({ ok: true, data: true });
+				expect(seen).toEqual([...outcomes, ...outcomes, ...outcomes]);
+				expect(unhandled).not.toHaveBeenCalled();
+			} finally {
+				restore();
+				process.off('unhandledRejection', unhandled);
+			}
+		});
+	});
+
 	it('dynamic-topic stream: a publish routes through replay before and after the first subscribe', async () => {
 		const platform = mockPlatform();
 		platform.replay = fakeReplay();

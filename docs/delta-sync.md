@@ -259,19 +259,41 @@ These calls bypass Realtime publication policies. Supply a tenant-scoped wire na
 
 Inspect `outcome`, `persisted` and `broadcasted` separately. A committed row with no listeners can report `broadcasted: false`. A failed fan-out can follow a committed write and partial delivery. Reconcile an indeterminate outcome against stored history before deciding whether to resend.
 
-If you need to keep your own platform-wrapping proxy (custom topic patterns, additional intercepts), set `[WRAPPED_FOR_REPLAY] = true` on the proxy:
+## Keep your own replay wrapper
+
+Most apps need no wrapper: Realtime stores every topic of a `replay: true` stream by itself. If you decide yourself which topics are stored, wrap the platform and set `[WRAPPED_FOR_REPLAY]` on the wrapper:
 
 ```js
 import { WRAPPED_FOR_REPLAY } from 'svelte-realtime/server';
 
-function wrapWithReplay(p) {
-  const wrapped = new Proxy(p, { /* ...your intercepts... */ });
-  wrapped[WRAPPED_FOR_REPLAY] = true; // tell the framework "I own replay routing"
+// Your own rule. With tenants the name starts with '@t/<tenant>/'.
+const isReplayEligible = (topic) => topic.startsWith('news');
+const wrappers = new WeakMap();
+
+export function wrapWithReplay(platform) {
+  let wrapped = wrappers.get(platform);
+  if (wrapped) return wrapped;
+  wrapped = Object.create(platform);
+  wrapped[WRAPPED_FOR_REPLAY] = true;
+  wrapped.publish = (topic, event, data, options) => {
+    // A reload sends the whole list, past the buffer as in the framework.
+    const reload = event === 'refreshed' && options?.seq === false;
+    if (reload || !isReplayEligible(topic)) return platform.publish(topic, event, data, options);
+    const own = Number.isSafeInteger(options?.seq) ? { seq: options.seq } : undefined;
+    return platform.replay.publish(platform, topic, event, data, own);
+  };
+  wrappers.set(platform, wrapped);
   return wrapped;
 }
 ```
 
-The framework defers entirely when this marker is present (no double-write to Redis). Without the marker, the framework's auto-routing runs alongside the user proxy's routing and will issue duplicate Redis writes - explicit opt-out is required.
+Pass it to the message hook: `createMessage({ platform: wrapWithReplay })`.
+
+- With the marker Realtime stores nothing itself. Without it both store the event, so Redis gets it twice.
+- Realtime calls the wrapper's `publish` once for each event of `ctx.publish`, `ctx.batch` and `ctx.publishBatched`. These calls are sent as single frames, without the options that belong to [a wire batch](batching.md#server-side-batching).
+- Use `Object.create`, not `{ ...platform }`. A spread loses `send` and most other methods, and every call then times out. A `Proxy` without a `set` handler puts the marker on the connection's own platform.
+- Return the promise of `replay.publish`. If it rejects or reports an incomplete write, Realtime emits `replay.publish.incomplete`.
+- `replay.publish` takes only `seq`. `compress` and `jitterMs` have no effect on a stored topic.
 
 Without `platform.replay`, a `replay: true` stream still broadcasts locally. In development, the first publish per tracked topic logs a `console.warn` with replay extension installation instructions. Each worker tracks up to 10,000 topics.
 

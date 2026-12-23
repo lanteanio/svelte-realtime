@@ -13,6 +13,8 @@ import { _ownerReplays, _takeUnknownOwners } from './topic-owners.js';
 import { createTopicReservations, hasReplayFamilies, topicFamily } from './topic-reservations.js';
 import { _reactiveDepth, _replayFrame } from './reactive-hops.js';
 import { _beginWrite, _endWrite } from './work-lane.js';
+import { WRAPPED_FOR_REPLAY, _incompleteOutcomes, _reportReplayFailure } from './replay-outcome.js';
+export { WRAPPED_FOR_REPLAY };
 
 /**
  * Topics declared with `live.stream(..., { replay: true })`. Populated at
@@ -68,22 +70,6 @@ const _replayMissingWarned = new Set();
  * @type {Set<string>}
  */
 const _implicitReplayTopics = new Set();
-
-/**
- * Public well-known marker: a user-managed platform proxy that already
- * routes replay-eligible publishes through `platform.replay.publish(...)`
- * itself can opt out of the framework's auto-routing by setting this
- * symbol-keyed property to `true`. Without the marker, the framework's
- * `_publish` would call `platform.replay.publish(platform, ...)`, which
- * internally calls `platform.publish(topic, event, data)` -- the user
- * proxy's intercept would then call `replay.publish(target, ...)` again,
- * doubling the Redis write. The marker lets the framework defer to the
- * user proxy in that case.
- *
- * Most users should drop their bespoke `wrapWithReplay` proxy and let the
- * framework own routing; the marker is a back-compat escape hatch.
- */
-export const WRAPPED_FOR_REPLAY = Symbol.for('svelte-realtime.wrapped-for-replay');
 
 /**
  * Register a static logical topic exactly as the application declared it.
@@ -524,20 +510,6 @@ function _publishReplayCandidate(platform, topic, event, data, logical, register
 	if (_isMixed(topic, replay) && topic !== _ownedTopic && !_implicitReplayTopics.has(logical)) throw _refuseSharedReplay();
 	if (/** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
 	return _dispatchReplay(platform, replay, topic, event, data, options);
-}
-
-const _incompleteOutcomes = new Set(['storage-rejected', 'degraded', 'retention-failed', 'fanout-failed', 'indeterminate']);
-
-/** @param {string} [outcome] */
-function _reportReplayFailure(outcome) {
-	// Backend errors and wire topics can both contain tenant or application data.
-	const known = outcome && _incompleteOutcomes.has(outcome) ? outcome : 'indeterminate';
-	emitOperationalEvent({
-		source: 'svelte-realtime', component: 'server.replay', event: 'replay.publish.incomplete',
-		severity: known === 'degraded' ? 'warn' : 'error', dataClass: 'operational',
-		message: 'A replay publish reported incomplete storage, maintenance or live delivery.',
-		attributes: { outcome: known }
-	});
 }
 
 function _observeReplayOutcome(result) {
