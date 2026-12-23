@@ -399,8 +399,8 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'Raise maxDocumentBytes or keep documents well below size and root-type limits (store rows in one shared root map instead of a root container per row), and use the same limits on every worker. Use admissionStore when all workers have to agree on one limit. svelte_realtime_doc_peer_refusals_total counts these refusals by source.'
 	}),
 	'doc.shutdown.unsaved': Object.freeze({
-		cause: 'A stopping server could not save every loaded shared document within 10 seconds. The `persist.store` hook failed or did not answer, or another worker held the lease of the document all the time. `documents` says how many are left.',
-		consequence: 'Edits since the last save are lost, unless an editor with an open page comes back and uploads them or another worker saves them.',
+		cause: 'A stopping server could not save every loaded shared document within 10 seconds. The `persist.store` hook failed or did not answer, or another worker held the lease of the document all the time. `documents` says how many are left, `waiting` how many of them wait for a lease.',
+		consequence: 'Edits since the last save are lost, unless an editor with an open page comes back and uploads them. For the waiting ones, the worker with the lease usually has the edits and saves them, so the severity is only `warn`.',
 		automaticRecovery: 'Open pages send their edits again when they reconnect. A last write is tried when the sockets close, but nothing waits for it.',
 		nextAction: 'Check `doc.persist.failed` events from the same stop and the storage behind `persist.store`. Close it only in an `onShutdown` handler, which runs after the documents are saved.'
 	}),

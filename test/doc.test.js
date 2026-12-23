@@ -1646,7 +1646,7 @@ describe('live.doc cluster persistence and sync replies (real replica)', () => {
 		expect(await erasure).toBe(1);
 		await vi.advanceTimersByTimeAsync(60_000);
 		expect(store).toHaveBeenCalledTimes(phase === 'load' ? 0 : 1);
-		const again = await call(ws, platform, name + '/board/__doc/sync', []);
+		const again = await call(mockWs({ id: 'later' }), platform, name + '/board/__doc/sync', []);
 		expect(decode(again.data.diff)).toEqual({});
 	});
 

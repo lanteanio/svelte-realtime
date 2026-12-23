@@ -1219,11 +1219,11 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 <a id="diagnostic-doc.shutdown.unsaved"></a>
 ### `doc.shutdown.unsaved`
 
-- Severity: error
+- Severity: error, warn
 - Delivered to: operational event sink
 - Message patterns: <code>The server stops with document edits it could not save.</code>
-- Cause: A stopping server could not save every loaded shared document within 10 seconds. The `persist.store` hook failed or did not answer, or another worker held the lease of the document all the time. `documents` says how many are left.
-- Consequence: Edits since the last save are lost, unless an editor with an open page comes back and uploads them or another worker saves them.
+- Cause: A stopping server could not save every loaded shared document within 10 seconds. The `persist.store` hook failed or did not answer, or another worker held the lease of the document all the time. `documents` says how many are left, `waiting` how many of them wait for a lease.
+- Consequence: Edits since the last save are lost, unless an editor with an open page comes back and uploads them. For the waiting ones, the worker with the lease usually has the edits and saves them, so the severity is only `warn`.
 - Automatic recovery: Open pages send their edits again when they reconnect. A last write is tried when the sockets close, but nothing waits for it.
 - Next action: Check `doc.persist.failed` events from the same stop and the storage behind `persist.store`. Close it only in an `onShutdown` handler, which runs after the documents are saved.
 - Owning sources: [src/server/crdt.js](../src/server/crdt.js)

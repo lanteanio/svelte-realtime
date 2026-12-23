@@ -592,6 +592,15 @@ export function startForgetCluster(options) {
 	return _startCluster(options, _applyClusterIntent);
 }
 
+/**
+ * The steps of a run that need no repeat. While a document is not gone, a save
+ * can bring its stored copy back after the durable store deleted it.
+ * @param {Set<string>} open @param {string[]} done
+ */
+function _confirmed(open, done) {
+	return open.has('crdtDocs') && !done.includes('crdtDocs') ? done.filter(step => step !== 'durable') : done;
+}
+
 /** @param {any} intent @param {string} worker @param {any} progress */
 async function _applyClusterIntent(intent, worker, progress) {
 	const { shared, run, origin, id } = intent;
@@ -620,7 +629,7 @@ async function _applyClusterIntent(intent, worker, progress) {
 		await _erase(userId, tenantId, cascade, id, failure, progress.steps, progress.holders, undefined, undefined, token, progress.stores);
 	} finally {
 		_exitInFlight();
-		for (const step of failure.doneSurfaces) progress.steps.delete(step);
+		for (const step of _confirmed(progress.steps, failure.doneSurfaces)) progress.steps.delete(step);
 		progress.rowsAffected += failure.rowsAffected;
 		Object.assign(progress.surfaces, failure.surfaces);
 	}
@@ -826,6 +835,8 @@ async function _runErasure(jobs, job, run, onForget) {
 			const blocked = new Set(failure.blockedSurfaces);
 			const localOpen = job.local.filter((step) => !done.has(step) && !blocked.has(step));
 			const localBlocked = job.local.filter((step) => blocked.has(step));
+			// Dropping a document later goes with deleting its stored copy again.
+			if (localOpen.includes('crdtDocs') && job.shared.includes('durable')) localOpen.push('durable');
 			if (localOpen.length + localBlocked.length > 0 && holders !== null) {
 				_keepLocal(job.id, { userId, userIdHash, tenantId, cascade, aggregateErasure }, localOpen, localBlocked, holders);
 			}
@@ -1134,7 +1145,8 @@ async function _retryLocalDue(id, includeExhausted = false) {
 				results.push({ id: jobId, status: 'skipped' });
 				continue;
 			}
-			for (const step of failure.doneSurfaces) entry.open.delete(step);
+			for (const step of _confirmed(entry.open, failure.doneSurfaces)) entry.open.delete(step);
+			if (_forgetStore === null) entry.open.delete('durable');
 			for (const step of failure.blockedSurfaces) {
 				entry.open.delete(step);
 				entry.blocked.add(step);

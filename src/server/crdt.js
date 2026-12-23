@@ -492,7 +492,7 @@ function _crdtRelease(rec, ws, name) {
  */
 export async function _purgeCrdtDocs(names, holders, wait = writes => writes) {
 	let count = 0;
-	/** @type {{ key: string, writes: Promise<any> }[]} */
+	/** @type {{ key: string, rec: any, name: string }[]} */
 	const running = [];
 	let failed = false;
 	/** @type {Set<string>} */
@@ -518,8 +518,7 @@ export async function _purgeCrdtDocs(names, holders, wait = writes => writes) {
 				closeDocAdmissions(rec, name);
 				rec.generations?.delete(name);
 				if (rec.authority.drop(name)) count++;
-				const writes = rec.writes?.get(name);
-				if (writes) running.push({ key, writes: Promise.allSettled([...writes]) });
+				if (rec.writes?.has(name)) running.push({ key, rec, name });
 				else {
 					holders?.done.add(key);
 					holders?.failed.delete(key);
@@ -530,9 +529,13 @@ export async function _purgeCrdtDocs(names, holders, wait = writes => writes) {
 			}
 		}
 	}
-	await Promise.all(running.map(async ({ key, writes }) => {
+	await Promise.all(running.map(async ({ key, rec, name }) => {
 		try {
-			await wait(writes);
+			// Whoever opens the document during the wait loads the old copy.
+			do {
+				await wait(Promise.allSettled([...rec.writes.get(name)]));
+				rec.retire(rec, name);
+			} while (rec.writes.has(name));
 			holders?.done.add(key);
 			holders?.failed.delete(key);
 		} catch {
@@ -805,13 +808,13 @@ export async function _saveDocsOnShutdown(signal) {
 	for (;;) {
 		const { waiting, unsaved } = await _saveDocs(left());
 		if (waiting + unsaved === 0) return;
-		// Another worker holds a lease only while it writes.
+		// A lease is free again after one write, with older coordinators after a few seconds.
 		const wait = unsaved ? 1000 : 200;
 		if (left() <= wait) {
 			emitRuntimeFailure({
-				component: 'server.crdt', event: 'doc.shutdown.unsaved', severity: 'error',
+				component: 'server.crdt', event: 'doc.shutdown.unsaved', severity: unsaved ? 'error' : 'warn',
 				message: 'The server stops with document edits it could not save.',
-				attributes: { documents: waiting + unsaved }
+				attributes: { documents: waiting + unsaved, waiting }
 			}, {});
 			return;
 		}

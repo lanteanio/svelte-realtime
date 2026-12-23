@@ -7,18 +7,27 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import {
-	__register, _prepareHmr, _resetCrdt, configureForget, live, onShutdown, realtime, setOperationalEventSink, startForgetCluster
+	__register, _prepareHmr, _resetCrdt, configureForget, listForgetJobs, live, onShutdown, realtime, resumeForgetJobs,
+	setOperationalEventSink, startForgetCluster
 } from '../src/server.js';
 import { _resetLifecycle } from '../src/server/lifecycle.js';
 import { _setForgetClusterActive } from '../src/server/aggregate-generation.js';
+import { mockWs } from './helpers/mock-ws.js';
+import { mockPlatform } from './helpers/mock-platform.js';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const typing = words => {
+	const doc = new Y.Doc();
+	doc.getText('body').insert(0, words);
+	return Array.from(Y.encodeStateAsUpdate(doc));
+};
 const text = bytes => {
 	const doc = new Y.Doc();
 	if (bytes) Y.applyUpdate(doc, new Uint8Array(bytes));
 	return doc.getText('body').toString();
 };
-let server, socket, restoreSink, events;
+let server, restoreSink, events;
+let sockets = [];
 
 beforeEach(() => {
 	_resetLifecycle();
@@ -27,9 +36,10 @@ beforeEach(() => {
 });
 afterEach(async () => {
 	restoreSink();
-	socket?.close();
+	for (const socket of sockets) socket.close();
+	sockets = [];
 	await server?.close();
-	server = socket = undefined;
+	server = undefined;
 	_resetCrdt();
 	_prepareHmr();
 	_resetLifecycle();
@@ -38,32 +48,43 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 });
 
+/** A listen socket must not be closed twice. */
+async function stop() {
+	const closing = server;
+	server = undefined;
+	await closing.close();
+}
+
 /** Start a server with one document and type into it. Nothing saves it by itself within the test. */
-async function typed(options, { crdt, handler = realtime(), during } = {}) {
+async function typed(options, { crdt, handler = realtime(), during, oneWay = false } = {}) {
 	const board = live.doc({ topic: 'page', guard: () => true, debounceWait: 60_000, debounceMaxWait: 60_000, ...options });
 	__register('page/page/__doc/sync', board.__docSync, 'page');
 	__register('page/page/__doc/update', board.__docUpdate, 'page');
 	server = await createTestServer({ handler: { ...handler } });
 	if (crdt) server.platform.crdt = crdt;
-	socket = new WebSocket(server.wsUrl);
+	const call = await visit();
+	expect(await call('sync', [[], 1])).toMatchObject({ ok: true });
+	const written = call('update', [typing('last words'), 1], oneWay);
+	if (!during) expect(await written).toMatchObject({ ok: true });
+	else await during;
+	return { board, written };
+}
+
+/** Open a page. Resolves the function that calls the document. */
+async function visit() {
+	const socket = new WebSocket(server.wsUrl);
+	sockets.push(socket);
 	const replies = new Map();
 	socket.addEventListener('message', ({ data }) => {
 		const { event, data: reply } = JSON.parse(data);
 		replies.get(event)?.(reply);
 	});
 	await new Promise(resolve => socket.addEventListener('open', resolve, { once: true }));
-	const call = (rpc, args) => new Promise((resolve) => {
+	return (rpc, args, volatile) => new Promise((resolve) => {
 		const id = randomUUID();
 		replies.set(id, resolve);
-		socket.send(JSON.stringify({ rpc: 'page/page/__doc/' + rpc, id, args }));
+		socket.send(JSON.stringify({ rpc: 'page/page/__doc/' + rpc, args, ...(volatile ? { volatile } : { id }) }));
 	});
-	expect(await call('sync', [[], 1])).toMatchObject({ ok: true });
-	const doc = new Y.Doc();
-	doc.getText('body').insert(0, 'last words');
-	const written = call('update', [Array.from(Y.encodeStateAsUpdate(doc)), 1]);
-	if (!during) expect(await written).toMatchObject({ ok: true });
-	else await during;
-	return { call };
 }
 
 /** Storage in memory. `delay` is the time one write takes. */
@@ -107,13 +128,22 @@ describe('a stopping server', () => {
 		const onError = vi.fn();
 		const crdt = lease([false, false, true]);
 		await typed({ persist: held.persist, onError }, { crdt });
-		await server.close();
+		await stop();
 		expect(text(held.bytes)).toBe('last words');
 		expect(onError).not.toHaveBeenCalled();
 		expect(events.map(({ event }) => event)).not.toContain('doc.shutdown.unsaved');
 	});
 
-	it('lets an edit finish that a shared store is still deciding', async () => {
+	it('reports edits that still wait for the lease of another worker as a warning', async () => {
+		const held = storage();
+		const hooks = realtime();
+		await typed({ persist: held.persist }, { crdt: lease([false]), handler: hooks });
+		await hooks.shutdown({ platform: server.platform, signal: AbortSignal.abort() });
+		expect(held.stores).toBe(0);
+		expect(events.filter(({ event }) => event === 'doc.shutdown.unsaved')).toMatchObject([{ severity: 'warn', attributes: { documents: 1, waiting: 1 } }]);
+	});
+
+	it.each([false, true])('lets an edit finish that a shared store is still deciding (one-way: %s)', async (oneWay) => {
 		const committing = Promise.withResolvers();
 		let stored = null;
 		const admissionStore = {
@@ -126,10 +156,10 @@ describe('a stopping server', () => {
 				return true;
 			}
 		};
-		await typed({ admissionStore }, { during: committing.promise });
+		await typed({ admissionStore }, { during: committing.promise, oneWay });
 		const seen = [];
 		onShutdown(() => { seen.push(text(stored)); });
-		await server.close();
+		await stop();
 		expect(seen).toEqual(['last words']);
 	});
 
@@ -206,12 +236,10 @@ describe('a server that leaves the roster of a cluster erasure', () => {
 		onShutdown(async () => {
 			seen.push(await store.owner(), text(held.bytes), held.stores);
 			held.bytes = null; // An erasure that no longer reaches this server.
-			const doc = new Y.Doc();
-			doc.getText('body').insert(0, 'from a peer');
 			seen.push(peer.hasTopic('topic:page', 'page'));
-			peer.onUpdate('topic:page', 'page', Array.from(Y.encodeStateAsUpdate(doc)));
+			peer.onUpdate('topic:page', 'page', typing('from a peer'));
 		});
-		await server.close();
+		await stop();
 		await sleep(100);
 		expect(seen).toEqual([null, 'last words', 1, false]);
 		expect(held).toMatchObject({ bytes: null, stores: 1 });
@@ -240,6 +268,61 @@ describe('a server that leaves the roster of a cluster erasure', () => {
 		expect(store.leave).toHaveBeenCalledTimes(1);
 	});
 
+	it('gives the slot back only after a write that was given up has landed', async () => {
+		const landed = [];
+		let first = true;
+		const store = async () => {
+			const slow = first;
+			first = false;
+			await sleep(slow ? 400 : 5);
+			landed.push(slow ? 'slow' : 'quick');
+		};
+		const hooks = realtime();
+		await typed({ persist: { load: async () => null, store } }, { handler: hooks });
+		const slots = roster();
+		await join(slots);
+		slots.leave.mockImplementationOnce(async () => { landed.push('slot'); return true; });
+		await hooks.shutdown({ platform: server.platform, signal: AbortSignal.abort() });
+		expect(landed).toEqual(['quick', 'slow', 'slot']);
+	});
+
+	it('stores nothing for an edit or a save that was waiting when the slot went', async () => {
+		const held = storage();
+		const crdt = lease([false]);
+		const hooks = realtime();
+		await typed({ persist: held.persist }, { handler: hooks, crdt });
+		await join(roster());
+		onShutdown(() => { crdt.acquirePersistDetailed.mockImplementation(async () => ({ acquired: true, fresh: false })); });
+		await hooks.shutdown({ platform: server.platform, signal: AbortSignal.abort() });
+		await stop();
+		await sleep(50);
+		expect(crdt.acquirePersistDetailed).toHaveBeenCalledTimes(3);
+		expect(held.stores).toBe(0);
+	});
+
+	it('commits no edit whose guard answers after the slot is free, nor a later one', async () => {
+		const commit = vi.fn(async () => true);
+		const answer = Promise.withResolvers();
+		const asked = Promise.withResolvers();
+		// Asked twice by the sync, then by the edit.
+		const guard = vi.fn(() => true).mockImplementationOnce(() => true).mockImplementationOnce(() => true)
+			.mockImplementationOnce(() => { asked.resolve(); return answer.promise; });
+		const hooks = realtime();
+		const { board, written } = await typed({ admissionStore: { load: async () => null, commit }, guard }, { handler: hooks, during: asked.promise });
+		const visitor = { platform: mockPlatform(), ws: mockWs({ id: 'bob' }), user: { id: 'bob' }, abortSignal: new AbortController().signal };
+		await board.__docSync(visitor, [], 9);
+		await join(roster());
+		let late;
+		onShutdown(async () => {
+			answer.resolve(true);
+			late = await written;
+			await expect(board.__docUpdate(visitor, typing('later'), 9)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+		}, { drainMs: 20 });
+		await hooks.shutdown({ platform: server.platform, signal: AbortSignal.abort() });
+		expect(late).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+		expect(commit).not.toHaveBeenCalled();
+	});
+
 	it('confirms an erasure only when a save that was running has ended, and deletes the copy again', async () => {
 		const held = storage(300);
 		await typed({ persist: held.persist, debounceWait: 0, debounceMaxWait: 0 });
@@ -255,5 +338,41 @@ describe('a server that leaves the roster of a cluster erasure', () => {
 		expect(held.bytes).toBeNull();
 		expect(purgeUser).toHaveBeenCalledTimes(1);
 		await cluster.close();
+	});
+});
+
+describe('an erasure while a save is running', () => {
+	const erase = () => live.forget('ann', { tenantId: null, cascade: { crdt: ['page'] } });
+	const running = { debounceWait: 0, debounceMaxWait: 0 };
+
+	it('deletes the stored copy again when it had to give up on the save', async () => {
+		const held = storage(400);
+		const purgeUser = vi.fn(async () => { held.bytes = null; return 1; });
+		configureForget({ store: { purgeUser }, jobs: true, timeoutMs: 50 });
+		await typed({ persist: held.persist, ...running });
+		await expect.poll(() => held.stores).toBe(1);
+		const { job } = await erase().catch(error => error);
+		expect((await listForgetJobs())[0]).toMatchObject({ id: job, local: { open: ['crdtDocs', 'durable'] } });
+		await resumeForgetJobs({ id: job });
+		expect((await listForgetJobs())[0].local.open).toEqual(['crdtDocs', 'durable']);
+		await expect.poll(() => held.bytes).not.toBeNull();
+		await resumeForgetJobs({ id: job });
+		expect((await listForgetJobs())[0]).toMatchObject({ status: 'completed', local: null });
+		expect(held.bytes).toBeNull();
+	});
+
+	it('drops the document again when somebody opened it meanwhile', async () => {
+		const held = storage(300);
+		held.bytes = typing('old secret');
+		configureForget({ store: { purgeUser: async () => { held.bytes = null; return 1; } } });
+		await typed({ persist: held.persist, ...running });
+		await expect.poll(() => held.stores).toBe(1);
+		const erased = erase();
+		await sleep(50);
+		const opened = async () => text(Buffer.from((await (await visit())('sync', [[], 1])).data.diff, 'base64'));
+		expect(await opened()).toBe('old secret');
+		expect(await erased).toMatchObject({ ok: true });
+		expect(await opened()).toBe('');
+		expect(held).toMatchObject({ bytes: null, stores: 1 });
 	});
 });
