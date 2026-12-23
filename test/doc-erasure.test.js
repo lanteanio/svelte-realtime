@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
-import { live, abandonForgetJob, configureForget, createForgetJobStore, listForgetJobs, resumeForgetJobs, setOperationalEventSink, _prepareHmr, _resetCrdt } from '../src/server.js';
+import { live, abandonForgetJob, configureForget, configureWebhooks, createDeadLetterStore, createForgetJobStore, listForgetJobs, resumeForgetJobs, setOperationalEventSink, _prepareHmr, _resetCrdt, _resetForget } from '../src/server.js';
 import { _crdtDecls, _drainCrdtOnClose, _purgeCrdtDocs } from '../src/server/crdt.js';
 import { closeDuringErasure, isBeforeErasure, isErasing, lastErasure, learnDocErasure, markDocsErased, distrustFor, newErasureTime, shareDocErasures, syncTime } from '../src/server/doc-erasure.js';
 import { _closedWs } from '../src/server/state.js';
@@ -14,7 +14,7 @@ import { mockWs } from './helpers/mock-ws.js';
 const START = 1_800_000_000_000, MINUTE = 60_000;
 let now;
 beforeEach(() => { now = START; setRuntimeEnv({ clock: { wallEpoch: () => now } }); });
-afterEach(() => { resetRuntimeEnv(); configureForget(null); _resetCrdt(); });
+afterEach(() => { resetRuntimeEnv(); _resetForget(); configureWebhooks({ deadLetter: false }); _resetCrdt(); });
 
 /** The erasures that all workers share. */
 function memory() {
@@ -294,10 +294,19 @@ describe('a stored copy that could not be deleted', () => {
 		back();
 		await erase('other');
 		expect((await tried()).state).toBe('closed');
-		await erase('board', 'other');
+		// Another step of it may fail.
+		configureWebhooks({ deadLetter: Object.assign(createDeadLetterStore(), { purgeUser() { throw new Error('away'); } }) });
+		await expect(erase('board', 'other', 'board')).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
 		expect((await tried()).state).toEqual({});
 		expect(await listForgetJobs({ status: 'failed' })).toMatchObject([{ id: job }]);
 		other();
+	});
+
+	it('is opened after an erasure that names the document twice', async () => {
+		const { tried, back } = await failed();
+		back();
+		await erase('board', 'board');
+		expect((await tried()).state).toEqual({});
 	});
 
 	it('is not opened while a save that brings it back is still running', async () => {

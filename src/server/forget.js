@@ -189,10 +189,10 @@ const _namesDocuments = (cascade) => cascade !== null && typeof cascade === 'obj
 /** @param {string | null} tenantId @param {any} cascade @returns {string[]} */
 function _documentNames(tenantId, cascade) {
 	if (!_namesDocuments(cascade)) return [];
-	return [
+	return [...new Set([
 		...(cascade.crdt ?? []).map((/** @type {string} */ name) => _resolveTenantTopic(tenantId, name)),
 		...(cascade.sharedCrdt ?? []).map((/** @type {string} */ name) => _sharedTopic(name))
-	];
+	])];
 }
 
 /** @param {string} step */
@@ -693,9 +693,9 @@ async function _applyClusterIntent(intent, worker, progress) {
 		for (const step of _confirmed(progress.steps, failure.doneSurfaces)) progress.steps.delete(step);
 		progress.rowsAffected += failure.rowsAffected;
 		Object.assign(progress.surfaces, failure.surfaces);
+		// Pages sync again at once. Until the stored copy is deleted they would load it.
+		if (!progress.steps.has('crdtDocs') && !progress.steps.has('durable')) progress.open();
 	}
-	// Pages sync again at once. Until the stored copy is deleted they would load it.
-	if (!progress.steps.has('crdtDocs') && !progress.steps.has('durable')) progress.open();
 	if (progress.steps.size) throw new Error('Unconfirmed erasure steps');
 }
 
@@ -929,11 +929,11 @@ async function _runErasure(jobs, job, run, onForget) {
 				throw _withJob(_cancelledError(), jobId);
 			}
 		}
-		if (error !== null) throw _withJob(error, jobId);
 		// The copies are gone, also those that an earlier job could not delete.
-		if (failure.doneSurfaces.includes('durable') && (job === null || job.local.includes('crdtDocs'))) {
-			for (const id of _closedDocuments.keys()) if (id !== jobId) _openDocuments(id, _documentNames(tenantId, cascade));
+		if (['crdtDocs', 'durable'].every((step) => failure.doneSurfaces.includes(step))) {
+			for (const id of _closedDocuments.keys()) _openDocuments(id, _documentNames(tenantId, cascade));
 		}
+		if (error !== null) throw _withJob(error, jobId);
 		const { surfaces, rowsAffected } = /** @type {{ surfaces: Record<string, number>, rowsAffected: number }} */ (erased);
 		const at = wallEpoch();
 
