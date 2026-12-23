@@ -1088,8 +1088,9 @@ export function _flushDeferredPublishes() {
  * @param {string} event
  * @param {any} data
  * @param {number} ms - Throttle interval in milliseconds
+ * @param {() => void} [before] - Called before an event that leaves at once
  */
-export function _throttlePublish(platform, topic, event, data, ms) {
+export function _throttlePublish(platform, topic, event, data, ms, before) {
 	_assertPublishNames(topic, event);
 	_assertDelay('publishThrottled', ms);
 	_assertPoliciesLoaded();
@@ -1106,6 +1107,7 @@ export function _throttlePublish(platform, topic, event, data, ms) {
 	const existing = _throttles.get(key);
 
 	if (!existing) {
+		before?.();
 		if (_throttles.size >= _THROTTLE_DEBOUNCE_MAX) {
 			// At capacity - publish immediately without a trailing-edge timer
 			// so data is never silently dropped
@@ -1155,8 +1157,9 @@ function _sendAndWait(entry) {
  * @param {string} event
  * @param {any} data
  * @param {number} ms - Debounce interval in milliseconds
+ * @param {() => void} [before] - Called before an event that leaves at once
  */
-export function _debouncePublish(platform, topic, event, data, ms) {
+export function _debouncePublish(platform, topic, event, data, ms, before) {
 	_assertPublishNames(topic, event);
 	_assertDelay('publishDebounced', ms);
 	_assertPoliciesLoaded();
@@ -1179,6 +1182,7 @@ export function _debouncePublish(platform, topic, event, data, ms) {
 
 	if (_debounces.size >= _THROTTLE_DEBOUNCE_MAX) {
 		// At capacity - publish immediately instead of evicting an active timer
+		before?.();
 		_platformPublish(platform, topic, event, data, UNSEQUENCED);
 		return;
 	}

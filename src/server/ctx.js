@@ -494,6 +494,16 @@ function _snapshotBatchLevelOptions(options) {
  */
 const PUBLISH_SCOPE = 'SvelteRealtimePublish';
 
+/**
+ * Sends the events that `ctx.publish` calls of this turn hold back. Only one
+ * platform holds any at a time: another one that starts to makes it send.
+ * @type {(() => void) | null}
+ */
+let _sendWaiting = null;
+
+/** Call this before an event that goes to the platform at once. */
+export const _flushWaiting = () => { if (_sendWaiting !== null) _sendWaiting(); };
+
 /** Dev-warn dedup: one-time "ctx.throttle is deprecated" warning. */
 let _throttleDeprecatedWarned = false;
 /** Dev-warn dedup: one-time "ctx.debounce is deprecated" warning. */
@@ -555,9 +565,11 @@ export function _getCtxHelpers(platform) {
 				else run.scope.runInAsyncScope(_sendRun, undefined, run);
 			}
 		};
+		const _sendPending = () => { if (pending !== null) _flushBatch(); };
 		const _deliverPlain = (sender, topic, event, data, finalOptions, jittered, logical) => {
 			if (jittered && _wouldReplayPublish(platform, topic, logical)) finalOptions = { ...finalOptions, seq: false };
 			if (jittered || !_hasBatched) {
+				if (pending !== null) _flushBatch();
 				try { return _sendProjected(platform, topic, event, data, finalOptions); }
 				catch (err) { throw _publishRefusal(err, topic, event, data); }
 			}
@@ -575,6 +587,14 @@ export function _getCtxHelpers(platform) {
 			// Only a bus, a commit hook or a watcher sees the async context an
 			// event leaves in. Capturing it costs as much as the whole publish.
 			let run = newest;
+			while (run === null && _sendWaiting !== _sendPending) {
+				// Commit hooks of what another platform sends here can publish on
+				// this one, or on a third that waits then.
+				const send = _sendWaiting;
+				_sendWaiting = _sendPending;
+				send?.();
+				run = newest;
+			}
 			const hops = _reactiveHops();
 			if (run === null || run.sender !== sender || run.hops !== hops) {
 				/** @type {PublishRun} */
@@ -1015,11 +1035,11 @@ export function _getCtxHelpers(platform) {
 				: publish(topic, event, data, options, sender),
 			publishThrottled: (...args) => {
 				_checkPublishHelperArgs('publishThrottled', args);
-				return _throttlePublish(platform, /** @type {string} */ (args[0]), /** @type {string} */ (args[1]), args[2], /** @type {number} */ (args[3]));
+				return _throttlePublish(platform, /** @type {string} */ (args[0]), /** @type {string} */ (args[1]), args[2], /** @type {number} */ (args[3]), _flushWaiting);
 			},
 			publishDebounced: (...args) => {
 				_checkPublishHelperArgs('publishDebounced', args);
-				return _debouncePublish(platform, /** @type {string} */ (args[0]), /** @type {string} */ (args[1]), args[2], /** @type {number} */ (args[3]));
+				return _debouncePublish(platform, /** @type {string} */ (args[0]), /** @type {string} */ (args[1]), args[2], /** @type {number} */ (args[3]), _flushWaiting);
 			},
 			throttle: (...args) => {
 				if (_IS_DEV && !_throttleDeprecatedWarned) {
@@ -1033,7 +1053,7 @@ export function _getCtxHelpers(platform) {
 					);
 				}
 				_checkPublishHelperArgs('throttle', args);
-				return _throttlePublish(platform, /** @type {string} */ (args[0]), /** @type {string} */ (args[1]), args[2], /** @type {number} */ (args[3]));
+				return _throttlePublish(platform, /** @type {string} */ (args[0]), /** @type {string} */ (args[1]), args[2], /** @type {number} */ (args[3]), _flushWaiting);
 			},
 			debounce: (...args) => {
 				if (_IS_DEV && !_debounceDeprecatedWarned) {
@@ -1047,7 +1067,7 @@ export function _getCtxHelpers(platform) {
 					);
 				}
 				_checkPublishHelperArgs('debounce', args);
-				return _debouncePublish(platform, /** @type {string} */ (args[0]), /** @type {string} */ (args[1]), args[2], /** @type {number} */ (args[3]));
+				return _debouncePublish(platform, /** @type {string} */ (args[0]), /** @type {string} */ (args[1]), args[2], /** @type {number} */ (args[3]), _flushWaiting);
 			},
 			signal: (userId, event, data) => {
 				const reason = _validUserIdReason(userId);

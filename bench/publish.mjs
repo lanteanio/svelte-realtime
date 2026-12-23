@@ -7,7 +7,7 @@
 // Run with: node bench/publish.js
 //
 
-import { live, __register, handleRpc } from '../src/server.js';
+import { live, publish, setCronPlatform, __register, handleRpc } from '../src/server.js';
 
 const textEncoder = new TextEncoder();
 
@@ -93,10 +93,29 @@ async function benchPublishViaRpc() {
 	console.log();
 }
 
+/** The exported publish(), in a turn where no ctx.publish() waits. */
+function benchPublish() {
+	const platform = createMockPlatform();
+	setCronPlatform(platform);
+	const iterations = 1_000_000;
+	const data = { v: 1 };
+	for (let i = 0; i < 20_000; i++) publish('plain:topic', 'updated', data);
+	platform.published = 0;
+	const start = performance.now();
+	for (let i = 0; i < iterations; i++) publish('plain:topic', 'updated', data);
+	const ms = performance.now() - start;
+
+	console.log('--- publish() (plain topic) ---');
+	console.log(`  ${formatNs((ms * 1e6) / iterations)}/op  (${formatOps(iterations / (ms / 1000))})`);
+	console.log(`  publish calls: ${platform.published}`);
+	console.log();
+}
+
 console.log('svelte-realtime publish microbench');
 console.log('='.repeat(50));
 console.log();
 
 await benchPublishViaRpc();
+benchPublish();
 
 console.log('Done.');

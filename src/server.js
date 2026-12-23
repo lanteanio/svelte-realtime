@@ -110,7 +110,7 @@ export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
 import { _createFlagCell, _storeFlag } from './server/flag-value.js';
 import { startWatcherSources, stopWatcherSources, refreshWatcherSources } from './server/watcher-sources.js';
-import { _publishTransformedAndRedacted, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
+import { _publishTransformedAndRedacted, _getCtxHelpers, _flushWaiting, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
 import { _pruneWatchedTopic, _unwatchDerived, _reopenDerived, _stopDerivedEntry, _stopEffectEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, _deliverEarly, _deliverRestored, installReactive, _dropHeld, _forgetWatchedTopic } from './server/reactive.js';
 import { _validateLaneTimeout } from './server/work-lane.js';
@@ -6795,7 +6795,8 @@ export function getPlatform() {
  * `live.derived`, `live.aggregate`), and relays to other cluster
  * instances when a bus is wired. An accepted publication also triggers
  * matching local `invalidateOn` loaders, even if the source has no subscribers.
- * The exported helper uses the supplied wire topic. Use `ctx.publish` for
+ * It leaves at once, after what `ctx.publish` calls of the same turn still
+ * hold back. The exported helper uses the supplied wire topic. Use `ctx.publish` for
  * handler-scoped publication.
  *
  * Throws when the platform has not yet been captured (called before
@@ -6827,6 +6828,7 @@ export function publish(topic, event, data, options) {
 	if (!platform) {
 		throw new Error('[svelte-realtime] publish: platform has not been captured yet. Wire `realtime({ ... }).init` (or `setCronPlatform` + `_activateDerived`) from your hooks.ws.js init({ platform }) hook before calling publish() at module scope.');
 	}
+	_flushWaiting();
 	return _publishTransformedAndRedacted(platform, topic, event, data, options);
 }
 

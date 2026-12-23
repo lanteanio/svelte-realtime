@@ -7344,6 +7344,7 @@ export function getPlatform(): Platform | null;
  * triggers matching local `invalidateOn` loaders, including when the published
  * topic has no subscribers. Throws before the platform has been captured.
  * Uses the supplied wire topic.
+ * In a handler it leaves at once, after the earlier `ctx.publish` calls.
  */
 export function publish(topic: string, event: string, data?: unknown, options?: unknown): void;
 

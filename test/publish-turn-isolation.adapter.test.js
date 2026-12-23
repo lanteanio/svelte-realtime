@@ -4,8 +4,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
-import { live, realtime, __register, __registerEffect, _resetLifecycle } from '../src/server.js';
-import { _buildPersistedCtx, _getCtxHelpers } from '../src/server/ctx.js';
+import { live, publish, realtime, __register, __registerEffect, _resetLifecycle } from '../src/server.js';
+import { _buildPersistedCtx, _flushWaiting, _getCtxHelpers } from '../src/server/ctx.js';
+import { _debounces, _throttles } from '../src/server/publish-helpers.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
 import { _setBus } from '../src/server/bus.js';
 
@@ -260,6 +261,141 @@ describe('publishes of connections that resume in the same tick', () => {
 		const values = () => viewer.frames.filter(f => f.topic === 'counter' && f.event === 'set').map(f => f.data);
 		await until(() => values().length === 3, 'three values');
 		expect(values()).toEqual([1, 2, 3]);
+	});
+
+	describe('an event that leaves at once', () => {
+		afterEach(() => { for (const timer of _debounces.values()) clearTimeout(timer); _debounces.clear(); for (const { timer } of _throttles.values()) clearTimeout(timer); _throttles.clear(); });
+		const once = {
+			'publish()': (_ctx, topic, event, data) => publish(topic, event, data),
+			'jitterMs': (ctx, topic, event, data) => ctx.publish(topic, event, data, { jitterMs: 1 }),
+			'the first ctx.publishThrottled': (ctx, topic, event, data) => ctx.publishThrottled(topic, event, data, 40),
+			'ctx.publishDebounced with every timer taken': (ctx, topic, event, data) => {
+				for (let i = 0; i < 5000; i++) ctx.publishDebounced('filler', 'tick', { key: i }, 60_000);
+				ctx.publishDebounced(topic, event, data, 60_000);
+			},
+			'live.shared.publish with jitterMs': (_ctx, topic, event, data) => live.shared.publish(topic, event, data, { jitterMs: 1 })
+		};
+		const held = {
+			'ctx.publish': (ctx, topic, event, data) => ctx.publish(topic, event, data),
+			'a synchronous ctx.batch(fn)': (ctx, topic, event, data) => ctx.batch(() => { ctx.publish(topic, event, data); })
+		};
+		it.each(Object.keys(once).flatMap(late => Object.keys(held).map(early => [late, early])))('%s comes after %s', async (late, early) => {
+			const shared = late.startsWith('live.shared');
+			const options = { merge: 'crud', key: 'id', ...(shared && { scope: 'shared' }) };
+			__register('iso/orders', live.stream('orders', async () => [], options));
+			__register('iso/other', live.stream('other', async () => [], { merge: 'crud', key: 'id' }));
+			__register('iso/buy', live(async (ctx) => {
+				if (shared) live.shared.publish('orders', 'created', { id: 1, state: 'open' });
+				else held[early](ctx, 'orders', 'created', { id: 1, state: 'open' });
+				held[early](ctx, 'other', 'created', { id: 2 });
+				once[late](ctx, 'orders', 'updated', { id: 1, state: 'paid' });
+				ctx.publish('other', 'created', { id: 3 });
+				return true;
+			}));
+			server = await createTestServer({ handler: { ...realtime(), upgrade: () => users.shift() ?? {} } });
+			const viewer = await connect({ id: 'viewer' });
+			for (const path of ['iso/orders', 'iso/other']) await viewer.rpc(path, [], { stream: true });
+			expect((await (await connect({ id: 'alice' })).rpc('iso/buy')).ok).toBe(true);
+			const events = () => viewer.frames.filter(f => f.topic !== '__rpc' && f.data?.id).map(f => f.data.id + (f.data.state ?? ''));
+			await until(() => events().length === 4, 'four events');
+			expect(events()).toEqual(['1open', '2', '1paid', '3']);
+		});
+
+		it.each([['crud', '[{"id":1,"state":"paid"}]'], ['set', '{"id":1,"state":"paid"}']])('leaves an open page on the later value, merge %s', async (merge, last) => {
+			__register('iso/page', live.stream('page', async () => (merge === 'crud' ? [] : null), { merge, ...(merge === 'crud' && { key: 'id' }) }));
+			__register('iso/pay', live(async (ctx) => {
+				ctx.publish('page', merge === 'crud' ? 'created' : 'set', { id: 1, state: 'open' });
+				publish('page', merge === 'crud' ? 'updated' : 'set', { id: 1, state: 'paid' });
+			}));
+			server = await createTestServer({ handler: { ...realtime(), upgrade: () => ({ id: 'alice' }) } });
+			const adapter = await import('svelte-adapter-uws/client'), client = await import('../src/client.js');
+			const connection = adapter.connect({ url: server.wsUrl });
+			let value;
+			const stop = client.__stream('iso/page', { merge }).subscribe((next) => { value = next; });
+			try {
+				await until(() => value !== undefined, 'the first value');
+				await client.__rpc('iso/pay')();
+				await until(() => JSON.stringify(value) === last, 'the later value');
+				await sleep(30);
+				expect(JSON.stringify(value)).toBe(last);
+			} finally { stop(); connection.close(); }
+		});
+
+		it('takes along what each of two platforms holds back', () => {
+			const sent = [];
+			const [one, two] = ['one', 'two'].map(name => _getCtxHelpers({
+				connections: 1, publish: () => true, batch: () => {}, publishBatched(events) { sent.push(...events.map(e => name + e.data)); }
+			}));
+			one.publish('t', 'set', 1);
+			two.publish('t', 'set', 2);
+			_flushWaiting();
+			expect(sent).toEqual(['one1', 'two2']);
+			one.publish('t', 'set', 3);
+			_flushWaiting();
+			expect(sent).toEqual(['one1', 'two2', 'one3']);
+		});
+
+		it.each([
+			['the platform that starts', undefined, ['one1', 'twoa', 'twob', 'two2']],
+			['a third one too', 'three', ['one1', 'twoa', 'twob', 'threec', 'oned', 'two2']]
+		])('loses nothing that a commit hook publishes on %s', async (_name, third, expected) => {
+			const sent = [];
+			const on = Object.fromEntries(['one', 'two', 'three'].map(name => [name, _getCtxHelpers({
+				connections: 1, publish: () => true, batch: () => {},
+				publishBatched(events) { for (const { data, options } of events) { sent.push(name + data); options?.onCommit?.({ delivered: true }); } }
+			})]));
+			on.one.publish('t', 'set', 1, { onCommit() {
+				on.two.publish('t', 'set', 'a');
+				on.two.publish('t', 'set', 'b');
+				if (third) on[third].publish('t', 'set', 'c', { onCommit: () => { on.one.publish('t', 'set', 'd'); } });
+			} });
+			on.two.publish('t', 'set', 2);
+			_flushWaiting();
+			await sleep(1);
+			expect(sent).toEqual(expected);
+		});
+
+		it('sends nothing of a ctx.batch(fn) before it is over, and nothing at all when it throws', async () => {
+			__register('iso/list', live.stream('list', async () => [], { merge: 'crud', key: 'id' }));
+			__register('iso/half', live(async (ctx, fails) => {
+				await ctx.batch(async () => {
+					ctx.publish('list', 'created', { id: 'inside' });
+					publish('list', 'created', { id: 'at once' });
+					await sleep(1);
+					if (fails) throw new Error('no');
+				});
+			}));
+			server = await createTestServer({ handler: { ...realtime(), upgrade: () => users.shift() ?? {} } });
+			const viewer = await connect({ id: 'viewer' }), alice = await connect({ id: 'alice' });
+			await viewer.rpc('iso/list', [], { stream: true });
+			const ids = () => viewer.frames.filter(f => f.topic === 'list' && f.event === 'created').map(f => f.data.id);
+			await alice.rpc('iso/half', [true]);
+			await sleep(30);
+			expect(ids()).toEqual(['at once']);
+			await alice.rpc('iso/half', [false]);
+			await until(() => ids().length === 3, 'the batch');
+			expect(ids()).toEqual(['at once', 'at once', 'inside']);
+		});
+
+		it('leaves the events of two connections in frames and async contexts of their own', async () => {
+			const enter = barrier(2), scope = new AsyncLocalStorage(), seen = [], batches = [];
+			__register('iso/mine', live.stream('mine', async () => [], { merge: 'crud', key: 'id' }));
+			__register('iso/both', live(async (ctx, last) => {
+				await enter();
+				ctx.publish('mine', 'created', { id: ctx.user.id }, { onCommit() { seen.push([ctx.user.id, scope.getStore()]); } });
+				if (last) publish('mine', 'created', { id: 'last' });
+			}));
+			const hooks = realtime();
+			server = await createTestServer({ handler: { ...hooks, upgrade: () => users.shift() ?? {}, message: (ws, ctx) => scope.run(ws.getUserData().id, () => hooks.message(ws, ctx)) } });
+			const send = server.platform.publishBatched;
+			server.platform.publishBatched = function (events, options) { batches.push(events.map(e => e.data.id)); return send.call(this, events, options); };
+			const alice = await connect({ id: 'alice' }), bob = await connect({ id: 'bob' });
+			const first = alice.rpc('iso/both');
+			await sleep(20);
+			await Promise.all([first, bob.rpc('iso/both', [true])]);
+			expect(batches).toEqual([['alice'], ['bob']]);
+			expect(seen).toEqual([['alice', 'alice'], ['bob', 'bob']]);
+		});
 	});
 
 	it('keeps the order when a commit hook sends at once', async () => {

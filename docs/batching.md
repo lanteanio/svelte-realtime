@@ -89,7 +89,7 @@ export const transferFunds = live(async (ctx, from, to, amount) => {
 });
 ```
 
-Outside the collector, `ctx.publish` can send before your handler finishes. A single worker groups eligible publishes until the next microtask. Events leave in the order of the calls, and events of different connections never share a batch. With multiple workers, calls reach the adapter immediately so the caller can catch a refusal.
+Outside the collector, `ctx.publish` can send before your handler finishes. A single worker groups eligible publishes until the next microtask. Events leave in the order of the calls, and events of different connections never share a batch. The exported `publish()`, an event with `jitterMs` and the first `ctx.publishThrottled` of an interval leave at once and take the waiting events along first. `ctx.platform.publish` belongs to the adapter and does not wait for them, so it can overtake an earlier `ctx.publish`. With multiple workers, calls reach the adapter immediately so the caller can catch a refusal.
 
 A publish does not copy its data. With one worker the object is read when the group is sent, in that microtask; `ctx.batch(fn)` reads it when `fn` has ended, and `ctx.publishThrottled` and `ctx.publishDebounced` when their timer runs. A change you make to the object in between goes out to every subscriber, for example a field you add only for the caller:
 
