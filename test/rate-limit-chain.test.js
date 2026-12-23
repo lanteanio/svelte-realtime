@@ -438,7 +438,7 @@ describe('live.rateLimits with inner live.rateLimit below outer wrappers', () =>
 
 	it('bounds pressure sweeps to once a second and reclaims expired windows on the next pass', async () => {
 		let now = 0;
-		setRuntimeEnv({ clock: { now: () => now } });
+		setRuntimeEnv({ clock: { now: () => now, wallEpoch: () => now } });
 		const short = live.rateLimit({ points: 1, window: 100 }, () => 'ok');
 		const long = live.rateLimit({ points: 1, window: 60_000 }, () => 'ok');
 		await short({ user: { id: 'short' } });

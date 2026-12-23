@@ -70,7 +70,7 @@ describe('overflow: evict', () => {
 
 	it('uses the same fractional limit and rotation as a charge', () => {
 		let now = 0;
-		setRuntimeEnv({ clock: { now: () => now } });
+		setRuntimeEnv({ clock: { now: () => now, wallEpoch: () => now } });
 		live.rateLimits({ maxBuckets: 1, overflow: 'evict' });
 		const charge = id => _consumeRateLimitBucket(id, 1.8, 10000, { user: { id } }, id);
 		expect(charge('a').ok).toBe(true);
@@ -82,7 +82,7 @@ describe('overflow: evict', () => {
 
 	it('protects the current window after a duration change', () => {
 		let now = 0;
-		setRuntimeEnv({ clock: { now: () => now } });
+		setRuntimeEnv({ clock: { now: () => now, wallEpoch: () => now } });
 		live.rateLimits({ maxBuckets: 1, overflow: 'evict' });
 		const charge = (id, ms) => _consumeRateLimitBucket(id, 1, ms, { user: { id } }, id);
 		expect(charge('a', 1000).ok).toBe(true);

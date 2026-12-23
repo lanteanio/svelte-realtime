@@ -72,6 +72,7 @@ function formatNs(ns) {
 
 const echoFn = live(async (_ctx, value) => value);
 __register('bench/echo', echoFn);
+__register('bench/limited', live.rateLimit({ points: 1e9, window: 60_000 }, async (_ctx, value) => value));
 
 async function benchRpcDispatch() {
 	const ws = createMockWs({ id: 'user1' });
@@ -134,25 +135,25 @@ async function benchRpcDispatch() {
 	// Measure handleRpc dispatch sequentially (same concurrency as direct calls).
 	// Each iteration sends one RPC and waits for the response before sending the next.
 	const dispatchIterations = checkOnly ? 128 : 100_000;
-	const bufs = [];
-	for (let i = 0; i < dispatchIterations; i++) {
-		bufs.push(encodeRpc('bench/echo', String(i), ['hello']));
+	async function measure(path) {
+		const bufs = [];
+		for (let i = 0; i < dispatchIterations; i++) bufs.push(encodeRpc(path, String(i), ['hello']));
+		const start = performance.now();
+		for (let i = 0; i < dispatchIterations; i++) await dispatch(bufs[i], String(i));
+		return performance.now() - start;
 	}
-
-	const dispatchStart = performance.now();
-	for (let i = 0; i < dispatchIterations; i++) {
-		await dispatch(bufs[i], String(i));
-	}
-	const dispatchMs = performance.now() - dispatchStart;
+	const dispatchMs = await measure('bench/echo');
 	const dispatchNsPerOp = (dispatchMs * 1e6) / dispatchIterations;
+	const limitedMs = await measure('bench/limited');
 
-	if (unexpectedResponse || successes !== dispatchIterations || errors) throw new Error('RPC outcome accounting failed');
+	if (unexpectedResponse || successes !== 2 * dispatchIterations || errors) throw new Error('RPC outcome accounting failed');
 	console.log(`RPC outcomes: ${successes} successes, ${errors} errors`);
 	console.log('Dispatch model: CPU microbenchmark; closed loop; one request in flight.');
 	if (checkOnly) return;
 	console.log('--- RPC dispatch overhead ---');
 	console.log(`Direct function call:     ${formatNs(directNsPerOp)}/op  (${formatOps(directIterations / (directMs / 1000))})`);
 	console.log(`handleRpc dispatch:       ${formatNs(dispatchNsPerOp)}/op  (${formatOps(dispatchIterations / (dispatchMs / 1000))})`);
+	console.log(`With live.rateLimit:      ${formatNs((limitedMs * 1e6) / dispatchIterations)}/op  (${formatOps(dispatchIterations / (limitedMs / 1000))})`);
 	console.log(`Overhead per call:        ~${formatNs(dispatchNsPerOp - directNsPerOp)}`);
 	console.log(`Overhead ratio:           ${(dispatchNsPerOp / directNsPerOp).toFixed(1)}x`);
 	console.log();

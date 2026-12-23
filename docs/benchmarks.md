@@ -16,7 +16,7 @@ node bench/rpc.mjs
 
 | Measurement | Scope |
 | --- | --- |
-| RPC dispatch overhead | Compare a direct call with `handleRpc` parsing the request, looking up the handler, building `ctx`, executing the call and responding. |
+| RPC dispatch overhead | Compare a direct call with `handleRpc` parsing the request, looking up the handler, building `ctx`, executing the call and responding, once without and once with a `live.rateLimit`. |
 | Stream merge throughput | Run copies of the `crud`, `latest`, `set`, `presence` and `cursor` kernels over varying array sizes. |
 | Fast-path rejection | Measure how quickly the dispatcher identifies and skips non-RPC messages. |
 

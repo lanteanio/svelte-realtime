@@ -8,7 +8,7 @@ import { resetRuntimeEnv, setRuntimeEnv } from '../src/shared/runtime.js';
 
 /** @type {any} */ let env;
 let now = 1_000_000;
-beforeEach(() => { setRuntimeEnv({ clock: { now: () => now } }); env = createTestEnv(); });
+beforeEach(() => { setRuntimeEnv({ clock: { now: () => now, wallEpoch: () => now } }); env = createTestEnv(); });
 afterEach(() => { env.cleanup(); _resetIdempotencyStore(); _resetRateLimits(); resetRuntimeEnv(); });
 
 function ownStore() {

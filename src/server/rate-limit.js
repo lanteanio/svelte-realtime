@@ -1,5 +1,5 @@
 // @ts-check
-import { now as runtimeNow } from '../shared/runtime.js';
+import { wallEpoch } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { _assertWrapperName, _budgetPath, _wrapperState } from './registration.js';
 import { _assertRpcWrapperTarget, _copyUploadMeta, _markLayer, _setRouteWrapper } from './stream-declaration.js';
@@ -11,7 +11,7 @@ import { _assertPlainOption, _plainValue } from './plain-value.js';
 import { _IS_DEV } from './env.js';
 
 /** @type {number} */
-let _rateLimitLastSweep = runtimeNow();
+let _rateLimitLastSweep = wallEpoch();
 
 // Separate budgets, one key space. A custom key shared across callers has
 // exactly one sliding window, charged to the pool of its first caller.
@@ -221,7 +221,9 @@ export const _REG_PRECHARGED = Symbol('svelte-realtime.regRateLimitPrecharged');
  * @returns {{ ok: boolean, retryAfter?: number, bucket?: { prev: number, curr: number, windowStart: number, windowMs: number }, windowStart?: number }}
  */
 export function _consumeRateLimitBucket(bucketKey, points, windowMs, ctx, identity) {
-	const now = runtimeNow();
+	// Not `now()`: that value moves once a second, so all calls of a second
+	// would fall on one instant and a short window would refuse most of the next.
+	const now = wallEpoch();
 
 	// Lazy sweep: prune stale entries every 30s, sweep all entries
 	if (now - _rateLimitLastSweep > 30000 || now < _rateLimitLastSweep) sweep(now);
@@ -251,6 +253,9 @@ export function _consumeRateLimitBucket(bucketKey, points, windowMs, ctx, identi
 		bucket.prev = bucket.curr;
 		bucket.curr = 0;
 		bucket.windowStart += windowMs;
+	} else if (elapsed < 0) {
+		// The system time was set back. Keep the count, not the distance.
+		bucket.windowStart = now;
 	}
 
 	// Estimate count in sliding window using weighted average
@@ -259,7 +264,12 @@ export function _consumeRateLimitBucket(bucketKey, points, windowMs, ctx, identi
 	const estimated = bucket.prev * weight + bucket.curr;
 
 	if (estimated >= points) {
-		return { ok: false, retryAfter: Math.ceil(windowMs - windowElapsed), bucket: undefined, windowStart: 0 };
+		// The calls of a window count less and less during the next one. A full
+		// window needs to end first, and at its very end still counts in full.
+		// The thousandth makes up for rounding.
+		const full = bucket.curr >= points;
+		const free = windowMs * (1 - (full ? points / bucket.curr : (points - bucket.curr) / bucket.prev)) + (full ? windowMs : 0);
+		return { ok: false, retryAfter: Math.floor(free - windowElapsed + 0.001) + 1, bucket: undefined, windowStart: 0 };
 	}
 
 	bucket.curr++;
@@ -538,7 +548,7 @@ export function _resetRateLimits() {
 	_guestTenants.clear();
 	_guestKeys = new WeakMap();
 	_guestCount = 0;
-	_rateLimitLastSweep = runtimeNow();
+	_rateLimitLastSweep = wallEpoch();
 	_lastPressureSweep = -Infinity;
 }
 

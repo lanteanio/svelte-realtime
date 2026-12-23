@@ -17,7 +17,7 @@ it.each(['development', 'production'])('checks real dispatch outcomes and report
 	expect(command).toEqual([process.execPath, fileURLToPath(new URL('../bench/rpc.mjs', import.meta.url)), '--check']);
 	expect(output).toContain('Non-RPC diagnostics: 0');
 	expect(output).toContain('Non-RPC fixtures: 4 rejected, 0 handled, 0 responses');
-	expect(output).toContain('RPC outcomes: 128 successes, 0 errors');
+	expect(output).toContain('RPC outcomes: 256 successes, 0 errors');
 	expect(output).not.toContain('Stream merge throughput');
 	expect(output).toContain('Check passed.');
 }, 35_000);

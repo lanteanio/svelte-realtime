@@ -53,7 +53,7 @@ it.each(Object.keys(declarations).flatMap(d => Object.keys(copies).map(c => [d, 
 
 it('does not let another route reset a budget or read a guarded result', async () => {
 	vi.useFakeTimers();
-	setRuntimeEnv({ clock: { now: () => Date.now() } });
+	setRuntimeEnv({ clock: { now: () => Date.now(), wallEpoch: () => Date.now() } });
 	try {
 		env.cleanup();
 		env = createTestEnv();
@@ -231,7 +231,7 @@ it.each([
 
 it('keeps the budgets of a helper apart by window, however many windows it is used with', async () => {
 	vi.useFakeTimers();
-	setRuntimeEnv({ clock: { now: () => Date.now() } });
+	setRuntimeEnv({ clock: { now: () => Date.now(), wallEpoch: () => Date.now() } });
 	try {
 		env.cleanup();
 		env = createTestEnv();
@@ -256,7 +256,7 @@ it('keeps the budgets of a helper apart by window, however many windows it is us
 
 it('does not renew a budget when another route loads or a shorter window counts in it', async () => {
 	vi.useFakeTimers();
-	setRuntimeEnv({ clock: { now: () => Date.now() } });
+	setRuntimeEnv({ clock: { now: () => Date.now(), wallEpoch: () => Date.now() } });
 	try {
 		env.cleanup();
 		env = createTestEnv();
