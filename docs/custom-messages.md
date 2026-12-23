@@ -41,6 +41,14 @@ export const message = createMessage({
         publish(topic, event, data, options) {
           metrics.count(topic);
           return p.publish(topic, event, data, options);
+        },
+        batch(messages, options) {
+          for (const { topic } of messages) metrics.count(topic);
+          return p.batch(messages, options);
+        },
+        publishBatched(messages, options) {
+          for (const { topic } of messages) metrics.count(topic);
+          return p.publishBatched(messages, options);
         }
       }));
     }
@@ -48,6 +56,8 @@ export const message = createMessage({
   }
 });
 ```
+
+Wrap all three methods: `ctx.publish` usually calls `publishBatched`, `ctx.batch` calls `batch`, and helpers like `ctx.signal` call `publish`. The example misses `ctx.platform.topic(name)`, for which you wrap `topic` too, and most publishes on a stream with `coalesceBy`, which leave through `sendCoalesced` and `relayCoalesced`.
 
 Your wrapper receives each row after the stream's `transform` and `piiRedact`. Pass it on unchanged. `p` recognizes such a row, also in another order, as a copy or several times, and projects any other one, such as an event your wrapper adds or a changed copy. Fields your wrapper sets on the row itself are sent as they are.
 

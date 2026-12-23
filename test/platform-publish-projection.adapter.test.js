@@ -3,6 +3,7 @@
 // and the wire: a wrapper, a bus, a replay store or a NOTIFY bridge.
 
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
@@ -26,7 +27,14 @@ const modes = {
 	topic: ctx => ctx.platform.topic('rows').updated(raw()),
 	topicPublish: ctx => ctx.platform.topic('rows').publish('updated', raw())
 };
+const more = {
+	batchHook: ctx => ctx.platform.batch([{ topic: 'rows', event: 'updated', data: raw() }, { topic: 'open', event: 'updated', data: raw() }], { onCommit: () => { committed++; } }),
+	batchedHook: ctx => ctx.platform.publishBatched([{ topic: 'rows', event: 'updated', data: raw() }, { topic: 'open', event: 'updated', data: raw() }], { onCommit: () => { committed++; } }),
+	throttled: ctx => ctx.publishThrottled('rows', 'updated', raw(), 10),
+	replayed: modes.ctx
+};
 
+let committed = 0;
 let servers = [];
 let sockets = [];
 
@@ -37,7 +45,7 @@ function declare(options = {}) {
 	})));
 	__register('projection/private', live.public(live.stream('private', () => [], { merge: 'crud', key: 'id', piiRedact: true })));
 	__register('projection/open', live.public(live.stream('open', () => [], { merge: 'crud', key: 'id' })));
-	__register('projection/send', live.public((ctx, mode) => { modes[mode](ctx); }));
+	__register('projection/send', live.public((ctx, mode) => { (modes[mode] ?? more[mode])(ctx); }));
 }
 
 async function start(handler = realtime(), init) {
@@ -309,6 +317,23 @@ describe('a wrapper from createMessage({ platform })', () => {
 			if (name === 'bus') expect(relayed).toEqual([shown()]);
 		});
 	}
+
+	it.each(Object.keys({ ...modes, ...more }))('counts the topic once when written as documented, by %s', async mode => {
+		const text = readFileSync(new URL('../docs/custom-messages.md', import.meta.url), 'utf8');
+		const [, code] = /## Wrap the platform[\s\S]*?```js\r?\n([\s\S]*?)```/.exec(text);
+		committed = 0;
+		const counted = [];
+		const hooks = new Function('realtime', 'createMessage', 'metrics', code.replaceAll('export const', 'const') + 'return { open, close, unsubscribe, init, shutdown, message };')(
+			realtime, createMessage, { count: topic => { counted.push(topic); } });
+		declare(mode === 'replayed' ? { replay: { size: 10 } } : {});
+		const replay = mode === 'replayed' ? createReplay({ size: 10 }) : null;
+		const { send, rows } = await start(hooks, platform => { if (replay) platform.replay = replay; });
+		await send(mode);
+		expect(await rows('rows')).toEqual([shown()]);
+		const hook = mode.endsWith('Hook');
+		expect(counted).toEqual(mode.startsWith('topic') ? [] : hook ? ['rows', 'open'] : ['rows']);
+		expect(committed).toBe(hook ? 2 : 0);
+	});
 
 	it('may be a spread copy of the platform of the server', async () => {
 		declare();
