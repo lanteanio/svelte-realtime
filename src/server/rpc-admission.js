@@ -222,9 +222,9 @@ const _EXPIRED = {
 	route: _rejection('concurrency_limit', 'route', true),
 	global: _rejection('concurrency_limit', 'global', true)
 };
-const _QUEUE_FULL = _rejection('queue_full', 'global', false);
-const _CONNECTION_QUEUE_FULL = _rejection('queue_full', 'connection', false);
-const _CLOSED_WAITING = _rejection('concurrency_limit', 'connection', false, true);
+export const _QUEUE_FULL = _rejection('queue_full', 'global', false);
+export const _CONNECTION_QUEUE_FULL = _rejection('queue_full', 'connection', false);
+export const _CLOSED_WAITING = _rejection('concurrency_limit', 'connection', false, true);
 
 /** A signal for work outside a wire call (cron, effects, direct calls); it never fires. */
 export const NEVER_ABORTED = new AbortController().signal;

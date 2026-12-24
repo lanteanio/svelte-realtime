@@ -43,7 +43,8 @@ import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _h
 import { _isShuttingDown, _enterInFlight, _exitInFlight, _isRetiredLifecyclePlatform, _observeLifecyclePlatform, _linkLifecyclePlatform } from './lifecycle.js';
 import { protocolMismatchMessage, protocolMismatchReason } from './protocol-policy.js';
 import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authorization.js';
-import { RPC_ROUTE, _RPC_DISCONNECTED, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc } from './rpc-admission.js';
+import { RPC_ROUTE, _RPC_DISCONNECTED, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc, _QUEUE_FULL, _CONNECTION_QUEUE_FULL, _CLOSED_WAITING } from './rpc-admission.js';
+import { _roughSize } from './early-events.js';
 
 const textDecoder = new TextDecoder();
 
@@ -116,6 +117,96 @@ async function _resolveForCall(path, requestId) {
 		}
 		return { failure: { ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error' }, error: err };
 	}
+}
+
+// Calls that wait for the import of their live module. Their route is not
+// known yet, so the admission cannot count them, and an import can take for
+// ever: a top-level await on a database that does not answer. They are limited
+// by the data they hold, and a connection that closes gives its place back.
+/** The most data that waits on this worker, and for one connection. */
+const _LOADING_MAX_BYTES = 64 * 1024 * 1024;
+const _LOADING_MAX_CONNECTION_BYTES = 4 * 1024 * 1024;
+/** About what a waiting call takes besides its frame. */
+const _LOADING_CALL_BYTES = 2048;
+let _loadingBytes = 0;
+/** @typedef {{ settle: (result: any) => void }} LoadingCall */
+/** @type {WeakMap<object, { bytes: number, calls: Set<LoadingCall> }>} */
+const _loadingConnections = new WeakMap();
+/** As many calls to one function start a load of their own. A later one may finish first; further calls share the newest. */
+const _LOADING_MAX_LOADS = 16;
+/**
+ * The loads under way for a registry entry, each with the calls that wait for
+ * it. A development reload registers a new entry, so an edited module does not
+ * wait for the version that hangs.
+ * @type {WeakMap<Function, Set<LoadingCall>[]>}
+ */
+const _loadingEntries = new WeakMap();
+
+/**
+ * Resolve the function of a call whose module is not loaded yet. Answers a
+ * rejection instead when the call may not wait, because its connection or the
+ * worker already holds as much as may wait, or when its connection closes.
+ * @param {object} ws
+ * @param {Function} entry - the lazy registry entry of the path
+ * @param {string} path
+ * @param {string | undefined} requestId
+ * @param {number} bytes - about what the call holds
+ * @returns {Promise<any>}
+ */
+export function _resolveWhenLoaded(ws, entry, path, requestId, bytes) {
+	// A batch goes on with its next entry after a close, and nothing would drop that one.
+	if (_closedWs.has(ws)) return Promise.resolve(_CLOSED_WAITING);
+	const cost = bytes + _LOADING_CALL_BYTES;
+	let waiting = _loadingConnections.get(ws);
+	let loads = _loadingEntries.get(entry);
+	if (loads === undefined) _loadingEntries.set(entry, loads = []);
+	// The first call to a function may always wait, so that calls which wait for one
+	// module cannot keep another module from loading. The adapter limits its size.
+	if (loads.length !== 0) {
+		if (waiting && waiting.bytes !== 0 && waiting.bytes + cost > _LOADING_MAX_CONNECTION_BYTES) return Promise.resolve(_CONNECTION_QUEUE_FULL);
+		if (_loadingBytes !== 0 && _loadingBytes + cost > _LOADING_MAX_BYTES) return Promise.resolve(_QUEUE_FULL);
+	}
+	if (!waiting) _loadingConnections.set(ws, waiting = { bytes: 0, calls: new Set() });
+	/** @type {Set<LoadingCall>} */
+	let calls;
+	if (loads.length < _LOADING_MAX_LOADS) {
+		// A load that never settles keeps its place, so at most this many stay behind for a function.
+		const own = calls = new Set(), under = loads;
+		under.push(own);
+		const load = _resolveForCall(path, requestId);
+		/** @param {any} result */
+		const end = result => {
+			under.splice(under.indexOf(own), 1);
+			for (const call of own) call.settle(result);
+		};
+		load.then(end, () => end(load));
+	} else calls = loads[loads.length - 1];
+	const connection = waiting;
+	connection.bytes += cost;
+	_loadingBytes += cost;
+	return new Promise(resolve => {
+		/** @type {LoadingCall} */
+		const call = {
+			settle(result) {
+				connection.calls.delete(call);
+				calls.delete(call);
+				connection.bytes -= cost;
+				_loadingBytes -= cost;
+				resolve(result);
+			}
+		};
+		connection.calls.add(call);
+		calls.add(call);
+	});
+}
+
+/** What the calls that wait for an import hold, in bytes. */
+export function _loadingBytesForTest() { return _loadingBytes; }
+
+/** The connection closed, so nobody waits for its calls any more. @param {object} ws */
+export function _dropLoadingCalls(ws) {
+	const waiting = _loadingConnections.get(ws);
+	if (waiting) for (const call of [...waiting.calls]) call.settle(_CLOSED_WAITING);
 }
 
 function diagnosticError(error) {
@@ -2255,7 +2346,8 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 	const args = rawArgs || [];
 	let fn = registry.get(path);
 	if (fn === undefined || /** @type {any} */ (fn).__lazy) {
-		const resolved = await _resolveForCall(path, requestId);
+		const resolved = fn === undefined ? await _resolveForCall(path, requestId) : await _resolveWhenLoaded(ws, fn, path, requestId, _roughSize(msg));
+		if (resolved.reason !== undefined) return { id, ..._overloaded(path, resolved, _metricsStart, ws) };
 		if (resolved.failure) {
 			if (options?.onError) {
 				try { options.onError(path, resolved.error, _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, requestId)); } catch {}
@@ -2551,7 +2643,11 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 	const registrationRevision = state.registrationRevision;
 	let fn = registry.get(path);
 	if (fn === undefined || /** @type {any} */ (fn).__lazy) {
-		const resolved = await _resolveForCall(path, requestId);
+		const resolved = fn === undefined ? await _resolveForCall(path, requestId) : await _resolveWhenLoaded(ws, fn, path, requestId, payload.byteLength + _roughSize(header));
+		if (resolved.reason !== undefined) {
+			_respond(ws, platform, id, _overloaded(path, resolved, _metricsStart, ws), requestId, path);
+			return;
+		}
 		if (resolved.failure) {
 			if (options?.onError) {
 				try { options.onError(path, resolved.error, _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), null, null, requestId)); } catch {}
