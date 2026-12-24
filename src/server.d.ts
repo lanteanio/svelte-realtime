@@ -5679,7 +5679,7 @@ export interface OutboundWebhookConfig {
 	urlMode?: 'strict' | 'allowlist' | 'off';
 	/** Allowlisted hostnames when `urlMode: 'allowlist'`. */
 	allow?: string[];
-	/** Optional NAT64 prefix (e.g. `'64:ff9b::/96'`) forwarded to the adapter SSRF URL guard. */
+	/** Optional NAT64 prefix (e.g. `'64:ff9b::/96'`) forwarded to the adapter SSRF URL guard. A value it cannot read throws at the declaration. */
 	nat64Prefix?: string;
 	/**
 	 * Additional URL restriction, applied as a logical AND on top of the
