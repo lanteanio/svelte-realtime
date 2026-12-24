@@ -116,6 +116,11 @@ function _svelteOptions(plugins) {
 		.filter((options) => options && typeof options === 'object' && !Array.isArray(options));
 }
 
+/** @param {any[]} plugins @returns {boolean} whether components may use `await` */
+export function _svelteAsync(plugins) {
+	return _svelteOptions(plugins).some((options) => options.compilerOptions?.experimental?.async === true);
+}
+
 /**
  * Whether a Svelte plugin is present and none has published its options.
  * vite-plugin-svelte 3 to 5 does so in its own configResolved hook, later

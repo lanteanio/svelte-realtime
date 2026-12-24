@@ -20,7 +20,7 @@ import { _includeGeneratedDeps, _generatedClientImports, CLIENT_DEPS, DEVTOOLS_D
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { _installedSvelteVersion, _runeSubpathError } from './svelte-version.js';
 import { _offlineSourceFiles, _offlineUsage, _scannedSourcePath, _sourceUsesOffline } from './offline-usage.js';
-import { _isVitest, _leaveOfflineOutOfOptimizer, _offlineBrowserInputs, _offlineDecision, _svelteOptionsPending, _writeOfflineFlag } from './offline-flag.js';
+import { _isVitest, _leaveOfflineOutOfOptimizer, _offlineBrowserInputs, _offlineDecision, _svelteAsync, _svelteOptionsPending, _writeOfflineFlag } from './offline-flag.js';
 
 let _loadVite = () => import('vite');
 const debug = debuglog('svelte-realtime');
@@ -91,6 +91,8 @@ export default function svelteRealtime(options) {
 	let missingDirReported = false;
 	/** @type {boolean} */
 	let isDev = false;
+	/** Whether components may use `await` (Svelte's experimental.async). */
+	let asyncRender = false;
 	/** @type {{ major: number, minor: number, version: string } | null} */
 	let svelteVersion = null;
 	let registryStarting = false;
@@ -334,6 +336,7 @@ export default function svelteRealtime(options) {
 			if (!waited && _svelteOptionsPending(config.plugins ?? [])) {
 				return Promise.resolve().then(() => configResolved.call(this, config, true));
 			}
+			asyncRender = _svelteAsync(config.plugins ?? []);
 			topics = undefined;
 			watchingTopics = false;
 			_fileCache.clear();
@@ -567,7 +570,7 @@ export default function svelteRealtime(options) {
 				}
 
 				if (ssr) {
-					const code = _generateSsrStubs(filePath, modulePath, dir);
+					const code = _generateSsrStubs(filePath, modulePath, dir, asyncRender);
 					_codeCache.set(cacheKey, { content: source, code, reconcileIntervalMs });
 					return code;
 				}

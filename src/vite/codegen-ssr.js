@@ -4,17 +4,65 @@ import { _readCached } from './source-cache.js';
 import { _NOOP_RPC } from './codegen-client.js';
 import { _isDynamicExport } from './extract-types.js';
 import { _extractAggregateWindows, _extractRoomInfo, _extractMultiplayerInfo, _liveSource } from './extract-options.js';
-import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, DYNAMIC_STREAM_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, DYNAMIC_DERIVED_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, DYNAMIC_CHANNEL_RE, RATE_LIMIT_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, LOCK_EXPORT_RE, PUBLIC_EXPORT_RE, PUBLIC_COMMENT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE } from './patterns.js';
+import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, DYNAMIC_STREAM_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, DYNAMIC_DERIVED_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, DYNAMIC_CHANNEL_RE, RATE_LIMIT_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, LOCK_EXPORT_RE, PUBLIC_EXPORT_RE, PUBLIC_COMMENT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE, RPC_EXPORT_PATTERNS } from './patterns.js';
+
+/** How long a component that awaits a live function may hold up an async render. */
+const ASYNC_RENDER_WAIT_MS = 5000;
+
+/**
+ * Stand-ins for the exports that are callable stubs in the browser. On the
+ * server they would be the bare handlers, which run without ctx, middleware and
+ * guard. A named export wins over the star export.
+ *
+ * Outside a component a call is refused. While a component renders, the promise
+ * stays open: the page shows its waiting state and the browser makes the call.
+ * A rejection would reach promises that nobody handles, such as the one of
+ * `list().then(...)`, and end the server. An async render waits for a call that
+ * a component awaits, so there the call is refused when the render has not
+ * finished in time.
+ * @param {string[]} names
+ * @param {(name: string) => string} pathOf
+ * @param {boolean} asyncRender
+ */
+function _refusedCalls(names, pathOf, asyncRender) {
+	if (names.length === 0) return '';
+	const open = asyncRender
+		? `return new Promise((_, reject) => { const timer = setTimeout(() => reject(refusal()), ${ASYNC_RENDER_WAIT_MS}); onDestroy(() => clearTimeout(timer)); });` // determinism-allow: generated page code, never part of a simulation
+		: `return new Promise(() => {});`;
+	return [
+		`import { getAllContexts${asyncRender ? ', onDestroy' : ''} } from 'svelte';`,
+		`const $refuse = (path) => {`,
+		`  const refusal = () => {`,
+		`    const error = new Error("[svelte-realtime] '" + path + "' was called on the server, where no middleware and no guard would run. Call it in the browser (in a handler, in onMount, or behind browser from $app/environment), read a stream with .load(platform, { user }), or move what both sides need to src/lib/server.\\n  See: https://svti.me/ssr");`,
+		`    console.error(error.message);`,
+		`    return error;`,
+		`  };`,
+		`  const call = () => {`,
+		`    let renders = true;`,
+		`    try { getAllContexts(); } catch { renders = false; }`,
+		`    if (renders) { ${open} }`,
+		`    const answer = Promise.reject(refusal());`,
+		`    answer.catch(() => {}); // A call that nobody awaits must not end the server.`,
+		`    return answer;`,
+		`  };`,
+		`  call.fresh = call; call.with = () => call; call.send = call.fireAndForget = () => {}; call.createOptimistic = (...args) => args.length === 2 ? call : call();`,
+		`  return call;`,
+		`};`,
+		...names.map(name => `const ${name}$ = $refuse(${pathOf(name)}); export { ${name}$ as ${name} };`)
+	].join('\n') + '\n';
+}
 
 /**
  * Generate SSR stubs for a live module.
- * Re-exports everything from the real module, and adds .load() wrappers for streams.
+ * Re-exports everything from the real module, adds .load() wrappers for streams
+ * and refuses calls of live functions.
  * @param {string} filePath
  * @param {string} modulePath
  * @param {string} [dir] - the live directory, for messages
+ * @param {boolean} [asyncRender] - whether components may use `await` (`experimental.async`)
  * @returns {string}
  */
-export function _generateSsrStubs(filePath, modulePath, dir = 'src/live') {
+export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', asyncRender = false) {
 	const normalized = filePath.split(sep).join(posix.sep);
 	// Declarations are found in `scan` and read from `source` (see _liveSource).
 	const { scan, text: source } = _liveSource(_readCached(filePath), `${dir}/${modulePath}`);
@@ -128,9 +176,19 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live') {
 	const safePath = JSON.stringify(normalized);
 	const safeModulePath = (name) => JSON.stringify(modulePath + '/' + name);
 
+	/** @type {string[]} */
+	const calls = [];
+	for (const re of [...RPC_EXPORT_PATTERNS, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE]) {
+		re.lastIndex = 0;
+		while ((match = re.exec(scan)) !== null) {
+			if (!calls.includes(match[1]) && !storeNames.includes(match[1])) calls.push(match[1]);
+		}
+	}
+	const refused = _refusedCalls(calls, safeModulePath, asyncRender);
+
 	// If no store-like / room / multiplayer / smooth / doc / windowed-aggregate exports, simple re-export
 	if (storeNames.length === 0 && rooms.length === 0 && multiplayers.length === 0 && smooths.length === 0 && docs.length === 0 && windowedAggregates.length === 0) {
-		return `export * from ${safePath};\n`;
+		return `export * from ${safePath};\n` + refused;
 	}
 
 	// Re-export non-stream exports, wrap store-like exports in readable() for SSR $ prefix support
@@ -296,5 +354,5 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live') {
 		lines.push(`export { _${name} as ${name} };`);
 	}
 
-	return lines.join('\n') + '\n';
+	return lines.join('\n') + '\n' + refused;
 }
