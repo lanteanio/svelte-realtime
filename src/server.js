@@ -6665,7 +6665,10 @@ const subscriberOwners = new WeakMap();
  * // src/hooks.ws.js (single-replica)
  * import { realtime } from 'svelte-realtime/server';
  * export const { upgrade, open, close, message, unsubscribe, init, shutdown } = realtime({
- *   upgrade: ({ cookies }) => validate(cookies),
+ *   upgrade: async ({ cookies }) => {
+ *     const session = await validateSession(cookies.session_id);
+ *     return session ? { id: session.userId } : false;
+ *   },
  * });
  * ```
  *
@@ -6680,7 +6683,10 @@ const subscriberOwners = new WeakMap();
  * export const { upgrade, open, close, message, unsubscribe, init, shutdown } = realtime({
  *   bus: createPubSubBus(redis),
  *   leader: createLeader(redis).isLeader,
- *   upgrade: ({ cookies }) => validate(cookies),
+ *   upgrade: async ({ cookies }) => {
+ *     const session = await validateSession(cookies.session_id);
+ *     return session ? { id: session.userId } : false;
+ *   },
  * });
  * ```
  *

@@ -7719,7 +7719,10 @@ export interface RealtimeHooks {
  * ```js
  * import { realtime } from 'svelte-realtime/server';
  * export const { open, close, message, unsubscribe, init, shutdown } = realtime();
- * export function upgrade({ cookies }) { return validate(cookies); }
+ * export async function upgrade({ cookies }) {
+ *   const session = await validateSession(cookies.session_id);
+ *   return session ? { id: session.userId } : false;
+ * }
  * ```
  *
  * Cluster:
@@ -7733,7 +7736,10 @@ export interface RealtimeHooks {
  *   bus: createPubSubBus(redis),
  *   leader: createLeader(redis).isLeader,
  * });
- * export function upgrade({ cookies }) { return validate(cookies); }
+ * export async function upgrade({ cookies }) {
+ *   const session = await validateSession(cookies.session_id);
+ *   return session ? { id: session.userId } : false;
+ * }
  * ```
  *
  * The same handlers work in either mode. Return or await `init(ctx)` in
