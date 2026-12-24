@@ -244,6 +244,25 @@ describe('a plain call to an endpoint that reads a payload', () => {
 		expect(handler).not.toHaveBeenCalled();
 	});
 
+	// These wrappers answer a binary frame with "Not a binary endpoint", so the
+	// plain call would be the only one that runs the function.
+	it.each([
+		['live.rateLimit', (fn) => live.rateLimit({ points: 5, window: 1000 }, fn)],
+		['live.validated', (fn) => live.validated({ '~standard': { version: 1, vendor: 'test', validate: (value) => ({ value }) } }, fn)],
+		['live.idempotent', (fn) => live.idempotent({ keyFrom: () => 'k' }, fn)],
+		['live.lock', (fn) => live.lock('k', fn)],
+		['live.scoped', (fn) => live.scoped(() => true, fn)],
+		['live.breaker', (fn) => live.breaker({ breaker: { isOpen: () => false, success() {}, failure() {} } }, fn)],
+		['two wrappers', (fn) => live.rateLimit({ points: 5, window: 1000 }, live.lock('k', fn))]
+	])('is refused for a binary function inside %s', async (_, wrap) => {
+		realtime({ maskNotFound: false });
+		const handler = vi.fn(async () => 1);
+		env.register('files', { a: wrap(live.binary(handler, { maxSize: 10 })) });
+		const user = env.connect({ id: 'u' });
+		await expect(user.call('files/a', 'x'.repeat(100))).rejects.toMatchObject({ code: 'INVALID_REQUEST', message: expect.stringMatching(/^This is a binary endpoint/) });
+		expect(handler).not.toHaveBeenCalled();
+	});
+
 	it.each(['upload', 'binary'])('is refused for a module that the first call loads: live.%s', async (kind) => {
 		realtime({ maskNotFound: false });
 		const handler = vi.fn(async () => 1), endpoint = live[kind](handler), loader = async () => endpoint;

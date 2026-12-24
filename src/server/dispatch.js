@@ -471,7 +471,13 @@ export function _registerSmoothSyncHandler(fn, version, immediate) {
 
 /** An upload or binary function reads a payload that a plain call does not carry. @param {any} fn */
 export function _registerPayloadHandler(fn) {
-	if (fn.__isUpload || fn.__isBinary) _notPlain.add(fn);
+	// A wrapper such as live.rateLimit around a binary function has no mark of
+	// its own, and the function inside still reads the payload.
+	const seen = new Set();
+	for (let cur = fn; typeof cur === 'function' && !seen.has(cur); cur = cur.__wrappedFn) {
+		if (cur.__isUpload || cur.__isBinary) { _notPlain.add(fn); return; }
+		seen.add(cur);
+	}
 }
 
 /** Whether a transport binding can run calls under this connection's message hook. */
@@ -2389,7 +2395,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 			throw new LiveError('INVALID_REQUEST', 'Streams must be subscribed, not called');
 		}
 		// Asked of the set first: reading a missing mark of an export is slow.
-		const needsPayload = _notPlain.has(fn) && (/** @type {any} */ (fn).__isUpload || /** @type {any} */ (fn).__isBinary);
+		const needsPayload = _notPlain.has(fn) && !_smoothSyncHandlers.has(fn);
 		if (needsPayload && state.maskNotFound) {
 			_checkRegistryRateLimit(fn, path, ctx);
 			return { id, ..._refusePlainCall(fn, path, ctx) };
