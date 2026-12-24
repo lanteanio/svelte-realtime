@@ -38,6 +38,21 @@ function _publishOwnerChange(ctx, topic, change, publishWire = ctx._publishWire)
 
 import { topicSuffix } from './topic-input.js';
 
+// A room publishes its own streams on its topic plus one of these endings. A
+// room whose topic ends in one would share that topic with a stream of another
+// room, and its guard would be asked in place of the other room's guard.
+const _ROOM_STREAM_ENDINGS = [':presence', ':owner', ':cursors', ':reactions'];
+
+/** @param {unknown} topic */
+function _assertRoomTopic(topic) {
+	if (typeof topic !== 'string') return;
+	for (const ending of _ROOM_STREAM_ENDINGS) {
+		if (topic.endsWith(ending)) {
+			throw new LiveError('INVALID_TOPIC', "A room topic cannot end in ':presence', ':owner', ':cursors' or ':reactions'. These endings name the streams of a room. To keep such an id, put it elsewhere in the topic, for example 'board:' + id + ':room'.");
+		}
+	}
+}
+
 // Seam: the shared topic-fn resolver (_callTopicFn) and the rollback marker
 // set (_rollingBack) stay in server.js - the staying stream-subscribe rollback
 // path writes _rollingBack and the room onUnsubscribe reads it. Set at init
@@ -480,11 +495,21 @@ export const _roomRegister = function room(config) {
 	_assertStreamLoaderTransport('live.room() loader', initFn);
 	const initScopedChecks = typeof initFn === 'function' ? _leadingScopedLoaderChecks(initFn, 'live.room()') : [];
 
+	// Every way into a room: the guard, then the check that the topic is the
+	// room's own. A topic the factory cannot build is left to the caller, whose
+	// own resolution reports it.
+	const admit = async (ctx, args) => {
+		if (runRoomGuard) await runRoomGuard(ctx, args);
+		let topic;
+		try { topic = _callTopicFn(topicFn, ctx, args, false); } catch { return; }
+		_assertRoomTopic(topic);
+	};
+
 	const roomInit = async function roomInit(ctx, ...args) {
-		// The pre-subscribe filter below already ran the guard for a wire
-		// subscribe (and stamped the ctx); this loader-stage run covers the
-		// paths with no filter - `.load()` and the stale-reload re-run.
-		if (runRoomGuard && !(/** @type {any} */ (ctx))._roomGuardRan) await runRoomGuard(ctx, args);
+		// The pre-subscribe filter below already admitted a wire subscribe
+		// (and stamped the ctx); this loader-stage run covers the paths with
+		// no filter - `.load()` and the stale-reload re-run.
+		if (!(/** @type {any} */ (ctx))._roomGuardRan) await admit(ctx, args);
 		const result = await initFn(ctx, ...args);
 		// onJoin runs after successful init so a failed init doesn't leave orphaned side effects
 		if (onJoin) {
@@ -733,16 +758,14 @@ export const _roomRegister = function room(config) {
 	// momentarily perturb the public rooms list and roster before rollback.
 	// Exposing the guard as the stream filter runs it before any of that; it
 	// stamps the request ctx so the loader skips the duplicate run.
-	const roomGuardFilter = runRoomGuard
-		? async (ctx, ...args) => {
-			await runRoomGuard(ctx, args);
-			/** @type {any} */ (ctx)._roomGuardRan = true;
-			return true;
-		}
-		: null;
+	const roomGuardFilter = async (ctx, ...args) => {
+		await admit(ctx, args);
+		/** @type {any} */ (ctx)._roomGuardRan = true;
+		return true;
+	};
 	if (initScopedChecks.length > 0) {
 		/** @type {any} */ (dataStream).__streamFilter = _scopedStreamFilter(roomGuardFilter, initScopedChecks);
-	} else if (roomGuardFilter) {
+	} else {
 		/** @type {any} */ (dataStream).__streamFilter = roomGuardFilter;
 	}
 	_copyLoaderGate(dataStream, initFn, 'live.room()');
@@ -897,7 +920,7 @@ export const _roomRegister = function room(config) {
 		/** @type {any} */ (roomExport).__presenceStream = live.stream(
 			topicSuffix(_callTopicFn, topicFn, ':presence'),
 			async (ctx, ...args) => {
-				if (runRoomGuard && !(/** @type {any} */ (ctx))._roomGuardRan) await runRoomGuard(ctx, args);
+				if (!(/** @type {any} */ (ctx))._roomGuardRan) await admit(ctx, args);
 				// The roster is keyed by the WIRE data topic (the data-stream's
 				// onSubscribe acquired it with the resolved wire topic), so the
 				// loader must resolve the same way.
@@ -947,7 +970,7 @@ export const _roomRegister = function room(config) {
 		/** @type {any} */ (roomExport).__ownerStream = live.stream(
 			topicSuffix(_callTopicFn, topicFn, ':owner'),
 			async (ctx, ...args) => {
-				if (runRoomGuard && !(/** @type {any} */ (ctx))._roomGuardRan) await runRoomGuard(ctx, args);
+				if (!(/** @type {any} */ (ctx))._roomGuardRan) await admit(ctx, args);
 				// The owner store is keyed by the WIRE data topic (the data
 				// stream's onSubscribe joined with the resolved wire topic).
 				const dataTopic = _resolveSurfaceTopic(scope, ctx.tenantId, _callTopicFn(topicFn, ctx, args, !!ctx.ws));
@@ -985,7 +1008,7 @@ export const _roomRegister = function room(config) {
 		/** @type {any} */ (roomExport).__cursorStream = live.stream(
 			topicSuffix(_callTopicFn, topicFn, ':cursors'),
 			async (ctx, ...args) => {
-				if (runRoomGuard && !(/** @type {any} */ (ctx))._roomGuardRan) await runRoomGuard(ctx, args);
+				if (!(/** @type {any} */ (ctx))._roomGuardRan) await admit(ctx, args);
 				return [];
 			},
 			{ merge: 'cursor', scope }
@@ -996,16 +1019,14 @@ export const _roomRegister = function room(config) {
 	// The same pre-subscribe guard on every sub-stream: a denied joiner must
 	// not be subscribed at the wire (nor told the wire topic) and rolled back
 	// afterwards; the loaders keep their own run for the paths with no filter.
-	if (roomGuardFilter) {
-		for (const sub of ['__presenceStream', '__ownerStream', '__cursorStream']) {
-			const stream = /** @type {any} */ (roomExport)[sub];
-			if (stream) stream.__streamFilter = roomGuardFilter;
-		}
-		// Sub-streams built on top of this export after it returns (the
-		// multiplayer reactions ring) need the same filter, and cannot be
-		// reached from here.
-		/** @type {any} */ (roomExport).__subStreamFilter = roomGuardFilter;
+	for (const sub of ['__presenceStream', '__ownerStream', '__cursorStream']) {
+		const stream = /** @type {any} */ (roomExport)[sub];
+		if (stream) stream.__streamFilter = roomGuardFilter;
 	}
+	// Sub-streams built on top of this export after it returns (the
+	// multiplayer reactions ring) need the same filter, and cannot be
+	// reached from here.
+	/** @type {any} */ (roomExport).__subStreamFilter = roomGuardFilter;
 
 	// Room-scoped actions
 	if (actions) {
@@ -1021,6 +1042,7 @@ export const _roomRegister = function room(config) {
 				if (runRoomGuard) await runRoomGuard(ctx, args);
 				const roomArgs = args.slice(0, _roomArgCount);
 				const roomTopic = _callTopicFn(topicFn, ctx, roomArgs);
+				_assertRoomTopic(roomTopic);
 				// Resolve the room's wire topic according to `scope` (`@s/<logical>`
 				// for shared rooms, `@t/<tenantId>/<logical>` or bare for tenant rooms).
 				// The lag-compensation history ring and alarm are keyed by this wire topic.

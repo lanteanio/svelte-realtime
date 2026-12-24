@@ -169,6 +169,8 @@ Different connections and frames without tokens use arrival order. Reconnection 
 
 The raw `data` / `presence` / `cursors` factory stores stay on the export for back-compat and lower-level use; `board.room(...)` composes them for you.
 
+The sub-streams use the room's topic plus `:presence`, `:owner`, `:cursors` and `:reactions`. A room whose own topic ends in one of these is refused with `INVALID_TOPIC`; see [rooms](rooms.md).
+
 ```svelte
 <script>
   import { board } from '$live/collab';

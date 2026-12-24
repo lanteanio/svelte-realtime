@@ -1283,7 +1283,7 @@ export interface StreamOptions<
 	 * @example
 	 * ```js
 	 * export const cursors = live.stream(
-	 *   (ctx, roomId) => `room:${roomId}:cursors`,
+	 *   (ctx, roomId) => `pointers:${roomId}`,
 	 *   loader,
 	 *   { merge: 'cursor', volatile: true }
 	 * );

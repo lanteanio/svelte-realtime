@@ -132,10 +132,10 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Fix the call according to the message. Keep batches within the limit, pass JSON-encodable arrays as args, subscribe to streams, and avoid reserved topic prefixes. Do not resend the same request unchanged.'
 	}),
 	INVALID_TOPIC: Object.freeze({
-		cause: 'A ctx publish helper or `tenant.publish()` receives a topic that starts with \'__\', which is reserved for the framework, or a connection without a tenant publishes to a topic with the tenant prefix. A publish also refuses a topic that is not a string or that holds a quote, a backslash, a control character or an unpaired surrogate, because no frame can carry it.',
-		consequence: 'The publish throws an INVALID_TOPIC LiveError and nothing is broadcast.',
+		cause: 'A ctx publish helper or `tenant.publish()` receives a topic that starts with \'__\', which is reserved for the framework, or a connection without a tenant publishes to a topic with the tenant prefix. A publish also refuses a topic that is not a string or that holds a quote, a backslash, a control character or an unpaired surrogate, because no frame can carry it. A `live.room` or `live.multiplayer` refuses a room whose topic ends in `:presence`, `:owner`, `:cursors` or `:reactions`, because that topic is a stream of another room.',
+		consequence: 'The publish throws an INVALID_TOPIC LiveError and nothing is broadcast. A refused room answers its streams and actions with INVALID_TOPIC; nothing is subscribed and no action runs.',
 		automaticRecovery: 'None.',
-		nextAction: 'Rename the topic. When part of the name comes from a client, check that part before the publish, or catch the error in the handler. For an intentional cross-tenant publish, use `ctx.tenant(id).publish(...)`. Use `platform.publish(...)` only for deliberate system channels.'
+		nextAction: 'Rename the topic. When part of the name comes from a client, check that part before the publish, or catch the error in the handler. For an intentional cross-tenant publish, use `ctx.tenant(id).publish(...)`. Use `platform.publish(...)` only for deliberate system channels. For a room, put the id elsewhere in the topic, as in `board:<id>:room`.'
 	}),
 	INVALID_USER_ID: Object.freeze({
 		cause: '`ctx.signal(userId, ...)` received a value that is not a non-empty string of at most 256 characters, or that contains a control character, double quote or backslash.',
