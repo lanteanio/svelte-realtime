@@ -25,7 +25,7 @@ import { LiveError } from './server/live-error.js';
 import { LIVE_ERROR_BRAND, hasErrorBrand } from './shared/error-brand.js';
 import { reportDeploymentFault } from './server/deployment-error.js';
 import { emitOperationalEvent } from './shared/diagnostic.js';
-import { reportObserverFailure } from './server/runtime-failure.js';
+import { emitRuntimeFailure, reportObserverFailure } from './server/runtime-failure.js';
 import { _subscribeTracked } from './server/membership.js';
 import { _outsideLocks } from './server/lock-signal.js';
 import { releaseSubscription } from 'svelte-adapter-uws/subscriptions';
@@ -639,6 +639,19 @@ let _topicWsCountsWarnFired = false;
 
 /** @type {Array<(ctx: any, next: () => Promise<any>) => Promise<any>>} */
 const _globalMiddleware = [];
+
+/** Stands first in the chain after a live module with middleware failed to load. */
+const _refuseEveryCall = async () => {
+	throw new LiveError('UNAVAILABLE', 'The server could not load a check that runs before every call');
+};
+
+function _refuseCalls() {
+	if (_globalMiddleware[0] !== _refuseEveryCall) _globalMiddleware.unshift(_refuseEveryCall);
+}
+
+/** How many live modules are loading because of a call into them. */
+let _routesLoading = 0;
+let _lateMiddlewareReported = false;
 
 /**
  * Copy stream metadata from a source function to a wrapper.
@@ -1683,11 +1696,14 @@ function _keepLoaded(existing, loader) {
  * @returns {Promise<{ fn: any, fallback: boolean }>}
  */
 async function _loadLazy(entry) {
+	_routesLoading++;
 	try {
 		return { fn: await entry(), fallback: false };
 	} catch (error) {
 		if (entry.__loaded) return { fn: entry.__loaded, fallback: true };
 		throw error;
+	} finally {
+		_routesLoading--;
 	}
 }
 
@@ -3059,11 +3075,20 @@ live.upload = function upload(fn, options) {
  */
 live.middleware = function middleware(fn) {
 	_globalMiddleware.push(fn);
+	// The plugin loads a live module that calls this before the first call. A
+	// file which that module imports is not seen there, and comes too late.
+	if (_routesLoading === 0 || _lateMiddlewareReported) return;
+	_lateMiddlewareReported = true;
+	emitRuntimeFailure({
+		component: 'server.middleware', event: 'middleware.registered.late', severity: 'warn',
+		message: 'live.middleware() ran while a call loaded a live module. All calls before that ran without this middleware. Call live.middleware() in src/hooks.ws.js.'
+	}, {});
 };
 
 /** Test-only: clear all registered global middleware. */
 export function _resetMiddleware() {
 	_globalMiddleware.length = 0;
+	_lateMiddlewareReported = false;
 }
 
 /**
@@ -5912,7 +5937,7 @@ function _assertPrivacySecretConfigured() {
 	);
 }
 
-installLazy({ registerCron: __registerCron, register: __register, registerDerived: __registerDerived, registerEffect: __registerEffect, registerWebhookOut: __registerWebhookOut, registerAggregate: __registerAggregate, deliverEarly: _deliverEarly });
+installLazy({ registerCron: __registerCron, register: __register, registerDerived: __registerDerived, registerEffect: __registerEffect, registerWebhookOut: __registerWebhookOut, registerAggregate: __registerAggregate, deliverEarly: _deliverEarly, refuseCalls: _refuseCalls });
 
 /**
  * Register room actions lazily. Called by the Vite-generated registry module
@@ -5922,6 +5947,17 @@ installLazy({ registerCron: __registerCron, register: __register, registerDerive
  */
 export function __registerRoomActions(basePath, loader) {
 	_queueLazy({ type: 'room-actions', path: basePath, loader });
+}
+
+/**
+ * Load a live module before the first call, because it sets something up for
+ * every call. Called by the Vite-generated registry module.
+ * @param {string} path
+ * @param {Function} loader
+ * @param {boolean} middleware - refuse all calls when the module does not load
+ */
+export function __registerSetup(path, loader, middleware) {
+	_queueLazy({ type: 'setup', path, loader, middleware });
 }
 
 let _hmrGeneration = 0;
@@ -5936,6 +5972,7 @@ export function _prepareHmr() {
 	state.registrationRevision++;
 	const snap = {
 		lazyQueue: _snapshotLazyQueue(),
+		refusesCalls: _globalMiddleware[0] === _refuseEveryCall,
 		hasDynamicDerived: _hasDynamicDerived,
 		generation: ++_hmrGeneration,
 		registry: new Map(registry),
@@ -5990,6 +6027,9 @@ export function _prepareHmr() {
 
 	// Erasure retry timers start over; the forget config and the work it owes stay.
 	_restartForgetTimers();
+
+	// The reload loads the module with the missing middleware again.
+	if (snap.refusesCalls) _globalMiddleware.shift();
 
 	// Clear lazy queue and reset lazy init state
 	_lazyQueue.length = 0;
@@ -6070,6 +6110,7 @@ export function _restoreHmr(snap) {
 	if (snap.generation !== undefined && snap.generation !== _hmrGeneration) return;
 	_prepareHmr();
 	for (const entry of snap.lazyQueue || []) _queueLazy(entry);
+	if (snap.refusesCalls) _refuseCalls();
 	_hasDynamicDerived = snap.hasDynamicDerived || false;
 	_declaredCoalesce.clear();
 	_declaredCoalescePattern.clear();

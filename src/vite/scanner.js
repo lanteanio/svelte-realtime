@@ -605,6 +605,20 @@ export function _hideNonCodeExports(source, file) {
 	return out + source.slice(last);
 }
 
+/**
+ * The matches of a global pattern, each with whether it stands in code rather
+ * than in a comment or in string text.
+ * @param {RegExp} re
+ * @param {string} source
+ * @returns {Array<{ text: string, code: boolean }>}
+ */
+export function _findInCode(re, source) {
+	const matches = [...source.matchAll(re)];
+	if (matches.length === 0) return [];
+	const ranges = _nonCodeRanges(source, matches[matches.length - 1].index);
+	return matches.map(({ 0: text, index }) => ({ text, code: !ranges.some(([from, to]) => from <= index && index <= to) }));
+}
+
 /** @type {Map<string, string>} */
 const _scanViews = new Map();
 const _SCAN_VIEW_CAP = 256;

@@ -294,7 +294,7 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Sign the user in and reconnect so the connection carries an identity with `id`, `user_id` or `userId`. Check the guard and the auth wiring in the upgrade hook.'
 	}),
 	UNAVAILABLE: Object.freeze({
-		cause: 'The server is draining for graceful shutdown, a smooth owner lease expires while preparing a sync reply, a development reload changes the live handlers or their guards during a call, or a room enumeration snapshot exceeds its work, size, or authorization deadline.',
+		cause: 'The server is draining for graceful shutdown, a smooth owner lease expires while preparing a sync reply, a development reload changes the live handlers or their guards during a call, a live module that calls `live.middleware()` could not be loaded, or a room enumeration snapshot exceeds its work, size, or authorization deadline.',
 		consequence: 'The call gets an error reply (RpcError on the client), or a server-side direct call throws a LiveError unless a `fallback` is configured. A smooth sync does not return an expired owner basis. A call crossing a development reload does not execute a stale handler or return a stale result. A room snapshot is refused before it can return a partially authorized list.',
 		automaticRecovery: 'None for the rejected call. The client reconnects in the normal way once a draining server closes the socket; a smooth view retries its sync. A call refused during a development reload can be made again after the reload settles.',
 		nextAction: 'Retry against a healthy instance. For repeated smooth sync expiry, check coordinator latency and slow application callbacks. Pass a `fallback` for direct calls so pages render degraded during deploys. Retry a development call after its reload settles; use idempotent operations when a completed call lost its result.'
@@ -708,6 +708,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		consequence: 'The call fails with INTERNAL_ERROR and a generic message plus the request id; the raw error stays on the server. A stream subscribe made by that call is rolled back.',
 		automaticRecovery: 'None on the server. The `onError` option, if set, receives the error. Retrying is up to the client.',
 		nextAction: 'Use the path, requestId and error to fix the bug. Throw a LiveError with a specific code for expected failures such as validation or missing records.'
+	}),
+	'middleware.registered.late': Object.freeze({
+		cause: 'A call loaded a live module for the first time, and `live.middleware()` ran while it loaded. The Vite plugin loads a live module that calls it before the first call, but it does not see the call in a file that a live module imports. Reported once per worker.',
+		consequence: 'All calls since the start ran without this middleware. When it is a login check, visitors without a session were served.',
+		automaticRecovery: 'The middleware runs for every call from now on.',
+		nextAction: 'Call `live.middleware()` in `src/hooks.ws.js`, or in a file that it imports.'
 	}),
 	'rpc.middleware.next-after-answer': Object.freeze({
 		cause: 'A middleware calls `next()` after the RPC already has an answer, for example from a timer or after returning its own envelope.',

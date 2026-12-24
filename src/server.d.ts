@@ -2565,6 +2565,9 @@ export namespace live {
 
 	/**
 	 * Register a global middleware that runs before per-module guards for every RPC/stream call.
+	 * Call it in `src/hooks.ws.js` or a file that this one imports, where it is
+	 * in place before the first call.
+	 *
 	 * Middleware receives `(ctx, next)` - call `next()` to continue the chain and
 	 * return its result. Throw a LiveError, or return `{ ok: false, code, error }`,
 	 * to reject the call at once (a handler already started runs to its end).
@@ -2585,6 +2588,7 @@ export namespace live {
 	 *
 	 * @example
 	 * ```js
+	 * // src/hooks.ws.js
 	 * live.middleware(async (ctx, next) => {
 	 *   const start = Date.now();
 	 *   const result = await next();
@@ -4175,7 +4179,8 @@ export namespace live {
 	 * `live.stream({ classOfService })` auto-rejects new subscribes under
 	 * matching pressure with the `OVERLOADED` code.
 	 *
-	 * Pass `null` to clear (tests).
+	 * Call it in `src/hooks.ws.js` or a file that this one imports, where it is
+	 * in place before the first call. Pass `null` to clear (tests).
 	 *
 	 * Zero overhead when never called: `ctx.shed` returns `false` and
 	 * `classOfService` is a no-op.
@@ -6885,6 +6890,13 @@ export function __registerFlag(topic: string, initialValue?: any, options?: { sc
  * @internal
  */
 export function __registerRoomActions(basePath: string, loader: Function): void;
+
+/**
+ * Load a live module before the first call, because it sets something up for
+ * every call. Called by the Vite-generated registry module.
+ * @internal
+ */
+export function __registerSetup(path: string, loader: Function, middleware: boolean): void;
 
 /**
  * Activate derived stream listeners after platform is available.

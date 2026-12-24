@@ -77,6 +77,10 @@ export const SCOPED_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.scoped\s*\(/
 // A schedule, an effect or a namespace is not callable from a client, marked or not.
 export const DEPRECATE_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.deprecate\s*\((?!\s*live\s*\.\s*(?:cron|effect|webhooks?|room|multiplayer|smooth|doc|map|array)\b)/g;
 
+// Calls that set something up for the whole app: `live.middleware(...)`, or the
+// name taken out of `live` first.
+export const SETUP_CALL_RE = /\blive\s*(?:\?\s*)?\.\s*(?:middleware|rateLimits|admission)\b|\{[^{}]*\b(?:middleware|rateLimits|admission)\b[^{}]*\}\s*=\s*live\b/g;
+
 // _liveSource unwraps stream declarations before these RPC patterns run.
 export const RPC_EXPORT_PATTERNS = [
 	LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VALIDATED_EXPORT_RE, LOCK_EXPORT_RE, IDEMPOTENT_EXPORT_RE,

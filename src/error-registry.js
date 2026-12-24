@@ -311,10 +311,10 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		code: null,
 		event: 'lazy.registration.failed',
 		messagePrefix: '[svelte-realtime] Failed to resolve lazy registration for',
-		cause: 'Loading a lazily registered live module threw while the server resolved its deferred cron, derived, effect, webhook, aggregate or room-action registrations.',
-		consequence: 'That path stays unregistered or only partly registered for the life of the process: when the failure comes after some registration steps (a derived stream registered as a function but not as derived, some room actions but not the rest), those steps stay. A missing cron never runs, a missing derived stream or effect never reacts, and calls to missing room actions answer NOT_FOUND. Other lazy registrations still resolve.',
+		cause: 'Loading a lazily registered live module threw while the server resolved its deferred cron, derived, effect, webhook, aggregate or room-action registrations, or loaded a module that calls `live.middleware()`, `live.rateLimits()` or `live.admission()`.',
+		consequence: 'That path stays unregistered or only partly registered for the life of the process: when the failure comes after some registration steps (a derived stream registered as a function but not as derived, some room actions but not the rest), those steps stay. A missing cron never runs, a missing derived stream or effect never reacts, and calls to missing room actions answer NOT_FOUND. Other lazy registrations still resolve. When the module calls `live.middleware()`, its check is missing, so every call answers UNAVAILABLE. Missing rate limits and admission rules do not apply.',
 		automaticRecovery: 'The queue continues with later registrations. It does not retry the failed entry.',
-		nextAction: 'Check that your lazy modules load and register in the deployed environment. The path and error references correlate repeat failures within one worker. Fix the module and restart the server.',
+		nextAction: 'Check that your lazy modules load and register in the deployed environment. The path and error references correlate repeat failures within one worker. Fix the module and restart the server. Call `live.middleware()` in `src/hooks.ws.js`, where a failure stops the start.',
 		sources: Object.freeze(['src/server/lazy.js']),
 		anchor: 'realtime-err-lazy-registration',
 		help: 'docs/errors.md#realtime-err-lazy-registration'

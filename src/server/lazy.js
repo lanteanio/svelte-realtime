@@ -9,7 +9,7 @@ import { isNativeError } from 'node:util/types';
 
 // Seam: the register fns _resolveAllLazy dispatches to live in server.js (and
 // cron-engine for registerCron); injected at init.
-let __registerCron, __register, __registerDerived, __registerEffect, __registerWebhookOut, __registerAggregate, _deliverEarly;
+let __registerCron, __register, __registerDerived, __registerEffect, __registerWebhookOut, __registerAggregate, _deliverEarly, _refuseCalls;
 export function installLazy(seams) {
 	__registerCron = seams.registerCron;
 	__register = seams.register;
@@ -18,6 +18,7 @@ export function installLazy(seams) {
 	__registerWebhookOut = seams.registerWebhookOut;
 	__registerAggregate = seams.registerAggregate;
 	_deliverEarly = seams.deliverEarly;
+	_refuseCalls = seams.refuseCalls;
 }
 
 /** @type {Promise<void> | null} */
@@ -168,9 +169,12 @@ async function _loadLazy(item, active, generation) {
 		if (_lazyWatchers.has(item)) _deliverEarly(type, path);
 	} catch (err) {
 		if (generation !== _lazyGeneration) return;
+		if (item.middleware) _refuseCalls();
 		emitRuntimeFailure({
 			component: 'server.lazy', event: 'lazy.registration.failed', severity: 'error',
-			message: realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION, ' a live module.')
+			message: realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION, item.middleware
+				? ' a live module that calls live.middleware(). Every call is refused, because its check is missing. Fix the module, or call live.middleware() in src/hooks.ws.js.'
+				: ' a live module.')
 		}, { path, error: err });
 	} finally {
 		clearTimer(stalled);

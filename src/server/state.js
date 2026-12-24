@@ -269,7 +269,7 @@ export const _aggregateByTopic = new Map();
  * Populated when lazy loaders are passed to __registerCron, __registerDerived, etc.
  * Resolved via _resolveAllLazy() on the first RPC call, cron tick or, with an
  * effect, webhook, aggregate or derived stream among them, published event.
- * @type {Array<{ type: string, path: string, loader: Function }>}
+ * @type {Array<{ type: string, path: string, loader: Function, middleware?: boolean }>}
  */
 export const _lazyQueue = [];
 
