@@ -7,7 +7,7 @@ import { VIRTUAL_PREFIX, REGISTRY_ID, REGISTRY_PUBLIC_ID, DEVTOOLS_ID, DEVTOOLS_
 import { _fileCache, _codeCache, _warnedExports, _readCached, _readChangedSource } from './source-cache.js';
 import { _writeTypeDeclarations } from './codegen-types.js';
 import { _checkHooksFile, _buildTopicsRegistry, _generateRegistry, _resolveFile } from './codegen-registry.js';
-import { _callNames, _generateSsrStubs } from './codegen-ssr.js';
+import { _allExportNames, _callNames, _generateSsrStubs } from './codegen-ssr.js';
 import { _findInCode } from './scanner.js';
 import { _holdInit } from './hooks-exports.js';
 import { _liveSource } from './extract-options.js';
@@ -584,7 +584,23 @@ export default function svelteRealtime(options) {
 					return cached.code;
 				}
 
+				/**
+				 * The source file an import leads to, or null when Vite finds none.
+				 * @param {string} from
+				 * @param {string} [importer]
+				 */
+				const sourceOf = async (from, importer = filePath) => {
+					const found = await this.resolve(from, importer);
+					if (!found || found.external) return null;
+					const id = found.id.split('?')[0];
+					return id.startsWith(VIRTUAL_PREFIX) ? _resolveFile(liveDir, id.slice(VIRTUAL_PREFIX.length)) : id;
+				};
+
 				if (ssr) {
+					// The names can come from other files too, so this code is not cached.
+					if (isDev && from !== '' && from !== 'test') {
+						return _allExportNames(source, filePath, sourceOf).then(names => _generateSsrStubs(filePath, modulePath, dir, from, names));
+					}
 					const code = _generateSsrStubs(filePath, modulePath, dir, from);
 					_codeCache.set(cacheKey, { content: source, code, reconcileIntervalMs });
 					return code;
@@ -602,11 +618,7 @@ export default function svelteRealtime(options) {
 				};
 				// Only an export this file does not settle needs to ask Vite where
 				// its imports lead; every other module is generated right here.
-				const reporting = _reportUnreadExports(source, dir + '/' + modulePath, async (from, importer) => {
-					const found = await this.resolve(from, importer ?? filePath);
-					if (!found || found.external) return null;
-					return found.id.startsWith(VIRTUAL_PREFIX) ? _resolveFile(liveDir, found.id.slice(VIRTUAL_PREFIX.length)) : found.id.split('?')[0];
-				});
+				const reporting = _reportUnreadExports(source, dir + '/' + modulePath, sourceOf);
 				return reporting ? reporting.then(generate) : generate();
 			}
 
