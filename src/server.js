@@ -166,7 +166,7 @@ export { configureWebhooks, getDeadLetter, replayDeadLetter, createDeadLetterSto
 import { _multiplayerRegister, installMultiplayer } from './server/multiplayer.js';
 import { _roomRegister, installRoom } from './server/room.js';
 import { _flagRegister, _derivedRegister, _configureDynamicDerived, _effectRegister, _aggregateRegister, installReactiveFamilies } from './server/reactive-families.js';
-import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy, _registerFixedMessageAlias, _registerPayloadHandler, _resolveWhenLoaded, _dropLoadingCalls } from './server/dispatch.js';
+import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy, _registerFixedMessageAlias, _registerPayloadHandler, _resolveWhenLoaded, _whenAllLoaded, _dropLoadingCalls } from './server/dispatch.js';
 export { handleRpc, guard, __directCall, message, createMessage };
 installDispatch({ isLazyResolved: _isLazyResolved, isHmrReloading: _isHmrReloading, trackStreamSub: _trackStreamSub, rollbackStreamSubscribe: _rollbackStreamSubscribe, streamReleaseGeneration: _streamReleaseGeneration, registerStaleWatch: _registerStaleWatch, registerInvalidationWatch: _registerInvalidationWatch, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, hasModuleGuard: (/** @type {string} */ path) => guards.has(path) && guards.get(path) !== _noModuleGuard, resolveAllLazy: _resolveAllLazy, runWithMiddleware: _runWithMiddleware, hasMiddleware: () => _globalMiddleware.length > 0, validate: _validate, callTopicFn: _callTopicFn, applyInitTransform: _applyTransform });
 installAlarms({ resolveRegistryEntry: _resolveRegistryEntry });
@@ -6250,7 +6250,7 @@ live.webhooks = {
 	outbound(...args) { return _webhooksOutboundRegister(...args); }
 };
 
-installUpload({ unknownPathReply: _unknownPathReply, resolveAllLazy: _resolveAllLazy, resolveRegistryEntry: _resolveRegistryEntry, resolveWhenLoaded: _resolveWhenLoaded, resolveGuard: _resolveGuard, runGuard: _runGuard, runWithMiddleware: _runWithMiddleware });
+installUpload({ unknownPathReply: _unknownPathReply, isLazyResolved: _isLazyResolved, whenAllLoaded: _whenAllLoaded, resolveRegistryEntry: _resolveRegistryEntry, resolveWhenLoaded: _resolveWhenLoaded, resolveGuard: _resolveGuard, runGuard: _runGuard, runWithMiddleware: _runWithMiddleware });
 
 /**
  * Run global middleware chain, then call `handler`.

@@ -445,7 +445,7 @@ it('delivers to the watchers of other modules when one never finishes loading, a
 	server = await createTestServer({ handler: realtime() });
 	const source = `orders_hang_${++serial}`;
 	const reports = [], seen = [];
-	restoreSink = setOperationalEventSink(record => reports.push(record.event));
+	restoreSink = setOperationalEventSink(record => reports.push(record));
 	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 	try {
 		__registerEffect(`hang/a_${serial}`, lazy(() => new Promise(() => {})));
@@ -457,7 +457,8 @@ it('delivers to the watchers of other modules when one never finishes loading, a
 		expect(seen).toEqual([1, 2]);
 		expect(inFlightCount()).toBe(1);
 		await vi.advanceTimersByTimeAsync(60000);
-		expect(reports).toContain('lazy.registration.stalled');
+		const [stalled] = reports.filter(record => record.event === 'lazy.registration.stalled');
+		expect(stalled).toMatchObject({ attributes: { path: `hang/a_${serial}` }, message: expect.stringContaining('Every call waits for it') });
 		expect(inFlightCount()).toBe(0);
 	} finally { vi.useRealTimers(); }
 });

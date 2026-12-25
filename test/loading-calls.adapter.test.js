@@ -4,7 +4,7 @@
 
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
-import { live, realtime, __register, _unregisterForTest, _prepareHmr, _resetLifecycle } from '../src/server.js';
+import { live, realtime, __register, __registerSetup, _unregisterForTest, _prepareHmr, _resetLifecycle } from '../src/server.js';
 import { _loadingBytesForTest } from '../src/server/dispatch.js';
 
 let server;
@@ -199,4 +199,98 @@ it('counts the arguments of an upload, frees them on close, and still runs one t
 	await until(() => answers.length === 1, 'the upload answer');
 	expect(answers[0]).toMatchObject({ ok: true, data: { name: 'a.txt', size: 100 } });
 	expect(_loadingBytesForTest()).toBe(0);
+});
+
+const chunk = 'x'.repeat(200_000);
+
+it.each([false, true])('counts a whole batch while one entry waits (sequential: %s)', async (sequential) => {
+	lazy('slow/echo', never);
+	__register('ready/echo', live(async (_ctx, n) => n));
+	paths.push('ready/echo');
+	const client = await connect();
+	// Only the small first entry waits. The large ones stay in memory with it.
+	const batch = [{ rpc: 'slow/echo', id: 'b0', args: [] }, ...[1, 2, 3, 4].map((i) => ({ rpc: 'ready/echo', id: 'b' + i, args: [chunk] }))];
+	for (let i = 0; i < 4; i++) client.ws.send(JSON.stringify({ batch, sequential }));
+	await until(() => _loadingBytesForTest() > 3_200_000, 'the batches to wait');
+	expect(_loadingBytesForTest()).toBeLessThan(3_300_000);
+	client.ws.close();
+	await until(() => _loadingBytesForTest() === 0, 'the release');
+});
+
+// Every call waits first for the files that set something up for the whole app.
+const frames = {
+	'a call': (id) => JSON.stringify({ rpc: 'ready/echo', id, args: [big] }),
+	'a stream': (id) => JSON.stringify({ rpc: 'ready/rows', id, args: [big], stream: true }),
+	'a call without an answer': () => JSON.stringify({ rpc: 'ready/echo', args: [big] }),
+	'a parallel batch': (id) => JSON.stringify({ batch: [0, 1].map((i) => ({ rpc: 'ready/echo', id: id + '-' + i, args: [chunk] })) }),
+	'a sequential batch': (id) => JSON.stringify({ batch: [0, 1].map((i) => ({ rpc: 'ready/echo', id: id + '-' + i, args: [chunk] })), sequential: true }),
+	'a binary call': (id) => binaryFrame('ready/blob', id, 500 * 1024)
+};
+
+it.each(Object.keys(frames))('limits %s that waits for a file every call needs, and frees it on close', async (kind) => {
+	__registerSetup('account', never, true);
+	__register('ready/echo', live(async (_ctx, n) => n));
+	__register('ready/rows', live.stream('rows', async () => []));
+	__register('ready/blob', live.binary(async () => 1));
+	paths.push('ready/echo', 'ready/rows', 'ready/blob');
+	const client = await connect();
+	for (let i = 0; i < 16; i++) client.ws.send(frames[kind]('c' + i));
+	await until(() => _loadingBytesForTest() > 3_500_000, 'the calls to wait');
+	await sleep(100);
+	expect(_loadingBytesForTest()).toBeLessThanOrEqual(4 * 1024 * 1024);
+	const refused = client.replies.flatMap((reply) => reply.batch ?? [reply]);
+	if (kind === 'a call without an answer') expect(refused).toEqual([]);
+	else {
+		expect(refused.length).toBeGreaterThan(0);
+		for (const reply of refused) expect(reply).toMatchObject({ id: expect.stringMatching(/^c\d/), ok: false, code: 'OVERLOADED', reason: 'queue_full', scope: 'connection' });
+	}
+	client.ws.close();
+	await until(() => _loadingBytesForTest() === 0, 'the release');
+});
+
+it('limits uploads that wait for a file every call needs, and frees them on close', async () => {
+	__registerSetup('account', never, true);
+	__register('ready/save', live.upload(async () => 1));
+	paths.push('ready/save');
+	const client = await connect();
+	const answers = [];
+	client.ws.addEventListener('message', (event) => {
+		const frame = JSON.parse(event.data);
+		for (const one of frame.type === 'batch' ? frame.events : [frame]) if (one.topic === '__upload' && 'ok' in one.data) answers.push(one.data);
+	});
+	for (let i = 0; i < 9; i++) client.ws.send(JSON.stringify({ rpc: 'ready/echo', id: 'c' + i, args: [big] }));
+	await until(() => client.replies.length === 1, 'the connection to be full');
+	client.ws.send(uploadFrame(1, 'ready/save', ['x'.repeat(60_000), 'x'.repeat(2000)], 100));
+	client.ws.send(uploadFrame(2, 'ready/save', ['x'.repeat(60_000)], 100));
+	await until(() => answers.length > 0, 'the refused upload');
+	expect(answers[0]).toMatchObject({ ok: false, code: 'OVERLOADED' });
+	client.ws.close();
+	await until(() => _loadingBytesForTest() === 0, 'the release');
+});
+
+it('answers the calls that waited once the file is there, and calls after a reload do not wait for the old one', async () => {
+	let loaded;
+	__registerSetup('account', () => new Promise((resolve) => { loaded = resolve; }), true);
+	__register('ready/echo', live(async (_ctx, n) => n));
+	paths.push('ready/echo');
+	const client = await connect();
+	for (let i = 0; i < 30; i++) client.ws.send(JSON.stringify({ rpc: 'ready/echo', id: 'c' + i, args: [i] }));
+	client.ws.send(JSON.stringify({ batch: [{ rpc: 'ready/echo', id: 'b0', args: ['b'] }] }));
+	await until(() => _loadingBytesForTest() > 30 * 2048, 'the calls to wait');
+	expect(client.replies).toEqual([]);
+	loaded(null);
+	await until(() => client.replies.length === 31, 'the answers');
+	expect(client.replies.slice(0, 30).map((reply) => reply.data)).toEqual(Array.from({ length: 30 }, (_, i) => i));
+	expect(client.replies[30].batch).toEqual([expect.objectContaining({ id: 'b0', ok: true, data: 'b' })]);
+	expect(_loadingBytesForTest()).toBe(0);
+
+	__registerSetup('account', never, true);
+	for (let i = 0; i < 20; i++) client.ws.send(JSON.stringify({ rpc: 'ready/echo', id: 'd' + i, args: [i] }));
+	await until(() => _loadingBytesForTest() > 20 * 2048, 'the calls to wait');
+	_prepareHmr();
+	__registerSetup('account', async () => null, true);
+	__register('ready/echo', live(async (_ctx, n) => n));
+	client.ws.send(JSON.stringify({ rpc: 'ready/echo', id: 'after', args: [7] }));
+	await until(() => client.replies.find((reply) => reply.id === 'after'), 'the answer after the reload');
+	expect(client.replies.at(-1)).toMatchObject({ id: 'after', ok: true, data: 7 });
 });

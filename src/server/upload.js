@@ -15,7 +15,6 @@ import { _isTenancyEnabled } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _checkRegistryRateLimit } from './rate-limit.js';
 import { hasPlatformCapability } from './platform-contract.js';
-import { _roughSize } from './early-events.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 import { _serializationError, _reportUnserializableResponse } from './response-serialize.js';
 
@@ -24,11 +23,12 @@ const textDecoder = new TextDecoder();
 // Seam: the guard / middleware / lazy-resolve / registry machinery stays in
 // server.js (entangled with the registry + _globalMiddleware); the upload pump
 // reaches it through these, injected at init.
-let _unknownPathReply, _resolveAllLazy, _resolveRegistryEntry, _resolveWhenLoaded, _resolveGuard, _runGuard, _runWithMiddleware;
+let _unknownPathReply, _isLazyResolved, _resolveRegistryEntry, _resolveWhenLoaded, _whenAllLoaded, _resolveGuard, _runGuard, _runWithMiddleware;
 export function installUpload(seams) {
 	_unknownPathReply = seams.unknownPathReply;
-	_resolveAllLazy = seams.resolveAllLazy;
 	_resolveRegistryEntry = seams.resolveRegistryEntry;
+	_isLazyResolved = seams.isLazyResolved;
+	_whenAllLoaded = seams.whenAllLoaded;
 	_resolveWhenLoaded = seams.resolveWhenLoaded;
 	_resolveGuard = seams.resolveGuard;
 	_runGuard = seams.runGuard;
@@ -1048,15 +1048,21 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 			return;
 		}
 
-		await _resolveAllLazy();
-		if (upload.phase === 'settled') return;
+		// The chunks that arrive during both waits have their own limit; these count the header.
+		if (!_isLazyResolved()) {
+			const loaded = await _whenAllLoaded(ws, argsHeader);
+			if (upload.phase === 'settled') return;
+			if (loaded.reason !== undefined) {
+				upload.fail('OVERLOADED', 'too many calls wait for a module to load; retry shortly');
+				return;
+			}
+		}
 
 		const registrationRevision = state.registrationRevision;
 		const entry = /** @type {any} */ (registry.get(path));
 		let fn;
 		if (entry?.__lazy) {
-			// The chunks that arrive meanwhile have their own limit; this counts the header.
-			const resolved = await _resolveWhenLoaded(ws, entry, path, _streamIdHex(streamId), _roughSize(argsHeader));
+			const resolved = await _resolveWhenLoaded(ws, entry, path, _streamIdHex(streamId), argsHeader);
 			if (resolved.reason !== undefined) {
 				upload.fail('OVERLOADED', 'too many calls wait for a module to load; retry shortly');
 				return;

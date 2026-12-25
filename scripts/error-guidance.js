@@ -411,8 +411,8 @@ export const EVENT_GUIDANCE = Object.freeze({
 	'reactive.chain.stopped': registryGuidance(REALTIME_ERROR_IDS.REACTIVE_CHAIN_STOPPED),
 	'lazy.registration.stalled': Object.freeze({
 		cause: 'The import of a live module has not finished after 60 seconds, usually because of a top-level `await`.',
-		consequence: 'Its streams, effects, webhooks, aggregates and jobs are not active. Events published meanwhile are lost for them.',
-		automaticRecovery: 'The module becomes active if its import finishes later.',
+		consequence: 'Every call waits for it, up to 4 MiB of calls for a connection and 64 MiB for the worker. Further calls get `OVERLOADED`. Its streams, effects, webhooks, aggregates and jobs are not active, and events published meanwhile are lost for them. The `path` attribute names the file.',
+		automaticRecovery: 'The calls go on and the module becomes active if its import finishes later.',
 		nextAction: 'Find the top-level `await` that does not settle and give it a timeout, or move the work into a function.'
 	}),
 	'reactive.early-events.dropped': Object.freeze({

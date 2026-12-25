@@ -76,7 +76,12 @@ On the client it rejects with `RpcError` code `OVERLOADED` carrying `reason` and
 
 ### Calls to a module that is still loading
 
-A file of live functions is imported at the first call to one of them. Until the import has finished the function is not known, so the limits above cannot count the call. Such calls are limited by the data they hold instead: 4 MiB for one connection and 64 MiB for a worker. The first call to a function may always wait. A call beyond that is refused at once with `queue_full` and the scope `connection` or `global`. A connection that closes frees what its waiting calls held. When the top level of such a file never finishes, for example an `await` on a database that does not answer, its callers get `OVERLOADED` or their own timeout, and the other files keep answering. An upload counts with the arguments it sends; its chunks have the [limits of uploads](uploads.md).
+A file of live functions is imported at the first call to one of them. Until the import has finished the function is not known, so the limits above cannot count the call. Such calls are limited by the data they hold instead: 4 MiB for one connection and 64 MiB for a worker. A call beyond that is refused at once with `queue_full` and the scope `connection` or `global`. A connection that closes frees what its waiting calls held. The first call to a function may always wait. A batch counts as a whole while one of its entries waits. An upload counts with the arguments it sends; its chunks have the [limits of uploads](uploads.md).
+
+The top level of a file may never finish, for example when it has an `await` on a database that does not answer. Its callers then get `OVERLOADED` or their own timeout.
+
+- A file with plain live functions holds up only the calls to its own functions.
+- A file that declares a cron job, effect, webhook, aggregate, derived stream, room or `piiRedact`, or that calls `live.middleware()`, `live.rateLimits()` or `live.admission()`, loads before the first call. Every call waits for it, under the same limits. After a minute the log names the file.
 
 ## What counts
 

@@ -1374,10 +1374,10 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 
 - Severity: error
 - Delivered to: operational event sink
-- Message patterns: <code>A live module has not finished loading. What it declares stays inactive until it has.</code>
+- Message patterns: <code>A live module has not finished loading. Every call waits for it, and what it declares stays inactive until it has.</code>
 - Cause: The import of a live module has not finished after 60 seconds, usually because of a top-level `await`.
-- Consequence: Its streams, effects, webhooks, aggregates and jobs are not active. Events published meanwhile are lost for them.
-- Automatic recovery: The module becomes active if its import finishes later.
+- Consequence: Every call waits for it, up to 4 MiB of calls for a connection and 64 MiB for the worker. Further calls get `OVERLOADED`. Its streams, effects, webhooks, aggregates and jobs are not active, and events published meanwhile are lost for them. The `path` attribute names the file.
+- Automatic recovery: The calls go on and the module becomes active if its import finishes later.
 - Next action: Find the top-level `await` that does not settle and give it a timeout, or move the work into a function.
 - Owning sources: [src/server/lazy.js](../src/server/lazy.js)
 

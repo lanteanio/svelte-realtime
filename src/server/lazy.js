@@ -119,10 +119,13 @@ async function _loadLazy(item, active, generation) {
 	const { type, path, loader } = item;
 	const stalled = setTimer(() => {
 		if (generation !== _lazyGeneration) return;
-		emitRuntimeFailure({
+		// Nobody gets an answer meanwhile, so the line has to name the file.
+		emitOperationalEvent({
+			source: 'svelte-realtime', dataClass: 'application',
 			component: 'server.lazy', event: 'lazy.registration.stalled', severity: 'error',
-			message: 'A live module has not finished loading. What it declares stays inactive until it has.'
-		}, { path });
+			message: 'A live module has not finished loading. Every call waits for it, and what it declares stays inactive until it has.',
+			attributes: { path }
+		});
 		_releaseWatcher(item);
 	}, _STALLED_MS);
 	stalled.unref?.();
