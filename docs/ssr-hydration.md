@@ -43,7 +43,7 @@ A `live()` function, an upload or a binary function runs with `ctx`, middleware 
 | Where it is called | What happens |
 | --- | --- |
 | `load` in `+page.js` or `+page.server.js`, a form action, `+server.js`, `hooks.server.js` | The call rejects with an error that names the function. An awaited call in `load` answers with status 500. |
-| A component while its page is rendered: the top of the script, an async function called there, or `{#await list()}` | The call gets no answer on the server. The page is sent in its waiting state, and the browser makes the call. The log names the page and the function once. |
+| A component while its page is rendered: the top of the script, an async function called there, or `{#await list()}` | The call gets no answer on the server. The page is sent in its waiting state, and the browser makes the call. The same holds for a helper module that makes the call while it is loaded. The log names the page and the function once. |
 | `await list()` at the top of a component or in its markup, with Svelte's `experimental.async` | The page waits for the answer and is never sent. Put the call in a `<svelte:boundary>` with a `pending` snippet, which the server renders instead. |
 | An event handler, `onMount`, or behind `browser` from `$app/environment` | Runs in the browser as before. |
 
@@ -51,7 +51,7 @@ SvelteKit runs the `load` of a `+page.js` on the server for a direct visit and i
 
 For data in the first HTML, read a stream with `.load(platform, { user: locals.user })`, or move what both sides need into a function in `src/lib/server` that checks the user itself. In `load`, endpoints and hooks, catch the rejection of a call that you do not await: as with any promise, one that nobody handles ends the Node process.
 
-Look for the line `was called while the server rendered` in the log after an upgrade. If the page only needs the data in the browser, move the call to `onMount`, and the line goes away. A build that prerenders a page which waits for a live function does not finish either; the line names the page.
+Look for the line `was called while the server rendered` in the log after an upgrade. If the page only needs the data in the browser, move the call to `onMount`, and the line goes away. A function that a `.svelte` file exports counts as part of a page, so a `load` that awaits it does not finish. A build that prerenders a page which waits for a live function does not finish either; the line names the page.
 
 Before SvelteKit 2.56, a call from a helper module cannot be told from one of a component. It gets no answer, so a `load` that awaits it through such a helper does not finish. Import from `$live/...` in the route file itself, or update SvelteKit.
 

@@ -114,13 +114,13 @@ describe('a live function in server code', () => {
 			result.answer = await Promise.race([x.list().catch(() => 'refused'), new Promise((done) => setTimeout(done, 200, 'open'))]);
 		`, '');
 		expect(result.answer).toBe('open');
-		expect(stderr).toContain("'x/list' was called while the server rendered a page");
+		expect(stderr).toContain("'x/list' was called while the server rendered or loaded a page");
 	});
 
 	it('renders pages in their waiting state and keeps the process alive', () => {
 		const { result, stderr } = node('sync', false, PAGES, 'for (const [name, page] of Object.entries(pages)) result[name] = clean(render(page).body);');
 		expect(result).toEqual({ Bare: 'page', Then: 'waiting', Function: 'waiting', Later: 'waiting', Await: 'waiting', Members: 'page' });
-		expect(stderr.match(/'x\/\w+' was called while the server rendered a page/g)).toEqual(["'x/list'", "'x/aBinary'", "'x/anUpload'"].map((name) => name + ' was called while the server rendered a page'));
+		expect(stderr.match(/'x\/\w+' was called while the server rendered or loaded a page/g)).toEqual(["'x/list'", "'x/aBinary'", "'x/anUpload'"].map((name) => name + ' was called while the server rendered or loaded a page'));
 	});
 
 	it('leaves an async render that waits for a call open, and other pages alone', () => {
@@ -147,12 +147,16 @@ it.each([
 	['/app/src/routes/list.remote.js', '?server'],
 	['/app/src/lib/server/orders.js', '?server'],
 	['/app/src/live/orders.js', '?server'],
-	['/srv/server/app/src/lib/api.js', ''],
+	['/app/src/hooks.ws.ts', '?server'],
+	['/app/src/lib/hooks.js', ''],
+	['/app/src/hooks.svelte.js', ''],
+	['/app/src/lib/ui/lib/server/api.js', ''],
+	['/srv/lib/server/packages/ui/api.js', ''],
 	['/app/src/lib/store.svelte.js', ''],
 	['\0live:orders', ''],
 	[undefined, '']
 ])('knows from the importer whether a call belongs to a render: %s', (importer, expected) => {
-	expect(_serverVariant(importer, '/app/src/live')).toBe(expected);
+	expect(_serverVariant(importer, '/app/src', '/app/src/live')).toBe(expected);
 });
 
 it('does not need what SvelteKit may take out of its request store', async () => {
@@ -162,6 +166,7 @@ it('does not need what SvelteKit may take out of its request store', async () =>
 		writeFileSync(join(root, 'no-context.mjs'), "export const getAllContexts = () => { throw new Error('outside'); };\n");
 		writeFileSync(join(root, 'none.mjs'), 'export const other = 1;\n');
 		writeFileSync(join(root, 'no-flag.mjs'), "export const try_get_request_store = () => ({ event: { route: { id: '/a' } }, state: {} });\n");
+		writeFileSync(join(root, 'no-request.mjs'), 'export const try_get_request_store = () => null;\n');
 		writeFileSync(join(root, 'flag.mjs'), "export const try_get_request_store = () => ({ event: { route: { id: '/a' } }, state: { is_in_render: false } });\n");
 		writeFileSync(join(root, 'uses-' + kit + '.mjs'), code);
 		const { refuse } = await import(/* @vite-ignore */ pathToFileURL(join(root, 'uses-' + kit + '.mjs')).href);
@@ -170,6 +175,8 @@ it('does not need what SvelteKit may take out of its request store', async () =>
 	};
 	expect(await load('none')).toEqual(['open', 'refused']);
 	expect(await load('no-flag')).toEqual(['open', 'refused']);
+	// SvelteKit loads the modules of a page outside a request.
+	expect(await load('no-request')).toEqual(['open', 'refused']);
 	expect(await load('flag')).toEqual(['refused', 'refused']);
 });
 

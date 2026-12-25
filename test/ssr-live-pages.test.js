@@ -30,10 +30,13 @@ export default {
 	'src/live/orders.js': "import { live } from 'svelte-realtime/server';\nexport const list = live.public(async () => { console.log('HANDLER RAN'); return ['SECRET']; });\n",
 	// A helper that a component and a load share.
 	'src/lib/api.js': `${LIST}\nexport async function first() { await null; return (await list())[0]; }\n`,
+	// A module that makes the call while it is loaded, before any request reaches it.
+	'src/lib/cache.svelte.js': `${LIST}\nexport const cache = $state({ text: 'waiting' });\nlist().then((rows) => { cache.text = rows[0]; });\n`,
 	'src/routes/+page.svelte': 'home',
 	'src/routes/then/+page.svelte': page('list().then((rows) => text = rows[0]);'),
 	'src/routes/later/+page.svelte': page('async function go() { await Promise.resolve(); text = (await list())[0]; } go();'),
 	'src/routes/shared/+page.svelte': `<script>import { first } from '../../lib/api.js'; let text = $state('waiting'); async function go() { await null; text = await first(); } go();</script>{text}`,
+	'src/routes/loaded/+page.svelte': "<script>import { cache } from '../../lib/cache.svelte.js';</script>{cache.text}",
 	'src/routes/each/+page.svelte': `<script>${LIST}</script>{#await list()}waiting{:then rows}{rows[0]}{/await}`,
 	'src/routes/load/+page.js': `${LIST}\nexport const load = async () => { await null; return { rows: await list() }; };\n`,
 	'src/routes/load/+page.svelte': 'loaded',
@@ -87,7 +90,7 @@ describe.each([['without experimental.async', false], ['with experimental.async'
 		};
 		try {
 			await expect.poll(() => visit('/').catch(() => log), { timeout: 30_000, interval: 100 }).toBe('200 home');
-			const cases = { '/then': '200 waiting', '/later': '200 waiting', '/shared': '200 waiting', '/each': '200 waiting', '/load': '500', '/load-shared': '500', '/api': '500', ...(async ? { '/slow': '200 waiting', '/boundary': '200 waiting' } : {}) };
+			const cases = { '/then': '200 waiting', '/later': '200 waiting', '/shared': '200 waiting', '/loaded': '200 waiting', '/each': '200 waiting', '/load': '500', '/load-shared': '500', '/api': '500', ...(async ? { '/slow': '200 waiting', '/boundary': '200 waiting' } : {}) };
 			for (const [path, expected] of Object.entries(cases)) {
 				expect([path, ...await Promise.all([visit(path), visit(path)])], log).toEqual([path, expected, expected]);
 				expect(await visit('/'), log).toBe('200 home');
@@ -101,6 +104,7 @@ describe.each([['without experimental.async', false], ['with experimental.async'
 			for (const path of ['/then', '/later', '/shared', '/each', ...(async ? ['/slow', '/top'] : [])]) {
 				expect(log.split(`'orders/list' was called while the server rendered ${path},`), path).toHaveLength(2);
 			}
+			expect(log).toContain("'orders/list' was called while the server rendered or loaded a page,");
 			expect(log).toContain("'orders/list' was called on the server");
 			expect(log).not.toContain('HANDLER RAN');
 			expect(child.exitCode).toBeNull();

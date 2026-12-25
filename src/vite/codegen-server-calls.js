@@ -7,21 +7,25 @@ export const KIT_SERVER = '@sveltejs/kit/internal/server';
 /** Suffixes that tell the generated module of a live file who imports it on the server. */
 export const SERVER_VARIANTS = ['?component', '?server'];
 
-/** Files that SvelteKit runs only outside a page render, and the folder it keeps for server code. */
-const SERVER_FILE = /\/(?:\+(?:page|layout|server)|hooks)(?:\.\w+)*\.[cm]?[jt]s$|\.(?:server|remote)\.[cm]?[jt]s$|\/lib\/server\//;
+/** Files that SvelteKit runs only outside a page render, wherever they are. */
+const SERVER_FILE = /\/\+(?:page|layout|server)(?:\.server)?\.[cm]?[jt]s$|\.(?:server|remote)\.[cm]?[jt]s$/;
+/** The hooks and the folder for server code, as paths below src. */
+const SERVER_PATH = /^(?:hooks(?:\.(?:server|client|ws))?\.[cm]?[jt]s$|lib\/server\/)/;
 
 /**
  * The variant of a live module for a server file that imports it. A component
  * only runs in a render, a route or hook file never does. Any other module may
  * serve both and gets no suffix.
  * @param {string | undefined} importer
+ * @param {string} srcDir - with forward slashes
  * @param {string} liveDir - with forward slashes
  */
-export function _serverVariant(importer, liveDir) {
+export function _serverVariant(importer, srcDir, liveDir) {
 	if (!importer || importer.startsWith(VIRTUAL_PREFIX)) return '';
 	const file = importer.split('?')[0].replaceAll('\\', '/');
 	if (file.endsWith('.svelte')) return '?component';
-	return SERVER_FILE.test(file) || file.startsWith(liveDir + '/') ? '?server' : '';
+	const inSrc = file.startsWith(srcDir + '/') && SERVER_PATH.test(file.slice(srcDir.length + 1));
+	return SERVER_FILE.test(file) || inSrc || file.startsWith(liveDir + '/') ? '?server' : '';
 }
 
 /**
@@ -38,6 +42,8 @@ export function _serverVariant(importer, liveDir) {
  * request store of SvelteKit 2.56 and later says whether a page renders. The
  * store is private, so nothing here relies on it: without the module, the
  * function or the flag, a call that may belong to a render stays open too.
+ * So does one without a request, because SvelteKit loads the modules of a page
+ * outside of it, and a module may make the call at its top.
  * @param {{ major: number, minor: number } | null} kit - the installed SvelteKit, or null when it has no KIT_SERVER
  */
 export function _generateServerCalls(kit) {
@@ -57,12 +63,12 @@ const inRender = (from, request) => {
   const state = request?.state;
   if (state?.is_in_remote_query || state?.is_in_remote_prerender) return false;
   if (inComponent()) return true;
-  if (!currentRequest || (state && state.is_in_render === undefined)) return from !== 'server';
+  if (!currentRequest || !request || (state && state.is_in_render === undefined)) return from !== 'server';
   return state?.is_in_render === true;
 };
 
 const pageOf = (request) => {
-  try { return request.event.route.id || 'a page'; } catch { return 'a page'; }
+  try { return request.event.route.id || 'a page'; } catch { return 'or loaded a page'; }
 };
 
 export const refuse = (path, from) => {

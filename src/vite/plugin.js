@@ -521,7 +521,7 @@ export default function svelteRealtime(options) {
 					if (real) return real;
 				}
 				const file = _resolveFile(liveDir, modulePath);
-				const variant = ssr ? _serverVariant(importer, liveDir.split(sep).join('/')) : '';
+				const variant = ssr ? _serverVariant(importer, resolve(root, 'src').split(sep).join('/'), liveDir.split(sep).join('/')) : '';
 				if (file) return VIRTUAL_PREFIX + relative(liveDir, file).split(sep).join('/').replace(/\.(?:[jt]s|mjs)$/, '') + variant;
 				return VIRTUAL_PREFIX + modulePath + variant;
 			}
