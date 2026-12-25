@@ -158,6 +158,21 @@ function _reportServerError(path, err) {
 	}
 }
 
+/** @type {Set<string>} Calls whose live module did not load, reported once each */
+const _reportedLoadFailures = new Set();
+
+/**
+ * Report a call that failed before its handler was known, which means its live
+ * module did not load. Once per path: every further call fails the same way.
+ * @param {string} path
+ * @param {unknown} err
+ */
+function _reportLoadFailure(path, err) {
+	if (_reportedLoadFailures.has(path)) return;
+	_reportedLoadFailures.add(path);
+	_reportServerError(path, err);
+}
+
 /**
  * Check whether `data` fails JSON serialization. Invoked only on the failure
  * path of a deferred batch flush.
@@ -7612,10 +7627,12 @@ async function _executeBinaryRpc(ws, header, payload, platform, options) {
 
 	/** @type {any} */
 	let ctx = null;
+		} else if (!fn && !_IS_DEV) {
+			_reportLoadFailure(path, err);
 
 	try {
 		if (!_lazyResolved) await _resolveAllLazy();
-		const fn = await _resolveRegistryEntry(path);
+		fn = await _resolveRegistryEntry(path);
 		if (!fn) {
 			_recordRpcMetrics(path, 'NOT_FOUND', _metricsStart);
 			_respond(ws, platform, id, { ok: false, code: 'NOT_FOUND', error: 'Not found' });
@@ -7650,6 +7667,8 @@ async function _executeBinaryRpc(ws, header, payload, platform, options) {
 			const result = await fn(ctx, payload, ...(extraArgs || []));
 			_respond(ws, platform, id, { ok: true, data: result });
 		});
+	/** @type {any} */
+	let fn = null;
 		_recordRpcMetrics(path, '', _metricsStart);
 	} catch (err) {
 		_recordRpcMetrics(path, err instanceof LiveError ? err.code : 'INTERNAL_ERROR', _metricsStart);
@@ -7698,6 +7717,8 @@ async function _executeBinaryRpc(ws, header, payload, platform, options) {
 //     { ok: false, code, error }
 //
 // Per-chunk overhead is 10 bytes (12 + argsLen on chunk 0). For 64KB chunks
+			} else if (!fn && !_IS_DEV) {
+				_reportLoadFailure(path, err);
 // that's 0.015% overhead.
 
 const _UPLOAD_FRAME_CHUNK = 0x01;

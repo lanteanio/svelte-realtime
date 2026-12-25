@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { createTestServer, esc } from 'svelte-adapter-uws/testing';
@@ -1124,6 +1124,27 @@ describe('reactive watcher, aggregate timer, and RPC executor containment', () =
 });
 
 describe('child-process survival in production mode', () => {
+	it('names a live module that does not load once, and answers its callers', () => {
+		const script = `
+import { __register, handleRpc } from ${JSON.stringify(serverModuleUrl)};
+const encode = (value) => new TextEncoder().encode(JSON.stringify(value)).buffer;
+const ws = { getUserData: () => ({}) };
+const answers = [];
+const platform = { publish() {}, send(ws, topic, id, data) { answers.push(data.code); if (answers.length === 3) console.log(answers.join()); } };
+const broken = Object.assign(async () => { throw new Error('DATABASE_URL is missing'); }, { __lazy: true });
+__register('orders/list', broken);
+__register('orders/add', broken);
+for (const rpc of ['orders/list', 'orders/list', 'orders/add']) handleRpc(ws, encode({ rpc, id: '1', args: [] }), platform);
+`;
+		const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+			cwd: repoRoot, env: { ...process.env, NODE_ENV: 'production' }, encoding: 'utf8', timeout: 20000
+		});
+		expect(run.status, run.stderr).toBe(0);
+		expect(run.stdout.trim()).toBe('INTERNAL_ERROR,INTERNAL_ERROR,INTERNAL_ERROR');
+		expect(run.stderr.match(/orders\/list error: Error: DATABASE_URL is missing/g)).toHaveLength(1);
+		expect(run.stderr.match(/orders\/add error: Error: DATABASE_URL is missing/g)).toHaveLength(1);
+	});
+
 	it('survives every invalid name, bad data, timer, watcher, and lazy-import case with zero uncaught exceptions', async () => {
 		const script = `
 import { createTestServer } from ${JSON.stringify(testingModuleUrl)};
