@@ -168,12 +168,16 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 		if (!exportedNames.has(name)) {
 			exportedNames.add(name);
 			imports.add('__rpc');
-			imports.add('status');
+			imports.add('status as $smoothStatus');
 			imports.add('__events');
 			if (!smoothRuntimeImported) {
-				lines.push(`import { createSmoothView } from 'svelte-realtime/smooth';`);
-				lines.push(`import * as smoothAdapter from 'svelte-adapter-uws/plugins/smooth/client';`);
-				lines.push(`import * as smoothNetwork from 'svelte-adapter-uws/client';`);
+				lines.push(`import { createSmoothView as $createSmoothView } from 'svelte-realtime/smooth';`);
+				// The channel looks for optional exports such as unwrapT16. Every
+				// supported adapter has both network functions, and naming them
+				// leaves the rest of its client out of the bundle.
+				lines.push(`import * as $smoothAdapter from 'svelte-adapter-uws/plugins/smooth/client';`);
+				lines.push(`import { bindIngress as $bindIngress, connect as $connect } from 'svelte-adapter-uws/client';`);
+				lines.push(`const $smoothNetwork = { bindIngress: $bindIngress, connect: $connect };`);
 				smoothRuntimeImported = true;
 			}
 			const smLines = [];
@@ -184,10 +188,10 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			smLines.push(`  _action: __rpc(${JSON.stringify(modulePath + '/' + name + '/__smooth/action')}),`);
 			smLines.push(`  _shoot: __rpc(${JSON.stringify(modulePath + '/' + name + '/__smooth/shoot')}),`);
 			smLines.push(`  _leave: __rpc(${JSON.stringify(modulePath + '/' + name + '/__smooth/leave')}),`);
-			smLines.push(`  status: status,`);
+			smLines.push(`  status: $smoothStatus,`);
 			smLines.push(`  smooth(...args) {`);
 			smLines.push(`    const target = { path: ${JSON.stringify(modulePath + '/' + name + '/__smooth/command')}, room: args.slice(0, -1) };`);
-			smLines.push(`    return createSmoothView(smoothAdapter, smoothNetwork, ${name}, target, status, __events, args[args.length - 1] ?? {});`);
+			smLines.push(`    return $createSmoothView($smoothAdapter, $smoothNetwork, ${name}, target, $smoothStatus, __events, args[args.length - 1] ?? {});`);
 			smLines.push(`  },`);
 			smLines.push(`};`);
 			lines.push(smLines.join('\n'));

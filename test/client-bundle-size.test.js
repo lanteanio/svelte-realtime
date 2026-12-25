@@ -1,7 +1,8 @@
 // Browser bundle composition. Each entry is bundled the way a Vite 8 production
 // client build bundles it: rolldown, browser conditions, minified ESM, with
 // import.meta.env folded for production and svelte left external. The
-// adapter's client stays external so these measurements reflect this package.
+// adapter's client stays external, so that these measurements reflect this
+// package, except where a test asks what stays of it.
 import { describe, it, expect } from 'vitest';
 import { rolldown } from 'rolldown';
 import { compileModule } from 'svelte/compiler';
@@ -23,14 +24,15 @@ const ENTRY = '\0size-entry';
  *   `svelte-realtime/<subpath>` resolves through package.json exports
  * @param {boolean} [offlineLeftOut]
  * @param {boolean} [svelte5] Supply the client runtime as the Vite plugin does
+ * @param {boolean} [withAdapter] Bundle the adapter's client too
  */
-async function measure(code, offlineLeftOut = false, svelte5 = false) {
+async function measure(code, offlineLeftOut = false, svelte5 = false, withAdapter = false) {
 	const source = code.replaceAll('#/', join(root, 'src').split(sep).join('/') + '/');
 	const bundle = await rolldown({
 		input: ENTRY,
 		cwd: root,
 		platform: 'browser',
-		external: [/^svelte($|\/)/, /^svelte-adapter-uws($|\/)/],
+		external: [/^svelte($|\/)/, ...(withAdapter ? [] : [/^svelte-adapter-uws($|\/)/])],
 		resolve: { conditionNames: ['browser', 'import', 'default'] },
 		transform: { define: { 'import.meta.env.PROD': 'true', 'import.meta.env.DEV': 'false', 'import.meta.env.SSR': 'false', 'import.meta.env.MODE': '"production"' } },
 		plugins: [
@@ -57,7 +59,8 @@ async function measure(code, offlineLeftOut = false, svelte5 = false) {
 			.filter((id) => id !== ENTRY)
 			.map((id) => relative(root, id).split(sep).join('/'))
 			.sort();
-		return { modules, brotli, lazyChunks: chunks.length - 1, hasReplay: chunks.some((chunk) => chunk.code.includes('beforeReplay')), code: entry.code };
+		const adapterExports = withAdapter ? entry.modules[fileURLToPath(import.meta.resolve('svelte-adapter-uws/client'))]?.renderedExports : undefined;
+		return { modules, adapterExports, brotli, lazyChunks: chunks.length - 1, hasReplay: chunks.some((chunk) => chunk.code.includes('beforeReplay')), code: entry.code };
 	} finally {
 		await bundle.close();
 	}
@@ -90,6 +93,24 @@ describe('browser bundle composition', () => {
 			expect(result.modules).not.toContain('src/client/health.js');
 			expect(result.modules).not.toContain('src/client/quiescence.js');
 			expect(result.modules).not.toContain('src/client/stream.js');
+			expect(result.lazyChunks).toBe(0);
+		} finally {
+			rmSync(folder, { recursive: true, force: true });
+		}
+	});
+
+	it('takes only the network functions of the adapter for a smooth view', async () => {
+		const folder = mkdtempSync(join(tmpdir(), 'realtime-generated-smooth-'));
+		try {
+			// Names that the generated module uses itself are free for the app.
+			writeFileSync(join(folder, 'arena.js'), `// realtime-allow-public
+export const connect = live.smooth({ topic: 'arena', apply, initial: { x: 0 } });
+export const bindIngress = live.smooth({ topic: 'second', apply, initial: { x: 1 } });
+export const createSmoothView = live.public(() => 1);
+export const status = live.public(() => 2);`);
+			const result = await measure(_generateClientStubs(join(folder, 'arena.js'), 'arena', 'src/live'), true, false, true);
+			expect(result.adapterExports).toEqual(expect.arrayContaining(['bindIngress', 'connect']));
+			for (const unused of ['count', 'crud', 'latest', 'lookup']) expect(result.adapterExports).not.toContain(unused);
 			expect(result.lazyChunks).toBe(0);
 		} finally {
 			rmSync(folder, { recursive: true, force: true });
