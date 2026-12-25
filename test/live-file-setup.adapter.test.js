@@ -167,6 +167,14 @@ it('keeps serving when a file with rate limits only cannot be loaded', async () 
 	expect(await (await connect()).call('account/me')).toMatchObject({ ok: false });
 });
 
+it.each(['the wire', '.load()'])('redacts the first load over %s of a stream whose topic another live file redacts', async (way) => {
+	const stream = (more) => "export const list = live.stream((ctx, org) => 'people:' + org, async () => [{ id: 1, email: 'ann@example.com' }]" + more + ');\n';
+	await serve({ 'live/directory.js': HEAD + stream(''), 'live/members.js': HEAD + stream(", { piiRedact: { fields: { email: 'mask' } } }") });
+	const rows = way === '.load()' ? await runtime.__directCall('directory/list', ['a'], server.platform, { user: null })
+		: (await (await connect()).call('directory/list', { args: ['a'], stream: true })).data;
+	expect(rows).toEqual([{ id: 1, email: '***' }]);
+});
+
 describe('the registry', () => {
 	const setupLines = (source) => {
 		root = mkdtempSync(join(tmpdir(), 'realtime-setup-'));
@@ -183,6 +191,7 @@ describe('the registry', () => {
 		['live\n  .middleware(fn)', 'live\n  .middleware(fn);', true],
 		['live.rateLimits()', 'live.rateLimits({});', false],
 		['live.admission()', 'live.admission(null);', false],
+		['a piiRedact policy', "export const a = live.stream('t', fn, { piiRedact });", false],
 		['two names taken out of live', 'const { middleware, admission } = live;', true],
 		['a mention in a comment', '// call live.middleware() in hooks.ws.js', false]
 	])('loads a file early for %s', (_, source, middleware) => {
