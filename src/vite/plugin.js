@@ -7,10 +7,10 @@ import { VIRTUAL_PREFIX, REGISTRY_ID, REGISTRY_PUBLIC_ID, DEVTOOLS_ID, DEVTOOLS_
 import { _fileCache, _codeCache, _warnedExports, _readCached, _readChangedSource } from './source-cache.js';
 import { _writeTypeDeclarations } from './codegen-types.js';
 import { _checkHooksFile, _buildTopicsRegistry, _generateRegistry, _resolveFile } from './codegen-registry.js';
-import { _allExportNames, _callNames, _generateSsrStubs } from './codegen-ssr.js';
+import { _callNames, _generateSsrStubs, _starExportNames } from './codegen-ssr.js';
 import { _findInCode } from './scanner.js';
 import { _holdInit } from './hooks-exports.js';
-import { _liveSource } from './extract-options.js';
+import { _exportNames, _liveSource } from './extract-options.js';
 import { _generateServerCalls, _serverVariant, KIT_SERVER, SERVER_VARIANTS } from './codegen-server-calls.js';
 import { _generateClientStubs } from './codegen-client.js';
 import { _reportUnreadExports } from './unread-exports.js';
@@ -597,11 +597,12 @@ export default function svelteRealtime(options) {
 				};
 
 				if (ssr) {
-					// The names can come from other files too, so this code is not cached.
-					if (isDev && from !== '' && from !== 'test') {
-						return _allExportNames(source, filePath, sourceOf).then(names => _generateSsrStubs(filePath, modulePath, dir, from, names));
+					const { names, stars } = isDev ? _exportNames(source) : { names: [], stars: [] };
+					// Names that come from other files can change without this one, so that code is not cached.
+					if (stars.length > 0) {
+						return _starExportNames(stars, filePath, sourceOf).then(passed => _generateSsrStubs(filePath, modulePath, dir, from, [...names, ...passed]));
 					}
-					const code = _generateSsrStubs(filePath, modulePath, dir, from);
+					const code = _generateSsrStubs(filePath, modulePath, dir, from, names);
 					_codeCache.set(cacheKey, { content: source, code, reconcileIntervalMs });
 					return code;
 				}

@@ -2047,7 +2047,9 @@ export function _exportNames(source) {
 		if (statement.exportKind === 'type') continue;
 		if (statement.type === 'ExportAllDeclaration') stars.push(statement.source.value);
 		if (statement.type !== 'ExportNamedDeclaration') continue;
-		for (const { exported } of statement.specifiers) if (exported.type === 'Identifier') names.add(exported.name);
+		for (const { exported, exportKind } of statement.specifiers) {
+			if (exportKind !== 'type' && exported.type === 'Identifier') names.add(exported.name);
+		}
 		if (statement.declaration?.id) names.add(statement.declaration.id.name);
 		for (const { id } of statement.declaration?.declarations ?? []) _patternNames(id, name => names.add(name));
 	}

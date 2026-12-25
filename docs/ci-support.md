@@ -36,7 +36,7 @@ apps to Kit 3 would remove the locked coverage of the Kit 2 peer range.
 | Fixture | Coverage that requires the older packages |
 | --- | --- |
 | `test/fixtures/kit2` | Kit 2 with Svelte 5 and Vite 6.4.6 |
-| `test/fixtures/kit2-vite5` | Kit 2 with the Vite 5 plugin API and Svelte 5 |
+| `test/fixtures/kit2-vite5` | Kit 2 with the Vite 5 plugin API, Svelte 5 and Vitest 2 |
 | `test/fixtures/svelte4` | Svelte 4 with Kit 2 and its Vite 5 plugin |
 
 Both Vite 5 apps also retain Vite and plugin advisories, and the Svelte 4
