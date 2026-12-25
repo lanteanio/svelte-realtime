@@ -32,7 +32,7 @@ import { _getIdentityKey, _getSurfaceIdentityKey, _getAuthenticatedId } from './
 import { _bindAlarmCtx } from './alarm.js';
 import { topicFamily, beginTopicAdmission, endTopicAdmission } from './topic-reservations.js';
 import { _reserveReplayTopic } from './replay-routing.js';
-import { _checkProjectionOwner, _reserveRedactTopic } from './publish-helpers.js';
+import { _checkProjectionOwner, _reserveRedactTopic, _resolveRedactor } from './publish-helpers.js';
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
 import { _stripAnyTenantTopic, _resolveSurfaceTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
@@ -1595,6 +1595,18 @@ function _continuesApplicationLog(read, since) {
 	return read.seq === since;
 }
 
+/**
+ * The redactor for rows that a stream reads itself: its own, or else the one
+ * another stream declared for the topic. Every live event and reload of the
+ * topic goes through that one, so a load must not show what they hide.
+ * @param {any} fn @param {any} topic - the wire name
+ * @returns {{ redact: Function, onError?: Function | null } | null}
+ */
+function _loadRedactor(fn, topic) {
+	if (fn.__streamPiiRedact) return { redact: fn.__streamPiiRedact, onError: fn.__streamOnError };
+	return _resolveRedactor(topic, !!fn.__derivedDynamic);
+}
+
 // A diff has the loader's row shape. Keep deletion markers outside both
 // projections, which can return fresh or frozen objects and lists.
 function _projectDiff(rows, transform, redact, key = 'id') {
@@ -2061,7 +2073,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 				_assertRegistrationRevision(registrationRevision);
 				// A null diff permits log recovery. A failed projection requires a snapshot.
 				snapshot = rows != null;
-				const diff = Array.isArray(rows) && _projectDiff(rows, transform, redact, streamOpts.key);
+				const diff = Array.isArray(rows) && _projectDiff(rows, transform, _loadRedactor(fn, topic)?.redact, streamOpts.key);
 				if (diff) {
 					armReloads();
 					return { id, ok: true, data: diff, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, delta: true, version: currentVersion, ...(roomSelf !== undefined && { self: roomSelf }) };
@@ -2154,6 +2166,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 				// The log supplies original event payloads. Buffered events
 				// above already passed through both hooks at publish time.
 				// Arrays and empty payloads follow the same rules as live events.
+				const redact = _loadRedactor(fn, topic)?.redact;
 				if (transform || redact) {
 					events = events.map(({ event, data, seq }) => {
 						if (transform) data = _applyInitTransform(transform, data);
@@ -2222,12 +2235,12 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// is non-mutating and handles arrays itself, so it applies to the whole
 	// result. Fail-closed: a throwing redactor must never return un-redacted
 	// initial data, so drop to null and surface to the stream's onError.
-	if (redact && resultData != null) {
+	const redactor = resultData == null ? null : _loadRedactor(fn, topic);
+	if (redactor) {
 		try {
-			resultData = redact(resultData);
+			resultData = redactor.redact(resultData);
 		} catch (err) {
-			const onErr = /** @type {any} */ (fn).__streamOnError;
-			if (onErr) { try { onErr(err, ctx, topic); } catch {} }
+			if (redactor.onError) { try { redactor.onError(err, ctx, topic); } catch {} }
 			resultData = null;
 		}
 	}
@@ -3238,17 +3251,18 @@ async function _runDirectCall(path, args, platform, options, execution) {
 		// PII redaction on the resume/unchanged egress, after transform. Mirrors
 		// the paginated-vs-whole split above. Fail-closed: a throwing redactor
 		// nulls the data rather than returning un-redacted resume payload.
-		const initRedact = /** @type {any} */ (fn).__streamPiiRedact;
-		if (initRedact && result != null) {
+		let wireTopic = topic;
+		try { if (typeof topic === 'string') wireTopic = _resolveSurfaceTopic(/** @type {any} */ (fn).__streamScope, ctx.tenantId, topic); } catch {}
+		const redactor = result == null ? null : _loadRedactor(fn, wireTopic);
+		if (redactor) {
 			try {
 				if (result && typeof result === 'object' && !Array.isArray(result) && 'data' in result && 'hasMore' in result) {
-					result = { ...result, data: initRedact(result.data) };
+					result = { ...result, data: redactor.redact(result.data) };
 				} else {
-					result = initRedact(result);
+					result = redactor.redact(result);
 				}
 			} catch (err) {
-				const onErr = /** @type {any} */ (fn).__streamOnError;
-				if (onErr) { try { onErr(err, ctx, topic); } catch {} }
+				if (redactor.onError) { try { redactor.onError(err, ctx, topic); } catch {} }
 				if (result && typeof result === 'object' && !Array.isArray(result) && 'data' in result && 'hasMore' in result) result = { ...result, data: null };
 				else result = null;
 			}
