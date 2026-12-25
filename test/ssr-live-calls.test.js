@@ -99,21 +99,30 @@ describe('a live function in server code', () => {
 			}
 			x.list(7);
 			result.members = await Promise.all([x.list.with({ timeout: 1 })(1), x.list.fresh(1), x.list.createOptimistic({}, [], () => {}), x.list.createOptimistic({}, () => {})(1)].map((call) => call.then(() => 'ran', () => 'refused')));
-			x.list.send(1);
-			x.list.fireAndForget(1);
+			const lines = [];
+			const error = console.error;
+			console.error = (line) => lines.push(line);
+			result.sent = [x.list.send(1), x.list.fireAndForget(1), x.list.with({ timeout: 1 }).send(1)].map(String);
+			console.error = error;
+			result.lines = lines.map((line) => line.split(',')[0]);
 			result.plain = [x.LIMIT, x.helper(), typeof x.nightly, typeof x.feed.load];
 		`, 'server');
 		for (const name of [...Object.keys(KINDS), 'refuse', 'call']) expect(result[name]).toMatch(new RegExp(`^\\[svelte-realtime\\] 'x/${name}' was called on the server`));
 		expect(result.members).toEqual(['refused', 'refused', 'refused', 'refused']);
+		// Nobody waits for these, so the log is the only place that can tell.
+		expect(result.sent).toEqual(['undefined', 'undefined', 'undefined']);
+		expect(result.lines).toEqual(Array(3).fill("[svelte-realtime] 'x/list' was called on the server"));
 		expect(result.plain).toEqual([7, 'helped', 'function', 'function']);
 		expect(stderr).toContain("'x/list' was called on the server");
 	});
 
 	it('leaves a call open that may belong to a render, when nothing can tell', () => {
 		const { result, stderr } = node('unknown', false, {}, `
+			x.refuse.send(1);
 			result.answer = await Promise.race([x.list().catch(() => 'refused'), new Promise((done) => setTimeout(done, 200, 'open'))]);
 		`, '');
 		expect(result.answer).toBe('open');
+		expect(stderr).toContain("'x/refuse' was called while the server rendered or loaded a page");
 		expect(stderr).toContain("'x/list' was called while the server rendered or loaded a page");
 	});
 

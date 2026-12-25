@@ -62,12 +62,13 @@ const inComponent = () => {
   try { getAllContexts(); return true; } catch { return false; }
 };
 
-const inRender = (from, request) => {
+// Whether a page renders: true, false, or null when nothing can tell.
+const rendering = (from, request) => {
   if (from === 'component') return true;
   const state = request?.state;
   if (state?.is_in_remote_query || state?.is_in_remote_prerender) return false;
   if (inComponent()) return true;
-  if (!currentRequest || !request || (state && state.is_in_render === undefined)) return from === '';
+  if (!currentRequest || !request || (state && state.is_in_render === undefined)) return from === '' ? null : false;
   return state?.is_in_render === true;
 };
 
@@ -78,7 +79,7 @@ const pageOf = (request) => {
 export const refuse = (path, from) => {
   const call = () => {
     const request = currentRequest?.();
-    if (inRender(from, request)) {
+    if (rendering(from, request) !== false) {
       const page = pageOf(request);
       const key = path + ' ' + page;
       if (!told.has(key)) {
@@ -95,7 +96,10 @@ export const refuse = (path, from) => {
   };
   call.fresh = call;
   call.with = () => call;
-  call.send = call.fireAndForget = () => {};
+  // The browser sends it once the page is there. Elsewhere nobody would.
+  call.send = call.fireAndForget = () => {
+    if (rendering(from, currentRequest?.()) !== true) call();
+  };
   call.createOptimistic = (...args) => args.length === 2 ? call : call();
   return call;
 };
