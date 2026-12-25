@@ -74,6 +74,45 @@ function exportsRoom(file, name) {
 	});
 }
 
+/**
+ * Let the server know when the exported init hook has ended (see __holdForInit
+ * in src/server/lazy.js).
+ * @param {string} code
+ * @param {string} file
+ * @returns {string | null} null when the hook is not declared in this file
+ */
+export function _holdInit(code, file) {
+	const body = parseModule(code, file);
+	if (!body || code.includes('__holdForInit')) return null;
+	/** @type {any[]} */
+	const declarations = body.map(statement => (statement.type === 'ExportNamedDeclaration' && statement.declaration) || statement);
+	let local;
+	for (const statement of body) {
+		if (statement.type !== 'ExportNamedDeclaration' || statement.source) continue;
+		const names = new Set();
+		if (statement.declaration?.type === 'FunctionDeclaration') collectBindings(statement.declaration.id, names);
+		else if (statement.declaration?.type === 'VariableDeclaration') for (const { id } of statement.declaration.declarations) collectBindings(id, names);
+		if (names.has('init')) local = 'init';
+		for (const specifier of statement.specifiers) {
+			if (specifier.type === 'ExportSpecifier' && (specifier.exported.type === 'Identifier' ? specifier.exported.name : specifier.exported.value) === 'init') local = specifier.local.name;
+		}
+	}
+	if (local === undefined) return null;
+	const head = "import { __holdForInit as $holdForInit } from 'svelte-realtime/server'; ";
+	for (const declaration of declarations) {
+		if (declaration.type === 'FunctionDeclaration' && declaration.id?.name === local) return head + code + `\n${local} = $holdForInit(${local});\n`;
+		if (declaration.type !== 'VariableDeclaration') continue;
+		for (const { id, init } of declaration.declarations) {
+			const found = id.type === 'Identifier' ? id.name === local
+				: id.type === 'ObjectPattern' && id.properties.some((/** @type {any} */ property) => property.type === 'ObjectProperty' && !property.computed && property.key.name === 'init'
+					&& (property.value.type === 'AssignmentPattern' ? property.value.left : property.value).name === local);
+			// The wrapped text stays on its lines, so the source map stays right.
+			if (found && init) return head + code.slice(0, init.start) + '$holdForInit((' + code.slice(init.start, init.end) + '))' + code.slice(init.end);
+		}
+	}
+	return null;
+}
+
 /** Identifier in a single { platform } binding or argument. @param {any} node */
 function platformName(node) {
 	if (node?.properties?.length !== 1) return;

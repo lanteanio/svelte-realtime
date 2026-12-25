@@ -6912,6 +6912,14 @@ export function __registerRoomActions(basePath: string, loader: Function): void;
 export function __registerSetup(path: string, loader: Function, middleware: boolean): void;
 
 /**
+ * Wrap the exported `init` hook, or an object that has it, so that live modules
+ * which load before the first call wait for its end. Called by the
+ * Vite-transformed `src/hooks.ws` file of a build.
+ * @internal
+ */
+export function __holdForInit<T>(hook: T): T;
+
+/**
  * Activate derived stream listeners after platform is available.
  * Wraps `platform.publish` to detect source topic events and trigger recomputation.
  */

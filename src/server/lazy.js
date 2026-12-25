@@ -7,6 +7,7 @@ import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { isNativeError } from 'node:util/types';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 // Seam: the register fns _resolveAllLazy dispatches to live in server.js (and
 // cron-engine for registerCron); injected at init.
@@ -30,6 +31,50 @@ let _lazyResolved = false;
 export let _lazyGeneration = 0;
 /** @type {Map<any, Promise<any>> | null} Registrations of the active drain that are not done, with their modules. */
 let _activeQueue = null;
+
+/** How long live files that count for every call wait for the app's init hook, counted from the start. */
+const _INIT_HOLD_MS = 30_000;
+/** Pending while the app's init hook has not ended. @type {Promise<void> | null} */
+let _initHold = null;
+/** What init itself calls must not wait for its end. */
+const _insideInit = new AsyncLocalStorage();
+
+/**
+ * Wrap what `init` is exported from in src/hooks.ws.js, the hook or an object
+ * that has it. The Vite plugin adds the call to builds.
+ *
+ * The server takes connections while init runs. A live file that loads before
+ * the first call may use at its top what init prepares, and Node keeps a failed
+ * import: one early call to any file would break it until the restart.
+ * @template T
+ * @param {T} hook
+ * @returns {T}
+ */
+export function __holdForInit(hook) {
+	const init = typeof hook === 'function' ? hook : /** @type {any} */ (hook)?.init;
+	if (typeof init !== 'function') return hook;
+	/** @type {() => void} */
+	let release;
+	const hold = _initHold = new Promise((/** @type {(value: void) => void} */ resolve) => { release = resolve; });
+	const timer = setTimer(end, _INIT_HOLD_MS);
+	timer?.unref?.();
+	function end() {
+		clearTimer(timer);
+		if (_initHold === hold) _initHold = null;
+		release();
+	}
+	/** @this {any} @param {any[]} args */
+	function heldInit(...args) {
+		try {
+			const running = _insideInit.run(true, () => init.apply(this, args));
+			Promise.resolve(running).then(end, end);
+			return running;
+		} catch (error) { end(); throw error; }
+	}
+	return /** @type {any} */ (typeof hook === 'function' ? heldInit : new Proxy(/** @type {any} */ (hook), {
+		get: (target, key) => key === 'init' ? heldInit : Reflect.get(target, key)
+	}));
+}
 
 /** After this long a module that has not loaded is reported, and its events are no longer kept. */
 const _STALLED_MS = 60_000;
@@ -209,6 +254,10 @@ export async function _resolveAllLazy() {
 		if (_hmrReload !== null) return;
 	}
 	if (_lazyResolved) return;
+	if (_initHold !== null && !_insideInit.getStore() && _lazyQueue.some(item => item.type === 'setup')) {
+		await _initHold;
+		return _resolveAllLazy();
+	}
 	if (_lazyInitPromise) {
 		await _lazyInitPromise;
 		if (!_isLazyResolved()) return _resolveAllLazy();

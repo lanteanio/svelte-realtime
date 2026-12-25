@@ -9,6 +9,7 @@ import { _writeTypeDeclarations } from './codegen-types.js';
 import { _checkHooksFile, _buildTopicsRegistry, _generateRegistry, _resolveFile } from './codegen-registry.js';
 import { _callNames, _generateSsrStubs } from './codegen-ssr.js';
 import { _findInCode } from './scanner.js';
+import { _holdInit } from './hooks-exports.js';
 import { _liveSource } from './extract-options.js';
 import { _generateServerCalls, _serverVariant, KIT_SERVER, SERVER_VARIANTS } from './codegen-server-calls.js';
 import { _generateClientStubs } from './codegen-client.js';
@@ -641,9 +642,8 @@ export default function svelteRealtime(options) {
 			// exact same graph, so the handler and its registrations always share
 			// one instance - the first `npm run dev` behaves identically to every
 			// one after it. Production builds package the registry as its own
-			// SSR chunk (config() for Kit 2, buildStart() for Kit 3), so this
-			// dev-only seam never touches built output.
-			if (!isDev) return guarded;
+			// SSR chunk (config() for Kit 2, buildStart() for Kit 3), so a build
+			// only learns here when the init hook has ended.
 			// Only the server (SSR) graph loads hooks.ws; gating on ssr keeps
 			// the server-side registry import out of any client bundle even if
 			// a client module ever pulled the hooks file in.
@@ -658,6 +658,10 @@ export default function svelteRealtime(options) {
 			if (!inRoot) return guarded;
 			const hooksPath = inRoot.slice(rootNorm.endsWith('/') ? rootNorm.length : rootNorm.length + 1);
 			if (!/^src\/hooks\.ws\.(?:js|ts|mjs)$/.test(hooksPath)) return guarded;
+			if (!isDev) {
+				const held = _holdInit(guarded?.code ?? code, clean);
+				return held === null ? guarded : { code: held, map: null };
+			}
 			if (code.includes(REGISTRY_PUBLIC_ID)) return guarded;
 			return { code: `import '${REGISTRY_PUBLIC_ID}';\n` + (guarded?.code ?? code), map: null };
 		},
