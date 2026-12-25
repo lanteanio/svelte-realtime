@@ -67,7 +67,7 @@ Wrapper predicates and keys receive `UploadContext`. Use `ctx.abortSignal` to ch
 
 When defining an access predicate separately, give its callback the upload context explicitly, for example `live.access.org<UploadContext>({ from: (_ctx, id) => id })`. Without a surrounding endpoint, TypeScript defaults such callbacks to the RPC context.
 
-With `live.idempotent`, derive a key from the upload arguments using `keyFrom`. Use a new key for each distinct upload. The server compares the JSON arguments on a retry. The file bytes are outside that comparison, so the same key and arguments can return the previous result even if the bytes changed. Include a content digest in the arguments if you need changes to produce a key conflict. Put access checks and rate limits outside `live.idempotent` to apply them on replays too.
+With `live.idempotent`, derive a key from the upload arguments using `keyFrom`. Use a new key for each distinct upload. The server compares the JSON arguments on a retry. The file bytes are outside that comparison, so the same key and arguments can return the previous result even if the bytes changed. Include a content digest in the arguments if you need changes to produce a key conflict. Put access checks and rate limits outside `live.idempotent` to apply them on replays too. With a Redis or PostgreSQL store, set its `acquireTtl` above the longest upload: an upload that takes longer than the claim time (60 seconds by default) can be run a second time by a retry. See [storage and capacity](idempotency.md#storage-and-capacity).
 
 `live.validated` checks the first argument, never the file. The handler does not run when it refuses:
 
@@ -92,6 +92,8 @@ export const avatar = live.scoped(
 `live.breaker` counts what fails behind the handler. With a breaker that has `guard()`, an upload ended by a cancel, a lost connection, a limit or an upload deadline does not count, because one slow client could otherwise close the endpoint for everybody. Give the storage driver its own timeout to count a store that hangs. Set `timeout` on the upload too and pass `ctx.abortSignal` to the driver: a recovering breaker lets one call through as a test, and an upload holds that place until its handler ends. An open breaker refuses with `SERVICE_UNAVAILABLE` or answers with its `fallback`. Put `live.scoped` outside `live.breaker`.
 
 Uploads always return a result. An existing `live.upload(live.volatile(fn))` declaration works as an ordinary upload. Wrapping the upload itself in `live.volatile`, `live.binary`, `live.gate` or `pipe` fails on the server and during the Vite build. Upload responses carry no deprecation notice, so tell callers about a deprecated endpoint separately.
+
+Declare the `live.upload(...)` in the file under `src/live` that exports it, inline or in a constant of that file. The build reads that file alone to decide which client stub an export gets. An upload that is imported from another module, or held in a variable that is assigned again, gets a plain RPC stub without progress or cancel, and the build warns about it. The code the handler calls can live anywhere.
 
 ## Authorization during upload
 

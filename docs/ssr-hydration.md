@@ -1,6 +1,6 @@
 # SSR hydration
 
-Call live functions from `+page.server.js` to load data server-side, then hydrate the client-side stream store to avoid loading spinners.
+Read a stream with `.load()` in `+page.server.js`, then hydrate the client-side stream store to avoid loading spinners.
 
 ```js
 // src/routes/chat/+page.server.js
@@ -34,7 +34,28 @@ The page can be older than a live update. If its data differs from the attached 
 
 Page data has no replay or pagination cursor. Hydrating a released stream during `resumeGraceMs` makes the next subscription load in full, even with `replay: true`. For a [paginated stream](pagination.md), pass the first page's `.data` to `hydrate()`. If the rows change, `loadMore()` waits for the new first-page cursor and loads page two. A request that was waiting on the previous list is made again for the new one.
 
-Guards still run during `.load()` calls. Pass `{ user }` as the second argument if your guard or init function needs user data.
+Middleware and guards still run during `.load()` calls. Pass `{ user }` as the second argument if your guard or init function needs user data.
+
+## Calling live functions on the server
+
+A `live()` function, an upload or a binary function runs with `ctx`, middleware and `_guard` only when a browser calls it over the WebSocket. In server code the import from `$live/...` therefore never runs it:
+
+| Where it is called | What happens |
+| --- | --- |
+| `load` in `+page.js` or `+page.server.js`, a form action, `+server.js`, `hooks.server.js` | The call rejects with an error that names the function. An awaited call in `load` answers with status 500. |
+| A component while its page is rendered: the top of the script, an async function called there, or `{#await list()}` | The call gets no answer on the server. The page is sent in its waiting state, and the browser makes the call. The same holds for a helper module that makes the call while it is loaded. The log names the page and the function once. |
+| `await list()` at the top of a component or in its markup, with Svelte's `experimental.async` | The page waits for the answer and is never sent. Put the call in a `<svelte:boundary>` with a `pending` snippet, which the server renders instead. |
+| An event handler, `onMount`, or behind `browser` from `$app/environment` | Runs in the browser as before. |
+
+SvelteKit runs the `load` of a `+page.js` on the server for a direct visit and in the browser after a click on a link, so the same call works in one case and is refused in the other.
+
+For data in the first HTML, read a stream with `.load(platform, { user: locals.user })`, or move what both sides need into a function in `src/lib/server` that checks the user itself. In `load`, endpoints and hooks, catch the rejection of a call that you do not await: as with any promise, one that nobody handles ends the Node process.
+
+Look for the line `was called while the server rendered` in the log after an upgrade. If the page only needs the data in the browser, move the call to `onMount`, and the line goes away. A function that a `.svelte` file exports counts as part of a page, so a `load` that awaits it does not finish. A build that prerenders a page which waits for a live function does not finish either; the line names the page.
+
+Before SvelteKit 2.56, a call from a helper module cannot be told from one of a component. It gets no answer, so a `load` that awaits it through such a helper does not finish. Import from `$live/...` in the route file itself, or update SvelteKit.
+
+Constants, helpers and `live.webhook` handlers of a live file can be imported on the server as before. Server code and tests that call a handler with a `ctx` of their own import the file by its path, such as `../src/live/chat.js`.
 
 ## Dynamic streams
 

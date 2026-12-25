@@ -1827,9 +1827,9 @@ function _inlineLiveCallName(call) {
 }
 
 /**
- * Follow only direct calls and module-local constants. Property reads
- * (including a stream's .load), callback bodies and mutable bindings may
- * produce ordinary RPC handlers and are intentionally left alone.
+ * Follow only direct calls and module-local names that are given one value.
+ * Property reads (including a stream's .load) and callback bodies may produce
+ * ordinary RPC handlers and are intentionally left alone.
  * @param {any} expression
  * @param {Map<string, any>} bindings
  * @param {string[]} [wrappers]
@@ -1871,7 +1871,178 @@ function _inlineObjectProperties(expression) {
 	return properties;
 }
 
+/** @param {any} pattern @param {(name: string) => void} found */
+function _patternNames(pattern, found) {
+	const target = _unwrapTypedExpression(pattern);
+	if (target?.type === 'Identifier') found(target.name);
+	else if (target?.type === 'ArrayPattern') for (const element of target.elements) _patternNames(element, found);
+	else if (target?.type === 'ObjectPattern') for (const member of target.properties) _patternNames(member.argument ?? member.value, found);
+	else if (target?.type === 'AssignmentPattern') _patternNames(target.left, found);
+	else if (target?.type === 'RestElement') _patternNames(target.argument, found);
+}
+
+/**
+ * Every value the module gives each of its top-level `let` and `var` names.
+ * A change that does not name its value, such as `name++` or a pattern, adds
+ * null. A local variable with the same name counts too, so a name with one
+ * value never has another.
+ * @param {any[]} body
+ * @returns {Map<string, any[]>}
+ */
+function _mutableValues(body) {
+	/** @type {Map<string, any[]>} */
+	const values = new Map();
+	for (const statement of body) {
+		const declaration = statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement;
+		if (declaration?.type !== 'VariableDeclaration' || declaration.kind === 'const') continue;
+		for (const { id, init } of declaration.declarations) {
+			if (id.type !== 'Identifier') continue;
+			const known = values.get(id.name) ?? [];
+			if (init) known.push(init);
+			values.set(id.name, known);
+		}
+	}
+	if (values.size === 0) return values;
+	/** @param {any} node */
+	const visit = (node) => {
+		if (Array.isArray(node)) { for (const child of node) visit(child); return; }
+		if (typeof node?.type !== 'string') return;
+		if (node.type === 'AssignmentExpression') {
+			const plain = /^(?:\?\?|\|\|)?=$/.test(node.operator) && _unwrapTypedExpression(node.left).type === 'Identifier';
+			_patternNames(node.left, name => values.get(name)?.push(plain ? node.right : null));
+		} else if (node.type === 'UpdateExpression') _patternNames(node.argument, name => values.get(name)?.push(null));
+		else if ((node.type === 'ForOfStatement' || node.type === 'ForInStatement') && node.left.type !== 'VariableDeclaration') {
+			_patternNames(node.left, name => values.get(name)?.push(null));
+		}
+		for (const key in node) if (key !== 'loc' && typeof node[key] === 'object') visit(node[key]);
+	};
+	visit(body);
+	return values;
+}
+
+/**
+ * The values each top-level name of a module can hold, and what it imports.
+ * @param {any[]} body
+ */
+function _moduleNames(body) {
+	/** @type {Map<string, any>} */
+	const bindings = new Map();
+	/** @type {Map<string, ImportedName>} */
+	const imports = new Map();
+	for (const statement of body) {
+		if (statement.type === 'ImportDeclaration' && statement.importKind !== 'type') {
+			for (const spec of statement.specifiers) {
+				if (spec.importKind === 'type') continue;
+				const name = spec.type === 'ImportSpecifier' ? spec.imported.name ?? spec.imported.value
+					: spec.type === 'ImportDefaultSpecifier' ? 'default' : '*';
+				imports.set(spec.local.name, { from: statement.source.value, name });
+			}
+			continue;
+		}
+		const declaration = statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement;
+		if (declaration?.type !== 'VariableDeclaration' || declaration.kind !== 'const') continue;
+		for (const { id, init } of declaration.declarations) {
+			if (id.type === 'Identifier' && init) bindings.set(id.name, init);
+		}
+	}
+	/** @type {Map<string, any[]>} */
+	const several = new Map();
+	for (const [name, values] of _mutableValues(body)) {
+		if (values.length === 1 && values[0]) bindings.set(name, values[0]);
+		else if (values.length > 1) several.set(name, values);
+	}
+	return { bindings, imports, several };
+}
+
+/** @typedef {{ from: string, name: string }} ImportedName */
+/** @typedef {{ kind: string } | ImportedName} PossibleValue */
+
+/**
+ * What an expression can turn out to be when it is not one known call: the kind
+ * of each `live` call it may hold, and each import it may come from.
+ * @param {any} expression
+ * @param {ReturnType<typeof _moduleNames>} names
+ * @returns {PossibleValue[]}
+ */
+function _possibleValues(expression, names) {
+	/** @type {PossibleValue[]} */
+	const found = [];
+	const seen = new Set();
+	/** @param {any} node */
+	const visit = (node) => {
+		const value = _unwrapInlineHandler(node, names.bindings);
+		if (!value || seen.has(value)) return;
+		seen.add(value);
+		const kind = _inlineLiveCallName(value);
+		if (kind) found.push({ kind });
+		else if (value.type === 'ConditionalExpression') { visit(value.consequent); visit(value.alternate); }
+		else if (value.type === 'LogicalExpression') { visit(value.left); visit(value.right); }
+		else if (value.type === 'Identifier') {
+			const imported = names.imports.get(value.name);
+			if (imported) found.push(imported);
+			else for (const each of names.several.get(value.name) ?? []) visit(each);
+		} else if (value.type === 'MemberExpression' && !value.computed) {
+			const root = _unwrapTypedExpression(value.object);
+			const imported = root?.type === 'Identifier' ? names.imports.get(root.name) : undefined;
+			if (imported?.name === '*') found.push({ from: imported.from, name: value.property.name });
+			else if (root?.type === 'Identifier') visit(_inlineObjectProperties(names.bindings.get(root.name)).get(value.property.name));
+		}
+	};
+	visit(expression);
+	return found;
+}
+
+/** @param {string} source @returns {any[] | null} */
+function _parseModule(source) {
+	try {
+		return parse(source, {
+			sourceType: 'module', attachComment: false, createParenthesizedExpressions: true,
+			plugins: ['typescript', 'decorators-legacy']
+		}).program.body;
+	} catch { return null; }
+}
+
+/**
+ * Read a module once and answer what each of its exports can be. A name it does
+ * not export itself can come from any module it names in an `export *`.
+ * @param {string} source
+ * @returns {(name: string) => PossibleValue[]}
+ */
+export function _exportedValues(source) {
+	const body = _parseModule(source) ?? [];
+	const names = _moduleNames(body);
+	/** @type {string[]} */
+	const star = [];
+	/** @type {Map<string, () => PossibleValue[]>} */
+	const exported = new Map();
+	/** @param {any} node */
+	const nameOf = (node) => node.name ?? node.value;
+	for (const statement of body) {
+		if (statement.type === 'ExportAllDeclaration') star.push(statement.source.value);
+		else if (statement.type === 'ExportDefaultDeclaration') exported.set('default', () => _possibleValues(statement.declaration, names));
+		if (statement.type !== 'ExportNamedDeclaration') continue;
+		for (const { id } of statement.declaration?.type === 'VariableDeclaration' ? statement.declaration.declarations : []) {
+			if (id.type === 'Identifier') exported.set(id.name, () => _possibleValues(id, names));
+		}
+		for (const spec of statement.specifiers) {
+			if (spec.type !== 'ExportSpecifier') continue;
+			exported.set(nameOf(spec.exported), () => statement.source
+				? [{ from: statement.source.value, name: nameOf(spec.local) }] : _possibleValues(spec.local, names));
+		}
+	}
+	return (name) => exported.get(name)?.() ?? (name === 'default' ? [] : star.map(from => ({ from, name })));
+}
+
+/** @typedef {{ name: string, wrapped: boolean, values: PossibleValue[] }} UnreadExport */
+
 /** @typedef {{ from: number, to: number, start?: number, end?: number, prefix?: string }} StreamEdit */
+
+/** Does the module import from the app, and export such a name or a wrapped one? @param {string} source */
+function _mayExportImport(source) {
+	return /\bfrom\s*['"](?!svelte-realtime)/.test(source)
+		&& (/\blive\s*\.\s*(?:public|volatile|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock)\b|\b(?:live|pipe)\s*\(\s*[\w$]/.test(source)
+			|| /\bexport\s+const\s+\w+[^=\n]*=\s*[\w$.]+\s*(?:;|\n|$)/.test(source));
+}
 
 /**
  * Use the same parse for wrapper, transport and default-export checks.
@@ -1884,23 +2055,14 @@ function _inspectExports(source, file) {
 		&& /\blive\s*\.\s*(?:stream|derived|channel|aggregate|flag|doc|map|array|smooth|public)\b/.test(source);
 	// Parentheses or comments can separate live, the dot and upload.
 	const possibleUpload = source.includes('upload') && /\.\s*(?:upload\b|\/[/*])/.test(source);
-	if (!wrapped && !possibleUpload && !source.includes('default') && !/\blive\s*\.\s*(?:deprecate|binary|room|multiplayer)\b/.test(source)) return;
-	let body;
-	try {
-		body = parse(source, {
-			sourceType: 'module', attachComment: false, createParenthesizedExpressions: true,
-			plugins: ['typescript', 'decorators-legacy']
-		}).program.body;
-	} catch { return null; }
-	/** @type {Map<string, any>} */
-	const bindings = new Map();
-	for (const statement of body) {
-		const declaration = statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement;
-		if (declaration?.type !== 'VariableDeclaration' || declaration.kind !== 'const') continue;
-		for (const { id, init } of declaration.declarations) {
-			if (id.type === 'Identifier' && init) bindings.set(id.name, init);
-		}
-	}
+	if (!wrapped && !possibleUpload && !source.includes('default') && !/\blive\s*\.\s*(?:deprecate|binary|room|multiplayer)\b/.test(source)
+		&& !_mayExportImport(source)) return;
+	const body = _parseModule(source);
+	if (!body) return null;
+	const names = _moduleNames(body);
+	const { bindings } = names;
+	/** @type {UnreadExport[]} */
+	const unread = [];
 	const inFile = file ? ' in ' + file : '';
 	/** @type {StreamEdit[]} */
 	const edits = [];
@@ -1940,6 +2102,10 @@ function _inspectExports(source, file) {
 			const wrappers = [];
 			const call = _unwrapInlineHandler(init, bindings, wrappers);
 			const kind = _inlineLiveCallName(call);
+			if (kind === null || (kind === 'binary' && wrappers.some(name => name !== 'public' && name !== 'deprecate'))) {
+				const values = _possibleValues(call, names);
+				if (values.length) unread.push({ name: id.name, wrapped: wrappers.length > 0, values });
+			}
 			if (wrappers.includes('public') && (!kind || _STREAM_KINDS.has(kind) || kind === 'binary' || kind === 'upload')) {
 				publicMarked = true;
 			}
@@ -1984,7 +2150,7 @@ function _inspectExports(source, file) {
 			}
 		}
 	}
-	return { hasDefault, edits, publicMarked };
+	return { hasDefault, edits, publicMarked, unread };
 }
 
 // Copy the same underlying declaration into both views, preserving matching
@@ -1999,6 +2165,34 @@ function _applyStreamEdits(source, edits) {
 		last = edit.to;
 	}
 	return result + source.slice(last);
+}
+
+/**
+ * Declarations, the registry and both stubs inspect the same exports. Reuse
+ * only the compact result, never the parser tree or diagnostics.
+ * @param {string} source
+ * @param {string} [file]
+ */
+function _inspectOnce(source, file) {
+	let inspected = _exportInspections.get(source);
+	if (inspected === undefined) {
+		inspected = _inspectExports(source, file);
+		if (inspected) {
+			if (_exportInspections.size >= 512) _exportInspections.delete(/** @type {string} */ (_exportInspections.keys().next().value));
+			_exportInspections.set(source, inspected);
+		}
+	}
+	return inspected;
+}
+
+/**
+ * The exports whose endpoint kind this module's text does not settle.
+ * @param {string} source
+ * @param {string} [file]
+ * @returns {UnreadExport[]}
+ */
+export function _unreadExports(source, file) {
+	return _inspectOnce(source, file)?.unread ?? [];
 }
 
 // - Live source ---------------------------------------------------------------
@@ -2021,16 +2215,7 @@ const _PUBLIC_EXPORT_RE = /export\s+const\s+\w+\s*=\s*live\.public\s*\(/;
  * @returns {{ scan: string, text: string, publicMarked: boolean, hasDefault: boolean }}
  */
 export function _liveSource(source, file) {
-	// Declarations, the registry and both stubs inspect the same exports.
-	// Reuse only the compact result, never the parser tree or diagnostics.
-	let inspected = _exportInspections.get(source);
-	if (inspected === undefined) {
-		inspected = _inspectExports(source, file);
-		if (inspected) {
-			if (_exportInspections.size >= 512) _exportInspections.delete(/** @type {string} */ (_exportInspections.keys().next().value));
-			_exportInspections.set(source, inspected);
-		}
-	}
+	const inspected = _inspectOnce(source, file);
 	const hasDefault = inspected?.hasDefault ?? false;
 	if (hasDefault && file && !_warnedExports.has('default\0' + file)) {
 		_warnedExports.add('default\0' + file);

@@ -124,7 +124,7 @@ A redirect to another origin forwards only the body and `content-type`. The send
 | `maxRedirects` | `5` | Checks each redirect before following it. Set to `0` to refuse all redirects. |
 | `urlMode` | `'strict'` | `strict` checks ranges and pins DNS. `allowlist` also requires a host in `allow`. `off` skips range checks and pins but still restricts schemes. |
 | `allow` | - | Allowlisted hostnames for `urlMode: 'allowlist'`. |
-| `nat64Prefix` | - | Exact NAT64 translator prefix for embedded IPv4 checks. Only set this on NAT64 networks. |
+| `nat64Prefix` | - | Exact NAT64 translator prefix for embedded IPv4 checks, such as `'64:ff9b::/96'`. Only set this on NAT64 networks. A value that cannot be read throws when the webhook is declared (with `svelte-adapter-uws` later than 0.6.0-next.99). |
 | `validateUrl` | - | Additional restriction `(url) => boolean \| Promise<boolean>`, ANDed with the built-in guard on every hop. Narrows only. |
 | `resolve` | `node:dns` | Custom DNS resolver `(hostname) => address \| address[] \| Promise<...>` for the pin. |
 | `onFailure` | - | Called on delivery failure after retries (or on a blocked URL / payload / redirect, or an event past the limits below). |

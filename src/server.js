@@ -25,7 +25,7 @@ import { LiveError } from './server/live-error.js';
 import { LIVE_ERROR_BRAND, hasErrorBrand } from './shared/error-brand.js';
 import { reportDeploymentFault } from './server/deployment-error.js';
 import { emitOperationalEvent } from './shared/diagnostic.js';
-import { reportObserverFailure } from './server/runtime-failure.js';
+import { emitRuntimeFailure, reportObserverFailure } from './server/runtime-failure.js';
 import { _subscribeTracked } from './server/membership.js';
 import { _outsideLocks } from './server/lock-signal.js';
 import { releaseSubscription } from 'svelte-adapter-uws/subscriptions';
@@ -165,7 +165,7 @@ export { configureWebhooks, getDeadLetter, replayDeadLetter, createDeadLetterSto
 import { _multiplayerRegister, installMultiplayer } from './server/multiplayer.js';
 import { _roomRegister, installRoom } from './server/room.js';
 import { _flagRegister, _derivedRegister, _configureDynamicDerived, _effectRegister, _aggregateRegister, installReactiveFamilies } from './server/reactive-families.js';
-import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy, _registerFixedMessageAlias } from './server/dispatch.js';
+import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy, _registerFixedMessageAlias, _registerPayloadHandler } from './server/dispatch.js';
 export { handleRpc, guard, __directCall, message, createMessage };
 installDispatch({ isLazyResolved: _isLazyResolved, isHmrReloading: _isHmrReloading, trackStreamSub: _trackStreamSub, rollbackStreamSubscribe: _rollbackStreamSubscribe, streamReleaseGeneration: _streamReleaseGeneration, registerStaleWatch: _registerStaleWatch, registerInvalidationWatch: _registerInvalidationWatch, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, hasModuleGuard: (/** @type {string} */ path) => guards.has(path) && guards.get(path) !== _noModuleGuard, resolveAllLazy: _resolveAllLazy, runWithMiddleware: _runWithMiddleware, hasMiddleware: () => _globalMiddleware.length > 0, validate: _validate, callTopicFn: _callTopicFn, applyInitTransform: _applyTransform });
 installAlarms({ resolveRegistryEntry: _resolveRegistryEntry });
@@ -639,6 +639,19 @@ let _topicWsCountsWarnFired = false;
 
 /** @type {Array<(ctx: any, next: () => Promise<any>) => Promise<any>>} */
 const _globalMiddleware = [];
+
+/** Stands first in the chain after a live module with middleware failed to load. */
+const _refuseEveryCall = async () => {
+	throw new LiveError('UNAVAILABLE', 'The server could not load a check that runs before every call');
+};
+
+function _refuseCalls() {
+	if (_globalMiddleware[0] !== _refuseEveryCall) _globalMiddleware.unshift(_refuseEveryCall);
+}
+
+/** How many live modules are loading because of a call into them. */
+let _routesLoading = 0;
+let _lateMiddlewareReported = false;
 
 /**
  * Copy stream metadata from a source function to a wrapper.
@@ -1655,6 +1668,7 @@ export function __register(path, fn, modulePath) {
 	/** @type {any} */ (fn).__modulePath = modulePath || path.substring(0, path.lastIndexOf('/'));
 	_propagateWrapperPath(fn, path);
 	_rpcRoute(path, fn);
+	_registerPayloadHandler(fn);
 	_registerStreamProjection(fn);
 	if (/** @type {any} */ (fn).__isStream && /** @type {any} */ (fn).__onUnsubscribe) {
 		_streamsWithUnsubscribe.add(fn);
@@ -1682,11 +1696,14 @@ function _keepLoaded(existing, loader) {
  * @returns {Promise<{ fn: any, fallback: boolean }>}
  */
 async function _loadLazy(entry) {
+	_routesLoading++;
 	try {
 		return { fn: await entry(), fallback: false };
 	} catch (error) {
 		if (entry.__loaded) return { fn: entry.__loaded, fallback: true };
 		throw error;
+	} finally {
+		_routesLoading--;
 	}
 }
 
@@ -1720,6 +1737,7 @@ async function _resolveRegistryEntry(path, bypassHmrBarrier = false) {
 	/** @type {any} */ (fn).__modulePath = hint || path.substring(0, path.lastIndexOf('/'));
 	_propagateWrapperPath(fn, path);
 	_rpcRoute(path, fn);
+	_registerPayloadHandler(fn);
 	_registerStreamProjection(fn);
 	if (/** @type {any} */ (fn).__isStream && /** @type {any} */ (fn).__onUnsubscribe) {
 		_streamsWithUnsubscribe.add(fn);
@@ -3057,11 +3075,20 @@ live.upload = function upload(fn, options) {
  */
 live.middleware = function middleware(fn) {
 	_globalMiddleware.push(fn);
+	// The plugin loads a live module that calls this before the first call. A
+	// file which that module imports is not seen there, and comes too late.
+	if (_routesLoading === 0 || _lateMiddlewareReported) return;
+	_lateMiddlewareReported = true;
+	emitRuntimeFailure({
+		component: 'server.middleware', event: 'middleware.registered.late', severity: 'warn',
+		message: 'live.middleware() ran while a call loaded a live module. All calls before that ran without this middleware. Call live.middleware() in src/hooks.ws.js.'
+	}, {});
 };
 
 /** Test-only: clear all registered global middleware. */
 export function _resetMiddleware() {
 	_globalMiddleware.length = 0;
+	_lateMiddlewareReported = false;
 }
 
 /**
@@ -5910,7 +5937,7 @@ function _assertPrivacySecretConfigured() {
 	);
 }
 
-installLazy({ registerCron: __registerCron, register: __register, registerDerived: __registerDerived, registerEffect: __registerEffect, registerWebhookOut: __registerWebhookOut, registerAggregate: __registerAggregate, deliverEarly: _deliverEarly });
+installLazy({ registerCron: __registerCron, register: __register, registerDerived: __registerDerived, registerEffect: __registerEffect, registerWebhookOut: __registerWebhookOut, registerAggregate: __registerAggregate, deliverEarly: _deliverEarly, refuseCalls: _refuseCalls });
 
 /**
  * Register room actions lazily. Called by the Vite-generated registry module
@@ -5920,6 +5947,17 @@ installLazy({ registerCron: __registerCron, register: __register, registerDerive
  */
 export function __registerRoomActions(basePath, loader) {
 	_queueLazy({ type: 'room-actions', path: basePath, loader });
+}
+
+/**
+ * Load a live module before the first call, because it sets something up for
+ * every call. Called by the Vite-generated registry module.
+ * @param {string} path
+ * @param {Function} loader
+ * @param {boolean} middleware - refuse all calls when the module does not load
+ */
+export function __registerSetup(path, loader, middleware) {
+	_queueLazy({ type: 'setup', path, loader, middleware });
 }
 
 let _hmrGeneration = 0;
@@ -5934,6 +5972,7 @@ export function _prepareHmr() {
 	state.registrationRevision++;
 	const snap = {
 		lazyQueue: _snapshotLazyQueue(),
+		refusesCalls: _globalMiddleware[0] === _refuseEveryCall,
 		hasDynamicDerived: _hasDynamicDerived,
 		generation: ++_hmrGeneration,
 		registry: new Map(registry),
@@ -5988,6 +6027,9 @@ export function _prepareHmr() {
 
 	// Erasure retry timers start over; the forget config and the work it owes stay.
 	_restartForgetTimers();
+
+	// The reload loads the module with the missing middleware again.
+	if (snap.refusesCalls) _globalMiddleware.shift();
 
 	// Clear lazy queue and reset lazy init state
 	_lazyQueue.length = 0;
@@ -6068,6 +6110,7 @@ export function _restoreHmr(snap) {
 	if (snap.generation !== undefined && snap.generation !== _hmrGeneration) return;
 	_prepareHmr();
 	for (const entry of snap.lazyQueue || []) _queueLazy(entry);
+	if (snap.refusesCalls) _refuseCalls();
 	_hasDynamicDerived = snap.hasDynamicDerived || false;
 	_declaredCoalesce.clear();
 	_declaredCoalescePattern.clear();
@@ -6663,7 +6706,10 @@ const subscriberOwners = new WeakMap();
  * // src/hooks.ws.js (single-replica)
  * import { realtime } from 'svelte-realtime/server';
  * export const { upgrade, open, close, message, unsubscribe, init, shutdown } = realtime({
- *   upgrade: ({ cookies }) => validate(cookies),
+ *   upgrade: async ({ cookies }) => {
+ *     const session = await validateSession(cookies.session_id);
+ *     return session ? { id: session.userId } : false;
+ *   },
  * });
  * ```
  *
@@ -6678,7 +6724,10 @@ const subscriberOwners = new WeakMap();
  * export const { upgrade, open, close, message, unsubscribe, init, shutdown } = realtime({
  *   bus: createPubSubBus(redis),
  *   leader: createLeader(redis).isLeader,
- *   upgrade: ({ cookies }) => validate(cookies),
+ *   upgrade: async ({ cookies }) => {
+ *     const session = await validateSession(cookies.session_id);
+ *     return session ? { id: session.userId } : false;
+ *   },
  * });
  * ```
  *

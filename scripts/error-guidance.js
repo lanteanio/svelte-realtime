@@ -86,8 +86,14 @@ export const CODE_GUIDANCE = Object.freeze({
 	IDEMPOTENCY_COMMIT_UNKNOWN: Object.freeze({
 		cause: 'The handler wrapped by `live.idempotent` finished successfully, but the store\'s `commit` threw, so the runtime cannot tell whether the result was recorded.',
 		consequence: 'The call rejects with an IDEMPOTENCY_COMMIT_UNKNOWN LiveError carrying the store error as its cause. The handler\'s side effect may already have happened, and the slot is left for the store to resolve.',
-		automaticRecovery: 'None. The slot is kept on purpose so that a retry cannot run the effect a second time.',
-		nextAction: 'Check whether the effect happened before you retry. Investigate the store failure. A retry with the same key returns the cached result if the commit actually landed.'
+		automaticRecovery: 'None. The claim is not released, so a retry cannot run the handler at once. A durable store lets an unconfirmed claim run out after its claim time (`acquireTtl`, 60 seconds by default); a retry after that runs the handler again unless the commit landed.',
+		nextAction: 'Check whether the effect happened before you retry. Investigate the store failure. A retry with the same key returns the cached result if the commit actually landed. A call that takes longer than the store\'s claim time ends this way too: raise `acquireTtl` above the longest call.'
+	}),
+	IDEMPOTENCY_RESULT_NOT_KEPT: Object.freeze({
+		cause: 'A call repeats an idempotency key whose handler already ran, and the store could not keep the answer of that run: it was larger than the store\'s `maxResultBytes` or has no JSON form, such as a BigInt.',
+		consequence: 'The call rejects with an IDEMPOTENCY_RESULT_NOT_KEPT LiveError (RpcError on the client). The handler does not run again. Only the first call was given the answer, and one without a JSON form cannot be sent to a browser either.',
+		automaticRecovery: 'None. The key answers this way until its entry expires.',
+		nextAction: 'Read the result from your own data instead of the retry. Return a smaller answer from the handler, such as an id or a count, or raise `maxResultBytes` of the store.'
 	}),
 	IDEMPOTENCY_IN_PROGRESS: Object.freeze({
 		cause: 'A call arrives with an idempotency key that a durable store still lists as pending for an earlier request, and that request does not finish within five seconds of polling.',
@@ -132,10 +138,10 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Fix the call according to the message. Keep batches within the limit, pass JSON-encodable arrays as args, subscribe to streams, and avoid reserved topic prefixes. Do not resend the same request unchanged.'
 	}),
 	INVALID_TOPIC: Object.freeze({
-		cause: 'A ctx publish helper or `tenant.publish()` receives a topic that starts with \'__\', which is reserved for the framework, or a connection without a tenant publishes to a topic with the tenant prefix. A publish also refuses a topic that is not a string or that holds a quote, a backslash, a control character or an unpaired surrogate, because no frame can carry it.',
-		consequence: 'The publish throws an INVALID_TOPIC LiveError and nothing is broadcast.',
+		cause: 'A ctx publish helper or `tenant.publish()` receives a topic that starts with \'__\', which is reserved for the framework, or a connection without a tenant publishes to a topic with the tenant prefix. A publish also refuses a topic that is not a string or that holds a quote, a backslash, a control character or an unpaired surrogate, because no frame can carry it. A `live.room` or `live.multiplayer` refuses a room whose topic ends in `:presence`, `:owner`, `:cursors` or `:reactions`, because that topic is a stream of another room.',
+		consequence: 'The publish throws an INVALID_TOPIC LiveError and nothing is broadcast. A refused room answers its streams and actions with INVALID_TOPIC; nothing is subscribed and no action runs.',
 		automaticRecovery: 'None.',
-		nextAction: 'Rename the topic. When part of the name comes from a client, check that part before the publish, or catch the error in the handler. For an intentional cross-tenant publish, use `ctx.tenant(id).publish(...)`. Use `platform.publish(...)` only for deliberate system channels.'
+		nextAction: 'Rename the topic. When part of the name comes from a client, check that part before the publish, or catch the error in the handler. For an intentional cross-tenant publish, use `ctx.tenant(id).publish(...)`. Use `platform.publish(...)` only for deliberate system channels. For a room, put the id elsewhere in the topic, as in `board:<id>:room`.'
 	}),
 	INVALID_USER_ID: Object.freeze({
 		cause: '`ctx.signal(userId, ...)` received a value that is not a non-empty string of at most 256 characters, or that contains a control character, double quote or backslash.',
@@ -294,7 +300,7 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Sign the user in and reconnect so the connection carries an identity with `id`, `user_id` or `userId`. Check the guard and the auth wiring in the upgrade hook.'
 	}),
 	UNAVAILABLE: Object.freeze({
-		cause: 'The server is draining for graceful shutdown, a smooth owner lease expires while preparing a sync reply, a development reload changes the live handlers or their guards during a call, or a room enumeration snapshot exceeds its work, size, or authorization deadline.',
+		cause: 'The server is draining for graceful shutdown, a smooth owner lease expires while preparing a sync reply, a development reload changes the live handlers or their guards during a call, a live module that calls `live.middleware()` could not be loaded, or a room enumeration snapshot exceeds its work, size, or authorization deadline.',
 		consequence: 'The call gets an error reply (RpcError on the client), or a server-side direct call throws a LiveError unless a `fallback` is configured. A smooth sync does not return an expired owner basis. A call crossing a development reload does not execute a stale handler or return a stale result. A room snapshot is refused before it can return a partially authorized list.',
 		automaticRecovery: 'None for the rejected call. The client reconnects in the normal way once a draining server closes the socket; a smooth view retries its sync. A call refused during a development reload can be made again after the reload settles.',
 		nextAction: 'Retry against a healthy instance. For repeated smooth sync expiry, check coordinator latency and slow application callbacks. Pass a `fallback` for direct calls so pages render degraded during deploys. Retry a development call after its reload settles; use idempotent operations when a completed call lost its result.'
@@ -709,6 +715,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None on the server. The `onError` option, if set, receives the error. Retrying is up to the client.',
 		nextAction: 'Use the path, requestId and error to fix the bug. Throw a LiveError with a specific code for expected failures such as validation or missing records.'
 	}),
+	'middleware.registered.late': Object.freeze({
+		cause: 'A call loaded a live module for the first time, and `live.middleware()` ran while it loaded. The Vite plugin loads a live module that calls it before the first call, but it does not see the call in a file that a live module imports. Reported once per worker.',
+		consequence: 'All calls since the start ran without this middleware. When it is a login check, visitors without a session were served.',
+		automaticRecovery: 'The middleware runs for every call from now on.',
+		nextAction: 'Call `live.middleware()` in `src/hooks.ws.js`, or in a file that it imports.'
+	}),
 	'rpc.middleware.next-after-answer': Object.freeze({
 		cause: 'A middleware calls `next()` after the RPC already has an answer, for example from a timer or after returning its own envelope.',
 		consequence: 'The rest of the chain does not run: inner middleware, guard and handler are skipped for that late call, and that `next()` returns a rejected promise. The client keeps the answer it already got.',
@@ -720,6 +732,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		consequence: 'The call is refused with NOT_FOUND, or with FORBIDDEN or UNAUTHENTICATED under `maskNotFound`. Metrics record it under a bounded unknown label.',
 		automaticRecovery: 'None. The call is answered with the refusal and not retried.',
 		nextAction: 'Check that the client and server builds match and that the module exporting the function is registered. Look for typos in the path or a renamed export.'
+	}),
+	'rpc.path.wrong-kind': Object.freeze({
+		cause: 'A plain JSON call names an upload or a binary endpoint while `maskNotFound` is on. Emitted only in development.',
+		consequence: 'The handler does not run. The caller gets FORBIDDEN or UNAUTHENTICATED, as for an unknown path. With `maskNotFound: false` it gets INVALID_REQUEST with the reason instead.',
+		automaticRecovery: 'None. The call is answered with the refusal and not retried.',
+		nextAction: 'Call the endpoint through its generated client function. If that function is a plain call, declare `live.upload(...)` or `live.binary(...)` in the live module that exports it; the build warns about such an export.'
 	}),
 	'revocation.transport.subscribe-failed': Object.freeze({
 		cause: 'The cross-instance revocation transport passed to `configureRevocation({ transport })` or `realtime({ revocation: { transport } })` rejected its `subscribe()` promise.',

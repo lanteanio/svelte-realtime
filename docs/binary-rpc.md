@@ -29,6 +29,8 @@ The server chooses where the file goes, and the name from the browser is only a 
 <input type="file" accept="image/*" onchange={handleFile} />
 ```
 
+Declare `live.binary(...)` in the file under `src/live` that exports it, outside other wrappers such as `live.scoped` or `live.rateLimit`. `live.public` and `live.deprecate` can go around it. Inside another wrapper the binary function refuses every call, and the build warns about such an export.
+
 The wire format uses a compact binary frame: `0x00` marker byte + uint16 BE header length + JSON header + raw binary payload. This avoids base64 overhead entirely.
 
 The client copies only the bytes in the supplied view into a frame owned by

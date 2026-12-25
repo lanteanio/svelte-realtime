@@ -22,7 +22,7 @@ Import from `svelte-realtime/server`.
 | `live.gate(predicate, fn)` | Conditional stream activation |
 | `live.rateLimit(config, fn)` | Per-function sliding window rate limiter |
 | `live.rateLimits(config)` | Registry-level rate limits with `default` / `overrides` / `exempt`, and the size of the limiter table with `maxBuckets` / `overflow` |
-| `live.middleware(fn)` | Global middleware (runs before guards) |
+| `live.middleware(fn)` | [Global middleware](middleware.md) (runs before guards). Call it in `src/hooks.ws.js` |
 | `live.access.*` | Subscribe-time access control helpers |
 | `guard(...fns)` | Per-module auth middleware |
 | `LiveError(code, message?)` | Typed error sent to the client. Pass a string identifier such as `NOT_FOUND` first and the human-readable message second. |

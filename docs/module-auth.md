@@ -22,6 +22,8 @@ export const banUser = live(async (ctx, userId) => {
 
 Both `deleteUser` and `banUser` require admin access. No need to check in each function.
 
+The guard runs for calls from the browser and for `.load()` of a stream. Server code cannot call a live function through `$live/...`, because no guard would run. See [calling live functions on the server](ssr-hydration.md#calling-live-functions-on-the-server).
+
 `guard()` accepts several checks and runs them in order. Earlier ones can enrich `ctx` for later ones. Start with `{ authenticated: true }` to [require a signed-in user](access-control.md#require-a-signed-in-user):
 <!-- doc-code: ambient names="LiveError, guard" -->
 ```js

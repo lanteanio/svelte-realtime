@@ -1,20 +1,38 @@
 // @ts-check
 import { sep, posix } from 'node:path';
+import { SERVER_CALLS_PUBLIC_ID } from './constants.js';
 import { _readCached } from './source-cache.js';
 import { _NOOP_RPC } from './codegen-client.js';
 import { _isDynamicExport } from './extract-types.js';
 import { _extractAggregateWindows, _extractRoomInfo, _extractMultiplayerInfo, _liveSource } from './extract-options.js';
-import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, DYNAMIC_STREAM_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, DYNAMIC_DERIVED_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, DYNAMIC_CHANNEL_RE, RATE_LIMIT_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, LOCK_EXPORT_RE, PUBLIC_EXPORT_RE, PUBLIC_COMMENT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE } from './patterns.js';
+import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, DYNAMIC_STREAM_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, DYNAMIC_DERIVED_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, DYNAMIC_CHANNEL_RE, RATE_LIMIT_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, LOCK_EXPORT_RE, PUBLIC_EXPORT_RE, PUBLIC_COMMENT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE, RPC_EXPORT_PATTERNS } from './patterns.js';
+
+/**
+ * Stand-ins for the exports that are callable stubs in the browser (see
+ * codegen-server-calls.js). A named export wins over the star export.
+ * @param {string[]} names
+ * @param {(name: string) => string} pathOf
+ * @param {string} from
+ */
+function _refusedCalls(names, pathOf, from) {
+	if (names.length === 0) return '';
+	return [
+		`import { refuse as $refuse } from ${JSON.stringify(SERVER_CALLS_PUBLIC_ID)};`,
+		...names.map(name => `const ${name}$ = $refuse(${pathOf(name)}, ${JSON.stringify(from)}); export { ${name}$ as ${name} };`)
+	].join('\n') + '\n';
+}
 
 /**
  * Generate SSR stubs for a live module.
- * Re-exports everything from the real module, and adds .load() wrappers for streams.
+ * Re-exports everything from the real module, adds .load() wrappers for streams
+ * and refuses calls of live functions.
  * @param {string} filePath
  * @param {string} modulePath
  * @param {string} [dir] - the live directory, for messages
+ * @param {string} [from] - who imports the module: 'component', 'server' or '' when unknown
  * @returns {string}
  */
-export function _generateSsrStubs(filePath, modulePath, dir = 'src/live') {
+export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', from = '') {
 	const normalized = filePath.split(sep).join(posix.sep);
 	// Declarations are found in `scan` and read from `source` (see _liveSource).
 	const { scan, text: source } = _liveSource(_readCached(filePath), `${dir}/${modulePath}`);
@@ -128,9 +146,19 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live') {
 	const safePath = JSON.stringify(normalized);
 	const safeModulePath = (name) => JSON.stringify(modulePath + '/' + name);
 
+	/** @type {string[]} */
+	const calls = [];
+	for (const re of [...RPC_EXPORT_PATTERNS, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE]) {
+		re.lastIndex = 0;
+		while ((match = re.exec(scan)) !== null) {
+			if (!calls.includes(match[1]) && !storeNames.includes(match[1])) calls.push(match[1]);
+		}
+	}
+	const refused = _refusedCalls(calls, safeModulePath, from);
+
 	// If no store-like / room / multiplayer / smooth / doc / windowed-aggregate exports, simple re-export
 	if (storeNames.length === 0 && rooms.length === 0 && multiplayers.length === 0 && smooths.length === 0 && docs.length === 0 && windowedAggregates.length === 0) {
-		return `export * from ${safePath};\n`;
+		return `export * from ${safePath};\n` + refused;
 	}
 
 	// Re-export non-stream exports, wrap store-like exports in readable() for SSR $ prefix support
@@ -296,5 +324,5 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live') {
 		lines.push(`export { _${name} as ${name} };`);
 	}
 
-	return lines.join('\n') + '\n';
+	return lines.join('\n') + '\n' + refused;
 }

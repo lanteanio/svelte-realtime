@@ -134,7 +134,9 @@ export interface CronContext {
 	 * `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`,
 	 * `coalesceBy`, and the dev silent-topic watchdog). Refuses `__`-prefixed
 	 * topics (and `@t/` on unscoped tenant-aware connections). Plain publishes
-	 * microtask-batch through `platform.publishBatched` when supported.
+	 * microtask-batch through `platform.publishBatched` when supported. The
+	 * data is not copied: with one worker it is read when that microtask runs,
+	 * so finish the object before publishing it, or publish a copy.
 	 */
 	publish: Platform['publish'];
 	/**
@@ -147,7 +149,8 @@ export interface CronContext {
 	 * `transform` then `piiRedact`, and notifies the dev silent-topic
 	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`,
 	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
-	 * stream through `publishThrottled`.
+	 * stream through `publishThrottled`. The data is not copied: a value held
+	 * for the trailing edge is read when the timer runs.
 	 */
 	publishThrottled(topic: string, event: string, data: any, ms: number): void;
 	/**
@@ -159,7 +162,8 @@ export interface CronContext {
 	 * `transform` then `piiRedact`, and notifies the dev silent-topic
 	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`,
 	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
-	 * stream through `publishDebounced`.
+	 * stream through `publishDebounced`. The data is not copied: it is read
+	 * when the timer runs.
 	 */
 	publishDebounced(topic: string, event: string, data: any, ms: number): void;
 	/**
@@ -366,7 +370,9 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`,
 	 * `coalesceBy`, and the dev silent-topic watchdog). Refuses `__`-prefixed
 	 * topics (and `@t/` on unscoped tenant-aware connections). Plain publishes
-	 * microtask-batch through `platform.publishBatched` when supported.
+	 * microtask-batch through `platform.publishBatched` when supported. The
+	 * data is not copied: with one worker it is read when that microtask runs,
+	 * so finish the object before publishing it, or publish a copy.
 	 */
 	publish: Platform['publish'];
 	/** Cursor value sent by the client for paginated stream requests. `null` if not paginated. */
@@ -381,7 +387,8 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * `transform` then `piiRedact`, and notifies the dev silent-topic
 	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`,
 	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
-	 * stream through `publishThrottled`.
+	 * stream through `publishThrottled`. The data is not copied: a value held
+	 * for the trailing edge is read when the timer runs.
 	 */
 	publishThrottled(topic: string, event: string, data: any, ms: number): void;
 	/**
@@ -393,7 +400,8 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * `transform` then `piiRedact`, and notifies the dev silent-topic
 	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`,
 	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
-	 * stream through `publishDebounced`.
+	 * stream through `publishDebounced`. The data is not copied: it is read
+	 * when the timer runs.
 	 */
 	publishDebounced(topic: string, event: string, data: any, ms: number): void;
 	/**
@@ -1283,7 +1291,7 @@ export interface StreamOptions<
 	 * @example
 	 * ```js
 	 * export const cursors = live.stream(
-	 *   (ctx, roomId) => `room:${roomId}:cursors`,
+	 *   (ctx, roomId) => `pointers:${roomId}`,
 	 *   loader,
 	 *   { merge: 'cursor', volatile: true }
 	 * );
@@ -1481,6 +1489,9 @@ export interface CreateMessageOptions {
 	 * The adapter's `websocket.maxPayloadLength` already bounds the bytes
 	 * `JSON.parse` ever sees, so there's no separate size cap here.
 	 *
+	 * May be async. A failure, thrown or rejected, is reported by the adapter
+	 * and closes this connection with code 1011, so catch what you expect.
+	 *
 	 * @example
 	 * ```js
 	 * createMessage({
@@ -1491,7 +1502,7 @@ export interface CreateMessageOptions {
 	 * })
 	 * ```
 	 */
-	onJsonMessage?(ws: WebSocket<RegisteredUser>, msg: any, platform: Platform): void;
+	onJsonMessage?(ws: WebSocket<RegisteredUser>, msg: any, platform: Platform): void | Promise<void>;
 
 	/**
 	 * Maximum nesting depth allowed in a parsed `onJsonMessage` envelope.
@@ -1506,9 +1517,10 @@ export interface CreateMessageOptions {
 	 * Called when a message is not an RPC request and either no
 	 * `onJsonMessage` is set, or the frame is binary / non-JSON / parses
 	 * to a non-object / exceeds `maxJsonDepth`.
-	 * Use for mixing RPC with custom message handling.
+	 * Use for mixing RPC with custom message handling. May be async; a
+	 * failure closes this connection with code 1011, as for `onJsonMessage`.
 	 */
-	onUnhandled?(ws: WebSocket<RegisteredUser>, data: ArrayBuffer, platform: Platform): void;
+	onUnhandled?(ws: WebSocket<RegisteredUser>, data: ArrayBuffer, platform: Platform): void | Promise<void>;
 }
 
 /**
@@ -2561,6 +2573,9 @@ export namespace live {
 
 	/**
 	 * Register a global middleware that runs before per-module guards for every RPC/stream call.
+	 * Call it in `src/hooks.ws.js` or a file that this one imports, where it is
+	 * in place before the first call.
+	 *
 	 * Middleware receives `(ctx, next)` - call `next()` to continue the chain and
 	 * return its result. Throw a LiveError, or return `{ ok: false, code, error }`,
 	 * to reject the call at once (a handler already started runs to its end).
@@ -2581,6 +2596,7 @@ export namespace live {
 	 *
 	 * @example
 	 * ```js
+	 * // src/hooks.ws.js
 	 * live.middleware(async (ctx, next) => {
 	 *   const start = Date.now();
 	 *   const result = await next();
@@ -4171,7 +4187,8 @@ export namespace live {
 	 * `live.stream({ classOfService })` auto-rejects new subscribes under
 	 * matching pressure with the `OVERLOADED` code.
 	 *
-	 * Pass `null` to clear (tests).
+	 * Call it in `src/hooks.ws.js` or a file that this one imports, where it is
+	 * in place before the first call. Pass `null` to clear (tests).
 	 *
 	 * Zero overhead when never called: `ctx.shed` returns `false` and
 	 * `classOfService` is a no-op.
@@ -5670,7 +5687,7 @@ export interface OutboundWebhookConfig {
 	urlMode?: 'strict' | 'allowlist' | 'off';
 	/** Allowlisted hostnames when `urlMode: 'allowlist'`. */
 	allow?: string[];
-	/** Optional NAT64 prefix (e.g. `'64:ff9b::/96'`) forwarded to the adapter SSRF URL guard. */
+	/** Optional NAT64 prefix (e.g. `'64:ff9b::/96'`) forwarded to the adapter SSRF URL guard. A value it cannot read throws at the declaration. */
 	nat64Prefix?: string;
 	/**
 	 * Additional URL restriction, applied as a logical AND on top of the
@@ -5970,7 +5987,7 @@ export function message(
  */
 export function createMessage(
 	options?: CreateMessageOptions
-): (ws: WebSocket<RegisteredUser>, ctx: { data: ArrayBuffer; isBinary?: boolean; platform: Platform }) => void;
+): (ws: WebSocket<RegisteredUser>, ctx: { data: ArrayBuffer; isBinary?: boolean; platform: Platform }) => void | Promise<void>;
 
 /**
  * Execute a live function directly (in-process), without WebSocket.
@@ -6883,6 +6900,13 @@ export function __registerFlag(topic: string, initialValue?: any, options?: { sc
 export function __registerRoomActions(basePath: string, loader: Function): void;
 
 /**
+ * Load a live module before the first call, because it sets something up for
+ * every call. Called by the Vite-generated registry module.
+ * @internal
+ */
+export function __registerSetup(path: string, loader: Function, middleware: boolean): void;
+
+/**
  * Activate derived stream listeners after platform is available.
  * Wraps `platform.publish` to detect source topic events and trigger recomputation.
  */
@@ -7659,7 +7683,7 @@ export interface RealtimeHooks {
 	/** Pass the adapter's original context through wrappers so binary commands can verify the mounted hook. */
 	open(ws: WebSocket<RegisteredUser>, ctx: { platform: Platform; readonly message?: unknown }): void;
 	close(ws: WebSocket<RegisteredUser>, ctx: { platform: Platform; subscriptions?: Set<string> | string[]; code?: number; leave?: boolean }): void;
-	message(ws: WebSocket<RegisteredUser>, ctx: { data: ArrayBuffer; platform: Platform }): void;
+	message(ws: WebSocket<RegisteredUser>, ctx: { data: ArrayBuffer; platform: Platform }): void | Promise<void>;
 	/**
 	 * Subscribe hook to export from `hooks.ws`. Refuses a topic of another
 	 * tenant, and any tenant-scoped topic of an untenanted connection, with
@@ -7715,7 +7739,10 @@ export interface RealtimeHooks {
  * ```js
  * import { realtime } from 'svelte-realtime/server';
  * export const { open, close, message, unsubscribe, init, shutdown } = realtime();
- * export function upgrade({ cookies }) { return validate(cookies); }
+ * export async function upgrade({ cookies }) {
+ *   const session = await validateSession(cookies.session_id);
+ *   return session ? { id: session.userId } : false;
+ * }
  * ```
  *
  * Cluster:
@@ -7729,7 +7756,10 @@ export interface RealtimeHooks {
  *   bus: createPubSubBus(redis),
  *   leader: createLeader(redis).isLeader,
  * });
- * export function upgrade({ cookies }) { return validate(cookies); }
+ * export async function upgrade({ cookies }) {
+ *   const session = await validateSession(cookies.session_id);
+ *   return session ? { id: session.userId } : false;
+ * }
  * ```
  *
  * The same handlers work in either mode. Return or await `init(ctx)` in

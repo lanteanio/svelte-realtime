@@ -22,7 +22,7 @@ function server(modern = true) {
 	const listeners = {};
 	const changed = { id: 'changed-live-module' };
 	const registry = { id: 'live-registry' };
-	const graph = { getModuleById: vi.fn(() => registry), getModulesByFile: vi.fn(() => new Set([changed])), invalidateModule: vi.fn() };
+	const graph = { getModuleById: vi.fn((id) => id.includes('?') ? null : registry), getModulesByFile: vi.fn(() => new Set([changed])), invalidateModule: vi.fn() };
 	const runtime = { _prepareHmr: vi.fn(() => ({})), _restoreHmr: vi.fn() };
 	const load = vi.fn(async id => ['svelte-realtime/server', '/@svelte-realtime-server'].includes(id) ? runtime : {});
 	const s = {
@@ -617,7 +617,7 @@ describe('repeated live module updates', () => {
 		// The fixed save reloads the client stub and keeps the new handlers.
 		broken = false;
 		const stub = { id: '\0live:count' };
-		s.moduleGraph.getModuleById.mockReturnValue(stub);
+		s.moduleGraph.getModuleById.mockImplementation((id) => id === stub.id ? stub : null);
 		writeFileSync(file, "import { live } from 'svelte-realtime/server';\nexport const count = live(() => 2);\n");
 		expect(await p.handleHotUpdate({ file: id, server: s })).toEqual([stub]);
 		expect(s.moduleGraph.invalidateModule).toHaveBeenCalledWith(stub);

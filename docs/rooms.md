@@ -41,6 +41,10 @@ actions. On action calls the payload follows the room arguments, so
 only the first two parameters. Replace `db.members.has` with your membership
 lookup using the authenticated user's ID.
 
+A room publishes its presence, owner, cursor and reaction streams on its own topic plus `:presence`, `:owner`, `:cursors` or `:reactions`. A room whose own topic ends in one of these four is refused with `INVALID_TOPIC` on its streams and actions, whether or not the corresponding surface is enabled. With the topic `'board:' + id`, the room `sales:presence` would otherwise share a topic with the presence stream of the room `sales` without asking that room's guard. The id `owner` alone is refused too, because `board:owner` has the same ending. To allow such ids, put the id elsewhere in the topic, for example `'board:' + id + ':room'`.
+
+A `live.stream` or `live.channel` of your own may use such a topic. It then receives the events of that room without asking the room's guard, so guard it yourself.
+
 The generated client exposes the streams and actions declared on the room. When you define the room in TypeScript, the client also infers action parameters and return types. Pass the topic arguments (here, `boardId`) before the action payload.
 
 ```svelte

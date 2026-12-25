@@ -4,12 +4,13 @@ import { _clearEarly, _hasEarly, _reloadEarly } from './early-events.js';
 import { _validSegmentRe } from './validate.js';
 import { setTimer, clearTimer, microtask } from '../shared/runtime.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
+import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { isNativeError } from 'node:util/types';
 
 // Seam: the register fns _resolveAllLazy dispatches to live in server.js (and
 // cron-engine for registerCron); injected at init.
-let __registerCron, __register, __registerDerived, __registerEffect, __registerWebhookOut, __registerAggregate, _deliverEarly;
+let __registerCron, __register, __registerDerived, __registerEffect, __registerWebhookOut, __registerAggregate, _deliverEarly, _refuseCalls;
 export function installLazy(seams) {
 	__registerCron = seams.registerCron;
 	__register = seams.register;
@@ -18,6 +19,7 @@ export function installLazy(seams) {
 	__registerWebhookOut = seams.registerWebhookOut;
 	__registerAggregate = seams.registerAggregate;
 	_deliverEarly = seams.deliverEarly;
+	_refuseCalls = seams.refuseCalls;
 }
 
 /** @type {Promise<void> | null} */
@@ -168,6 +170,19 @@ async function _loadLazy(item, active, generation) {
 		if (_lazyWatchers.has(item)) _deliverEarly(type, path);
 	} catch (err) {
 		if (generation !== _lazyGeneration) return;
+		if (item.middleware) {
+			_refuseCalls();
+			// The whole server is out of service until somebody fixes this one
+			// file, so the line has to name it and the reason.
+			emitOperationalEvent({
+				source: 'svelte-realtime', dataClass: 'application',
+				component: 'server.lazy', event: 'lazy.registration.failed', severity: 'error',
+				message: realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION,
+					' a live module that calls live.middleware(). Every call is refused, because its check is missing. If the module needs something your init hook prepares, a call loaded it before init had finished. Fix the module, or call live.middleware() in src/hooks.ws.js.'),
+				attributes: { path, error: diagnosticErrorMessage(err) }
+			});
+			return;
+		}
 		emitRuntimeFailure({
 			component: 'server.lazy', event: 'lazy.registration.failed', severity: 'error',
 			message: realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION, ' a live module.')
