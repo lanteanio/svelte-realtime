@@ -134,7 +134,9 @@ export interface CronContext {
 	 * `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`,
 	 * `coalesceBy`, and the dev silent-topic watchdog). Refuses `__`-prefixed
 	 * topics (and `@t/` on unscoped tenant-aware connections). Plain publishes
-	 * microtask-batch through `platform.publishBatched` when supported.
+	 * microtask-batch through `platform.publishBatched` when supported. The
+	 * data is not copied: with one worker it is read when that microtask runs,
+	 * so finish the object before publishing it, or publish a copy.
 	 */
 	publish: Platform['publish'];
 	/**
@@ -147,7 +149,8 @@ export interface CronContext {
 	 * `transform` then `piiRedact`, and notifies the dev silent-topic
 	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`,
 	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
-	 * stream through `publishThrottled`.
+	 * stream through `publishThrottled`. The data is not copied: a value held
+	 * for the trailing edge is read when the timer runs.
 	 */
 	publishThrottled(topic: string, event: string, data: any, ms: number): void;
 	/**
@@ -159,7 +162,8 @@ export interface CronContext {
 	 * `transform` then `piiRedact`, and notifies the dev silent-topic
 	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`,
 	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
-	 * stream through `publishDebounced`.
+	 * stream through `publishDebounced`. The data is not copied: it is read
+	 * when the timer runs.
 	 */
 	publishDebounced(topic: string, event: string, data: any, ms: number): void;
 	/**
@@ -366,7 +370,9 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`,
 	 * `coalesceBy`, and the dev silent-topic watchdog). Refuses `__`-prefixed
 	 * topics (and `@t/` on unscoped tenant-aware connections). Plain publishes
-	 * microtask-batch through `platform.publishBatched` when supported.
+	 * microtask-batch through `platform.publishBatched` when supported. The
+	 * data is not copied: with one worker it is read when that microtask runs,
+	 * so finish the object before publishing it, or publish a copy.
 	 */
 	publish: Platform['publish'];
 	/** Cursor value sent by the client for paginated stream requests. `null` if not paginated. */
@@ -381,7 +387,8 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * `transform` then `piiRedact`, and notifies the dev silent-topic
 	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`,
 	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
-	 * stream through `publishThrottled`.
+	 * stream through `publishThrottled`. The data is not copied: a value held
+	 * for the trailing edge is read when the timer runs.
 	 */
 	publishThrottled(topic: string, event: string, data: any, ms: number): void;
 	/**
@@ -393,7 +400,8 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * `transform` then `piiRedact`, and notifies the dev silent-topic
 	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`,
 	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
-	 * stream through `publishDebounced`.
+	 * stream through `publishDebounced`. The data is not copied: it is read
+	 * when the timer runs.
 	 */
 	publishDebounced(topic: string, event: string, data: any, ms: number): void;
 	/**
