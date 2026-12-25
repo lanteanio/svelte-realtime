@@ -91,14 +91,14 @@ async function availablePort() {
 	return port;
 }
 
-async function connectSocket(origin) {
+async function connectSocket(origin, query = '') {
 	socket?.terminate();
-	socket = new WebSocket(origin.replace('http:', 'ws:') + '/ws', { headers: { Origin: origin } });
+	socket = new WebSocket(origin.replace('http:', 'ws:') + '/ws' + query, { headers: { Origin: origin } });
 	await once(socket, 'open', { signal: AbortSignal.timeout(10000) });
 }
 
 let requestId = 0;
-function rpc(name, args = []) {
+function rpc(name, args = [], extra = {}) {
 	const id = 'compat-' + (++requestId);
 	return new Promise((resolve, reject) => {
 		const timer = setTimeout(() => finish(new Error('RPC timed out: ' + name)), 10000);
@@ -119,7 +119,7 @@ function rpc(name, args = []) {
 		socket.on('message', message);
 		socket.on('error', fail);
 		socket.on('close', closed);
-		socket.send(JSON.stringify({ rpc: name.includes('/') ? name : 'counter/' + name, id, args }));
+		socket.send(JSON.stringify({ rpc: name.includes('/') ? name : 'counter/' + name, id, args, ...extra }));
 	});
 }
 
@@ -169,6 +169,30 @@ try {
 		const accepted = await rpc('publishRoom', ['good-room']);
 		assert.equal(accepted.ok, true, JSON.stringify(accepted));
 		assert.equal(accepted.data, 'sent');
+	});
+	await check('a guard runs in every form it can be exported', async () => {
+		const forms = ['literal', 'imported', 'reexported', 'annotated', 'plain', 'none'];
+		async function answers() {
+			const out = {};
+			for (const form of forms) {
+				const call = await rpc('guarded/' + form + '/secret');
+				const rows = await rpc('guarded/' + form + '/rows', [], { stream: true });
+				out[form] = [call, rows].map(answer => answer.ok ? 'ok' : answer.code).join();
+			}
+			return out;
+		}
+		await connectSocket(origin, '?as=visitor');
+		assert.deepEqual(await answers(), {
+			literal: 'UNAUTHENTICATED,UNAUTHENTICATED', imported: 'UNAUTHENTICATED,UNAUTHENTICATED', reexported: 'UNAUTHENTICATED,UNAUTHENTICATED',
+			annotated: 'FORBIDDEN,FORBIDDEN', plain: 'FORBIDDEN,FORBIDDEN', none: 'ok,ok'
+		});
+		await connectSocket(origin, '?as=member');
+		const refused = 'FORBIDDEN,FORBIDDEN';
+		assert.deepEqual(await answers(), { literal: refused, imported: refused, reexported: refused, annotated: refused, plain: refused, none: 'ok,ok' });
+		await connectSocket(origin, '?as=admin');
+		assert.deepEqual(new Set(Object.values(await answers())), new Set(['ok,ok']));
+		assert.doesNotMatch(output, /_guard.{0,80}(?:not exported|is undefined|IMPORT_IS_UNDEFINED|MISSING_EXPORT)/);
+		await connectSocket(origin);
 	});
 
 	browser = await chromium.launch({ headless: true });

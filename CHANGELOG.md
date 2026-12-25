@@ -7,7 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `guard({ authenticated: true })` refuses visitors without a session. It used to look only for a `ctx.user`, and with svelte-adapter-uws every visitor has one that holds `remoteAddress`, so a visitor was let in unless `upgrade()` had returned `false`. Now `ctx.user` needs a field with a value besides `remoteAddress`: an id, a name, an email, a `sub`. Sessions pass as before, with or without an id. If your `upgrade()` stores something for visitors who are not signed in, such as a theme or a guest id, they still pass: check your own field, `guard((ctx) => ctx.user.id != null)`.
+
+- A guard that returns `false` or `null` refuses the call, for `_guard` and for the `guard` option of `live.room()`. Only a throw used to count, so `guard({ authenticated: true }, (ctx) => ctx.user.role === 'admin')`, which the README shows, let every signed-in user in. If a guard of yours returns `false` or `null` without meaning to refuse, put its body in braces so that it returns nothing.
+
+- A `_guard` runs however it is exported: imported from another file, re-exported, with a type annotation, or as a plain function. The Vite plugin used to register only the literal form `export const _guard = guard(...)` and left the module open for every other. Such guards start to run with this release, so check that they admit the users you expect. A `_guard` that is no function refuses every call and logs one error.
+
+- The README examples check `ctx.user?.id` instead of `ctx.user`, and its `upgrade` hooks await the session lookup and return `false` when it finds nobody. If you copied one of the old ones, check your hook: `return validateSession(...)` and `validateSession(...) || false` accept visitors whose session is unknown when the lookup is async or answers `null`.
+
 ### Fixed
+
+- A live module that fails while it loads, for example because an environment variable is missing, no longer ends the server process with the first call to it. The caller gets `INTERNAL_ERROR`, and in production the error is reported once per function through `onError` or the console.
 
 - Batched publishes now update aggregates and relay to other instances once per event when subscribers need separate frames.
 
@@ -18,8 +30,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.5.16] - 2026-10-29
 
 ### Fixed
-
-- A live module that fails while it loads, for example because an environment variable is missing, no longer ends the server process with the first call to it. The caller gets `INTERNAL_ERROR`, and in production the error is reported once per function through `onError` or the console.
 
 - A `live.derived()` stream takes the value the server sends when it subscribes, even when the store already holds one. Since 0.4.18 the client kept a hydrated or previously received value and discarded that response. The server computes the response after subscribing the socket, so a change that was published before that subscribe, between the SSR load and the client's subscribe or while the connection was down, reaches the page only through it. The store kept the old value until the sources changed again. This applied to hydrated pages, after every WebSocket reconnect, when a background tab becomes visible again, and to a component that subscribes again within the resume grace window. If `.load()` computes a different value than the WebSocket subscribe, for example because it runs with a different user, the page now shows the WebSocket value right after hydration. Channel streams still keep their existing value, since their subscribe response is an empty placeholder.
 - A `svelte-realtime` linked from outside `node_modules` no longer reloads the first dev page on a cold Vite cache. The dev server pre-bundles `svelte-adapter-uws/client`, which the realtime client imports, when both the app and the linked package resolve it from `node_modules`, instead of discovering it on the first page load. The linked package itself stays served from source. In development its client now uses the app's copy of `svelte-adapter-uws/client`, which matters only when the linked checkout installs a different adapter version than the app. Nothing is added when `svelte-adapter-uws` or that entry is excluded from optimization, or when dependency discovery is off.

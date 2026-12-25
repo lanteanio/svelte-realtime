@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, statSync, utimesSync, symlinkSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, resolve } from 'path';
@@ -322,6 +322,35 @@ export const messages = live.stream('messages', async (ctx) => []);
 		expect(code).toContain('__register("chat/sendMessage"');
 		expect(code).toContain('__register("chat/messages"');
 		expect(code).toContain('__registerGuard("chat"');
+	});
+
+	it('registers the guard of a module with something to call, and leaves other files alone', () => {
+		setup({
+			'chat.js': `export const send = live(async () => {});`,
+			'deep/rooms.js': `export { _guard } from '../guards.js';\nexport const board = live.room({ topic: () => 'b', init: () => [] });`,
+			'guards.js': `export const adminOnly = () => {};`
+		});
+
+		const code = createPlugin().load('\0live:__registry', {});
+		expect(code).toContain('__registerGuard("chat"');
+		expect(code).toContain('__registerGuard("deep/rooms"');
+		expect(code).not.toContain('guards');
+	});
+
+	it.each([
+		"export { adminOnly as _guard } from './guards.js';",
+		'const _guard = guard(() => {});\nexport { other, _guard };',
+		'export const _guard: Check = adminOnly;',
+		'export async function _guard(ctx) {}'
+	])('knows %s as a guard', (guardExport) => {
+		setup({ 'gated.js': guardExport + "\nexport const send = live(async () => {});" });
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			createPlugin().load('\0live:gated', { ssr: false });
+			expect(warn.mock.calls.flat().join()).not.toContain('but no _guard');
+		} finally {
+			warn.mockRestore();
+		}
 	});
 
 	it('handles multiple modules', () => {
@@ -2952,7 +2981,7 @@ export const handler = live(async (ctx) => 'ok');
 		// one. Pre-fix, that path got dropped verbatim into a single-quoted
 		// JS string literal in the generated registry, breaking out into a
 		// syntax error at best (build fails) and arbitrary expression at
-		// worst (Codex's PoC was an RCE in the generated server bundle).
+		// worst (up to code execution in the generated server bundle).
 		setup({
 			"weird'name.js": `
 import { live } from 'svelte-realtime/server';

@@ -14,7 +14,7 @@ const commonChecks = [
 	'server startup', 'cold WebSocket RPC before HTTP', 'browser initial live stores',
 	'browser RPC roundtrip', 'server-published live stores', 'HTTP and WebSocket share state',
 	'devtools runtime', 'browser has no runtime errors', 'no unsupported HTML hook warning',
-	'invalid publish topic returns INVALID_TOPIC and keeps server alive'
+	'invalid publish topic returns INVALID_TOPIC and keeps server alive', 'a guard runs in every form it can be exported'
 ];
 
 for (const kit of ['2', '3']) {

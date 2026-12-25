@@ -1839,11 +1839,19 @@ export function __registerGuard(modulePath, fn) {
 async function _resolveGuard(modulePath) {
 	const entry = guards.get(modulePath);
 	if (!entry) return null;
-	if (!/** @type {any} */ (entry).__lazy) return entry;
-	const fn = await entry();
+	const lazy = /** @type {any} */ (entry).__lazy;
+	if (!lazy && typeof entry === 'function') return entry;
+	// Every live module has an entry; most modules export no `_guard`.
+	let fn = lazy ? await entry() : entry;
 	if (!fn) {
 		guards.delete(modulePath);
 		return null;
+	}
+	if (typeof fn !== 'function') {
+		_reportServerError(modulePath, new Error(
+			`_guard of '${modulePath}' is not a function, so every call of the module is refused. Export guard(...) or a function.\n  See: https://svti.me/guard`
+		));
+		fn = () => false;
 	}
 	guards.set(modulePath, fn);
 	return fn;
@@ -2180,7 +2188,7 @@ export function _resetMiddleware() {
  * Declarative access control helpers for subscribe-time gating.
  * These return predicates compatible with `live.stream({ access: ... })`.
  * Access predicates receive only `ctx` and are checked once at subscription time.
- * For per-event filtering, use `pipe.filter()`.
+ * They do not look at live events: use a topic per audience for those.
  */
 live.access = {
 	/**
@@ -5222,7 +5230,7 @@ live.room = function room(config) {
 	const roomExport = {};
 
 	const dataStream = live.stream(topicFn, async function roomInit(ctx, ...args) {
-		if (guardFn) await guardFn(ctx, ...args);
+		if (guardFn) _assertGuardAnswer(await guardFn(ctx, ...args), ctx);
 		const result = await initFn(ctx, ...args);
 		// onJoin runs after successful init so a failed init doesn't leave orphaned side effects
 		if (onJoin) {
@@ -5348,7 +5356,7 @@ live.room = function room(config) {
 		/** @type {any} */ (roomExport).__presenceStream = live.stream(
 			(ctx, ...args) => topicFn(ctx, ...args) + ':presence',
 			async (ctx, ...args) => {
-				if (guardFn) await guardFn(ctx, ...args);
+				if (guardFn) _assertGuardAnswer(await guardFn(ctx, ...args), ctx);
 				const dataTopic = topicFn(ctx, ...args);
 				// Cluster-shared roster when `platform.redis` is wired; falls
 				// back to the local _presenceRef iteration otherwise. The
@@ -5366,7 +5374,7 @@ live.room = function room(config) {
 		/** @type {any} */ (roomExport).__cursorStream = live.stream(
 			(ctx, ...args) => topicFn(ctx, ...args) + ':cursors',
 			async (ctx, ...args) => {
-				if (guardFn) await guardFn(ctx, ...args);
+				if (guardFn) _assertGuardAnswer(await guardFn(ctx, ...args), ctx);
 				return [];
 			},
 			{ merge: 'cursor' }
@@ -5384,7 +5392,7 @@ live.room = function room(config) {
 				continue;
 			}
 			const wrappedAction = live(async function roomAction(ctx, ...args) {
-				if (guardFn) await guardFn(ctx, ...args);
+				if (guardFn) _assertGuardAnswer(await guardFn(ctx, ...args), ctx);
 				const roomArgs = args.slice(0, _roomArgCount);
 				const roomTopic = _callTopicFn(topicFn, ctx, roomArgs);
 				const originalPublish = ctx.publish;
@@ -6871,12 +6879,11 @@ live.webhook = function webhook(topic, config) {
  * a single declarative options object as the first argument:
  *
  * - `{ authenticated: true }` - throws UNAUTHENTICATED unless `ctx.user`
- *   is non-null. Cheaper to write than the equivalent function and harder
- *   to forget.
+ *   holds user data (see `_hasUserData`).
  *
  * Function-style middleware composes: `guard({ authenticated: true }, customCheck)`
- * runs the auth check first, then `customCheck(ctx)`. If any throws, the
- * chain stops. Bare-error throws are auto-classified to LiveError
+ * runs the auth check first, then `customCheck(ctx)`. If any throws or
+ * returns `false` or `null`, the chain stops. Bare-error throws are auto-classified to LiveError
  * (UNAUTHENTICATED if no user, FORBIDDEN otherwise) at the call site.
  *
  * @param {...(Function | { authenticated?: boolean })} parts
@@ -6906,7 +6913,7 @@ export function guard(...parts) {
 	}
 	const composite = async (ctx) => {
 		for (const fn of fns) {
-			await fn(ctx);
+			_assertGuardAnswer(await fn(ctx), ctx);
 		}
 	};
 	/** @type {any} */ (composite).__isGuard = true;
@@ -6914,9 +6921,40 @@ export function guard(...parts) {
 }
 
 async function _guardAuthenticated(ctx) {
-	if (!ctx || ctx.user == null) {
+	if (!ctx || !_hasUserData(ctx.user)) {
 		throw new LiveError('UNAUTHENTICATED', 'Authentication required');
 	}
+}
+
+/**
+ * Whether the app gave this user any data. `ctx.user` is an object for every
+ * visitor: the adapter adds `remoteAddress`, also when `upgrade()` returned
+ * nothing. Any other field with a value counts, not only an id, because
+ * sessions may carry just a name, an email or a `sub`.
+ * @param {any} user
+ * @returns {boolean}
+ */
+function _hasUserData(user) {
+	if (user === null || typeof user !== 'object') return !!user;
+	for (const key of Object.keys(user)) {
+		if (key === 'remoteAddress' || key.startsWith('__')) continue;
+		const value = user[key];
+		if (value != null && value !== false && value !== '') return true;
+	}
+	return false;
+}
+
+/**
+ * Refuse when a guard answered `false` or `null`, which is how a check written
+ * as `(ctx) => ctx.user.role === 'admin'` says no. Every other value admits.
+ * @param {any} answer
+ * @param {any} ctx
+ */
+function _assertGuardAnswer(answer, ctx) {
+	if (answer !== false && answer !== null) return;
+	throw ctx && ctx.user
+		? new LiveError('FORBIDDEN', 'Access denied')
+		: new LiveError('UNAUTHENTICATED', 'Authentication required');
 }
 
 /**
@@ -6927,9 +6965,11 @@ async function _guardAuthenticated(ctx) {
  * - Bare Error / non-Error thrown -> wrapped as
  *   `LiveError(UNAUTHENTICATED, 'Authentication required')` when
  *   `ctx.user` is null, otherwise `LiveError(FORBIDDEN, 'Access denied')`.
+ *   A visitor without a session has a `ctx.user` behind the adapter.
  *   The original error is preserved on `.cause` for server-side logging
  *   but is NOT propagated to the client (avoids accidentally leaking
  *   internal details like a DB error message through a guard).
+ * - `false` or `null` returned -> refused with the same two codes.
  *
  * Net: a guard can `throw new Error('whatever')` and the client sees a
  * 4xx-class typed error instead of `INTERNAL_ERROR` (5xx), without any
@@ -6941,7 +6981,7 @@ async function _guardAuthenticated(ctx) {
  */
 async function _runGuard(guardFn, ctx) {
 	try {
-		await guardFn(ctx);
+		_assertGuardAnswer(await guardFn(ctx), ctx);
 	} catch (err) {
 		if (err instanceof LiveError) throw err;
 		const code = ctx && ctx.user ? 'FORBIDDEN' : 'UNAUTHENTICATED';
@@ -7587,6 +7627,8 @@ async function _executeSingleRpc(ws, msg, platform, options) {
 		}
 		if (options?.onError) {
 			try { options.onError(path, err, ctx); } catch {}
+		} else if (!fn && !_IS_DEV) {
+			_reportLoadFailure(path, err);
 		}
 		if (_IS_DEV) {
 			console.warn(
@@ -7626,9 +7668,9 @@ async function _executeBinaryRpc(ws, header, payload, platform, options) {
 	}
 
 	/** @type {any} */
+	let fn = null;
+	/** @type {any} */
 	let ctx = null;
-		} else if (!fn && !_IS_DEV) {
-			_reportLoadFailure(path, err);
 
 	try {
 		if (!_lazyResolved) await _resolveAllLazy();
@@ -7667,8 +7709,6 @@ async function _executeBinaryRpc(ws, header, payload, platform, options) {
 			const result = await fn(ctx, payload, ...(extraArgs || []));
 			_respond(ws, platform, id, { ok: true, data: result });
 		});
-	/** @type {any} */
-	let fn = null;
 		_recordRpcMetrics(path, '', _metricsStart);
 	} catch (err) {
 		_recordRpcMetrics(path, err instanceof LiveError ? err.code : 'INTERNAL_ERROR', _metricsStart);
@@ -7677,6 +7717,8 @@ async function _executeBinaryRpc(ws, header, payload, platform, options) {
 		} else {
 			if (options?.onError) {
 				try { options.onError(path, err, ctx); } catch {}
+			} else if (!fn && !_IS_DEV) {
+				_reportLoadFailure(path, err);
 			}
 			if (_IS_DEV) {
 				console.error(`[svelte-realtime] Error in binary '${path}':`, err, '\n  See: https://svti.me/binary');
@@ -7717,8 +7759,6 @@ async function _executeBinaryRpc(ws, header, payload, platform, options) {
 //     { ok: false, code, error }
 //
 // Per-chunk overhead is 10 bytes (12 + argsLen on chunk 0). For 64KB chunks
-			} else if (!fn && !_IS_DEV) {
-				_reportLoadFailure(path, err);
 // that's 0.015% overhead.
 
 const _UPLOAD_FRAME_CHUNK = 0x01;
@@ -9255,7 +9295,7 @@ export function publish(topic, event, data, options) {
  * // src/hooks.ws.js (single-replica)
  * import { realtime } from 'svelte-realtime/server';
  * export const { upgrade, open, close, message, init } = realtime({
- *   upgrade: ({ cookies }) => validate(cookies),
+ *   upgrade: async ({ cookies }) => (await validate(cookies)) ?? false,
  * });
  * ```
  *
@@ -9267,7 +9307,7 @@ export function publish(topic, event, data, options) {
  * export const { upgrade, open, close, message, init } = realtime({
  *   bus: redisBus(),
  *   leader: redisLeader().isLeader,
- *   upgrade: ({ cookies }) => validate(cookies),
+ *   upgrade: async ({ cookies }) => (await validate(cookies)) ?? false,
  * });
  * ```
  *

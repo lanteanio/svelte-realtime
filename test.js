@@ -315,7 +315,7 @@ export function createTestEnv(options) {
 	 */
 	function register(moduleName, moduleExports) {
 		for (const [name, fn] of Object.entries(moduleExports)) {
-			if (name === '_guard' && fn?.__isGuard) {
+			if (name === '_guard') {
 				__registerGuard(moduleName, fn);
 			} else if (fn?.__isRoom) {
 				// Room export: register data stream + presence + cursors + actions

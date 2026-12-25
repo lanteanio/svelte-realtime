@@ -236,7 +236,8 @@ export interface StreamOptions {
 	 * Return `false` (or a `Promise` resolving to `false`) to deny the
 	 * subscription with an "Access denied" error. The framework awaits the
 	 * return before inspecting it, so async predicates that consult a DB
-	 * or session store are safe. For per-event filtering, use `pipe.filter()`.
+	 * or session store are safe. Live events are not checked: use a topic per
+	 * audience for those.
 	 */
 	filter?(ctx: LiveContext<any>): boolean | Promise<boolean>;
 
@@ -1032,7 +1033,7 @@ export namespace live {
 	 * @example
 	 * ```js
 	 * export const avatar = live.upload(async (ctx, name, mime) => {
-	 *   if (!ctx.user) throw new LiveError('UNAUTHENTICATED');
+	 *   if (!ctx.user.id) throw new LiveError('UNAUTHENTICATED');
 	 *   for await (const chunk of ctx.stream) {
 	 *     ctx.signal.throwIfAborted();
 	 *     await sink.write(chunk);
@@ -1946,7 +1947,7 @@ export namespace live {
 
 	/**
 	 * Declarative access control helpers for subscribe-time gating.
-	 * For per-event filtering, use `pipe.filter()`.
+	 * They do not look at live events: use a topic per audience for those.
 	 */
 	const access: {
 		/** Only allow subscription if `ctx.user[field]` is present. Default field: `'id'`. */
@@ -2003,7 +2004,7 @@ export namespace live {
 		 * Args are forwarded so `org` / `user` predicates compose. Sub-predicates
 		 * may be sync OR async; each is awaited in order. Returns a Promise<boolean>
 		 * (the runtime awaits the top-level predicate, so this composes with
-		 * `live.stream({ access })`, `pipe.filter()`, and `live.gate(...)`).
+		 * `live.stream({ access })` and `live.gate(...)`).
 		 */
 		any(...predicates: Array<(ctx: LiveContext<any>, ...args: any[]) => boolean | Promise<boolean>>): (ctx: LiveContext<any>, ...args: any[]) => Promise<boolean>;
 		/**
@@ -2054,7 +2055,7 @@ export interface RoomConfig {
 	/** Room-scoped RPC actions. */
 	actions?: Record<string, (ctx: LiveContext<any>, ...args: any[]) => any>;
 	/** Guard function run before data access and actions. */
-	guard?: (ctx: LiveContext<any>, ...args: any[]) => void | Promise<void>;
+	guard?: (ctx: LiveContext<any>, ...args: any[]) => void | boolean | null | Promise<void | boolean | null>;
 	/** Called when a user joins the room. */
 	onJoin?: (ctx: LiveContext<any>, ...args: any[]) => void | Promise<void>;
 	/** Called when a user leaves the room. */
@@ -2147,16 +2148,18 @@ export namespace pipe {
  * options object as the first argument:
  *
  * - `{ authenticated: true }` - throws `UNAUTHENTICATED` unless
- *   `ctx.user` is non-null. Cheaper to write than the equivalent
- *   function and harder to forget.
+ *   `ctx.user` has a field with a value, other than `remoteAddress` and names
+ *   that start with `__`. `null`, `undefined`, `false` and `''` are no values.
+ *   An app that also stores something for visitors who are not signed in checks
+ *   its own field instead.
  *
  * Function-style middleware composes: `guard({ authenticated: true }, customCheck)`
- * runs the auth check first, then `customCheck(ctx)`. If any throws,
- * the chain stops.
+ * runs the auth check first, then `customCheck(ctx)`. A function refuses by
+ * throwing, or by returning `false` or `null`, and the chain stops there.
  *
  * Bare `Error`s thrown from a guard are auto-classified to a typed
  * `LiveError`: `UNAUTHENTICATED` when `ctx.user` is null, `FORBIDDEN`
- * otherwise. Throw `new LiveError('FORBIDDEN', '...')` directly when
+ * otherwise. Over the WebSocket `ctx.user` is an object for every visitor. Throw `new LiveError('FORBIDDEN', '...')` directly when
  * you want a specific code or message.
  *
  * @example
@@ -2166,19 +2169,16 @@ export namespace pipe {
  *
  * // Imperative
  * export const _guard = guard((ctx) => {
- *   if (!ctx.user) throw new Error('login required');                            // -> UNAUTHENTICATED
+ *   if (!ctx.user.id) throw new LiveError('UNAUTHENTICATED', 'Login required');
  *   if (ctx.user.role !== 'admin') throw new LiveError('FORBIDDEN', 'Admin only');
  * });
  *
  * // Composed
- * export const _guard = guard(
- *   { authenticated: true },
- *   (ctx) => { if (ctx.user.role !== 'admin') throw new LiveError('FORBIDDEN'); }
- * );
+ * export const _guard = guard({ authenticated: true }, (ctx) => ctx.user.role === 'admin');
  * ```
  */
 export function guard(
-	...parts: Array<((ctx: LiveContext<any>) => void | Promise<void>) | { authenticated?: boolean }>
+	...parts: Array<((ctx: LiveContext<any>) => void | boolean | null | Promise<void | boolean | null>) | { authenticated?: boolean }>
 ): (ctx: LiveContext<any>) => void | Promise<void>;
 
 /**
@@ -2656,7 +2656,8 @@ export interface RealtimeConfig {
 	 * Optional `upgrade` hook handed straight back out as part of the
 	 * returned hook set. Lets you write a single one-import-one-
 	 * destructure `hooks.ws.js`. Omit and export your own `upgrade`
-	 * separately if you prefer.
+	 * separately if you prefer. Only `false` refuses a visitor: `null` and
+	 * `undefined` accept the connection without user data.
 	 */
 	upgrade?: (...args: any[]) => any;
 	/**

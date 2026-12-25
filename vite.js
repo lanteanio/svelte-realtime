@@ -23,7 +23,9 @@ const SERVER_ID = '\0live-server';
 const LIVE_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\s*\(/g;
 const VALIDATED_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.validated\s*\(/g;
 const STREAM_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.stream\s*\(/g;
-const GUARD_EXPORT_RE = /export\s+const\s+(_guard)\s*=\s*guard\s*\(/g;
+// Only for the build-time hint about a missing guard. The registry asks the
+// loaded module, so a guard in a form this pattern does not know still runs.
+const GUARD_EXPORT_RE = /export\s+(?:(?:const|let|var|function|async\s+function)\s+_guard\b|\{[^}]*\b_guard\s*[,}])/;
 const DYNAMIC_STREAM_RE = /export\s+const\s+(\w+)\s*=\s*live\.stream\s*\(\s*(?:\([^)]*\)|[a-zA-Z_$][\w$]*)\s*=>/g;
 const CRON_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.cron\s*\(/g;
 const BINARY_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.binary\s*\(/g;
@@ -1512,8 +1514,7 @@ function _generateClientStubs(filePath, modulePath, dir) {
 	}
 
 	// Detect guard
-	GUARD_EXPORT_RE.lastIndex = 0;
-	if (GUARD_EXPORT_RE.exec(source) !== null) {
+	if (GUARD_EXPORT_RE.test(source)) {
 		hasGuard = true;
 	}
 
@@ -2240,6 +2241,7 @@ function _generateRegistry(liveDir, dir, topicsRegistry) {
 	};
 
 	for (const filePath of files) {
+		const linesBefore = lines.length;
 		const rel = relative(liveDir, filePath).replace(/\\/g, '/').replace(/\.[jt]s$/, '');
 		const source = _readCached(filePath);
 		const normalizedPath = filePath.split(sep).join(posix.sep);
@@ -2292,12 +2294,6 @@ function _generateRegistry(liveDir, dir, topicsRegistry) {
 				seenTopics.add(topic);
 				_maybeWarnUnregistered(topic, rel, 'live.stream');
 			}
-		}
-
-		// Register guard
-		GUARD_EXPORT_RE.lastIndex = 0;
-		if (GUARD_EXPORT_RE.exec(source) !== null) {
-			lines.push(`__registerGuard(${JSON.stringify(rel)}, ${_lazy('_guard')});`);
 		}
 
 		// Register live.binary() exports
@@ -2421,6 +2417,13 @@ function _generateRegistry(liveDir, dir, topicsRegistry) {
 					lines.push(`__registerAggregate(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
 				}
 			}
+		}
+
+		// Register the guard of every module that has something to call, however it
+		// is written: imported, re-exported, annotated or a plain function. A
+		// module without one is found to have none on its first call.
+		if (lines.length > linesBefore) {
+			lines.push(`__registerGuard(${JSON.stringify(rel)}, ${_lazy('_guard')});`);
 		}
 
 		// Warn about exports with non-path-safe names (pass registered to avoid
@@ -3467,7 +3470,7 @@ async function _loadRegistryDirect(server, liveDir, dir) {
 			const rel = relative(liveDir, filePath).replace(/\\/g, '/').replace(/\.[jt]s$/, '');
 
 			for (const [name, fn] of Object.entries(mod)) {
-				if (name === '_guard' && /** @type {any} */ (fn)?.__isGuard) {
+				if (name === '_guard') {
 					__registerGuard(rel, fn);
 				} else if (/** @type {any} */ (fn)?.__isRoom) {
 					if (fn.__dataStream) __register(rel + '/' + name + '/__data', fn.__dataStream, rel);

@@ -125,16 +125,18 @@ Create `src/hooks.ws.js` in your project root. This file tells the adapter how t
 // src/hooks.ws.js
 export { message } from 'svelte-realtime/server';
 
-export function upgrade({ cookies }) {
+export async function upgrade({ cookies }) {
   // Return user data to attach to the connection, or false to reject.
   // This runs on every new WebSocket connection.
-  const session = validateSession(cookies.session_id);
+  const session = await validateSession(cookies.session_id);
   if (!session) return false;
   return { id: session.userId, name: session.name };
 }
 ```
 
 `message` is a ready-made hook that routes incoming WebSocket messages to your live functions. `upgrade` decides who can connect and attaches user data to the connection.
+
+Only `false` refuses a visitor. `null`, `undefined` and `{}` accept the connection without user data, so await your session lookup and test its answer instead of returning it as it is. In your live functions `ctx.user` is an object for every visitor, because the adapter adds `remoteAddress` to it: check a field of your own, such as `ctx.user.id`, and not `ctx.user` itself.
 
 > **This file is required.** The Vite plugin will warn at startup if it finds live modules in `src/live/` but no `src/hooks.ws.js` (or `.ts`). Without it, WebSocket messages have nothing on the server side to route them, and all RPC calls will silently time out.
 
@@ -149,7 +151,7 @@ import { db } from '$lib/server/db';
 
 // A plain RPC function - clients can call this like a regular async function
 export const sendMessage = live(async (ctx, text) => {
-  if (!ctx.user) throw new LiveError('UNAUTHORIZED', 'Login required');
+  if (!ctx.user?.id) throw new LiveError('UNAUTHORIZED', 'Login required');
 
   const msg = await db.messages.insert({ userId: ctx.user.id, text });
   ctx.publish('messages', 'created', msg);
@@ -677,7 +679,7 @@ This removes the `{#if}/{:else}` boilerplate from every page that uses a stream.
 
 ## Per-module auth
 
-Every file in `src/live/` can export a `_guard` that runs before all functions in that file.
+Every file in `src/live/` can export a `_guard` that runs before all functions in that file, and only in that file. It can be made with `guard()`, be a plain function, or be imported from a module that several live files share. It refuses a call by throwing, or by returning `false` or `null`.
 
 ```js
 // src/live/admin.js
@@ -703,7 +705,7 @@ Both `deleteUser` and `banUser` require admin access. No need to check in each f
 
 ```js
 export const _guard = guard(
-  (ctx) => { if (!ctx.user) throw new LiveError('UNAUTHORIZED'); },
+  (ctx) => { if (!ctx.user?.id) throw new LiveError('UNAUTHORIZED'); },
   (ctx) => { ctx.permissions = lookupPermissions(ctx.user.id); },
   (ctx) => { if (!ctx.permissions.includes('write')) throw new LiveError('FORBIDDEN'); }
 );
@@ -892,7 +894,7 @@ Two effects: per-event seq stamping is skipped for the topic (so reconnect with 
 
 ## SSR hydration
 
-Call live functions from `+page.server.js` to load data server-side, then hydrate the client-side stream store to avoid loading spinners.
+Read a stream in `+page.server.js` with `.load()`, then hydrate the client-side stream store to avoid loading spinners. Do not call a live function itself there: on the server that is a plain function call, without `ctx`, guards or middleware.
 
 ```js
 // src/routes/chat/+page.server.js
@@ -1397,16 +1399,15 @@ Browser clients authenticate via cookies set during login. Native clients typica
 // src/hooks.ws.js
 export { message } from 'svelte-realtime/server';
 
-export function upgrade({ cookies, url }) {
-  // Browser - cookie auth
-  const session = cookies.session_id;
-  if (session) return validateSession(session);
-
-  // Native app - token auth via query string
+export async function upgrade({ cookies, url }) {
+  // Browser - cookie auth. Native app - token auth via query string.
   const token = new URL(url, 'http://n').searchParams.get('token');
-  if (token) return validateToken(token);
+  const user = cookies.session_id
+    ? await validateSession(cookies.session_id)
+    : token && await validateToken(token);
 
-  return false;
+  // A lookup that finds nobody must refuse: null would accept the connection.
+  return user ? { id: user.userId, name: user.name } : false;
 }
 ```
 
@@ -1430,13 +1431,13 @@ Fix it in three pieces:
 // src/hooks.ws.js
 export { message, close, unsubscribe } from 'svelte-realtime/server';
 
-export function upgrade({ cookies }) {
-  const session = validateSession(cookies.session_id);
+export async function upgrade({ cookies }) {
+  const session = await validateSession(cookies.session_id);
   return session ? { id: session.userId, name: session.name } : false;
 }
 
-export function authenticate({ cookies }) {
-  const session = validateSession(cookies.get('session_id'));
+export async function authenticate({ cookies }) {
+  const session = await validateSession(cookies.get('session_id'));
   if (!session) return false;
 
   if (shouldRotate(session)) {
@@ -1519,9 +1520,10 @@ Compose multiple stream stores into a single derived store. When any source upda
 
 ## Global middleware
 
-Use `live.middleware()` to register cross-cutting logic that runs before per-module guards on every RPC and stream call.
+Use `live.middleware()` to register cross-cutting logic that runs before per-module guards on every RPC and stream call. Register it in `src/hooks.ws.js` or in a file that it imports. A file in `src/live/` loads with the first call of one of its functions, so a check registered there is missing until then.
 
 ```js
+// src/hooks.ws.js
 import { live, LiveError } from 'svelte-realtime/server';
 
 // Logging middleware
@@ -1534,7 +1536,7 @@ live.middleware(async (ctx, next) => {
 
 // Auth middleware - rejects unauthenticated requests globally
 live.middleware(async (ctx, next) => {
-  if (!ctx.user) throw new LiveError('UNAUTHORIZED', 'Login required');
+  if (!ctx.user?.id) throw new LiveError('UNAUTHORIZED', 'Login required');
   return next();
 });
 ```
@@ -1709,32 +1711,33 @@ access: live.access.org({ orgField: 'organizationId' })
 
 ### Authentication shorthand on guards
 
-`guard()` accepts an options object alongside the existing variadic-function shape. `{ authenticated: true }` rejects calls with no `ctx.user` as `UNAUTHENTICATED`:
+`guard()` accepts an options object alongside the existing variadic-function shape. `{ authenticated: true }` rejects calls without user data as `UNAUTHENTICATED`:
 
 ```js
-// src/live/_guard.js
 import { guard } from 'svelte-realtime/server';
 
 // Bare authenticated check
 export const _guard = guard({ authenticated: true });
 
-// Compose with custom predicates
+// Or composed with a check of your own: false or null refuses as FORBIDDEN
 export const _guard = guard({ authenticated: true }, (ctx) => ctx.user.role === 'admin');
 ```
 
-Bare `Error` throws from any guard auto-classify: thrown errors against an anonymous user produce `LiveError('UNAUTHENTICATED')`; thrown errors with a user produce `LiveError('FORBIDDEN')`. Original errors travel on `.cause` for server-side logging. Throw `LiveError(code, message)` explicitly to control the wire-visible code and message verbatim.
+A visitor counts as authenticated when `ctx.user` has at least one field with a value, other than `remoteAddress` and names that start with `__`. `null`, `undefined`, `false` and `''` are no values. An id is not required, so a session of `{ name, email }` or `{ sub }` passes. If your `upgrade()` also stores something for visitors who are not signed in, such as a theme or a guest id, they pass too: check your own field instead, `guard((ctx) => ctx.user.id != null)`.
+
+Bare `Error` throws from any guard auto-classify: they produce `LiveError('FORBIDDEN')`, or `LiveError('UNAUTHENTICATED')` when `ctx.user` is `null`, as in `.load(platform, { user: null })`. Over the WebSocket `ctx.user` is never `null`, so put `{ authenticated: true }` first when the page has to tell the two apart. Original errors travel on `.cause` for server-side logging. Throw `LiveError(code, message)` explicitly to control the wire-visible code and message verbatim.
 
 ### `live.scoped(predicate, fn)`
 
 Wrap an RPC handler with a per-call access predicate that throws `UNAUTHENTICATED` (no user) or `FORBIDDEN` (predicate rejects). Composes with `live.validated`, `live.rateLimit`, etc.
 
 ```js
-export const editOrgSettings = live.scoped(
+export const editOrgSettings = live(live.scoped(
   live.access.org(),
   live.validated(SettingsSchema, async (ctx, orgId, patch) => {
     return db.orgs.update(orgId, patch);
   })
-);
+));
 ```
 
 For streams, use the `access` option directly. `live.scoped` is the RPC equivalent.
@@ -2575,6 +2578,8 @@ Today's aggregate runs on every worker, fed by the source topic via the adapter'
 
 Conditional stream activation. On the server, a predicate controls whether the client subscribes. On the client, `.when()` manages the subscription lifecycle.
 
+> On 0.5 the Vite plugin does not register an export that is written as `live.gate(...)` (see [which exports are registered](#which-exports-are-registered)). Use the `access` option of `live.stream()` to decide who may subscribe.
+
 ```js
 // src/live/beta.js
 import { live } from 'svelte-realtime/server';
@@ -2608,7 +2613,9 @@ When the predicate returns false, the server responds with a graceful no-op (no 
 
 ## Pipes
 
-Composable server-side stream transforms. Apply filter, sort, limit, and join operations to both initial data and live events.
+Composable server-side stream transforms. Apply filter, sort, limit, and join operations to the initial data. Live events are not transformed: use the `transform` option of `live.stream()` for those.
+
+> On 0.5 the Vite plugin does not register an export that is written as `pipe(...)` (see [which exports are registered](#which-exports-are-registered)). Do the same work in the loader of the stream.
 
 ```js
 // src/live/notifications.js
@@ -2667,6 +2674,8 @@ export const uploadAvatar = live.binary(async (ctx, buffer, filename) => {
 
 The wire format uses a compact binary frame: `0x00` marker byte + uint16 BE header length + JSON header + raw binary payload. This avoids base64 overhead entirely.
 
+A client can also call a `live.binary()` or `live.upload()` handler with an ordinary JSON call. Guards run as usual, but `maxSize` and the upload limits do not apply and the argument is not binary data. If that matters, check `buffer instanceof ArrayBuffer` first, or `ctx.stream` in an upload handler.
+
 ---
 
 ## Streaming uploads
@@ -2679,7 +2688,7 @@ import { live, LiveError } from 'svelte-realtime/server';
 import { open } from 'node:fs/promises';
 
 export const avatar = live.upload(async (ctx, name, mime) => {
-  if (!ctx.user) throw new LiveError('UNAUTHORIZED');
+  if (!ctx.user?.id) throw new LiveError('UNAUTHORIZED');
 
   const sink = await open(`/var/uploads/${ctx.user.id}/${name}`, 'w');
   let bytes = 0;
@@ -2813,15 +2822,16 @@ Bundle data, presence, cursors, and scoped actions into a single declaration.
 
 ```js
 // src/live/collab.js
-import { live } from 'svelte-realtime/server';
+import { live, LiveError } from 'svelte-realtime/server';
 
 export const board = live.room({
   topic: (ctx, boardId) => 'board:' + boardId,
+  topicArgs: 1,
   init: async (ctx, boardId) => db.cards.forBoard(boardId),
   presence: (ctx) => ({ name: ctx.user.name, avatar: ctx.user.avatar }),
   cursors: true,
   guard: async (ctx) => {
-    if (!ctx.user) throw new LiveError('UNAUTHORIZED');
+    if (!ctx.user?.id) throw new LiveError('UNAUTHORIZED');
   },
   actions: {
     addCard: async (ctx, boardId, title) => {
@@ -3106,8 +3116,9 @@ export const { open, close, message, init } = realtime({
   leader: leader.isLeader,
 });
 
-export function upgrade({ cookies }) {
-  return validateSession(cookies.session_id) || false;
+export async function upgrade({ cookies }) {
+  const session = await validateSession(cookies.session_id);
+  return session ? { id: session.userId, name: session.name } : false;
 }
 ```
 
@@ -3117,8 +3128,9 @@ Single-replica is the same file with no config:
 // src/hooks.ws.js (single-replica)
 import { realtime } from 'svelte-realtime/server';
 export const { open, close, message, init } = realtime();
-export function upgrade({ cookies }) {
-  return validateSession(cookies.session_id) || false;
+export async function upgrade({ cookies }) {
+  const session = await validateSession(cookies.session_id);
+  return session ? { id: session.userId, name: session.name } : false;
 }
 ```
 
@@ -3146,8 +3158,9 @@ export function init({ platform }) {
   _activateDerived(platform);
 }
 
-export function upgrade({ cookies }) {
-  return validateSession(cookies.session_id) || false;
+export async function upgrade({ cookies }) {
+  const session = await validateSession(cookies.session_id);
+  return session ? { id: session.userId, name: session.name } : false;
 }
 ```
 
@@ -3183,7 +3196,10 @@ const limiter = createRateLimit(redis, { points: 30, interval: 10000 });
 setBus(bus);
 
 export const { open, close, init } = realtime({ leader: leader.isLeader });
-export function upgrade({ cookies }) { return validateSession(cookies.session_id) || false; }
+export async function upgrade({ cookies }) {
+  const session = await validateSession(cookies.session_id);
+  return session ? { id: session.userId, name: session.name } : false;
+}
 
 export const message = createMessage({
   async beforeExecute(ws, rpcPath) {
@@ -3781,6 +3797,10 @@ export default {
 | `devtools` | `true` | Enable the in-browser DevTools overlay in dev mode |
 
 The plugin resolves `$live/chat` to `src/live/chat.js`, generates client stubs, supports nested directories (`$live/rooms/lobby`), and watches for file changes in dev mode. When `typedImports` is enabled, it generates type declarations that strip the `ctx` parameter and infer return types.
+
+### Which exports are registered
+
+The plugin finds a live function by the way its export is written: `export const name = live(...)`, or the same with `live.stream`, `live.channel`, `live.derived`, `live.room`, `live.aggregate`, `live.effect`, `live.cron`, `live.webhook`, `live.binary`, `live.upload`, `live.validated`, `live.rateLimit`, `live.idempotent`, `live.lock` or `live.volatile`. Put `live(...)` around the others, for example `export const save = live(live.scoped(...))` or `live(live.breaker(...))`. A stream written as `pipe(...)` or `live.gate(...)` has no such form on 0.5. A call to an export that is not registered is answered with `NOT_FOUND`.
 
 ---
 
