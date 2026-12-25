@@ -60,7 +60,8 @@ export function __holdForInit(hook) {
 	timer?.unref?.();
 	function end() {
 		clearTimer(timer);
-		if (_initHold === hold) _initHold = null;
+		// A store that stays on would cost every later call of the process.
+		if (_initHold === hold) { _initHold = null; _insideInit.disable(); }
 		release();
 	}
 	/** @this {any} @param {any[]} args */
