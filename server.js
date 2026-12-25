@@ -474,22 +474,60 @@ const _wsStreamOwners = new WeakMap();
  * `platform.request(ws, ...)` without separate threading.
  *
  * Last-write-wins on multi-device: a second connection by the same user
- * replaces the first as the push target. Older connections still receive
- * topic publishes via their own subscriptions; only push routing flips.
- * Cluster-wide push (any instance routing to any user's ws) is a separate
- * primitive in the extensions package.
- * @type {Map<string, { ws: any, platform: any }>}
+ * replaces the first as the push target. The entry keeps the older ones
+ * behind it, and when the newest closes the next one is the target again.
+ * Older connections receive topic publishes via their own subscriptions;
+ * only push routing flips. Cluster-wide push (any instance routing to any
+ * user's ws) is a separate primitive in the extensions package.
+ * @typedef {{ userId: string, ws: any, platform: any, older: PushEntry | null, newer: PushEntry | null }} PushEntry
+ * @type {Map<string, PushEntry>}
  */
 const _pushRegistry = new Map();
 
 /**
- * Reverse index from ws back to its registered userId. Used by
+ * Reverse index from ws back to its registry entry. Used by
  * `pushHooks.close` to deregister without re-running identify(ws),
  * which may not be reliable on close (some platforms clear userData).
  * WeakMap so sockets remain GC-eligible if close is missed.
- * @type {WeakMap<object, string>}
+ * @type {WeakMap<object, PushEntry>}
  */
-const _wsToPushUserId = new WeakMap();
+const _wsToPushEntry = new WeakMap();
+
+/**
+ * Make this socket the push target of the user, in front of the ones the user
+ * has open already.
+ * @param {string} userId
+ * @param {any} ws
+ * @param {any} platform
+ */
+function _addPushEntry(userId, ws, platform) {
+	_removePushEntry(ws);
+	const older = _pushRegistry.get(userId) || null;
+	/** @type {PushEntry} */
+	const entry = { userId, ws, platform, older, newer: null };
+	if (older) older.newer = entry;
+	_pushRegistry.set(userId, entry);
+	_wsToPushEntry.set(ws, entry);
+}
+
+/**
+ * Take a closed socket out of the push registry. The next newest socket of the
+ * user takes over. Does nothing for a socket that is not registered.
+ * @param {any} ws
+ */
+function _removePushEntry(ws) {
+	const entry = _wsToPushEntry.get(ws);
+	if (!entry) return;
+	_wsToPushEntry.delete(ws);
+	// push-registry invariant: the registry has an entry for the user as long as
+	// one of the user's sockets is tracked. Missing entry means an external
+	// mutation cleared it.
+	assert(_pushRegistry.has(entry.userId), 'realtime/push-registry.entry-tracked', { userIdLen: entry.userId.length });
+	if (entry.older) entry.older.newer = entry.newer;
+	if (entry.newer) entry.newer.older = entry.older;
+	else if (entry.older) _pushRegistry.set(entry.userId, entry.older);
+	else _pushRegistry.delete(entry.userId);
+}
 
 /** One-shot flag for the MAX_PUSH_REGISTRY warning. Reset by `_resetPushRegistry`. */
 let _pushRegistryWarnFired = false;
@@ -3387,8 +3425,7 @@ export const pushHooks = {
 			}
 			return;
 		}
-		_pushRegistry.set(userId, { ws, platform: ctx.platform });
-		_wsToPushUserId.set(ws, userId);
+		_addPushEntry(userId, ws, ctx.platform);
 	},
 	/**
 	 * Adapter close hook. Drains both the per-userId push registry AND
@@ -3417,16 +3454,7 @@ export const pushHooks = {
 		// push registry only. The stream-subscription bookkeeping path
 		// requires `ctx.platform` for `__onUnsubscribe` callbacks; without
 		// it, the safe behavior is "do what the original signature did."
-		const userId = _wsToPushUserId.get(ws);
-		if (userId == null) return;
-		_wsToPushUserId.delete(ws);
-		const entry = _pushRegistry.get(userId);
-		// push-registry invariant: if userId was tracked in _wsToPushUserId,
-		// the registry should still have an entry for that userId (possibly
-		// pointing at a different ws if the user reconnected on another
-		// device). Missing entry means an external mutation cleared it.
-		assert(entry !== undefined, 'realtime/push-registry.entry-tracked', { userIdLen: userId.length });
-		if (entry && entry.ws === ws) _pushRegistry.delete(userId);
+		_removePushEntry(ws);
 	}
 };
 
@@ -6907,6 +6935,9 @@ live.webhook = function webhook(topic, config) {
 			} catch {
 				event = false;
 			}
+			// `signatureIsValid(...) && JSON.parse(body)` and `ok ? event : null`
+			// say no without a throw. `undefined` goes on to transform.
+			if (event === false || event === null) return { status: 400, body: 'Verification failed' };
 
 			const mapped = await config.transform(event);
 			if (!mapped) return { status: 200, body: 'Ignored' };
@@ -6935,9 +6966,6 @@ live.webhook = function webhook(topic, config) {
  *
  * @param {...(Function | { authenticated?: boolean })} parts
  * @returns {Function}
-			// `signatureIsValid(...) && JSON.parse(body)` and `ok ? event : null`
-			// say no without a throw. `undefined` goes on to transform.
-			if (event === false || event === null) return { status: 400, body: 'Verification failed' };
  */
 export function guard(...parts) {
 	const fns = [];
@@ -9048,16 +9076,7 @@ export function close(ws, { platform, subscriptions }) {
 	// previously required wiring `pushHooks.close` separately. Idempotent
 	// against repeat calls - a second pass through finds the entry
 	// already removed.
-	const pushUserId = _wsToPushUserId.get(ws);
-	if (pushUserId != null) {
-		_wsToPushUserId.delete(ws);
-		const pushEntry = _pushRegistry.get(pushUserId);
-		// push-registry invariant: if userId was tracked in _wsToPushUserId,
-		// the registry should still have an entry for that userId. Missing
-		// entry means an external mutation cleared it.
-		assert(pushEntry !== undefined, 'realtime/push-registry.entry-tracked', { userIdLen: pushUserId.length });
-		if (pushEntry && pushEntry.ws === ws) _pushRegistry.delete(pushUserId);
-	}
+	_removePushEntry(ws);
 }
 
 /**

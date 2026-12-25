@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A live module that fails while it loads, for example because an environment variable is missing, no longer ends the server process with the first call to it. The caller gets `INTERNAL_ERROR`, and in production the error is reported once per function through `onError` or the console.
 
+- A user with several open tabs or devices can be reached with `live.push()` and `live.notify()` after the newest one closed. The connection opened before it takes over. Until now the user was unreachable (`NOT_FOUND`) until another connection was opened, and closing the older one logged a `realtime/push-registry.entry-tracked` assertion.
+
 - Batched publishes now update aggregates and relay to other instances once per event when subscribers need separate frames.
 
 - A bus whose `wrap()` returns no `publishBatched` now relays every `ctx.publish` event to other instances. Events that shared one frame used to stay on the instance that published them. Subscribers receive one frame per event with such a bus; give it a `publishBatched` to keep them in one frame.
