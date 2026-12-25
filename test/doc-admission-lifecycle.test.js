@@ -1,5 +1,5 @@
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import { live, configureForget, _prepareHmr, _restoreHmr, _resetCrdt } from '../src/server.js';
 import { _drainCrdtOnClose } from '../src/server/crdt.js';
@@ -179,6 +179,51 @@ it('stores what was edited while a reload had removed the shared store', async (
 	Y.applyUpdate(doc, admissionStore.state.bytes);
 	expect(doc.getMap('root').toJSON()).toEqual({ stored: true, local: true, after: true });
 	doc.destroy();
+});
+
+describe.each([['without a validator', {}], ['with a validator', { validate: () => true }]])('an edit whose view closes while its guard still decides, %s', (_kind, options) => {
+	it.each([
+		['is applied when the guard says yes', { late: true }, {}],
+		['is stopped when the guard says no', {}, { allowed: false }],
+		['is stopped when the connection loses write access meanwhile', {}, {
+			async meanwhile(test) {
+				test.answer = { read: true, write: false };
+				await read(test.board, test.writer, 23);
+			}
+		}],
+		['is stopped by an erasure', {}, {
+			async meanwhile(test) {
+				expect(await erase()).toMatchObject({ ok: true, surfaces: { crdtDocs: 1 } });
+				test.reader = client('next', test.writer.platform);
+				await read(test.board, test.reader, 24);
+			}
+		}],
+		['is stopped by a reload', {}, {
+			meanwhile(test) {
+				_prepareHmr();
+				test.board = test.declare();
+			}
+		}],
+		['is stopped by a closed socket', {}, { meanwhile(test) { _drainCrdtOnClose(test.writer.ws); } }]
+	])('%s', async (_name, left, { allowed = true, meanwhile }) => {
+		const writer = client('writer'), decision = Promise.withResolvers();
+		const test = { writer, reader: client('reader', writer.platform), answer: true, declare: () => live.doc({ topic, guard: () => test.answer, ...options }) };
+		test.board = test.declare();
+		const { board } = test;
+		await read(board, writer, 21);
+		await read(board, test.reader, 24);
+		test.answer = decision.promise;
+		const calls = [board.__docUpdate(writer, edit('late'), 21), board.__docClose(writer, 21)];
+		test.answer = true;
+		await meanwhile?.(test);
+		decision.resolve(allowed);
+		await Promise.allSettled(calls);
+		test.answer = true;
+		expect(await read(test.board, test.reader, 24)).toEqual(left);
+		// The view is closed: nothing it sends now counts.
+		await Promise.allSettled([test.board.__docUpdate(writer, edit('later'), 21)]);
+		expect(await read(test.board, test.reader, 24)).toEqual(left);
+	});
 });
 
 it('keeps an authorized write in flight when another writable mount joins the same socket', async () => {

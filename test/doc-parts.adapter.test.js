@@ -278,8 +278,13 @@ describe.runIf(cuts)('edits that are too large for one update together', () => {
 		expect((await reopened(base)).cards).toEqual(cards.toJSON());
 	}, 40_000);
 
-	it('still arrive when the view closes on the way', async () => {
-		const base = declare({ maxDocumentBytes: 4 << 20 });
+	const later = async () => { await sleep(20); return true; };
+	it.each([
+		['', {}],
+		[' and the guard takes a moment', { guard: later }],
+		[' and guard and validator decide', { guard: later, validate: () => true }]
+	])('still arrive when the view closes on the way%s', async (_name, options) => {
+		const base = declare({ maxDocumentBytes: 4 << 20, ...options });
 		// Keeps the document open.
 		const other = await mount(base, base + '#2');
 		const view = await mount(base), body = view.text('body');
@@ -349,8 +354,12 @@ describe.runIf(cuts)('one edit that is too large for an update', () => {
 	}, 40_000);
 });
 
-it('answers a sync only when the edits that the mount sent before are decided', async () => {
-	const base = declare({ validate: () => { busy(25); } });
+it.each(['a validator', 'a guard that takes a moment'])('answers a sync only when the edits that the mount sent before are decided, with %s', async (kind) => {
+	let guards = 0;
+	const base = declare(kind === 'a validator' ? { validate: () => { busy(25); } } : {
+		// Each sync asks twice. The twelve edits between the two take longer.
+		guard: () => { const slow = ++guards > 2 && guards < 15; return sleep(slow ? 100 : 5).then(() => true); }
+	});
 	const ws = new lossy.Native(server.wsUrl);
 	cleanups.push(() => ws.close());
 	const replies = new Map();

@@ -180,8 +180,9 @@ export const _crdtDecls = new Map();
  * `mounts` is the set of live mount ids (several client stores on one
  * connection can resolve to one document); the slot holds exactly one
  * authority reference and one subscription until the LAST mount closes.
- * `deciding` holds the decision on the last edit that each mount has queued.
- * @type {WeakMap<any, Map<string, { rec: any, name: string, generation: { refs: number }, mounts: Set<number>, resyncing?: Set<number>, refused?: Map<number, LiveError>, early?: Map<number, number>, deciding?: Map<number, Promise<void>> }>>}
+ * `deciding` holds the decision on the last edit that each mount has queued,
+ * `guarding` the edits outside the queue that wait for their guard.
+ * @type {WeakMap<any, Map<string, { rec: any, name: string, generation: { refs: number }, mounts: Set<number>, resyncing?: Set<number>, refused?: Map<number, LiveError>, early?: Map<number, number>, deciding?: Map<number, Promise<void>>, guarding?: Map<number, Set<Promise<void>>> }>>}
  */
 const _crdtWsDocs = new WeakMap();
 /** @typedef {{ count: number, current: number, version: number, config: any }} CrdtSyncReservation */
@@ -1156,6 +1157,28 @@ function _queueDocUpdate(ctx, rec, name, bytes, mountId, owner, held) {
 	return edit;
 }
 
+/**
+ * Note an edit that waits for its guard until it is decided.
+ * @param {{ guarding?: Map<number, Set<Promise<void>>> }} held @param {number} mountId @param {Promise<void>} edit
+ */
+function _holdDocEdit(held, mountId, edit) {
+	const guarding = held.guarding ??= new Map(), edits = guarding.get(mountId) ?? new Set();
+	guarding.set(mountId, edits.add(edit));
+	const decided = () => { edits.delete(edit); };
+	edit.then(decided, decided);
+}
+
+/**
+ * Settles once every edit that a mount has sent so far is decided.
+ * @param {{ deciding?: Map<number, Promise<void>>, guarding?: Map<number, Set<Promise<void>>> } | undefined} held
+ * @param {number} mountId
+ * @returns {Promise<unknown> | undefined} undefined when none waits
+ */
+function _docEditsDecided(held, mountId) {
+	const edits = held?.guarding?.get(mountId), queued = held?.deciding?.get(mountId);
+	return edits?.size ? Promise.allSettled([...edits, queued]) : queued;
+}
+
 /** @param {any} ctx @param {any} rec @param {string} name @param {any} edit @param {LiveError} error @param {boolean} again */
 function _dropDocEdit(ctx, rec, name, edit, error, again) {
 	decideDocEdit(rec, name, edit, false);
@@ -1622,7 +1645,7 @@ export function _crdtRegister(kind, config) {
 			assertCurrent();
 			// The answer tells the mount which of its edits the document has, so
 			// those it has sent before are decided first.
-			const deciding = heldAtStart?.deciding?.get(mountId);
+			const deciding = _docEditsDecided(heldAtStart, mountId);
 			if (deciding) {
 				await deciding;
 				assertCurrent();
@@ -1862,7 +1885,19 @@ export function _crdtRegister(kind, config) {
 		}
 	});
 
-	docExport.__docUpdate = live.volatile(async (ctx, ...args) => {
+	docExport.__docUpdate = live.volatile((ctx, ...args) => {
+		/** @type {{ held: { guarding?: Map<number, Set<Promise<void>>> } | null }} */
+		const waits = { held: null };
+		const done = updateDoc(ctx, args, waits);
+		if (waits.held) _holdDocEdit(waits.held, args[argCount + 1], done);
+		return done;
+	});
+
+	/**
+	 * @param {any} ctx @param {any[]} args
+	 * @param {{ held: any }} waits gets what the connection holds of the document when the edit waits for its guard
+	 */
+	async function updateDoc(ctx, args, waits) {
 		const roomArgs = args.slice(0, argCount);
 		const bytes = args[argCount];
 		const mountId = args[argCount + 1];
@@ -1913,6 +1948,8 @@ export function _crdtRegister(kind, config) {
 					let value = result;
 					if (result && typeof result.then === 'function') {
 						signal = ctx.abortSignal;
+						// A queued edit is noted already.
+						if (!edit && mounts?.has(mountId)) waits.held = held;
 						value = await result;
 					}
 					if (typeof value === 'boolean') allowed = value;
@@ -2006,7 +2043,7 @@ export function _crdtRegister(kind, config) {
 		if (crdt && typeof crdt.relayUpdate === 'function') {
 			crdt.relayUpdate(_relayKey(rec, name), name, _clusterBytes(crdt, out));
 		}
-	});
+	}
 
 	// Admission refused a one-way update before it ran. The mount has to hear
 	// of it, or later edits build on one the server never saw. The topic
@@ -2045,10 +2082,17 @@ export function _crdtRegister(kind, config) {
 			if (pending && !_hasCrdtSyncOwner(ctx.ws, key, _crdtCurrentConfigs.get(declKey))) _unsubscribeCrdtTopic(ctx, rec, name);
 			return;
 		}
+		// What the page sent before it closed the view is decided first.
+		const deciding = _docEditsDecided(held, mountId);
+		if (deciding) {
+			await deciding;
+			if (docs.get(key) !== held) return;
+		}
 		held.mounts.delete(mountId);
 		held.refused?.delete(mountId);
 		held.early?.delete(mountId);
 		held.deciding?.delete(mountId);
+		held.guarding?.delete(mountId);
 		// Other stores on this connection still mount the document: keep the
 		// subscription, the authorization, and the reference.
 		if (held.mounts.size > 0) return;

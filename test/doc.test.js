@@ -722,22 +722,24 @@ describe('live.doc update path', () => {
 		expect(beforeExecute).toHaveBeenCalledWith(ws, target.path, ['r1', bytes, 3]);
 		expect(rt.calls.apply).toEqual([{ topic: topic('r1'), bytes }]);
 
-		// Closing just one mount while its guard waits must stop that write.
+		// The guard decides on what a mount sent before it closed. What it sends later does not count.
 		const waiting = Promise.withResolvers();
 		gate = waiting.promise;
 		const route = (mountId) => ingress.route(ws, target, { mountId, bytes }, platform);
 		route(3);
 		await vi.advanceTimersByTimeAsync(1);
 		await fire(ws, platform, name + '/board/__doc/close', ['r1', 3]);
+		expect(rt.calls.apply).toHaveLength(1);
 		waiting.resolve(true);
 		gate = true;
 		await vi.advanceTimersByTimeAsync(1);
+		expect(rt.calls.apply).toHaveLength(2);
 		route(3);
 		await vi.advanceTimersByTimeAsync(1);
-		expect(rt.calls.apply).toHaveLength(1);
+		expect(rt.calls.apply).toHaveLength(2);
 		route(4);
 		await vi.advanceTimersByTimeAsync(1);
-		expect(rt.calls.apply).toHaveLength(2);
+		expect(rt.calls.apply).toHaveLength(3);
 		const replacement = vi.fn();
 		__register(target.path, live.volatile(replacement), name);
 		route(4);
