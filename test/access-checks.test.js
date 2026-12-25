@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { live, guard, LiveError, message, close, unsubscribe, onError, __register, __registerGuard, __directCall } from '../server.js';
 import { createTestEnv } from '../test.js';
@@ -196,6 +197,23 @@ describe('live.webhook() on a real server', () => {
 		expect(await deliver(signed(true))).toEqual({ status: 200, seen: [{ id: 1 }], received: 1 });
 		for (const event of [undefined, true, 0, '']) {
 			expect(await deliver(() => event)).toEqual({ status: 200, seen: [event], received: 1 });
+		}
+	});
+});
+
+describe('the upgrade hooks of the README', () => {
+	const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+	const hooks = [...readme.matchAll(/^export ((?:async )?function upgrade\([^)]*\) \{[\s\S]*?(?:\n\}|\}$))/gm)].map((match) => match[1]);
+	const requests = [{ cookies: {}, url: '/ws' }, { cookies: { session_id: 'made-up' }, url: '/ws' }, { cookies: {}, url: '/ws?token=made-up' }];
+	const run = (code, lookup, request) => new Function('validateSession', 'validateToken', 'return ' + code)(lookup, lookup)(request);
+
+	it('refuse whoever the lookup does not know, and give a session its id', async () => {
+		expect(hooks.length).toBe(7);
+		for (const code of hooks) {
+			for (const nobody of [() => null, () => undefined, async () => null, async () => undefined]) {
+				for (const request of requests) expect(await run(code, nobody, request), code).toBe(false);
+			}
+			expect(await run(code, async () => ({ userId: 'u1', name: 'Ann' }), requests[1])).toEqual({ id: 'u1', name: 'Ann' });
 		}
 	});
 });
