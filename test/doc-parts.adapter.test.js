@@ -5,7 +5,7 @@
 // client connection, real document channel, compiled document runes, and the
 // real server on a real socket.
 
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -17,7 +17,7 @@ const lossy = installLossyWebSocket();
 const { createTestServer } = await import('svelte-adapter-uws/testing');
 const { connect } = await import('svelte-adapter-uws/client');
 const { createCrdtChannel } = await import('svelte-adapter-uws/plugins/crdt/channel');
-const { live, LiveError, realtime, __register, _prepareHmr, _resetCrdt } = await import('../src/server.js');
+const { live, LiveError, realtime, __register, _prepareHmr, _resetCrdt, _setCrdtRuntime } = await import('../src/server.js');
 const { __rpc, status } = await import('../src/client.js');
 
 const sources = resolve(import.meta.dirname, '../src');
@@ -466,4 +466,19 @@ describe.runIf(cuts)('a document that takes long to build from one update', () =
 		expect(await reopened(base)).toEqual(read(last));
 		expect(read(last).cards).toEqual({ first: 1, 'after 1': 1, 'after 2': 2, 'after 3': 3 });
 	}, 60_000);
+
+	it('comes to a validator as one update when the adapter has another copy of yjs', async () => {
+		const book = guestbook(), snapshot = Y.encodeStateAsUpdate(book);
+		const [codec, replica] = await Promise.all(['', '/replica'].map((entry) => import('svelte-adapter-uws/plugins/crdt' + entry)));
+		// What the adapter does with a document of another copy, before it changes anything.
+		const applySyncAnswer = vi.fn(() => { throw new TypeError('crdt: applySyncAnswer needs a Y.Doc of the yjs that svelte-adapter-uws uses'); });
+		const checked = [];
+		_setCrdtRuntime({ ...codec, ...replica, documentBudget: true, applySyncAnswer });
+		try {
+			const view = await mount(declare({ persist: { load: () => snapshot }, validate: (_ctx, doc) => { checked.push(read(doc)); } }));
+			expect(mine(view)).toEqual(read(book));
+		} finally { _setCrdtRuntime(null); }
+		expect(applySyncAnswer).toHaveBeenCalledOnce();
+		expect(checked).toEqual([read(book)]);
+	}, 40_000);
 });
