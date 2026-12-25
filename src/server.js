@@ -1633,6 +1633,29 @@ function _propagateWrapperPath(fn, path) {
 /** The route name for what runs when a subscriber leaves. @param {any} fn */
 const _leavePath = (fn) => (fn.__routePath === undefined ? undefined : fn.__routePath + '//unsubscribe');
 
+/** Paths already named by the warning below. @type {Set<string>} */
+const _jobRouteWarned = new Set();
+
+/**
+ * A cron job or an effect runs on its schedule or on a publish, never as a
+ * call. `live.deprecate()` and `live.public()` return the job itself, so an
+ * export such as `live.deprecate(importedJob)` reaches the registry as if it
+ * were a route. It gets none; only `live(job)` makes a job callable.
+ * @param {string} path
+ * @param {any} fn
+ * @returns {boolean}
+ */
+function _isJobNotRoute(path, fn) {
+	if ((fn.__isCron !== true && fn.__isEffect !== true) || fn.__isLive === true) return false;
+	if (_IS_DEV && !_jobRouteWarned.has(path) && _jobRouteWarned.size < 64) {
+		_jobRouteWarned.add(path);
+		console.warn('[svelte-realtime] "' + path + '" exports ' + (fn.__isCron ? 'a cron job' : 'an effect') +
+			' through live.deprecate() or live.public(). Such an export cannot be called from a page. ' +
+			'To make the job callable on purpose, export live(job).\n  See: https://svti.me/cron');
+	}
+	return true;
+}
+
 /**
  * Register a live function in the registry.
  * Called by the Vite-generated registry module.
@@ -1642,7 +1665,10 @@ const _leavePath = (fn) => (fn.__routePath === undefined ? undefined : fn.__rout
  * @param {string} [modulePath] - Explicit module path for guard resolution (used by room sub-handlers)
  */
 export function __register(path, fn, modulePath) {
-	if (!/** @type {any} */ (fn).__lazy) _assertGateRoute(fn);
+	if (!/** @type {any} */ (fn).__lazy) {
+		_assertGateRoute(fn);
+		if (_isJobNotRoute(path, fn)) return;
+	}
 	state.registrationRevision++;
 	if (/** @type {any} */ (fn).__lazy) _keepLoaded(registry.get(path), fn);
 	else _replaceStreamProjection(path, registry.get(path), fn);
@@ -1710,7 +1736,7 @@ async function _resolveRegistryEntry(path, bypassHmrBarrier = false) {
 	if (registry.get(path) !== entry) return _resolveRegistryEntry(path, bypassHmrBarrier);
 	// The module still fails to load: serve the loaded entry, keep the loader.
 	if (fallback) { _registerStreamProjection(fn); return fn; }
-	if (!fn) {
+	if (!fn || _isJobNotRoute(path, fn)) {
 		registry.delete(path);
 		return null;
 	}
