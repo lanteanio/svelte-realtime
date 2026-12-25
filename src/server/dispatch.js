@@ -15,7 +15,7 @@ import { reportObserverFailure } from './runtime-failure.js';
 import { _serializationError, _reportUnserializableResponse } from './response-serialize.js';
 import { _bindResponseFence, _fenceResponse, _responseFenceFailure } from './response-fence.js';
 import { _subscribeTracked } from './membership.js';
-import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, TENANT_GUARD_REQUIRED, TENANT_GUARD_CLIENT_MESSAGE } from './subscribe-gate.js';
+import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, TENANT_GUARD_REQUIRED, TENANT_GUARD_CLIENT_MESSAGE, _subscribeAnswer } from './subscribe-gate.js';
 import { copyErrorIssues, copyErrorMetadata } from '../shared/error-metadata.js';
 import { _IS_DEV } from './env.js';
 import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './validate.js';
@@ -1873,7 +1873,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			for (;;) {
 				const releases = _streamReleaseGeneration(ws);
 				if (ctx.tenantId || (_isTenancyEnabled() && isShared)) _guard = _beginGuardedSubscribe(ws, topic);
-				_subscribeDenial = await platform.subscribe(ws, topic);
+				_subscribeDenial = _subscribeAnswer(await platform.subscribe(ws, topic));
 				if (!_subscribeDenial && _closedWs.has(ws)) _subscribeDenial = 'CONNECTION_CLOSED';
 				if (_subscribeDenial || _streamReleaseGeneration(ws) === releases || state.registrationRevision !== registrationRevision) break;
 				if (_guard) {

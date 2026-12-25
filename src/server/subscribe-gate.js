@@ -213,6 +213,17 @@ export function _beginGuardedSubscribe(ws, topic) {
 }
 
 /**
+ * Read what `platform.subscribe()` answered: null when the socket was
+ * subscribed, the reason when the application's subscribe hook refused. A hook
+ * may refuse with an empty string. That refusal gets a code here, so that no
+ * reader takes it for a grant.
+ * @template T
+ * @param {T} answer
+ * @returns {T | 'FORBIDDEN'}
+ */
+export const _subscribeAnswer = (answer) => (/** @type {any} */ (answer) === '' ? 'FORBIDDEN' : answer);
+
+/**
  * End a server-side subscribe started with `_beginGuardedSubscribe`. Returns
  * the refusal code when the subscribe was admitted (`denial` is empty) but the
  * hooks from `realtime()` never allowed the topic; a subscribe the adapter
