@@ -19,7 +19,7 @@
  * assigned to a plain object. Frozen so a contributor cannot add a
  * "safe" key here later without thinking about the implication.
  */
-export const PROTO_POLLUTION_KEYS = Object.freeze(['__proto__', 'constructor', 'prototype']);
+export const PROTO_POLLUTION_KEYS = /* @__PURE__ */ Object.freeze(['__proto__', 'constructor', 'prototype']);
 
 /**
  * Copy own enumerable properties from `src` into `dst`, skipping
@@ -41,7 +41,7 @@ export function safeAssign(dst, src) {
 	return dst;
 }
 
-const hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+const hasOwn = /* @__PURE__ */ Function.prototype.call.bind(Object.prototype.hasOwnProperty);
 const getProto = Object.getPrototypeOf;
 const getDesc = Object.getOwnPropertyDescriptor;
 const objProto = Object.prototype;

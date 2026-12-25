@@ -156,7 +156,7 @@ function _serializeArgs(args, path) {
  * @param {{ timeout?: number }} [defaults]
  * @returns {((...args: any[]) => Promise<any>) & { fresh: (...args: any[]) => Promise<any>, with: (opts: { idempotencyKey?: string, timeout?: number }) => (...args: any[]) => Promise<any> }}
  */
-export function __rpc(path, defaults) {
+/* @__NO_SIDE_EFFECTS__ */ export function __rpc(path, defaults) {
 	const textPrefix = '{"rpc":' + JSON.stringify(path) + ',"id":';
 	function rpcCall(...args) {
 		let serialized;
@@ -684,7 +684,7 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
  * @param {{ timeout?: number }} [defaults] - the function's declared budget
  * @returns {(buffer: ArrayBuffer, ...args: any[]) => Promise<any>}
  */
-export function __binaryRpc(path, defaults) {
+/* @__NO_SIDE_EFFECTS__ */ export function __binaryRpc(path, defaults) {
 	return function binaryRpcCall(buffer, ...args) {
 		let serialized;
 		try {

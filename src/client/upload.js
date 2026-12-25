@@ -886,7 +886,7 @@ class UploadHandle {
  * @param {{ timeout?: number }} [defaults]
  * @returns {(source: any, ...args: any[]) => UploadHandle}
  */
-export function __upload(path, defaults) {
+/* @__NO_SIDE_EFFECTS__ */ export function __upload(path, defaults) {
 	return function uploadCall(source, ...args) {
 		// The chunk-0 header, and with it the payload size that keeps every
 		// frame within the adapter's maxPayloadLength, is chosen at start

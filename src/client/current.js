@@ -4,8 +4,8 @@ import * as stores from 'svelte/store';
 import { microtask } from '../client-runtime.js';
 
 /** Realtime sources expose cached snapshots to projections without a wire subscription. */
-const snapshots = new WeakMap();
-const ssrSnapshot = Symbol.for('svelte-realtime.ssr-snapshot');
+const snapshots = /* @__PURE__ */ new WeakMap();
+const ssrSnapshot = /* @__PURE__ */ Symbol.for('svelte-realtime.ssr-snapshot');
 
 /** @param {any} store */
 export function _hasCurrent(store) { return snapshots.has(store); }

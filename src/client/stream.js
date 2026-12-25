@@ -23,7 +23,7 @@ const _NO_OPTIMISTIC_KEY = /* @__PURE__ */ Symbol('no optimistic key');
 // its answer. A page request (`loadMore`) subscribes the socket again too,
 // and holds the stream's topic until it is answered.
 /** @type {Map<string, { count: number, listeners: number, release: (() => void) | null }>} managed adapter refs */
-const _managedTopicRefs = new Map();
+const _managedTopicRefs = /* @__PURE__ */ new Map();
 
 /** @type {number} Live stream subscribes on the wire whose topic the server has not named yet */
 let _unnamedSubscribes = 0;
@@ -685,7 +685,7 @@ const _CURSOR_BATCH_MAX = 256;
 const _CURSOR_BATCH_MS = 100;
 
 /** @type {Set<() => void>} */
-const _visibilityWaiters = new Set();
+const _visibilityWaiters = /* @__PURE__ */ new Set();
 /** @type {Document | null} */
 let _visibilityDoc = null;
 
@@ -829,16 +829,16 @@ function _flushSubscribeBatch(deferred) {
 }
 
 /** @type {Map<string, { store: any, refCount: number }>} */
-const _streamCache = new Map();
+const _streamCache = /* @__PURE__ */ new Map();
 
 /** Hard cap on cached stream instances to prevent memory exhaustion */
 const _STREAM_CACHE_MAX = 1000;
 
 /** Overflow dedupe for currently-live stores that couldn't fit in the main cache */
-const _streamOverflow = new Map();
+const _streamOverflow = /* @__PURE__ */ new Map();
 
 /** Set of cache keys with zero refCount, for O(1) eviction instead of full scan */
-const _evictable = new Set();
+const _evictable = /* @__PURE__ */ new Set();
 
 /**
  * Create a reactive stream store for a given path.
@@ -852,7 +852,7 @@ const _evictable = new Set();
  * @param {boolean} [isDynamic] - If true, returns a function that accepts args
  * @returns {import('svelte/store').Readable<any> | ((...args: any[]) => import('svelte/store').Readable<any>)}
  */
-export function __stream(path, options, isDynamic) {
+/* @__NO_SIDE_EFFECTS__ */ export function __stream(path, options, isDynamic) {
 	if (isDynamic) {
 		// Escape control characters once so a path cannot end inside an argument tag.
 		const prefix = JSON.stringify(path).slice(1, -1);

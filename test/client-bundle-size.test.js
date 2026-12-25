@@ -117,6 +117,30 @@ export const status = live.public(() => 2);`);
 		}
 	});
 
+	it('leaves the streams of a live file out of a page that only calls its functions', async () => {
+		const folder = mkdtempSync(join(tmpdir(), 'realtime-generated-mixed-'));
+		try {
+			writeFileSync(join(folder, 'orders.js'), `// realtime-allow-public
+export const create = live.public(() => 1);
+export const orders = live.stream('orders', () => []);
+export const byCustomer = live.stream((ctx, id) => 'orders:' + id, () => []);
+export const photo = live.upload(() => 1);
+export const board = live.room({ topic: (ctx, id) => 'board:' + id, init: () => [], actions: { move: () => {} } });`);
+			writeFileSync(join(folder, 'plain.js'), "// realtime-allow-public\nexport const create = live.public(() => 1);");
+			const page = (file, code) => {
+				const stubs = _generateClientStubs(join(folder, file), 'orders', 'src/live').replaceAll('svelte-realtime/client', '#/client.js');
+				writeFileSync(join(folder, 'stubs-' + file), stubs.replaceAll('#/', join(root, 'src').split(sep).join('/') + '/'));
+				return measure(code + ` from '${join(folder, 'stubs-' + file).split(sep).join('/')}';`, true);
+			};
+			const [only, call, stream] = [await page('plain.js', 'export { create }'), await page('orders.js', 'export { create }'), await page('orders.js', 'export { create, orders }')];
+			// What stays is a table or a number that no longer has a reader.
+			expect(call.brotli - only.brotli).toBeLessThan(100);
+			expect(stream.brotli - only.brotli).toBeGreaterThan(15_000);
+		} finally {
+			rmSync(folder, { recursive: true, force: true });
+		}
+	});
+
 	it('leaves store tracking out of a client that calls only an RPC', async () => {
 		const result = await measure("import { __rpc } from '#/client.js'; export const ping = __rpc('chat/ping');", true);
 		expect(result.modules).toContain('src/client/rpc.js');
