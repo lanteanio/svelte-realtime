@@ -1,9 +1,9 @@
-import { mergeConfig, resolveConfig } from 'vite';
+import { createServer as createViteServer, mergeConfig, resolveConfig } from 'vite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import realtime from '../src/vite.js';
 import { _setViteLoaderForTest } from '../src/vite/plugin.js';
@@ -37,6 +37,14 @@ function server(modern = true) {
 		listeners, graph, load, changed, registry, runtime
 	};
 	return s;
+}
+/** Vite 5 from its fixture, or undefined when that is not installed. */
+async function installedVite5() {
+	const path = fileURLToPath(new URL('fixtures/kit2-vite5/node_modules/vite/dist/node/index.js', import.meta.url));
+	if (process.env.REALTIME_REQUIRE_VITE5 === '1') {
+		expect(existsSync(path), 'REALTIME_REQUIRE_VITE5=1 requires test/fixtures/kit2-vite5 dependencies to be installed').toBe(true);
+	}
+	return existsSync(path) ? import(pathToFileURL(path).href) : undefined;
 }
 function emitWatched(s, event, file) {
 	return Promise.all(s.watcher.on.mock.calls.filter(([name]) => name === event).map(([, listener]) => listener(file)));
@@ -216,16 +224,9 @@ describe('development server runtime configuration', () => {
 		expect(logger.warnOnce).not.toHaveBeenCalled();
 	});
 	it('resolves real Vite configs for true, string list, and RegExp noExternal rules', async () => {
-		const packageRoot = fileURLToPath(new URL('../', import.meta.url));
-		const vite5Path = join(packageRoot, 'test/fixtures/kit2-vite5/node_modules/vite/dist/node/index.js');
 		const engines = [{ label: 'vite6+', resolve: resolveConfig, viteMod: null }];
-		if (process.env.REALTIME_REQUIRE_VITE5 === '1') {
-			expect(existsSync(vite5Path), 'REALTIME_REQUIRE_VITE5=1 requires test/fixtures/kit2-vite5 dependencies to be installed').toBe(true);
-		}
-		if (existsSync(vite5Path)) {
-			const vite5 = await import(pathToFileURL(vite5Path).href);
-			engines.push({ label: 'vite5', resolve: vite5.resolveConfig, viteMod: vite5 });
-		}
+		const vite5 = await installedVite5();
+		if (vite5) engines.push({ label: 'vite5', resolve: vite5.resolveConfig, viteMod: vite5 });
 		const cases = [
 			['true', true, true],
 			['string list matching', ['svelte-realtime'], true],
@@ -295,6 +296,46 @@ describe('development server runtime configuration', () => {
 });
 
 describe('SvelteKit development module loading', () => {
+	it('gives live files that import each other all exports of the other file', async () => {
+		root = mkdtempSync(join(tmpdir(), 'realtime-kit-cycle-'));
+		for (const [name, text] of Object.entries({
+			'src/live/boards.ts': `import { MAX_CARDS } from '$live/cards';
+export const MAX_BOARDS = 3, { rows: MAX_ROWS } = { rows: 4 };
+export function isFull(cards: number) { return cards >= MAX_CARDS; }
+const width = 5;
+export { width as MAX_WIDTH };
+export { MAX_USERS } from '../lib/users.js';
+export * from '#lib/columns.js';
+export type Board = { id: string };
+export type * from '../lib/board';
+`,
+			'src/live/cards.js': `import * as boards from '$live/boards';
+import { MAX_BOARDS } from '$live/boards';
+export const MAX_CARDS = 8;
+export const limits = () => [MAX_BOARDS, boards.MAX_ROWS, boards.MAX_WIDTH, boards.MAX_USERS, boards.MAX_COLUMNS, boards.MAX_COLORS, boards.isFull(8)];
+`,
+			'src/lib/users.js': 'export const MAX_USERS = 6;\n',
+			'package.json': '{"type":"module","imports":{"#lib/*":"./src/lib/*"}}',
+			'src/lib/columns.js': "export * from './colors.js';\nexport const MAX_COLUMNS = 7;\n",
+			'src/lib/colors.js': "export * from './columns.js';\nexport const MAX_COLORS = 9;\n",
+			// The route is the first that loads them, so boards.ts waits for cards.js.
+			'src/routes/+server.js': "import '$live/boards';\nexport { limits } from '../live/cards.js';\n"
+		})) {
+			mkdirSync(dirname(join(root, name)), { recursive: true });
+			writeFileSync(join(root, name), text);
+		}
+		const vite5 = await installedVite5();
+		for (const [label, start] of [['installed Vite', createViteServer], ...(vite5 ? [['Vite 5', vite5.createServer]] : [])]) {
+			const dev = await start({ root, configFile: false, logLevel: 'silent', server: { middlewareMode: true, hmr: false, watch: null }, plugins: [realtime({ typedImports: false, devtools: false })] });
+			try {
+				const { limits } = await dev.ssrLoadModule('/src/routes/+server.js');
+				expect(limits(), label).toEqual([3, 4, 5, 6, 7, 9, true]);
+			} finally {
+				await dev.close();
+			}
+		}
+	});
+
 	it('runs the last working cron while a changed module cannot be loaded', async () => {
 		const p = plugin();
 		writeFileSync(join(root, 'src/live/jobs.js'), "import { live } from 'svelte-realtime/server';\nexport const tick = live.cron('* * * * * *', 'clock', () => 1);\n");

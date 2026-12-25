@@ -42,7 +42,7 @@ A `live()` function, an upload or a binary function runs with `ctx`, middleware 
 
 | Where it is called | What happens |
 | --- | --- |
-| `load` in `+page.js` or `+page.server.js`, a form action, `+server.js`, `hooks.server.js` | The call rejects with an error that names the function. An awaited call in `load` answers with status 500. |
+| `load` in `+page.js` or `+page.server.js`, a form action, `+server.js`, `hooks.server.js` | The call rejects with an error that names the function. An awaited call in `load` answers with status 500. `.send()` and `.fireAndForget()` have no answer: the log names the function. |
 | A component while its page is rendered: the top of the script, an async function called there, or `{#await list()}` | The call gets no answer on the server. The page is sent in its waiting state, and the browser makes the call. The same holds for a helper module that makes the call while it is loaded. The log names the page and the function once. |
 | `await list()` at the top of a component or in its markup, with Svelte's `experimental.async` | The page waits for the answer and is never sent. Put the call in a `<svelte:boundary>` with a `pending` snippet, which the server renders instead. |
 | An event handler, `onMount`, or behind `browser` from `$app/environment` | Runs in the browser as before. |
@@ -55,7 +55,7 @@ Look for the line `was called while the server rendered` in the log after an upg
 
 Before SvelteKit 2.56, a call from a helper module cannot be told from one of a component. It gets no answer, so a `load` that awaits it through such a helper does not finish. Import from `$live/...` in the route file itself, or update SvelteKit.
 
-Constants, helpers and `live.webhook` handlers of a live file can be imported on the server as before. Server code and tests that call a handler with a `ctx` of their own import the file by its path, such as `../src/live/chat.js`.
+Constants, helpers and `live.webhook` handlers of a live file can be imported on the server as before. A live file that uses a live function of another one, for example inside `live.rateLimit()`, imports it by its path, such as `./orders.js`; the `_guard` of that file does not run then. Server code and tests that call a handler with a `ctx` of their own import the file by its path, such as `../src/live/chat.js`. To replace a live file in a test, [mock it](testing.md#replace-a-live-file).
 
 ## Dynamic streams
 

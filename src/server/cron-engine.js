@@ -12,7 +12,7 @@ import { _projectAndRedactOrDrop, REDACT_DROP, UNSEQUENCED } from './publish-hel
 import { _setBus } from './bus.js';
 import { CALL_PATH } from './registration.js';
 import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
-import { _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
+import { _afterInit, _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { _assertPlainOption, _plainValue } from './plain-value.js';
@@ -493,7 +493,7 @@ export async function _tickCron(_at, epoch) {
 	if (_isShuttingDown() || (epoch !== undefined && epoch !== _cronEpoch)) return;
 	if (!_isLazyResolved()) {
 		try {
-			await _resolveAllLazy();
+			await _afterInit(_resolveAllLazy);
 		} catch (err) {
 			if (state.serverErrorHandler) {
 				try { state.serverErrorHandler('*', err); } catch { /* observer-only */ }

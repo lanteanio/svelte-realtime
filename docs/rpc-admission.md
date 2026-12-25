@@ -81,7 +81,7 @@ A file of live functions is imported at the first call to one of them. Until the
 The top level of a file may never finish, for example when it has an `await` on a database that does not answer. Its callers then get `OVERLOADED` or their own timeout.
 
 - A file with plain live functions holds up only the calls to its own functions.
-- A file that declares a cron job, effect, webhook, aggregate, derived stream, room or `piiRedact`, or that calls `live.middleware()`, `live.rateLimits()` or `live.admission()`, loads before the first call. Every call waits for it, under the same limits. After a minute the log names the file.
+- A file that declares a cron job, effect, webhook, aggregate, derived stream, room or `piiRedact`, or that calls `live.middleware()`, `live.rateLimits()` or `live.admission()`, loads before the first call. Every call waits for it, under the same limits. While the `init` hook of a build still runs, calls wait for its end too if a file has `piiRedact` or one of these three calls, for at most 30 seconds from the start. That needs an `init` declared in `src/hooks.ws.js` itself, and includes requests that `init` makes to its own server. After a minute the log names the file.
 
 ## What counts
 

@@ -5,7 +5,7 @@ import { VIRTUAL_PREFIX } from './constants.js';
 export const KIT_SERVER = '@sveltejs/kit/internal/server';
 
 /** Suffixes that tell the generated module of a live file who imports it on the server. */
-export const SERVER_VARIANTS = ['?component', '?server'];
+export const SERVER_VARIANTS = ['?component', '?server', '?live'];
 
 /** Files that SvelteKit runs only outside a page render, wherever they are. */
 const SERVER_FILE = /\/\+(?:page|layout|server)(?:\.server)?\.[cm]?[jt]s$|\.(?:server|remote)\.[cm]?[jt]s$/;
@@ -14,8 +14,8 @@ const SERVER_PATH = /^(?:hooks(?:\.(?:server|client|ws))?\.[cm]?[jt]s$|lib\/serv
 
 /**
  * The variant of a live module for a server file that imports it. A component
- * only runs in a render, a route or hook file never does. Any other module may
- * serve both and gets no suffix.
+ * only runs in a render, a route, a hook or another live file never does. Any
+ * other module may serve both and gets no suffix.
  * @param {string | undefined} importer
  * @param {string} srcDir - with forward slashes
  * @param {string} liveDir - with forward slashes
@@ -24,8 +24,9 @@ export function _serverVariant(importer, srcDir, liveDir) {
 	if (!importer || importer.startsWith(VIRTUAL_PREFIX)) return '';
 	const file = importer.split('?')[0].replaceAll('\\', '/');
 	if (file.endsWith('.svelte')) return '?component';
+	if (file.startsWith(liveDir + '/')) return '?live';
 	const inSrc = file.startsWith(srcDir + '/') && SERVER_PATH.test(file.slice(srcDir.length + 1));
-	return SERVER_FILE.test(file) || inSrc || file.startsWith(liveDir + '/') ? '?server' : '';
+	return SERVER_FILE.test(file) || inSrc ? '?server' : '';
 }
 
 /**
@@ -43,7 +44,9 @@ export function _serverVariant(importer, srcDir, liveDir) {
  * store is private, so nothing here relies on it: without the module, the
  * function or the flag, a call that may belong to a render stays open too.
  * So does one without a request, because SvelteKit loads the modules of a page
- * outside of it, and a module may make the call at its top.
+ * outside of it, and a module may make the call at its top. Under Vitest there
+ * is no SvelteKit around the call, so it is refused unless a component renders:
+ * a test should fail with the reason and not run into its timeout.
  * @param {{ major: number, minor: number } | null} kit - the installed SvelteKit, or null when it has no KIT_SERVER
  */
 export function _generateServerCalls(kit) {
@@ -52,18 +55,23 @@ export function _generateServerCalls(kit) {
 ${store ? `import * as kit from ${JSON.stringify(KIT_SERVER)};` : 'const kit = {};'}
 const currentRequest = kit.try_get_request_store;
 const told = new Set();
+const cures = {
+  live: "In another live file, import it by its path, such as './orders.js'. The _guard of its own file does not run then, so check the user where you use it.\\n  See: https://svti.me/ssr",
+  test: "In a test, import the live file by its path to call the function, or replace it with vi.mock.\\n  See: https://svti.me/ssr"
+};
 const cure = "Call it in the browser (in a handler, in onMount, or behind browser from $app/environment), read a stream with .load(platform, { user }), or move what both sides need to src/lib/server.\\n  See: https://svti.me/ssr";
 
 const inComponent = () => {
   try { getAllContexts(); return true; } catch { return false; }
 };
 
-const inRender = (from, request) => {
+// Whether a page renders: true, false, or null when nothing can tell.
+const rendering = (from, request) => {
   if (from === 'component') return true;
   const state = request?.state;
   if (state?.is_in_remote_query || state?.is_in_remote_prerender) return false;
   if (inComponent()) return true;
-  if (!currentRequest || !request || (state && state.is_in_render === undefined)) return from !== 'server';
+  if (!currentRequest || !request || (state && state.is_in_render === undefined)) return from === '' ? null : false;
   return state?.is_in_render === true;
 };
 
@@ -74,7 +82,7 @@ const pageOf = (request) => {
 export const refuse = (path, from) => {
   const call = () => {
     const request = currentRequest?.();
-    if (inRender(from, request)) {
+    if (rendering(from, request) !== false) {
       const page = pageOf(request);
       const key = path + ' ' + page;
       if (!told.has(key)) {
@@ -83,7 +91,7 @@ export const refuse = (path, from) => {
       }
       return new Promise(() => {});
     }
-    const error = new Error("[svelte-realtime] '" + path + "' was called on the server, where no middleware and no guard would run. " + cure);
+    const error = new Error("[svelte-realtime] '" + path + "' was called on the server, where no middleware and no guard would run. " + (cures[from] ?? cure));
     console.error(error.message);
     const answer = Promise.reject(error);
     answer.catch(() => {}); // A call that nobody awaits must not end the server.
@@ -91,7 +99,10 @@ export const refuse = (path, from) => {
   };
   call.fresh = call;
   call.with = () => call;
-  call.send = call.fireAndForget = () => {};
+  // The browser sends it once the page is there. Elsewhere nobody would.
+  call.send = call.fireAndForget = () => {
+    if (rendering(from, currentRequest?.()) !== true) call();
+  };
   call.createOptimistic = (...args) => args.length === 2 ? call : call();
   return call;
 };

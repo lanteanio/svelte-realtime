@@ -1,0 +1,109 @@
+// The server side of the wait: who waits, and when the wait ends.
+
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { __holdForInit, __registerSetup, __registerEffect, live, __register, _prepareHmr, configureAlarm, _activateDerived, _tickCron, __registerCron, _clearCron } from '../src/server.js';
+import { memoryAlarmStore } from './helpers/alarm-store.js';
+import { mockPlatform } from './helpers/mock-platform.js';
+import { _resolveAllLazy, _resetLazy } from '../src/server/lazy.js';
+
+let loaded;
+beforeEach(() => {
+	vi.useFakeTimers();
+	_resetLazy();
+	loaded = 0;
+	__registerSetup('members', async () => { loaded++; return null; }, false);
+});
+afterEach(() => { vi.useRealTimers(); _prepareHmr(); _resetLazy(); });
+
+it('loads setup files after init, but at once for what init calls itself', async () => {
+	let finish;
+	const init = __holdForInit(async (value) => { await new Promise((done) => { finish = done; }); return value; });
+	const running = init('ctx');
+	const call = _resolveAllLazy();
+	await vi.advanceTimersByTimeAsync(5000);
+	expect(loaded).toBe(0);
+	finish();
+	expect(await running).toBe('ctx');
+	await call;
+	expect(loaded).toBe(1);
+
+	__registerSetup('again', async () => { loaded++; return null; }, false);
+	await __holdForInit(async () => { await null; await _resolveAllLazy(); })();
+	expect(loaded).toBe(2);
+});
+
+it.each([
+	['a poll of the alarm store', () => { configureAlarm({ store: memoryAlarmStore() }); }],
+	['an event for an effect', (platform) => { platform.publish('orders', 'created', { id: 1 }); }],
+	['a cron tick', () => { _tickCron(); }]
+])('lets %s that init only started wait for its end', async (_, start) => {
+	const lazy = (fn) => Object.assign(async () => fn, { __lazy: true });
+	__registerEffect('jobs/onOrder', lazy(live.effect(['orders'], () => {})));
+	__registerCron('jobs/nightly', lazy(live.cron('* * * * *', 'nightly', async () => 1)));
+	const platform = mockPlatform();
+	// A faked timer would lose the context in which init set it.
+	vi.useRealTimers();
+	const init = __holdForInit(async () => {
+		_activateDerived(platform);
+		start(platform);
+		await new Promise((done) => setTimeout(done, 1500));
+		expect(loaded).toBe(0);
+	});
+	try {
+		await init();
+		await _resolveAllLazy();
+		expect(loaded).toBe(1);
+	} finally { configureAlarm(null); _clearCron(); }
+});
+
+it('says in the log that calls wait for init, once and only when it takes long', async () => {
+	const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+	const lines = () => warn.mock.calls.filter(([line]) => String(line).includes('lazy.init.waiting')).length;
+	try {
+		for (const [ms, expected] of [[4_000, 0], [8_000, 1]]) {
+			_resetLazy();
+			__registerSetup('members', async () => null, false);
+			const running = __holdForInit(() => new Promise((done) => setTimeout(done, ms)))();
+			const calls = [_resolveAllLazy(), _resolveAllLazy()];
+			await vi.advanceTimersByTimeAsync(10_000);
+			await Promise.all([running, ...calls]);
+			expect(lines()).toBe(expected);
+		}
+		expect(String(warn.mock.calls.at(-1)[0])).toContain('of its own server');
+	} finally { warn.mockRestore(); }
+});
+
+it('waits no longer for an init that failed, never ends or never runs', async () => {
+	const failing = __holdForInit(() => { throw new Error('no database'); });
+	expect(failing).toThrow('no database');
+	await _resolveAllLazy();
+	expect(loaded).toBe(1);
+
+	const rejecting = __holdForInit(async () => { throw new Error('no database'); });
+	__registerSetup('second', async () => { loaded++; return null; }, false);
+	await expect(rejecting()).rejects.toThrow('no database');
+	await _resolveAllLazy();
+	expect(loaded).toBe(2);
+
+	__holdForInit(async () => {});
+	__registerSetup('third', async () => { loaded++; return null; }, false);
+	const call = _resolveAllLazy();
+	await vi.advanceTimersByTimeAsync(29_000);
+	expect(loaded).toBe(2);
+	await vi.advanceTimersByTimeAsync(1_000);
+	await call;
+	expect(loaded).toBe(3);
+});
+
+it('leaves other files, other hooks and a missing hook alone', async () => {
+	await _resolveAllLazy();
+	const hooks = { open() {}, init: async () => {} };
+	const { init, ...rest } = __holdForInit(hooks);
+	expect(rest).toEqual({ open: hooks.open });
+	expect(init).not.toBe(hooks.init);
+	__register('other/ping', live(async () => 'pong'));
+	await _resolveAllLazy();
+	await init();
+	expect(__holdForInit(undefined)).toBeUndefined();
+	expect(__holdForInit(rest)).toBe(rest);
+});

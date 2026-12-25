@@ -2033,6 +2033,28 @@ export function _exportedValues(source) {
 	return (name) => exported.get(name)?.() ?? (name === 'default' ? [] : star.map(from => ({ from, name })));
 }
 
+/**
+ * The names a module exports itself, and the modules it passes on with
+ * `export *`. Both are empty when the module cannot be parsed.
+ * @param {string} source
+ */
+export function _exportNames(source) {
+	/** @type {Set<string>} */
+	const names = new Set();
+	/** @type {string[]} */
+	const stars = [];
+	for (const statement of _parseModule(source) ?? []) {
+		if (statement.exportKind === 'type') continue;
+		if (statement.type === 'ExportAllDeclaration') stars.push(statement.source.value);
+		if (statement.type !== 'ExportNamedDeclaration') continue;
+		for (const { exported } of statement.specifiers) if (exported.type === 'Identifier') names.add(exported.name);
+		if (statement.declaration?.id) names.add(statement.declaration.id.name);
+		for (const { id } of statement.declaration?.declarations ?? []) _patternNames(id, name => names.add(name));
+	}
+	names.delete('default');
+	return { names: [...names], stars };
+}
+
 /** @typedef {{ name: string, wrapped: boolean, values: PossibleValue[] }} UnreadExport */
 
 /** @typedef {{ from: number, to: number, start?: number, end?: number, prefix?: string }} StreamEdit */

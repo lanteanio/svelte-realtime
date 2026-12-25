@@ -139,7 +139,7 @@ describe('createTestEnv({ hooks }) parity with svelte-adapter-uws createTestServ
 		vi.restoreAllMocks();
 	});
 
-	it.each([undefined, null, 0, ''])('gives accepted anonymous connections adapter-shaped user data for %s', async (upgradeData) => {
+	it.each([undefined, null, 0, '', {}])('gives a guest the user data of an upgrade that returned {}: connect(%s)', async (upgradeData) => {
 		const register = add => {
 			add('identity', live.stream('identity', ctx => ({
 				kind: typeof ctx.user,
@@ -148,13 +148,14 @@ describe('createTestEnv({ hooks }) parity with svelte-adapter-uws createTestServ
 			}), { merge: 'set' }));
 			add('members', live.stream('members', () => 'member', { access: ctx => Boolean(ctx.user?.id) }));
 		};
-		const drive = async ({ connect }) => {
-			const client = await connect(upgradeData);
+		const drive = (user) => async ({ connect }) => {
+			const client = await connect(user);
 			return [await client.startStream('identity').result(), await client.startStream('members').result()];
 		};
 		const buildHooks = () => realtime();
-		const native = await runOnAdapter(buildHooks, register, drive);
-		expect(await runOnTestEnv(buildHooks, register, drive)).toEqual(native);
+		// Whether the adapter opens a connection for null is up to its version.
+		const native = await runOnAdapter(buildHooks, register, drive({}));
+		expect(await runOnTestEnv(buildHooks, register, drive(upgradeData))).toEqual(native);
 		expect(native).toEqual([
 			{ ok: true, data: { kind: 'object', hasRemoteAddress: true, userId: null } },
 			{ ok: false, code: 'UNAUTHENTICATED' }

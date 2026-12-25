@@ -235,38 +235,45 @@ function _clearSyncSnapshot(entry) {
 }
 
 /**
- * Make room among the copies of all connections. Whoever holds the most gives
- * way first, with the copy that has waited longest for a request, so that
- * nobody can keep the room by asking first and never fetching. A holder is a
- * signed-in user, or a connection without one. Somebody with a single copy
- * never gives way: its client is in the middle of opening a document.
+ * Make room among the copies of all connections. A holder is a signed-in user,
+ * or a connection without one. Whoever holds more copies than the newcomer
+ * would then hold gives way, the largest number first, so that nobody can keep
+ * the room by asking first, whether the copies are fetched or not.
+ * Holders with equal numbers leave each other alone. Otherwise people who open
+ * two documents each would take copies from one another without an end. So a
+ * single copy is safe too: its client is in the middle of opening a document.
+ * A holder gives up the copy of which it has fetched the fewest parts, and of
+ * those the newest, so the one that is furthest along gets finished.
  * @param {number} need bytes to free
- * @param {unknown} holder of the copy to come @param {number} bytes its size
+ * @param {unknown} holder of the copy to come
  * @param {any} replaced the copy it replaces, which is not counted
  * @returns {boolean} false if that is not enough. All copies stay then.
  */
-function _makeSyncSnapshotRoom(need, holder, bytes, replaced) {
+function _makeSyncSnapshotRoom(need, holder, replaced) {
 	const taken = new Set();
 	while (need > 0) {
-		/** @type {Map<unknown, { bytes: number, copies: number, oldest: any }>} */
-		const held = new Map([[holder, { bytes, copies: 1, oldest: null }]]);
+		const own = { bytes: 0, copies: 1, last: null };
+		/** @type {Map<unknown, { bytes: number, copies: number, last: any }>} */
+		const held = new Map([[holder, own]]);
 		for (const rec of _crdtDecls.values()) {
 			for (const entry of rec.syncSnapshots ?? []) {
 				if (entry === replaced || taken.has(entry)) continue;
 				let sum = held.get(entry.holder);
-				if (!sum) held.set(entry.holder, sum = { bytes: 0, copies: 0, oldest: null });
+				if (!sum) held.set(entry.holder, sum = { bytes: 0, copies: 0, last: null });
 				sum.bytes += entry.bytes.byteLength;
 				sum.copies++;
-				if (sum.oldest === null || entry.at < sum.oldest.at) sum.oldest = entry;
+				if (sum.last === null || entry.part < sum.last.part || (entry.part === sum.last.part && entry.at >= sum.last.at)) sum.last = entry;
 			}
 		}
+		/** @type {any} */
 		let most = null;
 		for (const sum of held.values()) {
-			if (sum.copies > 1 && (most === null || sum.bytes > most.bytes)) most = sum;
+			if (sum.copies <= own.copies) continue;
+			if (most === null || sum.copies > most.copies || (sum.copies === most.copies && sum.bytes > most.bytes)) most = sum;
 		}
 		if (most === null) return false;
-		need -= most.oldest.bytes.byteLength;
-		taken.add(most.oldest);
+		need -= most.last.bytes.byteLength;
+		taken.add(most.last);
 	}
 	for (const entry of taken) _clearSyncSnapshot(entry);
 	return true;
@@ -1278,7 +1285,6 @@ export function _crdtRegister(kind, config) {
 			if (partReq.part === parts - 1) _clearSyncSnapshot(entry);
 			else if (partReq.part > entry.part) {
 				entry.part = partReq.part;
-				entry.at = monotonicNow();
 				_renewSyncSnapshot(entry);
 			}
 			return {
@@ -1459,7 +1465,7 @@ export function _crdtRegister(kind, config) {
 						throw new LiveError('OVERLOADED', 'Too many document snapshots in flight on this connection');
 					}
 					if (totalBytes > MAX_SYNC_SNAPSHOT_BYTES &&
-						!_makeSyncSnapshotRoom(totalBytes - MAX_SYNC_SNAPSHOT_BYTES, _syncSnapshotHolder(ctx), diffBytes.byteLength, replaced)) {
+						!_makeSyncSnapshotRoom(totalBytes - MAX_SYNC_SNAPSHOT_BYTES, _syncSnapshotHolder(ctx), replaced)) {
 						throw new LiveError('OVERLOADED', 'Too many document snapshots in flight on this server');
 					}
 				}
