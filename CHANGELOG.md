@@ -14,6 +14,54 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 <!-- consumer-release-summary:start -->
 ### Consumer summary
 
+- **Breaking: `live.lock` on several worker threads.** With `CLUSTER_WORKERS` above 1, `live.lock` without a `lock` option is refused, because each worker held a lock of its own and the handler ran once in each.
+  - **Affects:** Applications with `CLUSTER_WORKERS` above 1 that use `live.lock`, also around cron jobs and effects.
+  - **Action:** Pass `lock: createDistributedLock(redis)`, or `lock: createLock()` to keep one lock in each worker.
+  - **Requires:** `createDistributedLock` comes from the extensions, `createLock` from `svelte-adapter-uws/plugins/lock`.
+  - **Compatibility:** Without the option these calls answer `UNAVAILABLE`. Nothing changes with one worker or with a `lock`.
+  - **Detail:** [Several workers](docs/concurrency.md#several-workers-or-servers).
+- **Breaking: room hosts on several worker threads.** With `CLUSTER_WORKERS` above 1, a room with `owner: true` has a host only with `platform.redis`, because each worker named a host of its own.
+  - **Affects:** Applications with `CLUSTER_WORKERS` above 1 and rooms with `owner: true`.
+  - **Action:** Set `platform.redis`, or run one I/O worker.
+  - **Requires:** A Redis client on the platform.
+  - **Compatibility:** Without it `ownerOnly` actions answer `FORBIDDEN` and `ctx.owner()` is `null`. Nothing changes with one worker or with `platform.redis`.
+  - **Detail:** [Room ownership](docs/rooms.md#room-ownership-owner-true).
+- **Breaking: live functions called on the server.** A function imported from `$live/...` no longer runs in server code, where it ran without `upgrade()`, middleware and `_guard`.
+  - **Affects:** Applications that call one in a `load`, form action, endpoint, hook or component during the server render, and tests that import a handler from `$live/...`.
+  - **Action:** Move the call to the browser, read a stream with `.load()`, or share a function from `src/lib/server`. In tests, import the live file by its path.
+  - **Requires:** No configuration changes.
+  - **Compatibility:** In a `load`, action, endpoint or hook the call rejects, and a rejection that nobody handles ends the server. In a component it gets no answer on the server. Calls from the browser and `.load()` work as before.
+  - **Detail:** [Live functions called on the server](docs/0.6-upgrade.md#live-functions-called-on-the-server).
+- **Breaking: reserved room topics.** A room whose topic ends in `:presence`, `:owner`, `:cursors` or `:reactions` is refused, because that topic is a stream of another room.
+  - **Affects:** Applications with ids in the room topic that can end this way, such as `sales:owner` or `owner` in `'board:' + id`.
+  - **Action:** Put the id elsewhere in the topic, for example `'board:' + id + ':room'`, and change the topic wherever you publish to it by hand.
+  - **Requires:** No configuration changes.
+  - **Compatibility:** Such a room answers `INVALID_TOPIC`. Other rooms, and streams and channels of your own, are not affected.
+  - **Detail:** [Rooms](docs/rooms.md).
+- **Breaking: async functions in options that need an answer at once.** Options such as `key`, `leader`, `tenant`, `transform` and `presence` refuse an async function, because its promise was used as the value.
+  - **Affects:** Applications that pass an async function, or one that returns a promise, to one of the [listed options](docs/0.6-upgrade.md#default-changes).
+  - **Action:** Make it synchronous. Look values up in the `upgrade` hook and keep them in `ctx.user`, or put them on the event before you publish it.
+  - **Requires:** No configuration changes.
+  - **Compatibility:** An async function throws at declaration. A plain function that returns a promise counts as one that threw.
+  - **Detail:** [Default changes](docs/0.6-upgrade.md#default-changes).
+- **Breaking: wrapped binary functions.** A `live.binary` function inside a wrapper such as `live.rateLimit` or `live.validated` refuses every call. It was reached as a plain call, without its size limit.
+  - **Affects:** Applications that wrap `live.binary(...)`.
+  - **Action:** Put `live.binary(...)` outside the wrapper.
+  - **Requires:** No configuration changes.
+  - **Compatibility:** Binary functions without a wrapper work as before.
+  - **Detail:** [Binary RPC](docs/binary-rpc.md).
+- **Changed: calls that wait for a live file.** Calls to a file that has not finished loading are limited to 4 MiB for one connection and 64 MiB for a worker, and further calls get `OVERLOADED`.
+  - **Affects:** Applications with a live file that loads slowly or never finishes, and clients that send large calls right after connecting.
+  - **Action:** Handle `OVERLOADED` on the client, and give a top-level `await` in a live file a time limit.
+  - **Requires:** No configuration changes.
+  - **Compatibility:** Files that load in time are not affected, unless one connection sends more than 4 MiB of calls before.
+  - **Detail:** [Calls to a module that is still loading](docs/rpc-admission.md#calls-to-a-module-that-is-still-loading).
+- **Fixed: `upgrade` hooks copied from the docs.** Several examples in the docs let visitors in whose session lookup found nobody.
+  - **Affects:** Applications whose `upgrade` hook returns the answer of the lookup untested, or tests an async lookup without `await`.
+  - **Action:** `await` the lookup, return `false` when it finds nobody, and return the fields you need.
+  - **Requires:** No configuration changes.
+  - **Compatibility:** The runtime has not changed here, so an unsafe hook stays unsafe until you edit it.
+  - **Detail:** [Require a signed-in user](docs/access-control.md#require-a-signed-in-user).
 - **Added: durable cluster erasure.** On a detected cluster, plain `live.forget` now waits for every configured worker and reports each outcome.
   - **Affects:** Applications using a bus, leader, cluster coordinator or multiple adapter workers.
   - **Action:** Await `startForgetCluster` on each worker before accepting traffic.
