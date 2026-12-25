@@ -5,7 +5,7 @@ import { SERVER_CALLS_PUBLIC_ID } from './constants.js';
 import { _readCached } from './source-cache.js';
 import { _NOOP_RPC } from './codegen-client.js';
 import { _isDynamicExport } from './extract-types.js';
-import { _exportNames, _extractAggregateWindows, _extractRoomInfo, _extractMultiplayerInfo, _liveSource } from './extract-options.js';
+import { _moduleExports, _extractAggregateWindows, _extractRoomInfo, _extractMultiplayerInfo, _liveSource } from './extract-options.js';
 import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, DYNAMIC_STREAM_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, DYNAMIC_DERIVED_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, DYNAMIC_CHANNEL_RE, RATE_LIMIT_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, LOCK_EXPORT_RE, PUBLIC_EXPORT_RE, PUBLIC_COMMENT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE, RPC_EXPORT_PATTERNS } from './patterns.js';
 
 /**
@@ -50,7 +50,7 @@ export async function _starExportNames(stars, importer, resolve, seen = new Set(
 			const path = await resolve(star, importer);
 			if (!path || seen.has(path) || !/\.[cm]?[jt]sx?$/.test(path)) continue;
 			seen.add(path);
-			const exported = _exportNames(readFileSync(path, 'utf8'));
+			const exported = _moduleExports(readFileSync(path, 'utf8'));
 			found.push(...exported.names, ...await _starExportNames(exported.stars, path, resolve, seen));
 		} catch { /* the import itself reports it */ }
 	}
@@ -65,7 +65,7 @@ export async function _starExportNames(stars, importer, resolve, seen = new Set(
  * @param {string} modulePath
  * @param {string} [dir] - the live directory, for messages
  * @param {string} [from] - who imports the module: 'component', 'server', 'live' for another live file, 'test' under Vitest or '' when unknown
- * @param {string[]} [names] - every name the file exports, for vite dev and Vitest
+ * @param {string[] | null} [names] - every name the file exports, for vite dev and Vitest, or null when Rollup builds
  * @returns {string}
  */
 export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', from = '', names = []) {
@@ -187,11 +187,14 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', from =
 	// A file that the live file imports can import it back, and then this module
 	// runs before the live file has finished. vite dev copies the names of a star
 	// export once, so a constant that is not there yet would stay undefined. A
-	// named export reads the value when it is used. A build links the names and
-	// needs no list.
+	// named export reads the value when it is used. A build links the names, but
+	// for `import * as` Rollup before 4.68.1 reads all of them at once as well. It
+	// writes getters for a module that uses such an object of itself, and it never
+	// leaves out what a try block uses.
 	const own = [...new Set(names)].filter(name => !generated.includes(name) && !calls.includes(name));
 	const code = `export * from ${safePath};\n`
 		+ (own.length > 0 ? `export { ${own.join(', ')} } from ${safePath};\n` : '')
+		+ (names ? '' : `import * as $all from ${JSON.stringify('$live/' + modulePath + (from && '?' + from))}; try { $all; } catch {}\n`)
 		+ _refusedCalls(calls, safeModulePath, from);
 	if (generated.length === 0) return code;
 	// Only the calls depend on the importer. What is generated comes from one

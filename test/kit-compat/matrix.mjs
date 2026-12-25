@@ -136,6 +136,7 @@ async function main() {
 					'Vite 5 resolves SSR externalization conflict warnings for true, string list, and RegExp',
 					'Vite 5 invalidates shared state after resolving a live handler'
 				);
+				if (kit === '2' && vite !== '5' && !variant.args.includes('--ssr-optimize')) expected.push('live file and the index that passes it on need each other');
 				if (variant.mode === 'production') expected.push('production build', 'production browser bundle and offline replay');
 				if (variant.driveCase) {
 					expected.push('Vite resolves the requested Windows root');

@@ -1,4 +1,4 @@
-import { createServer as createViteServer, mergeConfig, resolveConfig } from 'vite';
+import { build, createServer as createViteServer, mergeConfig, resolveConfig } from 'vite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, mkdirSync, realpathSync, symlinkSync, unlinkSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -328,13 +328,15 @@ type Board = { id: string };
 export { width as MAX_WIDTH, type Board };
 export { MAX_USERS } from '../lib/users.js';
 export * from '#lib/columns.js';
+export * from '$live/rows.shared';
 export type * from '../lib/board';
 `,
 		'src/live/cards.js': `import * as boards from '$live/boards';
 import { MAX_BOARDS } from '$live/boards';
 export const MAX_CARDS = 8;
-export const limits = () => [MAX_BOARDS, boards.MAX_ROWS, boards.MAX_WIDTH, boards.MAX_USERS, boards.MAX_COLUMNS, boards.MAX_COLORS, boards.isFull(8), 'Board' in boards];
+export const limits = () => [MAX_BOARDS, boards.MAX_ROWS, boards.MAX_WIDTH, boards.MAX_USERS, boards.MAX_COLUMNS, boards.MAX_COLORS, boards.MAX_HEIGHT, boards.isFull(8), 'Board' in boards];
 `,
+		'src/live/rows.shared.js': 'export const MAX_HEIGHT = 10;\n',
 		'src/lib/users.js': 'export const MAX_USERS = 6;\n',
 		'package.json': '{"type":"module","imports":{"#lib/*":"./src/lib/*"}}',
 		'src/lib/columns.js': "export * from './colors.js';\nexport const MAX_COLUMNS = 7;\n",
@@ -343,12 +345,45 @@ export const limits = () => [MAX_BOARDS, boards.MAX_ROWS, boards.MAX_WIDTH, boar
 		'src/routes/+server.js': "import '$live/boards';\nexport { limits } from '../live/cards.js';\n"
 	}, async (dev, label) => {
 		const limits = async () => (await dev.ssrLoadModule('/src/routes/+server.js')).limits();
-		expect(await limits(), label).toEqual([3, 4, 5, 6, 7, undefined, true, false]);
+		expect(await limits(), label).toEqual([3, 4, 5, 6, 7, undefined, 10, true, false]);
 		// Only the file at the end of the export * changes.
 		writeApp({ 'src/lib/colors.js': "export * from './columns.js';\nexport const MAX_COLORS = 9;\n" });
-		dev.moduleGraph.invalidateAll();
-		expect(await limits(), label).toEqual([3, 4, 5, 6, 7, 9, true, false]);
+		dev.watcher.emit('change', join(root, 'src/lib/colors.js'));
+		await expect.poll(limits, { message: label }).toEqual([3, 4, 5, 6, 7, 9, 10, true, false]);
 	}));
+
+	it('builds live files that need each other for a file that uses one of them as an object', async () => {
+		root = mkdtempSync(join(tests, '__cycle-build-'));
+		writeApp({
+			'src/live/boards.js': `import { live } from 'svelte-realtime/server';
+import { tooMany } from './cards.js';
+export const MAX = 3;
+export const create = live.public(async (ctx, count) => tooMany(count) ? 'refused' : 'created');
+export const feed = live.stream('feed', async () => [], { public: true });
+`,
+			'src/live/cards.js': "import { MAX } from '$live/boards';\nexport const tooMany = count => count > MAX;\n",
+			'src/live/all.js': "import * as boards from '$live/boards';\nexport const all = () => { const { MAX, feed, create } = boards; return { MAX, feed, create }; };\n",
+			'src/lib/server/start.js': `import { feed } from '$live/boards';
+import { tooMany } from '../../live/cards.js';
+import { all } from '../../live/all.js';
+const { MAX, feed: same, create } = all();
+console.error = () => {};
+console.log(JSON.stringify([tooMany(5), MAX, same === feed, await create({}, 1).catch(error => error.message.slice(18, 44))]));
+`
+		});
+		// The Vite 5 fixture has a Rollup that reads every export of such an object at once.
+		const vite5 = await installedVite5();
+		for (const [label, run] of [['installed Vite', build], ...(vite5 ? [['Vite 5', vite5.build]] : [])]) {
+			const warnings = [];
+			await run({
+				root, configFile: false, logLevel: 'silent', plugins: [realtime({ typedImports: false, devtools: false })],
+				build: { ssr: 'src/lib/server/start.js', target: 'esnext', outDir: label, rollupOptions: { onwarn: ({ message }) => { warnings.push(message); } } }
+			});
+			expect(warnings.filter(text => /(\S+) -> \1$/.test(text)), label).toEqual([]);
+			const { stdout, stderr } = spawnSync(process.execPath, [join(root, label, 'start.js')], { encoding: 'utf8', timeout: 30_000 });
+			expect(stdout, label + stderr).toBe('[true,3,true,"\'boards/create\' was called"]\n');
+		}
+	});
 
 	it('shows the limit of a live file to a file that it imports for the check', () => {
 		const files = { 'src/lib/max.js': 'export const MAX = 3;\n' };

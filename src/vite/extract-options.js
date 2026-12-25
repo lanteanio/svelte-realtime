@@ -2003,58 +2003,46 @@ function _parseModule(source) {
 }
 
 /**
- * Read a module once and answer what each of its exports can be. A name it does
- * not export itself can come from any module it names in an `export *`.
+ * Read a module once: the names it exports itself, the modules it passes on
+ * with `export *`, and what each of its exports can be. A name it does not
+ * export itself can come from any module it passes on. All are empty when the
+ * module cannot be parsed.
  * @param {string} source
- * @returns {(name: string) => PossibleValue[]}
  */
-export function _exportedValues(source) {
+export function _moduleExports(source) {
 	const body = _parseModule(source) ?? [];
-	const names = _moduleNames(body);
-	/** @type {string[]} */
-	const star = [];
-	/** @type {Map<string, () => PossibleValue[]>} */
-	const exported = new Map();
+	/** @type {ReturnType<typeof _moduleNames> | undefined} */
+	let names;
+	/** @param {any} node */
+	const valuesOf = (node) => _possibleValues(node, names ??= _moduleNames(body));
 	/** @param {any} node */
 	const nameOf = (node) => node.name ?? node.value;
-	for (const statement of body) {
-		if (statement.type === 'ExportAllDeclaration') star.push(statement.source.value);
-		else if (statement.type === 'ExportDefaultDeclaration') exported.set('default', () => _possibleValues(statement.declaration, names));
-		if (statement.type !== 'ExportNamedDeclaration') continue;
-		for (const { id } of statement.declaration?.type === 'VariableDeclaration' ? statement.declaration.declarations : []) {
-			if (id.type === 'Identifier') exported.set(id.name, () => _possibleValues(id, names));
-		}
-		for (const spec of statement.specifiers) {
-			if (spec.type !== 'ExportSpecifier') continue;
-			exported.set(nameOf(spec.exported), () => statement.source
-				? [{ from: statement.source.value, name: nameOf(spec.local) }] : _possibleValues(spec.local, names));
-		}
-	}
-	return (name) => exported.get(name)?.() ?? (name === 'default' ? [] : star.map(from => ({ from, name })));
-}
-
-/**
- * The names a module exports itself, and the modules it passes on with
- * `export *`. Both are empty when the module cannot be parsed.
- * @param {string} source
- */
-export function _exportNames(source) {
-	/** @type {Set<string>} */
-	const names = new Set();
 	/** @type {string[]} */
 	const stars = [];
-	for (const statement of _parseModule(source) ?? []) {
-		if (statement.exportKind === 'type') continue;
-		if (statement.type === 'ExportAllDeclaration') stars.push(statement.source.value);
-		if (statement.type !== 'ExportNamedDeclaration') continue;
-		for (const { exported, exportKind } of statement.specifiers) {
-			if (exportKind !== 'type' && exported.type === 'Identifier') names.add(exported.name);
+	/** @type {Map<string, () => PossibleValue[]>} */
+	const exported = new Map();
+	for (const { type, exportKind, declaration, specifiers, source: from } of body) {
+		if (exportKind === 'type') continue;
+		if (type === 'ExportAllDeclaration') stars.push(from.value);
+		else if (type === 'ExportDefaultDeclaration') exported.set('default', () => valuesOf(declaration));
+		if (type !== 'ExportNamedDeclaration') continue;
+		if (declaration?.id) exported.set(declaration.id.name, () => []);
+		for (const { id } of declaration?.declarations ?? []) {
+			_patternNames(id, name => exported.set(name, () => id.type === 'Identifier' ? valuesOf(id) : []));
 		}
-		if (statement.declaration?.id) names.add(statement.declaration.id.name);
-		for (const { id } of statement.declaration?.declarations ?? []) _patternNames(id, name => names.add(name));
+		for (const spec of specifiers) {
+			if (spec.exportKind === 'type') continue;
+			exported.set(nameOf(spec.exported), () => spec.type !== 'ExportSpecifier' ? []
+				: from ? [{ from: from.value, name: nameOf(spec.local) }] : valuesOf(spec.local));
+		}
 	}
-	names.delete('default');
-	return { names: [...names], stars };
+	return {
+		// Without the names that only a string can write.
+		names: [...exported.keys()].filter(name => name !== 'default' && /^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u.test(name)),
+		stars,
+		/** @param {string} name @returns {PossibleValue[]} */
+		values: (name) => exported.get(name)?.() ?? (name === 'default' ? [] : stars.map(from => ({ from, name })))
+	};
 }
 
 /** @typedef {{ name: string, wrapped: boolean, values: PossibleValue[] }} UnreadExport */

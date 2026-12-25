@@ -629,6 +629,14 @@ async function runFixture() {
 		assert.equal(response.status, 200);
 		await sameState((await response.json()).count, 2, 'HTTP reads another count');
 	});
+	if (kit === '2' && viteMajor !== '5') await check('live file and the index that passes it on need each other', async () => {
+		for (const route of ['/boards', '/boards/all']) {
+			const response = await fetch(origin + route, { signal: AbortSignal.timeout(60000) });
+			assert.equal(response.status, 200, route + ' answers ' + response.status);
+		}
+		// Loading the pages can make vite dev reload and close the socket.
+		assert.deepEqual((await freshRpc('boards/list', result => result.ok)).data, 'n1');
+	});
 	await check('devtools runtime', async () => {
 		for (const page of pages) {
 			if (mode === 'dev' && devtools) {

@@ -92,7 +92,8 @@ it.each(['source', 'compiled'])('renders the correct store and diagnoses the wro
 	const compiled = compile(phase === 'source' ? transform(source) : source, { generate: 'server', filename }).js.code;
 	const page = phase === 'compiled' ? transform(compiled) : compiled;
 	const live = join(root, 'src/live/mail.js').replaceAll('\\', '/');
-	const stubs = plugin.load('\0live:mail', options).replace(JSON.stringify(live), JSON.stringify(pathToFileURL(live).href));
+	const stubs = plugin.load('\0live:mail', options).replace(JSON.stringify(live), JSON.stringify(pathToFileURL(live).href))
+		.replace('"$live/mail"', '"./mail.mjs"');
 	writeFileSync(join(root, 'mail.mjs'), stubs);
 	writeFileSync(join(root, 'Page.mjs'), page.replaceAll('$live/mail', './mail.mjs'));
 	const entry = join(root, 'render.mjs');
