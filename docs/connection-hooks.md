@@ -159,7 +159,7 @@ export async function upgrade({ cookies, url }) {
 }
 ```
 
-A lookup answers `null` or `undefined` for an unknown or expired session, and returning that accepts the visitor without a user. Test the answer and return `false` to refuse. `await` the lookup even if yours answers at once: a promise always passes a test.
+A lookup answers `null` or `undefined` for an unknown or expired session. Test the answer and return `false` to refuse, or `{}` to accept a visitor without a user. Returning `null` or nothing refuses too, but `svelte-adapter-uws` up to `0.6.0-next.99` accepts it. `await` the lookup even if yours answers at once: a promise always passes a test.
 
 The native client passes the token in the URL:
 <!-- doc-code: ambient names="configure" -->

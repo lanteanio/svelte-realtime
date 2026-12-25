@@ -78,9 +78,9 @@ access: live.access.org({ orgField: 'organizationId' })
 
 ## Require a signed-in user
 
-`ctx.user` is whatever your `upgrade()` hook returned. The adapter turns an empty result into an object, so a visitor without a session arrives as `{ remoteAddress: '...' }`. `if (!ctx.user)` therefore never refuses anyone.
+`ctx.user` is the object your `upgrade()` hook returned. The adapter adds the address, so a visitor you accept with `{}` arrives as `{ remoteAddress: '...' }`. `if (!ctx.user)` therefore never refuses anyone.
 
-In `upgrade()`, return `false` to turn a visitor away and `{}` to accept one without a user. `null` and `undefined` are accepted like `{}`, so do not return what a session lookup answered: `await` it, test it, and return `false` when it found nobody. Some session libraries answer with an object such as `{ user: null }` when nobody is signed in. An object is an accepted visitor, so test the field inside.
+In `upgrade()`, return `false` to turn a visitor away and `{}` to accept one without a user. An empty answer (`null`, `undefined`, `0`, `''` or no `return`) refuses too, but `svelte-adapter-uws` up to `0.6.0-next.99` accepts it. Do not return what a session lookup answered: `await` it, test it, and return `false` when it found nobody. Some session libraries answer with an object such as `{ user: null }` when nobody is signed in. An object is an accepted visitor, so test the field inside.
 
 In guards and handlers, check for an ID instead of `!ctx.user`. In a module guard:
 

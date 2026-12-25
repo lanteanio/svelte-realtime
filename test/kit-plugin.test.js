@@ -69,6 +69,28 @@ async function onEachVite(files, check) {
 		try { await check(dev, label); } finally { await dev.close(); }
 	}
 }
+/** Run the tests of an app under the installed Vitest and under Vitest 2, without SvelteKit. */
+function onEachVitest(files, passed) {
+	const vitest2 = fromVite5('vitest/vitest.mjs');
+	for (const [folder, vitest] of [[tests, join(tests, '../node_modules/vitest/vitest.mjs')], ...(vitest2 ? [[join(tests, 'fixtures/kit2-vite5'), vitest2]] : [])]) {
+		root = mkdtempSync(join(folder, '__vitest-'));
+		writeApp({
+			'package.json': '{"type":"module"}',
+			'vitest.config.js': "import realtime from 'svelte-realtime/vite';\nexport default { plugins: [realtime({ typedImports: false, devtools: false })], test: { include: ['*.test.js'] } };\n",
+			...files
+		});
+		mkdirSync(join(root, 'node_modules'));
+		symlinkSync(join(tests, '..'), join(root, 'node_modules/svelte-realtime'), 'junction');
+		try {
+			const run = spawnSync(process.execPath, [vitest, 'run'], { cwd: root, encoding: 'utf8', timeout: 60_000, env: { ...process.env, VITEST: undefined, VITEST_POOL_ID: undefined, VITEST_WORKER_ID: undefined, NODE_ENV: undefined, NO_COLOR: '1' } });
+			expect(run.stdout + run.stderr, vitest).toMatch(new RegExp('Tests\\s+' + passed + ' passed \\('));
+		} finally {
+			unlinkSync(join(root, 'node_modules/svelte-realtime'));
+			removeFixture(root, '__vitest-', folder);
+			root = undefined;
+		}
+	}
+}
 function emitWatched(s, event, file) {
 	return Promise.all(s.watcher.on.mock.calls.filter(([name]) => name === event).map(([, listener]) => listener(file)));
 }
@@ -402,38 +424,67 @@ console.log(JSON.stringify([tooMany(5), MAX, same === feed, await create({}, 1).
 		});
 	});
 
-	it('shows the limit of a live file to its check under Vitest', () => {
-		const vitest2 = fromVite5('vitest/vitest.mjs');
-		for (const [folder, vitest] of [[tests, join(tests, '../node_modules/vitest/vitest.mjs')], ...(vitest2 ? [[join(tests, 'fixtures/kit2-vite5'), vitest2]] : [])]) {
-			root = mkdtempSync(join(folder, '__limits-'));
-			writeApp({
-				'package.json': '{"type":"module"}',
-				'vitest.config.js': "import realtime from 'svelte-realtime/vite';\nexport default { plugins: [realtime({ typedImports: false, devtools: false })], test: { include: ['*.test.js'] } };\n",
-				'src/live/board.js': `import { live } from 'svelte-realtime/server';
+	it('shows the limit of a live file to its check under Vitest', () => onEachVitest({
+		'src/live/board.js': `import { live } from 'svelte-realtime/server';
 import { allowed } from '../lib/check.js';
 export const MAX = 3;
 export * from '../lib/min.js';
 export const feed = live.stream('feed', async () => [], { public: true });
 export const create = live.public(async (ctx, count) => allowed(count) ? 'created' : 'refused');
 `,
-				'src/lib/min.js': 'export const MIN = 1;\n',
-				'src/lib/check.js': "import { MAX, MIN } from '$live/board';\nexport const allowed = (count) => !(count > MAX) && !(count < MIN);\n",
-				'limits.test.js': `import { expect, it } from 'vitest';
+		'src/lib/min.js': 'export const MIN = 1;\n',
+		'src/lib/check.js': "import { MAX, MIN } from '$live/board';\nexport const allowed = (count) => !(count > MAX) && !(count < MIN);\n",
+		'limits.test.js': `import { expect, it } from 'vitest';
 import { create } from './src/live/board.js';
 it('refuses', async () => { expect([await create({}, 0), await create({}, 3), await create({}, 5)]).toEqual(['refused', 'created', 'refused']); });
 `
-			});
-			mkdirSync(join(root, 'node_modules'));
-			symlinkSync(join(tests, '..'), join(root, 'node_modules/svelte-realtime'), 'junction');
-			try {
-				const run = spawnSync(process.execPath, [vitest, 'run'], { cwd: root, encoding: 'utf8', timeout: 60_000, env: { ...process.env, VITEST: undefined, VITEST_POOL_ID: undefined, VITEST_WORKER_ID: undefined, NODE_ENV: undefined, NO_COLOR: '1' } });
-				expect(run.stdout + run.stderr, vitest).toMatch(/Tests\s+1 passed/);
-			} finally {
-				unlinkSync(join(root, 'node_modules/svelte-realtime'));
-				removeFixture(root, '__limits-', folder);
-				root = undefined;
-			}
-		}
+	}, 1), 130_000);
+
+	it('passes on what a test puts in the place of a live file by its path', () => {
+		const use = `import { expect, it, vi } from 'vitest';
+import * as orders from './src/live/orders.js';
+import * as passed from '$live/orders';
+import { checkout } from './src/lib/checkout.js';
+`;
+		return onEachVitest({
+			'src/live/orders.js': `import { live } from 'svelte-realtime/server';
+export const create = live(async () => 'HANDLER RAN');
+export const send = live.upload(async () => 'HANDLER RAN');
+export const feed = live.stream('feed', async () => [], { public: true });
+`,
+			'src/lib/checkout.js': `import { create, send } from '$live/orders';
+const answer = call => call('x').catch(error => error.message.slice(18, 44));
+export const checkout = async () => [await answer(create), await answer(send)];
+`,
+			'none.test.js': `${use}
+it('refuses without a mock', async () => { expect(await checkout()).toEqual(["'orders/create' was called", "'orders/send' was called o"]); });
+`,
+			'factory.test.js': `${use}
+vi.mock('./src/live/orders.js', () => ({ create: vi.fn(async () => 'mocked'), send: async () => 'plain' }));
+it('takes a factory', async () => {
+	expect(await checkout()).toEqual(['mocked', 'plain']);
+	expect(orders.create).toHaveBeenCalledWith('x');
+	expect(passed.create).toBe(orders.create);
+});
+`,
+			'automatic.test.js': `${use}
+vi.mock('./src/live/orders.js');
+it('takes an automatic mock', async () => {
+	vi.mocked(passed.create).mockResolvedValue('mocked');
+	vi.mocked(orders.send).mockResolvedValue('mocked');
+	expect(await checkout()).toEqual(['mocked', 'mocked']);
+});
+`,
+			'spy.test.js': `${use}
+it('takes a spy', async () => {
+	const spy = vi.spyOn(orders, 'create').mockResolvedValue('mocked');
+	expect(await checkout()).toEqual(['mocked', "'orders/send' was called o"]);
+	expect(spy).toHaveBeenCalledWith('x');
+	spy.mockRestore();
+	expect(await checkout()).toEqual(["'orders/create' was called", "'orders/send' was called o"]);
+});
+`
+		}, 4);
 	}, 130_000);
 
 	it('runs the last working cron while a changed module cannot be loaded', async () => {

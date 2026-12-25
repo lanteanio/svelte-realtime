@@ -54,6 +54,8 @@ it('loads the orders', async () => {
 
 Without a mock, a live function called through `$live/...` is refused in a test too. Import the file by its path to call the function itself.
 
+A mock of the file by its path, such as `vi.mock('../src/live/orders.js')`, also replaces the live functions that other files import from `$live/orders`, but not the streams.
+
 ## Test your subscription hooks
 
 Pass your `hooks.ws` exports or the result of `realtime(...)` as `createTestEnv({ hooks })` to exercise subscription gates.
@@ -71,7 +73,7 @@ Pass your `hooks.ws` exports or the result of `realtime(...)` as `createTestEnv(
 | Method | Description |
 |---|---|
 | `register(moduleName, exports)` | Register a module's live functions |
-| `connect(userData)` | Create a fake connected client. `connect()` and `connect(null)` make a guest, as after an `upgrade` hook that returned `{}`. Test separately what your `upgrade` returns: coming adapter versions refuse the connection when it returns `null` or nothing |
+| `connect(userData)` | Create a fake connected client. `connect()` and `connect(null)` make a guest, as after an `upgrade` hook that returned `{}`. Test separately what your `upgrade` returns: `svelte-adapter-uws` newer than `0.6.0-next.99` refuses the connection when it returns `null` or nothing |
 | `cleanup()` | Remove this environment's registrations and restore any it replaced, without interrupting other environments or calls in flight (call in `afterEach`) |
 | `platform` | The mock platform object |
 | `tick(ms?)` | Deprecated no-op. In Vitest, call `vi.useFakeTimers()` before setup and `vi.advanceTimersByTime(ms)` to advance the clock. |

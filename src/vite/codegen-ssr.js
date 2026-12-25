@@ -10,16 +10,21 @@ import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE,
 
 /**
  * Stand-ins for the exports that are callable stubs in the browser (see
- * codegen-server-calls.js). A named export wins over the star export.
+ * codegen-server-calls.js). A named export wins over the star export. Under
+ * Vitest each one can look at the export itself, which a test may have mocked.
  * @param {string[]} names
  * @param {(name: string) => string} pathOf
  * @param {string} from
+ * @param {string} file - as a string literal
  */
-function _refusedCalls(names, pathOf, from) {
+function _refusedCalls(names, pathOf, from, file) {
 	if (names.length === 0) return '';
+	const refused = (/** @type {string} */ name) => `$refuse(${pathOf(name)}, ${JSON.stringify(from)})`;
+	const testing = from === 'test';
 	return [
-		`import { refuse as $refuse } from ${JSON.stringify(SERVER_CALLS_PUBLIC_ID)};`,
-		...names.map(name => `const ${name}$ = $refuse(${pathOf(name)}, ${JSON.stringify(from)}); export { ${name}$ as ${name} };`)
+		`import { refuse as $refuse${testing ? ', mockOr as $mockOr' : ''} } from ${JSON.stringify(SERVER_CALLS_PUBLIC_ID)};`,
+		...(testing ? [`import * as $file from ${file};`] : []),
+		...names.map(name => `const ${name}$ = ${testing ? `$mockOr(() => $file.${name}, ${refused(name)})` : refused(name)}; export { ${name}$ as ${name} };`)
 	].join('\n') + '\n';
 }
 
@@ -195,7 +200,7 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', from =
 	const code = `export * from ${safePath};\n`
 		+ (own.length > 0 ? `export { ${own.join(', ')} } from ${safePath};\n` : '')
 		+ (names ? '' : `import * as $all from ${JSON.stringify('$live/' + modulePath + (from && '?' + from))}; try { $all; } catch {}\n`)
-		+ _refusedCalls(calls, safeModulePath, from);
+		+ _refusedCalls(calls, safeModulePath, from, safePath);
 	if (generated.length === 0) return code;
 	// Only the calls depend on the importer. What is generated comes from one
 	// module, so a stream is the same object in a route, a component and a helper.

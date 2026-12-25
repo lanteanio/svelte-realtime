@@ -8,7 +8,7 @@ the app. Derive it from your upgrade hook so the two shapes stay in sync:
 // src/app.d.ts
 import 'svelte-realtime/server';
 import type { upgrade } from './hooks.ws';
-type UpgradeResult = Exclude<Awaited<ReturnType<typeof upgrade>>, false>;
+type UpgradeResult = Exclude<Awaited<ReturnType<typeof upgrade>>, false | null | undefined>;
 type UnwrapUpgrade<U> = U extends { __upgradeResponse: true; userData: infer D } ? D : U;
 type ConnectionUser = UnwrapUpgrade<UpgradeResult>;
 declare module 'svelte-realtime/server' {
@@ -24,5 +24,5 @@ validate authentication data. Without registration, callbacks remain permissive;
 stream `.load(platform, { user })` options use the same registered type.
 
 The derivation handles both plain user data and the adapter's
-`upgradeResponse(userData, headers)` wrapper. `false` rejects the upgrade and is
-excluded; the wrapper's `userData` is the accepted connection shape.
+`upgradeResponse(userData, headers)` wrapper. `false`, `null` and `undefined`
+refuse the connection and are excluded; the wrapper's `userData` is the accepted connection shape.
