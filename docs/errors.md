@@ -709,7 +709,7 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 
 - Cause: The CRDT authority could not decode a document update or persisted snapshot.
 - Consequence: The authority keeps accepted state and refuses the bytes. RPC callers receive MALFORMED_UPDATE.
-- Automatic recovery: The mounted writer discards the refused replica and reloads accepted state. Edits before the refused one are kept.
+- Automatic recovery: The mounted writer discards the refused replica and reloads accepted state.
 - Next action: Check the document producer or restore a valid snapshot when a cold load fails.
 - Message patterns: <code>Document update is malformed</code>
 - Owning sources: [src/server/crdt.js](../src/server/crdt.js)

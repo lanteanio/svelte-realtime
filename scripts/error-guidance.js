@@ -218,7 +218,7 @@ export const CODE_GUIDANCE = Object.freeze({
 	MALFORMED_UPDATE: Object.freeze({
 		cause: 'The CRDT authority could not decode a document update or persisted snapshot.',
 		consequence: 'The authority keeps accepted state and refuses the bytes. RPC callers receive MALFORMED_UPDATE.',
-		automaticRecovery: 'The mounted writer discards the refused replica and reloads accepted state. Edits before the refused one are kept.',
+		automaticRecovery: 'The mounted writer discards the refused replica and reloads accepted state.',
 		nextAction: 'Check the document producer or restore a valid snapshot when a cold load fails.'
 	}),
 	PAYLOAD_TOO_LARGE: Object.freeze({
