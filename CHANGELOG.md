@@ -117,11 +117,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - With `svelte-adapter-uws` later than 0.6.0-next.99, events that wait for an answer of `authorizeDelivery` are dropped when the connection leaves their topic meanwhile. See [delivery authorization](docs/delivery-authorization.md).
 - `createTestEnv({ hooks })` calls your `unsubscribe` hook as `svelte-adapter-uws` later than 0.6.0-next.99 does: also when a topic was unsubscribed while your `subscribe` hook was still deciding. A test that counts these calls can see [one more](docs/testing.md).
 - A page that only calls functions of a live file no longer loads the stream client because the file also has a stream. The sizes below are what Realtime and its adapter add to a small SvelteKit 3 page, minified and compressed with Brotli:
+- A page that only calls functions of a live file no longer loads the stream client because the file also has a stream, also when another page shows that stream. The sizes below are what Realtime and its adapter add to a small SvelteKit 3 page, minified and compressed with Brotli:
 
   | Page | `0.5.12` | `0.6.0-next.93` | now |
   |---|---|---|---|
   | calls a function, the live file has no stream | 5.9 KB | 18.5 KB | 19.1 KB |
-  | calls a function, the live file also has a stream | 10.3 KB | 31.6 KB | 19.1 KB |
+  | calls a function, the live file also has a stream | 10.3 KB | 31.6 KB | 19.1 KB, or 20.3 KB when another page shows the stream |
   | shows a stream and calls a function | 11.0 KB | 37.9 KB | 40.6 KB |
   | shows a `live.smooth()` view | - | 30.0 KB | 42.5 KB |
 

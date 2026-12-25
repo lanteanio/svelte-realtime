@@ -12,7 +12,7 @@ import { _findInCode } from './scanner.js';
 import { _holdInit } from './hooks-exports.js';
 import { _moduleExports, _liveSource } from './extract-options.js';
 import { _generateServerCalls, _serverVariant, KIT_SERVER, SERVER_VARIANTS } from './codegen-server-calls.js';
-import { _generateClientStubs } from './codegen-client.js';
+import { _generateClientStubs, _separateCalls } from './codegen-client.js';
 import { _reportUnreadExports } from './unread-exports.js';
 import { _guardStoreCalls } from './store-calls.js';
 import { _routeNames } from './route-names.js';
@@ -98,6 +98,7 @@ export default function svelteRealtime(options) {
 	let missingDirReported = false;
 	/** @type {boolean} */
 	let isDev = false;
+	let isBuild = false;
 	/** @type {{ major: number, minor: number, version: string } | null} */
 	let svelteVersion = null;
 	let registryStarting = false;
@@ -363,6 +364,7 @@ export default function svelteRealtime(options) {
 			liveDir = resolve(root, dir);
 			isSsr = !!config.build?.ssr;
 			isDev = config.command === 'serve';
+			isBuild = config.command === 'build';
 			testing = _isVitest(config.plugins);
 			if (isDev) {
 				for (const aliases of new Set([config.resolve?.alias, config.environments?.client?.resolve?.alias])) {
@@ -582,12 +584,17 @@ export default function svelteRealtime(options) {
 				}
 				modulePath = relative(liveDir, filePath).split(sep).join('/').replace(/\.(?:[jt]s|mjs)$/, '');
 
+				/** @param {string | null} code */
+				const separate = (code) => {
+					const parts = code !== null && isBuild ? _separateCalls(code, modulePath) : null;
+					return parts ? { code: from === 'calls' ? parts.calls : parts.rest, moduleSideEffects: false } : code;
+				};
 				// Code gen cache: avoid re-parsing when source content hasn't changed
 				const cacheKey = (ssr ? 'ssr:' + from + ':' : 'client:') + filePath;
 				const source = _readCached(filePath);
 				const cached = _codeCache.get(cacheKey);
 				if (cached && cached.content === source && (ssr || cached.reconcileIntervalMs === reconcileIntervalMs)) {
-					return cached.code;
+					return ssr ? cached.code : separate(cached.code);
 				}
 
 				/**
@@ -631,7 +638,7 @@ export default function svelteRealtime(options) {
 				// Only an export this file does not settle needs to ask Vite where
 				// its imports lead; every other module is generated right here.
 				const reporting = _reportUnreadExports(source, dir + '/' + modulePath, sourceOf);
-				return reporting ? reporting.then(generate) : generate();
+				return reporting ? reporting.then(generate).then(separate) : separate(generate());
 			}
 
 			return null;

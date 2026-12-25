@@ -615,3 +615,22 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 
 	return importLine + reexport + lines.join('\n') + '\n' + hmrAccept;
 }
+
+/**
+ * Put the functions of a generated module in a module of their own when it has
+ * other exports too. A bundler keeps a module in one piece, so a page that only
+ * calls a function would load the streams that another page shows. Returns null
+ * when there is nothing to separate.
+ * @param {string} code - from _generateClientStubs
+ * @param {string} modulePath
+ * @returns {{ calls: string, rest: string } | null}
+ */
+export function _separateCalls(code, modulePath) {
+	const calls = [...code.matchAll(/^export const (\w+) = (__rpc|__binaryRpc)\(.*\);\n/gm)];
+	const rest = calls.reduce((text, [line]) => text.replace(line, () => ''), code);
+	if (calls.length === 0 || !/^export const /m.test(rest)) return null;
+	return {
+		calls: `import { ${[...new Set(calls.map(call => call[2]))].join(', ')} } from 'svelte-realtime/client';\n` + calls.map(([line]) => line).join(''),
+		rest: `export { ${calls.map(call => call[1]).join(', ')} } from ${JSON.stringify('$live/' + modulePath + '?calls')};\n` + rest
+	};
+}
