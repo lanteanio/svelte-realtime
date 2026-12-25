@@ -1079,3 +1079,39 @@ describe('live.forget - cross-socket push sessions', () => {
 		expect(res.surfaces.push).toBe(2);
 	});
 });
+
+// Rejections nobody handles while `run` and the turns after it execute.
+async function unhandledDuring(run) {
+	const seen = [];
+	const note = (err) => seen.push(err);
+	process.on('unhandledRejection', note);
+	try {
+		await run();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	} finally {
+		process.off('unhandledRejection', note);
+	}
+	return seen;
+}
+
+describe('live.forget - an async onForget', () => {
+	it('is not waited for, and its rejection does not escape', async () => {
+		registerPush('u1');
+		// A plain function: a vi.fn() mock observes the promise it returns.
+		let calls = 0;
+		const onForget = async () => { calls++; throw new Error('audit store offline'); };
+		let result;
+		const unhandled = await unhandledDuring(async () => {
+			result = await live.forget('u1', { scope: 'worker', tenantId: null, onForget });
+		});
+		expect(result.ok).toBe(true);
+		expect(calls).toBe(1);
+		expect(unhandled).toEqual([]);
+	});
+
+	it('that never settles does not hold the erasure back', async () => {
+		registerPush('u1');
+		const result = await live.forget('u1', { scope: 'worker', tenantId: null, onForget: () => new Promise(() => {}) });
+		expect(result.ok).toBe(true);
+	});
+});

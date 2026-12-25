@@ -30,6 +30,15 @@ export function _isPromised(value) {
 }
 
 /**
+ * Let go of what a callback returned. Nobody waits for it, and a rejection is
+ * ignored like a throw. For callbacks that are only told about something.
+ * @param {any} value
+ */
+export function _dropResult(value) {
+	if (value) _isPromised(value);
+}
+
+/**
  * The value such a function returned. A promise counts as if it had thrown.
  * @template T
  * @param {T} value

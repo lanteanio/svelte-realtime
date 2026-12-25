@@ -571,3 +571,60 @@ live.breaker({ breaker: null }, handler);
 		.map(d => ts.flattenDiagnosticMessageText(d.messageText, ' '));
 	expect(diagnostics).toEqual([]);
 });
+
+// Rejections nobody handles while `run` and the turns after it execute.
+async function unhandledDuring(run) {
+	const seen = [];
+	const note = (err) => seen.push(err);
+	process.on('unhandledRejection', note);
+	try {
+		await run();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	} finally {
+		process.off('unhandledRejection', note);
+	}
+	return seen;
+}
+
+describe('a breaker whose success() and failure() are async', () => {
+	it.each([
+		['guard', () => ({ guard: () => () => {} })],
+		['isOpen', () => ({ isOpen: () => false })]
+	])('drops their rejection with %s', async (_api, admit) => {
+		// Plain functions: a vi.fn() mock observes the promise it returns.
+		const calls = [];
+		const success = async () => { calls.push('success'); throw new Error('breaker store offline'); };
+		const failure = async () => { calls.push('failure'); throw new Error('breaker store offline'); };
+		const fine = live.breaker({ breaker: { ...admit(), success, failure } }, async () => 'fine');
+		const broken = live.breaker({ breaker: { ...admit(), success, failure } }, async () => { throw new Error('database down'); });
+		const unhandled = await unhandledDuring(async () => {
+			expect(await fine({})).toBe('fine');
+			await expect(broken({})).rejects.toThrow('database down');
+		});
+		expect(calls).toEqual(['success', 'failure']);
+		expect(unhandled).toEqual([]);
+	});
+
+	it('drops the rejection of an async release function', async () => {
+		let released = 0;
+		const breaker = { guard: () => async () => { released++; throw new Error('breaker store offline'); } };
+		const refused = live.breaker({ breaker }, async () => { throw new LiveError('FORBIDDEN', 'not yours'); });
+		const unhandled = await unhandledDuring(() => expect(refused({})).rejects.toMatchObject({ code: 'FORBIDDEN' }));
+		expect(released).toBe(1);
+		expect(unhandled).toEqual([]);
+	});
+});
+
+describe('a breaker that does not answer at once', () => {
+	it.each(['guard', 'isOpen'])('is refused where it is declared: async %s()', (api) => {
+		expect(() => live.breaker({ breaker: { [api]: async () => false } }, async () => 'fine')).toThrow(new RegExp('live\\.breaker: ' + api + ' must be a synchronous function'));
+	});
+
+	it.each(['guard', 'isOpen'])('fails the call when %s() returns a promise, and handles that promise', async (api) => {
+		let ran = 0;
+		const guarded = live.breaker({ breaker: { [api]: () => Promise.reject(new Error('breaker store offline')) } }, async () => { ran++; });
+		const unhandled = await unhandledDuring(() => expect(guarded({})).rejects.toThrow('live.breaker: ' + api + ' returned a promise'));
+		expect(ran).toBe(0);
+		expect(unhandled).toEqual([]);
+	});
+});

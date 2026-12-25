@@ -39,7 +39,7 @@ After local cleanup, Realtime awaits `purgeUser`. In worker scope, a durable fai
 
 An in-memory failure rejects with `FORGET_INCOMPLETE` after attempting the remaining surfaces and durable store. This includes a dead-letter store without `purgeUser` or a document authority without `drop`.
 
-The `forget.incomplete` event lists failed surfaces without user IDs or exception payloads. `onForget` runs only on completion. Fix failed cleanup and retry. Identity deletes are idempotent even after a lost Redis reply.
+The `forget.incomplete` event lists failed surfaces without user IDs or exception payloads. `onForget` runs only on completion. It may be async: `live.forget` does not wait for it, and a failure in it is ignored, so retry inside the hook if the audit record must not be lost. Fix failed cleanup and retry. Identity deletes are idempotent even after a lost Redis reply.
 
 ## Room membership and ownership
 

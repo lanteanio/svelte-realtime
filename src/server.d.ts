@@ -3335,7 +3335,7 @@ export namespace live {
 				rowsAffected: number;
 				surfaces: Record<string, number>;
 				at: number;
-			}) => void;
+			}) => void | Promise<void>;
 		}
 	): Promise<ForgetResult>;
 
@@ -4232,8 +4232,8 @@ export namespace live {
 	function breaker<T extends Function>(
 		options: {
 			breaker: ({ guard: () => void | (() => void); readonly isHealthy?: boolean } | { isOpen: () => boolean }) & {
-				success?: () => void;
-				failure?: (error: any) => void;
+				success?: () => void | Promise<void>;
+				failure?: (error: any) => void | Promise<void>;
 			};
 			name?: string;
 			fallback?: any;
@@ -5228,7 +5228,7 @@ export interface SmoothHitTestConfig {
 	teleportThreshold?: number;
 	/**
 	 * Optional latency observations when a render timestamp is available.
-	 * Missing echoes use only the capped interpolation delay and a throwing hook never affects the shot. Off by default.
+	 * Missing echoes use only the capped interpolation delay and a throwing or rejecting hook never affects the shot. Off by default.
 	 */
 	detectionHook?: (info: {
 		identity: string;
@@ -5239,7 +5239,7 @@ export interface SmoothHitTestConfig {
 		divergence: number;
 		/** No usable server timestamp was echoed for this sample. */
 		ackMissing: boolean;
-	}) => void;
+	}) => void | Promise<void>;
 	/**
 	 * Opt-in, off by default. A graded benefit-of-the-doubt for a defender that broke
 	 * line of sight to the shooter in flight: a candidate visible to the shooter at the
@@ -6658,7 +6658,7 @@ export function resumeForgetJobs(opts?: {
 		rowsAffected: number;
 		surfaces: Record<string, number>;
 		at: number;
-	}) => void;
+	}) => void | Promise<void>;
 }): Promise<{
 	total: number;
 	completed: number;

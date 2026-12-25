@@ -22,6 +22,7 @@ import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { _IS_DEV } from './env.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
+import { _dropResult } from './plain-value.js';
 import { state as _serverState, _closedWs as _smoothClosedWs } from './state.js';
 
 // Seam: the shared topic-fn resolver (_callTopicFn) stays in server.js (used by
@@ -5899,7 +5900,7 @@ function _ensureSmoothCluster(smooth) {
 				try {
 					// Spread the forwarded picture first, then the trusted identity, so a
 					// forged payload.detect.identity can never override the authoritative shooter.
-					ht.detectionHook({ ...payload.detect, identity });
+					_dropResult(ht.detectionHook({ ...payload.detect, identity }));
 				} catch {
 					/* observability only */
 				}
@@ -7725,7 +7726,7 @@ export const _smoothRegister = function smooth(config) {
 		// A throwing hook never affects the shot.
 		if (ht.detectionHook !== undefined && m.detect) {
 			try {
-				ht.detectionHook({ ...m.detect, identity: shooterKey });
+				_dropResult(ht.detectionHook({ ...m.detect, identity: shooterKey }));
 			} catch {
 				/* observability only */
 			}

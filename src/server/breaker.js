@@ -6,6 +6,7 @@ import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { clearTimer, randomFloat, setTimer, wallEpoch } from '../shared/runtime.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 import { _copyUploadMeta } from './stream-declaration.js';
+import { _assertPlainOption, _dropResult, _plainValue } from './plain-value.js';
 import { _RPC_DISCONNECTED, _RPC_DEADLINE, _watchRpcDeadline, _unwatchRpcDeadline, rpcTick } from './rpc-admission.js';
 
 /**
@@ -106,7 +107,7 @@ export function _scheduleRetry(holder, run) {
 
 /** @param {any} cb */
 function _isOpen(cb) {
-	try { return cb.isHealthy === false || (typeof cb.isOpen === 'function' && cb.isOpen() === true); }
+	try { return cb.isHealthy === false || (typeof cb.isOpen === 'function' && _plainValue(cb.isOpen(), 'live.breaker: isOpen') === true); }
 	catch { return false; }
 }
 
@@ -120,7 +121,7 @@ export function _cancelRetry(holder) {
 /** @param {any} cb @param {any} release @param {boolean} admittedHealthy */
 function _releaseNeutral(cb, release, admittedHealthy) {
 	if (typeof release === 'function') {
-		try { release(); } catch { /* neutral release must not mask the caller error */ }
+		try { _dropResult(release()); } catch { /* neutral release must not mask the caller error */ }
 		return true;
 	}
 	if (admittedHealthy) return true;
@@ -213,7 +214,7 @@ class BreakerAttempt {
 			// A close during deadline abort listeners cannot undo that deadline.
 			if (this.admittedHealthy !== undefined && this.deadline.close.tick < this.deadline.tick
 				&& _releaseNeutral(this.cb, this.release, this.admittedHealthy)) return;
-			this.cb.failure?.(err ?? new LiveError('TIMEOUT', 'The call passed its deadline'));
+			_dropResult(this.cb.failure?.(err ?? new LiveError('TIMEOUT', 'The call passed its deadline')));
 		} catch { /* A custom breaker must not interrupt the shared deadline tick. */ }
 	}
 
@@ -267,6 +268,8 @@ export const _breakerRegister = function breaker(options, fn) {
 		throw new LiveError('VALIDATION', '[svelte-realtime] live.breaker({ breaker }, fn) expects an options object with a breaker that provides guard() or isOpen()');
 	}
 	if (typeof fn !== 'function') throw new TypeError('[svelte-realtime] live.breaker({ breaker }, fn) expects a function as the second argument');
+	if (usesGuard) _assertPlainOption(cb.guard, 'live.breaker: guard', 'Keep the state of the breaker up to date in the background.');
+	else _assertPlainOption(cb.isOpen, 'live.breaker: isOpen', 'Keep the state of the breaker up to date in the background.');
 	const name = typeof options.name === 'string' ? options.name.trim().slice(0, 120) || 'unnamed' : 'unnamed';
 	// A window stream gets a live.scoped layer only from a live.scoped around
 	// its aggregate, and every wrapper that carries the windows records the
@@ -319,7 +322,7 @@ export const _breakerRegister = function breaker(options, fn) {
 	const makeWrapper = (target) => usesGuard ? async function breakerWrapper(ctx, ...args) {
 		_flushDue(cb);
 		let release;
-		try { release = cb.guard(); }
+		try { release = _plainValue(cb.guard(), 'live.breaker: guard'); }
 		catch (err) {
 			if (err?.name !== 'CircuitBrokenError') throw err;
 			return refused(breakerWrapper);
@@ -338,27 +341,27 @@ export const _breakerRegister = function breaker(options, fn) {
 			const result = await (args.length === 0 ? target(ctx) : target(ctx, ...args));
 			if (attempt && !attempt.settle()) return result;
 			// A handler that gave up on an ended upload returns without a verdict too.
-			if (cb.success && !(_uploadEnded(ctx) && _releaseNeutral(cb, release, admittedHealthy))) cb.success();
+			if (cb.success && !(_uploadEnded(ctx) && _releaseNeutral(cb, release, admittedHealthy))) _dropResult(cb.success());
 			return result;
 		} catch (err) {
 			if (attempt && !attempt.settle(err)) throw err;
 			if ((ctx?.[_RPC_DISCONNECTED] || _isNeutralReply(err) || _uploadEnded(ctx)) && _releaseNeutral(cb, release, admittedHealthy)) throw err;
-			if (cb.failure) cb.failure(err);
+			if (cb.failure) _dropResult(cb.failure(err));
 			return failed(breakerWrapper, err);
 		}
 	} : async function legacyBreakerWrapper(ctx, ...args) {
 		_flushDue(cb);
-		if (cb.isOpen && cb.isOpen()) return refused(legacyBreakerWrapper);
+		if (cb.isOpen && _plainValue(cb.isOpen(), 'live.breaker: isOpen')) return refused(legacyBreakerWrapper);
 		openReported = false;
 		const attempt = _watchAttempt(ctx, cb);
 		try {
 			const result = await (args.length === 0 ? target(ctx) : target(ctx, ...args));
 			if (attempt && !attempt.settle()) return result;
-			if (cb.success) cb.success();
+			if (cb.success) _dropResult(cb.success());
 			return result;
 		} catch (err) {
 			if (attempt && !attempt.settle(err)) throw err;
-			if (cb.failure) cb.failure(err);
+			if (cb.failure) _dropResult(cb.failure(err));
 			return failed(legacyBreakerWrapper, err);
 		}
 	};
