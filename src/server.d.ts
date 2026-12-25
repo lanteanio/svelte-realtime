@@ -3038,10 +3038,15 @@ export namespace live {
 	 * (the handler runs unguarded for that call). A key containing NUL
 	 * rejects with `VALIDATION` before the lock is acquired.
 	 *
-	 * Default lock is in-process. For multi-instance deployments, pass
+	 * Default lock is in-process and holds a key inside one worker thread.
+	 * For several workers or servers, pass
 	 * `lock: createDistributedLock(redis)` from
 	 * `svelte-adapter-uws-extensions/redis/lock` (or any object exposing
-	 * `withLock(key, fn)` matching the contract).
+	 * `withLock(key, fn)` matching the contract). With `CLUSTER_WORKERS`
+	 * above 1 the option is required: without it, calls that need the lock
+	 * reject with `UNAVAILABLE` and the handler does not run.
+	 * `lock: createLock()` from `svelte-adapter-uws/plugins/lock` keeps one
+	 * lock in each worker on purpose.
 	 *
 	 * Every acquisition provides `ctx.lockSignal`. It aborts if the lock
 	 * reports lease loss or its execution deadline expires. Read it once at
