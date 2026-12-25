@@ -1682,7 +1682,12 @@ export function _crdtRegister(kind, config) {
 			if (ctx.ws && _crdtClosedWs.has(ctx.ws)) {
 				throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during document sync');
 			}
-			const diff = rec.authority.diff(name, Array.isArray(stateVector) || stateVector instanceof Uint8Array ? stateVector : null);
+			const clientVector = Array.isArray(stateVector) || stateVector instanceof Uint8Array ? stateVector : null;
+			// `pieces` is there for a document that takes long to build from one
+			// update. An adapter without answerSync cannot tell.
+			const { diff, pieces } = rec.authority.answerSync
+				? rec.authority.answerSync(name, clientVector, false)
+				: { diff: rec.authority.diff(name, clientVector) };
 			const sv = rec.authority.stateVector(name);
 			const diffBytes = diff === null ? _emptyBytes : (diff instanceof Uint8Array ? diff : Uint8Array.from(diff));
 			const svB64 = _base64Bytes(sv);
@@ -1696,6 +1701,7 @@ export function _crdtRegister(kind, config) {
 				maxDocumentBytes: rec.limits.maxDocumentBytes,
 				t: wallEpoch(),
 				syncedAt: syncTime(name),
+				...(pieces && { pieces: _base64Bytes(pieces) }),
 				diff: '',
 				sv: svB64
 			};
@@ -1704,7 +1710,13 @@ export function _crdtRegister(kind, config) {
 			let parts = 1;
 			if (ctx.ws) {
 				const diffB64 = diffBytes.length === 0 ? 0 : Math.ceil(diffBytes.length / 3) * 4;
-				const metaBytes = Buffer.byteLength(JSON.stringify(baseReply)) + 96;
+				let metaBytes = Buffer.byteLength(JSON.stringify(baseReply)) + 96;
+				// Both vectors have an entry for every author. Without room for the
+				// second one the page builds the document from one update.
+				if (baseReply.pieces && DOC_SYNC_FRAME_LIMIT - metaBytes < DOC_SYNC_MIN_PART_B64) {
+					metaBytes -= baseReply.pieces.length;
+					delete baseReply.pieces;
+				}
 				const availFirstB64 = DOC_SYNC_FRAME_LIMIT - metaBytes;
 				if (diffBytes.length <= DOC_SYNC_PART_BYTES && metaBytes + diffB64 <= DOC_SYNC_FRAME_LIMIT) {
 					firstPartSize = diffBytes.length;

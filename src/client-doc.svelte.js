@@ -233,7 +233,10 @@ class SharedDoc {
 				if (stale()) return claimed ? {} : null;
 				if (!claimed) return first;
 				const firstDiff = first.diff === undefined ? undefined : _decodeDocBytes(first.diff);
-				const decodedSv = first.sv === undefined ? undefined : _decodeDocBytes(first.sv);
+				/** @type {{ sv?: Uint8Array, pieces?: Uint8Array }} */
+				const vectors = {};
+				if (first.sv !== undefined) vectors.sv = _decodeDocBytes(first.sv);
+				if (first.pieces !== undefined) vectors.pieces = _decodeDocBytes(first.pieces);
 				let reply;
 				if (first.sync && typeof first.sync === 'object') {
 					const { token, parts, bytes } = first.sync;
@@ -266,7 +269,7 @@ class SharedDoc {
 					}
 					if (offset !== bytes) throw new Error('Incomplete document sync snapshot');
 					const { sync: _meta, ...rest } = first;
-					reply = { ...rest, access, diff: full, ...(decodedSv !== undefined ? { sv: decodedSv } : {}) };
+					reply = { ...rest, access, diff: full, ...vectors };
 					// A new channel listens for JSON envelopes only from this reply on, and
 					// keeps a limited number of binary frames until then. Sync once more
 					// for what others changed while the parts were fetched.
@@ -275,7 +278,7 @@ class SharedDoc {
 					reply = {
 						...first,
 						...(firstDiff !== undefined ? { diff: firstDiff } : {}),
-						...(decodedSv !== undefined ? { sv: decodedSv } : {})
+						...vectors
 					};
 				}
 				if (typeof first.syncedAt === 'number') syncedAt = first.syncedAt;

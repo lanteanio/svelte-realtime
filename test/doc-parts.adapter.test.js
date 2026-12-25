@@ -1,7 +1,9 @@
-// Edits of a shared document that together are too large for one update: made
-// while the store is down, while the connection is gone, or faster than the
-// server decides them. Real client connection, real document channel, compiled
-// document runes, and the real server on a real socket.
+// Shared documents in parts, in both directions: edits that together are too
+// large for one update, made while the store is down, while the connection is
+// gone, or faster than the server decides them, and a document that a page
+// builds in pieces, because one update would keep it busy for seconds. Real
+// client connection, real document channel, compiled document runes, and the
+// real server on a real socket.
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -19,8 +21,8 @@ const { live, LiveError, realtime, __register, _prepareHmr, _resetCrdt } = await
 const { __rpc, status } = await import('../src/client.js');
 
 const sources = resolve(import.meta.dirname, '../src');
-const probes = resolve(import.meta.dirname, '__doc_upload_parts_rune__');
-// The channel cuts the upload. One that does not know how sends it whole.
+const probes = resolve(import.meta.dirname, '__doc_parts_rune__');
+// The channel cuts. One that does not know how sends and builds all as one update.
 const cuts = existsSync(resolve(import.meta.dirname, '../node_modules/svelte-adapter-uws/src/plugins/crdt/parts.js'));
 
 /** Compile the shipped document runes for the browser and import them. */
@@ -76,7 +78,7 @@ afterAll(async () => {
 
 function declare(options = {}) {
 	const n = ++docs, name = 'partsdoc' + n;
-	const doc = live.doc({ topic: 'upload-parts-' + n, guard: () => true, ...options });
+	const doc = live.doc({ topic: 'parts-' + n, guard: () => true, ...options });
 	__register(name + '/doc/__doc/sync', doc.__docSync, name);
 	__register(name + '/doc/__doc/update', doc.__docUpdate, name);
 	__register(name + '/doc/__doc/close', doc.__docClose, name);
@@ -370,3 +372,50 @@ it('answers a sync only when the edits that the mount sent before are decided', 
 	for (let i = 0; i < 12; i++) doc.getText('body').insert(0, 'x');
 	expect((await sync('after')).get(doc.clientID)).toBe(12);
 }, 20_000);
+
+describe.runIf(cuts)('a document that takes long to build from one update', () => {
+	/**
+	 * 3,000 visitors of a guestbook, each with an entry in front of the first one
+	 * it sees. Four in ten do not see the last one or two.
+	 */
+	function guestbook() {
+		let seed = 4242;
+		const random = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+		const replicas = [0, 1, 2].map((behind) => ({ behind, doc: new Y.Doc(), waiting: [] }));
+		for (let visitor = 0; visitor < 3000; visitor++) {
+			const own = replicas[random(100) < 43 ? 1 + random(2) : 0];
+			while (own.waiting.length > own.behind) Y.applyUpdate(own.doc, own.waiting.shift());
+			own.doc.clientID = 1000 + visitor * 7919 % 100003;
+			own.doc.once('update', (update) => { for (const replica of replicas) if (replica !== own) replica.waiting.push(update); });
+			own.doc.getArray('order').insert(0, [visitor]);
+		}
+		const [{ doc, waiting }] = replicas;
+		for (const update of waiting) Y.applyUpdate(doc, update);
+		return doc;
+	}
+
+	const add = Set.prototype.add;
+	/** How many items Yjs compares meanwhile. It puts each of them into two sets. */
+	async function compared(run) {
+		let items = 0;
+		Set.prototype.add = function (value) { if (value instanceof Y.Item) items++; return add.call(this, value); };
+		try { await run(); } finally { Set.prototype.add = add; }
+		return items / 2;
+	}
+
+	it.each([['one answer', 0], ['several answers', 700_000]])('opens in pieces from %s and takes further edits', async (_name, filler) => {
+		const book = guestbook();
+		if (filler > 0) book.getText('body').insert(0, 'x'.repeat(filler));
+		const snapshot = Y.encodeStateAsUpdate(book);
+		const asOne = await compared(() => Y.applyUpdate(new Y.Doc(), snapshot));
+		expect(asOne).toBeGreaterThan(1_000_000);
+		const base = declare({ persist: { load: () => snapshot } });
+		let view;
+		// For the server that loads the document and the page that opens it.
+		expect(await compared(async () => { view = await mount(base); })).toBeLessThan(asOne / 10);
+		expect(mine(view)).toEqual(read(book));
+		view.array('order').insert(0, 'mine');
+		view.text('body').insert(0, 'typed ');
+		await saved(base, view);
+	}, 40_000);
+});

@@ -417,6 +417,36 @@ describe('live.doc sync', () => {
 			.toMatchObject({ ok: false, code: 'UNAVAILABLE' });
 	});
 
+	it('says up to where the page builds a document in pieces, while there is room for it', async () => {
+		let answer;
+		const asked = [], pieces = Uint8Array.of(1, 7, 3), small = Uint8Array.of(4, 5);
+		rt.authority.answerSync = (...args) => { asked.push(args); return { format: 1, ...answer }; };
+		const { name, topic } = declareBoard();
+		const ws = mockWs({ id: 'u1' });
+		const platform = wirePlatform();
+		const sync = (...args) => call(ws, platform, name + '/board/__doc/sync', ['r1', ...args]);
+		answer = { diff: small, pieces };
+		expect((await sync([0], 1)).data).toMatchObject({ diff: 'BAU=', pieces: 'AQcD', sv: 'CQ==' });
+		expect(asked).toEqual([[topic('r1'), [0], false]]);
+		answer = { diff: small };
+		expect((await sync([1, 7, 3], 1)).data).not.toHaveProperty('pieces');
+
+		// Of several answers the first one says so.
+		const large = new Uint8Array(700 * 1024).map((_, i) => i);
+		answer = { diff: large, pieces };
+		const first = await sync([0], 1);
+		expect(first.data).toMatchObject({ pieces: 'AQcD', sync: { parts: 2, bytes: large.length } });
+		const last = await sync(null, 1, { token: first.data.sync.token, part: 1 });
+		expect(last.data).not.toHaveProperty('pieces');
+		expect(Buffer.concat([first, last].map(({ data }) => Buffer.from(data.diff, 'base64'))).equals(large)).toBe(true);
+
+		// So many authors that both vectors do not fit into one message.
+		answer = { diff: small, pieces: new Uint8Array(800 * 1024) };
+		const full = await sync([0], 1);
+		expect(full).toMatchObject({ ok: true, data: { diff: 'BAU=', sv: 'CQ==' } });
+		expect(full.data).not.toHaveProperty('pieces');
+	});
+
 	it('caps per-connection in-flight chunked snapshots with OVERLOADED without leaking mounts', async () => {
 		const sixMib = new Uint8Array(6 * 1024 * 1024);
 		_resetCrdt();
