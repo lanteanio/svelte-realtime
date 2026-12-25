@@ -20,17 +20,18 @@ const RUNE_SUBPATHS = Object.freeze({
 const RUNE_IMPORT_RE = /from 'svelte-realtime\/(smooth|doc|multiplayer|rooms)'/g;
 
 /**
- * The version of the Svelte the project installs, resolved from the project
+ * The version of a package the project installs, resolved from the project
  * root the way the app itself resolves it, or null when it cannot be resolved
  * (the check it feeds then stays out of the way).
  * @param {string} root
+ * @param {string} [name]
  * @returns {{ major: number, minor: number, version: string } | null}
  */
-export function _installedSvelteVersion(root) {
+export function _installedVersion(root, name = 'svelte') {
 	try {
 		// Read, not require: the module cache would pin whichever install the
 		// process resolved first.
-		const pkgPath = createRequire(resolve(root, 'package.json')).resolve('svelte/package.json');
+		const pkgPath = createRequire(resolve(root, 'package.json')).resolve(name + '/package.json');
 		const version = String(JSON.parse(readFileSync(pkgPath, 'utf8')).version);
 		const m = /^(\d+)(?:\.(\d+))?/.exec(version);
 		if (!m) return null;

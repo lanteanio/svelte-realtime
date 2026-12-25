@@ -7,9 +7,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { compile } from 'svelte/compiler';
 import { _generateSsrStubs } from '../src/vite/codegen-ssr.js';
-import { _svelteAsync } from '../src/vite/offline-flag.js';
+import { _generateServerCalls, _serverVariant } from '../src/vite/codegen-server-calls.js';
+import { SERVER_CALLS_PUBLIC_ID } from '../src/vite/constants.js';
 import { removeFixture } from './process-fixtures.js';
 
 const KINDS = {
@@ -43,6 +45,7 @@ const PAGES = {
 	Bare: '<script>import { list } from "$live/x"; list();</script>page',
 	Then: '<script>import { list } from "$live/x"; let text = $state("waiting"); list().then((x) => text = x);</script>{text}',
 	Function: '<script>import { list } from "$live/x"; let text = $state("waiting"); async function go() { text = await list(); } go();</script>{text}',
+	Later: '<script>import { list } from "$live/x"; let text = $state("waiting"); async function go() { await null; text = await list(); } go();</script>{text}',
 	Await: '<script>import { list } from "$live/x";</script>{#await list()}waiting{:then text}{text}{:catch}failed{/await}',
 	Members: '<script>import { list, aBinary, anUpload } from "$live/x"; const quick = list.with({ timeout: 10 }); quick(); list.fresh(); list.send(); list.fireAndForget(); list.createOptimistic({}, [], () => {}); aBinary(); anUpload();</script>page'
 };
@@ -61,9 +64,10 @@ beforeAll(() => {
 afterAll(() => removeFixture(root, '__ssr-calls-', resolve('test')));
 
 /** Run `body` in a Node process that has the generated module as `x`. */
-function node(name, asyncRender, pages, body) {
+function node(name, asyncRender, pages, body, from = 'component') {
 	const source = join(root, 'x.js');
-	const generated = _generateSsrStubs(source, 'x', 'src/live', asyncRender).replace(JSON.stringify(source.replaceAll('\\', '/')), "'./x.js'");
+	const generated = _generateSsrStubs(source, 'x', 'src/live', from).replace(JSON.stringify(source.replaceAll('\\', '/')), "'./x.js'").replace(SERVER_CALLS_PUBLIC_ID, './calls.mjs');
+	writeFileSync(join(root, 'calls.mjs'), _generateServerCalls(null));
 	writeFileSync(join(root, name + '-live.mjs'), generated);
 	for (const [page, text] of Object.entries(pages)) {
 		const { js } = compile(text, { filename: page + '.svelte', generate: 'server', ...(asyncRender ? { experimental: { async: true } } : {}) });
@@ -98,38 +102,82 @@ describe('a live function in server code', () => {
 			x.list.send(1);
 			x.list.fireAndForget(1);
 			result.plain = [x.LIMIT, x.helper(), typeof x.nightly, typeof x.feed.load];
-		`);
+		`, 'server');
 		for (const name of [...Object.keys(KINDS), 'refuse', 'call']) expect(result[name]).toMatch(new RegExp(`^\\[svelte-realtime\\] 'x/${name}' was called on the server`));
 		expect(result.members).toEqual(['refused', 'refused', 'refused', 'refused']);
 		expect(result.plain).toEqual([7, 'helped', 'function', 'function']);
 		expect(stderr).toContain("'x/list' was called on the server");
 	});
 
-	it('renders pages in their waiting state and keeps the process alive', () => {
-		const { result, stderr } = node('sync', false, PAGES, 'for (const [name, page] of Object.entries(pages)) result[name] = clean(render(page).body);');
-		expect(result).toEqual({ Bare: 'page', Then: 'waiting', Function: 'waiting', Await: 'waiting', Members: 'page' });
-		expect(stderr).toBe('');
+	it('leaves a call open that may belong to a render, when nothing can tell', () => {
+		const { result, stderr } = node('unknown', false, {}, `
+			result.answer = await Promise.race([x.list().catch(() => 'refused'), new Promise((done) => setTimeout(done, 200, 'open'))]);
+		`, '');
+		expect(result.answer).toBe('open');
+		expect(stderr).toContain("'x/list' was called while the server rendered a page");
 	});
 
-	it('ends an async render that waits for a call, and leaves other pages alone', () => {
+	it('renders pages in their waiting state and keeps the process alive', () => {
+		const { result, stderr } = node('sync', false, PAGES, 'for (const [name, page] of Object.entries(pages)) result[name] = clean(render(page).body);');
+		expect(result).toEqual({ Bare: 'page', Then: 'waiting', Function: 'waiting', Later: 'waiting', Await: 'waiting', Members: 'page' });
+		expect(stderr.match(/'x\/\w+' was called while the server rendered a page/g)).toEqual(["'x/list'", "'x/aBinary'", "'x/anUpload'"].map((name) => name + ' was called while the server rendered a page'));
+	});
+
+	it('leaves an async render that waits for a call open, and other pages alone', () => {
 		const { result } = node('async', true, { ...PAGES, ...ASYNC_PAGES }, `
 			await Promise.all(Object.entries(pages).map(async ([name, page]) => {
-				try { result[name] = clean((await render(page)).body); } catch (error) { result[name] = error.message.slice(0, 57); }
+				result[name] = await Promise.race([render(page).then((html) => clean(html.body)), new Promise((done) => setTimeout(done, 2000, 'open'))]);
 			}));
 		`);
-		const refused = "[svelte-realtime] 'x/list' was called on the server, wher";
 		expect(result).toEqual({
-			Bare: 'page', Then: 'waiting', Function: 'waiting', Await: 'waiting', Members: 'page',
-			Top: refused, Expression: refused, Pending: 'waiting', Slow: 'waiting'
+			Bare: 'page', Then: 'waiting', Function: 'waiting', Later: 'waiting', Await: 'waiting', Members: 'page',
+			Top: 'open', Expression: 'open', Pending: 'waiting', Slow: 'waiting'
 		});
 	}, 30_000);
 });
 
 it.each([
-	['SvelteKit 3', [{ name: 'vite-plugin-sveltekit-setup', api: { options: { compilerOptions: { experimental: { async: true } } } } }], true],
-	['vite-plugin-svelte', [{ name: 'vite-plugin-svelte', api: { options: { compilerOptions: { experimental: { async: true } } } } }], true],
-	['no option', [{ name: 'vite-plugin-svelte', api: { options: { compilerOptions: {} } } }], false],
-	['no Svelte plugin', [{ name: 'other' }], false]
-])('reads from the plugins whether components may await: %s', (_, plugins, expected) => {
-	expect(_svelteAsync(plugins)).toBe(expected);
+	['C:/app/src/routes/+page.svelte', '?component'],
+	['/app/src/routes/+page.svelte?svelte&type=script', '?component'],
+	['/app/src/routes/a/+page.js', '?server'],
+	['/app/src/routes/a/+page.server.ts', '?server'],
+	['/app/src/routes/+layout.ts', '?server'],
+	['/app/src/routes/api/+server.js', '?server'],
+	['C:\\app\\src\\hooks.server.js', '?server'],
+	['/app/src/routes/list.remote.js', '?server'],
+	['/app/src/lib/server/orders.js', '?server'],
+	['/app/src/live/orders.js', '?server'],
+	['/srv/server/app/src/lib/api.js', ''],
+	['/app/src/lib/store.svelte.js', ''],
+	['\0live:orders', ''],
+	[undefined, '']
+])('knows from the importer whether a call belongs to a render: %s', (importer, expected) => {
+	expect(_serverVariant(importer, '/app/src/live')).toBe(expected);
+});
+
+it('does not need what SvelteKit may take out of its request store', async () => {
+	// A helper's call after an `await`, with the store or its flag gone.
+	const load = async (kit) => {
+		const code = _generateServerCalls({ major: 9, minor: 0 }).replace("'svelte'", "'./no-context.mjs'").replace('@sveltejs/kit/internal/server', './' + kit + '.mjs');
+		writeFileSync(join(root, 'no-context.mjs'), "export const getAllContexts = () => { throw new Error('outside'); };\n");
+		writeFileSync(join(root, 'none.mjs'), 'export const other = 1;\n');
+		writeFileSync(join(root, 'no-flag.mjs'), "export const try_get_request_store = () => ({ event: { route: { id: '/a' } }, state: {} });\n");
+		writeFileSync(join(root, 'flag.mjs'), "export const try_get_request_store = () => ({ event: { route: { id: '/a' } }, state: { is_in_render: false } });\n");
+		writeFileSync(join(root, 'uses-' + kit + '.mjs'), code);
+		const { refuse } = await import(/* @vite-ignore */ pathToFileURL(join(root, 'uses-' + kit + '.mjs')).href);
+		const answer = (from) => Promise.race([refuse('x/list', from)().catch(() => 'refused'), new Promise((done) => setTimeout(done, 50, 'open'))]);
+		return [await answer(''), await answer('server')];
+	};
+	expect(await load('none')).toEqual(['open', 'refused']);
+	expect(await load('no-flag')).toEqual(['open', 'refused']);
+	expect(await load('flag')).toEqual(['refused', 'refused']);
+});
+
+it.each([
+	['no SvelteKit', null, false],
+	['SvelteKit 2.55', { major: 2, minor: 55 }, false],
+	['SvelteKit 2.56', { major: 2, minor: 56 }, true],
+	['SvelteKit 3', { major: 3, minor: 0 }, true]
+])('reads the request store only where it says whether a page renders: %s', (_, kit, expected) => {
+	expect(_generateServerCalls(kit).includes('@sveltejs/kit/internal/server')).toBe(expected);
 });

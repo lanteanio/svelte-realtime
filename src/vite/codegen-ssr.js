@@ -1,54 +1,24 @@
 // @ts-check
 import { sep, posix } from 'node:path';
+import { SERVER_CALLS_PUBLIC_ID } from './constants.js';
 import { _readCached } from './source-cache.js';
 import { _NOOP_RPC } from './codegen-client.js';
 import { _isDynamicExport } from './extract-types.js';
 import { _extractAggregateWindows, _extractRoomInfo, _extractMultiplayerInfo, _liveSource } from './extract-options.js';
 import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, DYNAMIC_STREAM_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, DYNAMIC_DERIVED_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, DYNAMIC_CHANNEL_RE, RATE_LIMIT_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, LOCK_EXPORT_RE, PUBLIC_EXPORT_RE, PUBLIC_COMMENT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE, RPC_EXPORT_PATTERNS } from './patterns.js';
 
-/** How long a component that awaits a live function may hold up an async render. */
-const ASYNC_RENDER_WAIT_MS = 5000;
-
 /**
- * Stand-ins for the exports that are callable stubs in the browser. On the
- * server they would be the bare handlers, which run without ctx, middleware and
- * guard. A named export wins over the star export.
- *
- * Outside a component a call is refused. While a component renders, the promise
- * stays open: the page shows its waiting state and the browser makes the call.
- * A rejection would reach promises that nobody handles, such as the one of
- * `list().then(...)`, and end the server. An async render waits for a call that
- * a component awaits, so there the call is refused when the render has not
- * finished in time.
+ * Stand-ins for the exports that are callable stubs in the browser (see
+ * codegen-server-calls.js). A named export wins over the star export.
  * @param {string[]} names
  * @param {(name: string) => string} pathOf
- * @param {boolean} asyncRender
+ * @param {string} from
  */
-function _refusedCalls(names, pathOf, asyncRender) {
+function _refusedCalls(names, pathOf, from) {
 	if (names.length === 0) return '';
-	const open = asyncRender
-		? `return new Promise((_, reject) => { const timer = setTimeout(() => reject(refusal()), ${ASYNC_RENDER_WAIT_MS}); onDestroy(() => clearTimeout(timer)); });` // determinism-allow: generated page code, never part of a simulation
-		: `return new Promise(() => {});`;
 	return [
-		`import { getAllContexts${asyncRender ? ', onDestroy' : ''} } from 'svelte';`,
-		`const $refuse = (path) => {`,
-		`  const refusal = () => {`,
-		`    const error = new Error("[svelte-realtime] '" + path + "' was called on the server, where no middleware and no guard would run. Call it in the browser (in a handler, in onMount, or behind browser from $app/environment), read a stream with .load(platform, { user }), or move what both sides need to src/lib/server.\\n  See: https://svti.me/ssr");`,
-		`    console.error(error.message);`,
-		`    return error;`,
-		`  };`,
-		`  const call = () => {`,
-		`    let renders = true;`,
-		`    try { getAllContexts(); } catch { renders = false; }`,
-		`    if (renders) { ${open} }`,
-		`    const answer = Promise.reject(refusal());`,
-		`    answer.catch(() => {}); // A call that nobody awaits must not end the server.`,
-		`    return answer;`,
-		`  };`,
-		`  call.fresh = call; call.with = () => call; call.send = call.fireAndForget = () => {}; call.createOptimistic = (...args) => args.length === 2 ? call : call();`,
-		`  return call;`,
-		`};`,
-		...names.map(name => `const ${name}$ = $refuse(${pathOf(name)}); export { ${name}$ as ${name} };`)
+		`import { refuse as $refuse } from ${JSON.stringify(SERVER_CALLS_PUBLIC_ID)};`,
+		...names.map(name => `const ${name}$ = $refuse(${pathOf(name)}, ${JSON.stringify(from)}); export { ${name}$ as ${name} };`)
 	].join('\n') + '\n';
 }
 
@@ -59,10 +29,10 @@ function _refusedCalls(names, pathOf, asyncRender) {
  * @param {string} filePath
  * @param {string} modulePath
  * @param {string} [dir] - the live directory, for messages
- * @param {boolean} [asyncRender] - whether components may use `await` (`experimental.async`)
+ * @param {string} [from] - who imports the module: 'component', 'server' or '' when unknown
  * @returns {string}
  */
-export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', asyncRender = false) {
+export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', from = '') {
 	const normalized = filePath.split(sep).join(posix.sep);
 	// Declarations are found in `scan` and read from `source` (see _liveSource).
 	const { scan, text: source } = _liveSource(_readCached(filePath), `${dir}/${modulePath}`);
@@ -184,7 +154,7 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', asyncR
 			if (!calls.includes(match[1]) && !storeNames.includes(match[1])) calls.push(match[1]);
 		}
 	}
-	const refused = _refusedCalls(calls, safeModulePath, asyncRender);
+	const refused = _refusedCalls(calls, safeModulePath, from);
 
 	// If no store-like / room / multiplayer / smooth / doc / windowed-aggregate exports, simple re-export
 	if (storeNames.length === 0 && rooms.length === 0 && multiplayers.length === 0 && smooths.length === 0 && docs.length === 0 && windowedAggregates.length === 0) {
