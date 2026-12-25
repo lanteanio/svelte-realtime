@@ -1736,7 +1736,7 @@ function _rollbackStreamSubscribe(ws, topic, fn, ctx) {
  * @param {string | null} [idempotencyKey] Envelope-supplied idempotency key, or null. Internal use only.
  * @returns {any}
  */
-function _buildCtx(user, ws, platform, helpers, cursor, idempotencyKey) {
+function _buildCtx(user, ws, platform, helpers, cursor, idempotencyKey, route) {
 	return {
 		user,
 		ws,
@@ -1752,7 +1752,8 @@ function _buildCtx(user, ws, platform, helpers, cursor, idempotencyKey) {
 		shed: helpers.shed,
 		skip: helpers.skip,
 		requestId: platform.requestId,
-		_idempotencyKey: idempotencyKey || null
+		_idempotencyKey: idempotencyKey || null,
+		_route: route || ''
 	};
 }
 
@@ -1760,7 +1761,8 @@ function _buildCtx(user, ws, platform, helpers, cursor, idempotencyKey) {
  * Walk a wrapper chain (max depth 10) and stamp the registered RPC path
  * on every rate-limit or idempotency frame. The path stamps let those
  * wrappers namespace their state by RPC path so user-supplied keys
- * cannot collide across different RPCs.
+ * cannot collide across different RPCs. A wrapper behind an application
+ * function is out of reach and goes by `ctx._route` instead.
  * @param {any} fn
  * @param {string} path
  */
@@ -2465,6 +2467,27 @@ live.volatile = function volatileMarker(fn) {
 const _volatileWarnSet = new Set();
 const _VOLATILE_WARN_CAP = 256;
 
+/** @type {Map<string, string>} Bucket names of limiters that registration did not reach */
+const _hiddenLimiterNames = new Map();
+
+/**
+ * Name the budget of a limiter that sits behind an application function, by the
+ * route that first ran it and its handler. Routes that wrap a limiter each get
+ * a budget of their own, and a limiter that several routes call keeps one. A
+ * limiter made anew for each call finds the budget of the one before it.
+ * @param {string} route
+ * @param {Function} fn
+ */
+function _hiddenLimiterName(route, fn) {
+	const source = route + '\0' + Function.prototype.toString.call(fn);
+	let name = _hiddenLimiterNames.get(source);
+	if (name === undefined) {
+		name = '\0' + _hiddenLimiterNames.size;
+		_hiddenLimiterNames.set(source, name);
+	}
+	return name;
+}
+
 /**
  * Wraps a live() function with a sliding window rate limiter.
  *
@@ -2475,10 +2498,12 @@ const _VOLATILE_WARN_CAP = 256;
 live.rateLimit = function rateLimit(config, fn) {
 	const { points, window: windowMs } = config;
 	const keyFn = config.key || ((ctx) => _getIdentityKey(ctx));
+	let hiddenName = '';
 
 	const wrapper = async function rateLimitedWrapper(ctx, ...args) {
 		const userKey = keyFn(ctx);
-		const bucketKey = /** @type {any} */ (wrapper).__rateLimitPath + '\0' + userKey;
+		const name = /** @type {any} */ (wrapper).__rateLimitPath || (hiddenName ||= _hiddenLimiterName(ctx?._route || '', fn));
+		const bucketKey = name + '\0' + userKey;
 		const result = _consumeRateLimitBucket(bucketKey, points, windowMs);
 		if (!result.ok) {
 			const err = new LiveError('RATE_LIMITED', 'Too many requests');
@@ -3029,6 +3054,8 @@ live.idempotent = function idempotent(config, fn) {
 	const ttlSec = typeof cfg.ttl === 'number' ? cfg.ttl : 172800;
 	const keyFrom = cfg.keyFrom || null;
 	const customStore = cfg.store || null;
+	/** @type {Set<string>} Routes that ran this wrapper from behind an application function */
+	const hiddenRoutes = new Set();
 
 	const wrapper = async function idempotentWrapper(ctx, ...args) {
 		const userKey = keyFrom ? keyFrom(ctx, ...args) : ctx._idempotencyKey;
@@ -3048,12 +3075,32 @@ live.idempotent = function idempotent(config, fn) {
 		// explicitly - the framework cannot guess the app's tenant
 		// shape - but path-scoping closes the cross-RPC class.
 		const path = /** @type {any} */ (wrapper).__idempotencyPath;
-		const key = path ? 'rpc:' + path + ':' + userKey : userKey;
+		let key = 'rpc:' + path + ':' + userKey;
+		let run = fn;
+		if (!path) {
+			// Behind an application function the route of the call names the slot.
+			// The mark keeps it apart from a registered wrapper around this one,
+			// which would otherwise wait for itself. When several routes call this
+			// same wrapper they share its results, so a key counts as used when
+			// any of them used it: the call takes the slot of each, in sorted order,
+			// so that two calls cannot block each other.
+			// Work without a route, such as a cron job, uses the plain key, and a
+			// client key must not pass for the name of another slot there.
+			const route = ctx?._route || '';
+			hiddenRoutes.add(route);
+			const [first, ...others] = [...hiddenRoutes].sort()
+				.filter((name) => name || !route || !userKey.startsWith('rpc:'));
+			key = first ? 'rpc:~' + first + ':' + userKey : userKey;
+			for (const name of others.reverse()) {
+				run = live.idempotent({ ...cfg, keyFrom: () => userKey }, run);
+				/** @type {any} */ (run).__idempotencyPath = '~' + name;
+			}
+		}
 		const store = customStore || _getDefaultIdempotencyStore();
 		const slot = await store.acquire(key, ttlSec);
 		if (slot && slot.acquired) {
 			try {
-				const data = await fn(ctx, ...args);
+				const data = await run(ctx, ...args);
 				await slot.commit(data);
 				return data;
 			} catch (err) {
@@ -6936,6 +6983,7 @@ async function _guardAuthenticated(ctx) {
  */
 function _hasUserData(user) {
 	if (user === null || typeof user !== 'object') return !!user;
+	if (user.id) return true;
 	for (const key of Object.keys(user)) {
 		if (key === 'remoteAddress' || key.startsWith('__')) continue;
 		const value = user[key];
@@ -7579,7 +7627,7 @@ async function _executeSingleRpc(ws, msg, platform, options) {
 		}
 
 		const _h = _getCtxHelpers(platform);
-		ctx = _buildCtx(ws.getUserData(), ws, platform, _h, clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey);
+		ctx = _buildCtx(ws.getUserData(), ws, platform, _h, clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, path);
 
 		const _result = await _runWithMiddleware(ctx, async () => {
 		const modulePath = /** @type {any} */ (fn).__modulePath || path.substring(0, path.lastIndexOf('/'));
@@ -7695,7 +7743,7 @@ async function _executeBinaryRpc(ws, header, payload, platform, options) {
 		}
 
 		const _h = _getCtxHelpers(platform);
-		ctx = _buildCtx(ws.getUserData(), ws, platform, _h, null);
+		ctx = _buildCtx(ws.getUserData(), ws, platform, _h, null, null, path);
 
 		await _runWithMiddleware(ctx, async () => {
 			const modulePath = /** @type {any} */ (fn).__modulePath || path.substring(0, path.lastIndexOf('/'));
@@ -8316,7 +8364,7 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 		}
 
 		const _h = _getCtxHelpers(platform);
-		ctx = _buildCtx(ws.getUserData(), ws, platform, _h, null);
+		ctx = _buildCtx(ws.getUserData(), ws, platform, _h, null, null, path);
 		ctx.stream = upload.streamWrap.stream;
 		ctx.signal = upload.ctrl.signal;
 		ctx.upload = { id: _streamIdHex(streamId) };
@@ -8756,7 +8804,7 @@ async function _runDirectCall(path, args, platform, options) {
 	const userValue = userExplicit ? options.user : null;
 
 	const _h = _getCtxHelpers(platform);
-	const ctx = _buildCtx(userValue, null, platform, _h, null);
+	const ctx = _buildCtx(userValue, null, platform, _h, null, null, path);
 
 	// Run global middleware chain, then guard, then execution
 	return _runWithMiddleware(ctx, async () => {

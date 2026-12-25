@@ -1266,6 +1266,10 @@ const order = await createOrder.with({ idempotencyKey: intentId })(payload);
 
 Resolution: `keyFrom(ctx, ...args)` if defined, otherwise the client envelope's `idempotencyKey`, otherwise the wrapper is a no-op. Only successful results cache; throwing handlers abort the slot so the next caller re-runs. Default store is in-process and bounded; for multi-instance deployments pass `store: createIdempotencyStore(redis)` from `svelte-adapter-uws-extensions`.
 
+Each function keeps its own results, so the same key sent to two functions gives two results. This also holds when a function of your own stands in between, as in `live(audited(live.idempotent(config, handler)))`. One wrapper that several of your functions call shares its results between them. When they run in several processes with a common `store`, a process shares only between the functions that have already called the wrapper there.
+
+A key does not belong to a user by itself: whoever sends the same key to the same function gets the stored result. Put the user id into `keyFrom`, as above, when a result is meant for one user.
+
 > **Field name divergence with `live.lock`.** `live.idempotent` uses `keyFrom`; `live.lock` uses `key` (which accepts a string OR a function). Mistakenly mirroring the wrong helper's shape used to silently fall through to the no-key bypass, breaking the one-per-key guarantee with no warning. Unknown config fields now throw at registration time with a cross-helper hint:
 >
 > ```
@@ -1780,6 +1784,8 @@ export const sendMessage = live.rateLimit({ points: 5, window: 10000 }, async (c
   return msg;
 });
 ```
+
+Each function has its own budget, also behind a function of your own, as in `live(audited(live.rateLimit(config, handler)))`. One limiter that several of your functions call has one budget for all of them.
 
 ### Registry-level rate limiting
 

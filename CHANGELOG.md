@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A `_guard` runs however it is exported: imported from another file, re-exported, with a type annotation, or as a plain function. The Vite plugin used to register only the literal form `export const _guard = guard(...)` and left the module open for every other. Such guards start to run with this release, so check that they admit the users you expect. A `_guard` that is no function refuses every call and logs one error.
 
+- `live.idempotent()` and `live.rateLimit()` keep functions apart when a function of the app stands in front of them, for example an audit wrapper: `live(audited(live.idempotent(config, handler)))`. All of an app's functions written this way shared one set of stored results and one budget per user. A key used on one function could return the result of another, also to another user when `keyFrom` did not contain the user id, and a call to one function could reset the limit of another. Affected are all 0.5 versions. Functions that are exported with the wrapper itself, as in the README, were always apart and keep their keys. The others miss their stored results once after the update, because the keys in a Redis or Postgres store get a new name.
+
 - The README examples check `ctx.user?.id` instead of `ctx.user`, and its `upgrade` hooks await the session lookup and return `false` when it finds nobody. If you copied one of the old ones, check your hook: `return validateSession(...)` and `validateSession(...) || false` accept visitors whose session is unknown when the lookup is async or answers `null`.
 
 ### Fixed
