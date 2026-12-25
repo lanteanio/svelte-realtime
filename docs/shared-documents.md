@@ -153,7 +153,7 @@ The server combines a mount's waiting edits into one candidate per turn. Rapid b
 
 An edit that builds on one the server never received is answered with `UNAVAILABLE`. The client syncs and uploads what is missing, also while the user types on.
 
-After a refused edit the server copies the document again to decide the next one. The refused edits of one connection may cost 100 ms in a row and a tenth of the time after that, over all documents and mounts it has open. Past that, its edits are answered with `UNAVAILABLE`, stay in the editor and arrive with a later sync. Other connections go on. At most they wait for one new copy, which takes about a tenth of a second for a document of 14,000 small values.
+After a refused edit the server copies the document again to decide the next one. The refused edits of one connection may cost 100 ms in a row and a tenth of the time after that, over all documents and mounts it has open. Past that, its edits are answered with `UNAVAILABLE`, stay in the editor and arrive with a later sync. That sync sends them as one update. If one of them is refused then, the client discards all of them. A writer whose edits are refused again and again in such a heavy document therefore loses more of their own later edits. Other connections go on. At most they wait for one new copy, which takes about a tenth of a second for a document of 14,000 small values.
 
 Edits that wait for their decision take up to 2 MiB for each writer and 4 MiB for each document. Further ones are answered with `OVERLOADED` and arrive with a later sync.
 
