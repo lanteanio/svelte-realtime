@@ -56,6 +56,23 @@ it.each([
 	} finally { configureAlarm(null); _clearCron(); }
 });
 
+it('says in the log that calls wait for init, once and only when it takes long', async () => {
+	const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+	const lines = () => warn.mock.calls.filter(([line]) => String(line).includes('lazy.init.waiting')).length;
+	try {
+		for (const [ms, expected] of [[4_000, 0], [8_000, 1]]) {
+			_resetLazy();
+			__registerSetup('members', async () => null, false);
+			const running = __holdForInit(() => new Promise((done) => setTimeout(done, ms)))();
+			const calls = [_resolveAllLazy(), _resolveAllLazy()];
+			await vi.advanceTimersByTimeAsync(10_000);
+			await Promise.all([running, ...calls]);
+			expect(lines()).toBe(expected);
+		}
+		expect(String(warn.mock.calls.at(-1)[0])).toContain('of its own server');
+	} finally { warn.mockRestore(); }
+});
+
 it('waits no longer for an init that failed, never ends or never runs', async () => {
 	const failing = __holdForInit(() => { throw new Error('no database'); });
 	expect(failing).toThrow('no database');

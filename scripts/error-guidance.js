@@ -409,6 +409,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 	'smooth.tick.callback-failed': registryGuidance(REALTIME_ERROR_IDS.SMOOTH_DRAIN),
 	'lazy.registration.failed': registryGuidance(REALTIME_ERROR_IDS.LAZY_REGISTRATION),
 	'reactive.chain.stopped': registryGuidance(REALTIME_ERROR_IDS.REACTIVE_CHAIN_STOPPED),
+	'lazy.init.waiting': Object.freeze({
+		cause: 'In a build, a call or a `.load()` has waited 5 seconds for the end of the `init` hook in `src/hooks.ws`. Live files with `piiRedact`, `live.middleware()`, `live.rateLimits()` or `live.admission()` load after it, because they may use what it prepares. `init` is slow, or it awaits a request to its own server, which waits for `init` in turn.',
+		consequence: 'Calls, streams and pages that use `.load()` get no answer meanwhile.',
+		automaticRecovery: 'They go on when `init` ends, at the latest 30 seconds after the start.',
+		nextAction: 'Do not await a request to the own server in `init`; start it there without `await` instead. Give slow connections in `init` a timeout.'
+	}),
 	'lazy.registration.stalled': Object.freeze({
 		cause: 'The import of a live module has not finished after 60 seconds, usually because of a top-level `await`.',
 		consequence: 'Every call waits for it, up to 4 MiB of calls for a connection and 64 MiB for the worker. Further calls get `OVERLOADED`. Its streams, effects, webhooks, aggregates and jobs are not active, and events published meanwhile are lost for them. The `path` attribute names the file.',

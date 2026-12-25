@@ -34,6 +34,10 @@ let _activeQueue = null;
 
 /** How long live files that count for every call wait for the app's init hook, counted from the start. */
 const _INIT_HOLD_MS = 30_000;
+/** After this long the log says that calls wait for it. */
+const _INIT_NOTICE_MS = 5_000;
+/** Set while calls wait for init and the log has not said so. @type {any} */
+let _initNotice = null;
 /** Pending while the app's init hook has not ended. @type {Promise<void> | null} */
 let _initHold = null;
 /** What init itself calls must not wait for its end. */
@@ -61,7 +65,12 @@ export function __holdForInit(hook) {
 	function end() {
 		clearTimer(timer);
 		// A store that stays on would cost every later call of the process.
-		if (_initHold === hold) { _initHold = null; _insideInit.disable(); }
+		if (_initHold === hold) {
+			_initHold = null;
+			_insideInit.disable();
+			clearTimer(_initNotice);
+			_initNotice = null;
+		}
 		release();
 	}
 	/** @this {any} @param {any[]} args */
@@ -75,6 +84,16 @@ export function __holdForInit(hook) {
 	return /** @type {any} */ (typeof hook === 'function' ? heldInit : new Proxy(/** @type {any} */ (hook), {
 		get: (target, key) => key === 'init' ? heldInit : Reflect.get(target, key)
 	}));
+}
+
+function _reportInitWait() {
+	emitOperationalEvent({
+		source: 'svelte-realtime', dataClass: 'operational',
+		component: 'server.lazy', event: 'lazy.init.waiting', severity: 'warn',
+		message: 'Calls wait for the init hook in src/hooks.ws, for at most 30 seconds from the start, because a live file sets something up for every call. ' +
+			'If init requests a page or an endpoint of its own server, that request may wait for init too: make the request after init, without awaiting it there.',
+		attributes: {}
+	});
 }
 
 /**
@@ -267,6 +286,10 @@ export async function _resolveAllLazy() {
 	}
 	if (_lazyResolved) return;
 	if (_initHold !== null && !_insideInit.getStore() && _lazyQueue.some(item => item.type === 'setup')) {
+		if (_initNotice === null) {
+			_initNotice = setTimer(_reportInitWait, _INIT_NOTICE_MS);
+			_initNotice?.unref?.();
+		}
 		await _initHold;
 		return _resolveAllLazy();
 	}
