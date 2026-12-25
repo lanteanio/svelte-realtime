@@ -8,6 +8,11 @@ const count = value => Number.isSafeInteger(value) && value >= 0;
 const dictionary = value => value !== null && typeof value === 'object' &&
 	[Object.prototype, null].includes(Object.getPrototypeOf(value));
 const duration = value => count(value) && value > 0 && value <= 2147483647;
+// A request that failed waits before its next try: one second, then twice as
+// long each time, up to an hour. A request is never dropped, so without the
+// pause one that cannot finish would run again on every poll.
+const RETRY_MIN_MS = 1000;
+const RETRY_MAX_MS = 3600000;
 let current;
 // Pausing and rejoining with the same store does not destroy this worker's
 // memory. Keep the progress of unacknowledged holders with that memory.
@@ -73,12 +78,13 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 	const byWorker = byStore.get(store);
 	if (!byWorker.has(worker)) byWorker.set(worker, new Map());
 	const progress = byWorker.get(worker);
-	let running, timer, closing, requested;
+	let running, timer, closing, requested, forced = false;
 	const member = { store, worker, incarnation, slots, pollIntervalMs, timeoutMs, drain, ready: false };
 	_setForgetClusterActive(true);
 	current = member;
 
-	async function consume() {
+	/** @param {boolean} force try requests again whose pause has not passed */
+	async function consume(force) {
 		// Read the whole bounded queue so a failing entry cannot starve later ones.
 		const pending = await store.pending(worker, incarnation, 2147483647);
 		if (!Array.isArray(pending)) throw incomplete();
@@ -92,36 +98,47 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 			if (!uuid(id) || !slots.includes(intent.origin)) throw incomplete();
 			let state = progress.get(id);
 			if (!state) progress.set(id, state = { surfaces: {}, rowsAffected: 0 });
-			if (!state.done && !state.applying) {
+			if (!state.done && !state.applying && (force || !(state.retryAt > monotonicNow()))) {
 				state.applying = apply(intent, worker, state).then(
 					() => { state.done = true; },
-					() => { state.done = false; }
+					() => {
+						state.done = false;
+						state.pause = Math.min(RETRY_MAX_MS, state.pause ? state.pause * 2 : RETRY_MIN_MS);
+						state.retryAt = monotonicNow() + state.pause;
+						state.unrecorded = true;
+					}
 				).finally(() => { state.applying = undefined; });
 				// Stop waiting on a stalled step, but keep its real promise.
 				// A later poll can handle other jobs without racing that step.
 				try { await bounded(state.applying, timeoutMs); } catch { /* still pending */ }
 			}
 			if (!state.done) failed = true;
-			if (state.applying) continue;
+			// A failed request that waits for its next try has its receipt already.
+			if (state.applying || (!state.done && !state.unrecorded)) continue;
 			const status = state.done ? 'completed' : 'failed';
 			const receipt = { status, rowsAffected: state.rowsAffected, surfaces: { ...state.surfaces } };
 			if (await store.record(worker, incarnation, id, receipt) !== true) throw incomplete();
 			if (state.done) progress.delete(id);
+			else state.unrecorded = false;
 		}
 		if (failed) throw incomplete();
 	}
 
-	function drain() {
+	/** @param {boolean} [force] */
+	function drain(force = false) {
 		if (closing) return Promise.reject(incomplete());
 		// An admission may have landed just after pending() took its snapshot.
 		// Coalesce simultaneous requests into one extra read.
 		if (running) {
+			forced ||= force;
 			return requested ??= running.catch(() => {}).then(() => {
 				requested = undefined;
-				return drain();
+				const again = forced;
+				forced = false;
+				return drain(again);
 			});
 		}
-		return running = consume().finally(() => { running = undefined; });
+		return running = consume(force).finally(() => { running = undefined; });
 	}
 	function schedule() {
 		if (closing) return;
@@ -145,13 +162,13 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 	try {
 		running = Promise.resolve(store.join(worker, incarnation, replace)).then(ok => {
 			if (ok !== true) throw incomplete();
-			return consume();
+			return consume(true);
 		}).finally(() => { running = undefined; });
 		await bounded(running, timeoutMs);
 		member.ready = true;
 		schedule();
 		return Object.freeze({ worker, incarnation, close,
-			drain: () => bounded(drain(), timeoutMs),
+			drain: () => bounded(drain(true), timeoutMs),
 			status: async id => {
 				const result = await bounded(store.get(id), timeoutMs);
 				if (result === null) return null;

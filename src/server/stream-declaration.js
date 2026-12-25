@@ -36,6 +36,7 @@ export const _shownRouteWrapper = fn => _routeWrappers.has(fn[ROUTE_WRAPPER]) ? 
 /** @param {any} fn @param {any} handler the function dispatch calls @param {any} source the declared function */
 export function _setExport(fn, handler, source) {
 	_exports.set(fn, { handler, source });
+	if (_layers.has(source)) _layers.add(fn);
 	Object.defineProperty(fn, HANDLER, { value: fn, configurable: true });
 }
 
@@ -50,6 +51,26 @@ export const _exportOf = fn => _exports.get(fn);
  * @returns {any}
  */
 export const _handlerOf = fn => _exports.get(fn)?.handler ?? fn;
+
+// Shared by all copies of the library in the process: a live module can load
+// another copy than the one that registers it.
+/** @type {WeakSet<Function>} */
+const _layers = /** @type {any} */ (globalThis)[Symbol.for('svelte-realtime.layers')] ??= new WeakSet();
+
+/** Mark a wrapper that the library may open to call the function inside. @param {any} wrapper */
+export function _markLayer(wrapper) {
+	_layers.add(wrapper);
+}
+
+/**
+ * Whether `fn` is such a wrapper, or the library's export of one. A proxy, a
+ * copy or an inheriting function that an application puts around a wrapper
+ * shows the same marks, but opening it would skip what the application does.
+ * @param {any} fn
+ */
+export function _isOwnLayer(fn) {
+	return _layers.has(fn);
+}
 
 /** @param {unknown} merge @param {string} declaration */
 export function _assertMergeStrategy(merge, declaration) {

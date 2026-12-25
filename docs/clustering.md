@@ -19,6 +19,8 @@ svelte-realtime also works with the adapter's `CLUSTER_WORKERS` mode, which spaw
 CLUSTER_WORKERS=2 node build
 ```
 
+With more than one worker, `live.lock` needs its [`lock` option](concurrency.md#several-workers-or-servers). Without it, its calls are refused.
+
 With more than one worker, pass `{ seq: false }` as the last argument of `ctx.publish`. Otherwise the adapter refuses the implicit per-worker sequence during the call and the visitor gets `INTERNAL_ERROR` (unless you catch the error in the handler).
 
 <!-- doc-code: ambient names="live" -->
@@ -47,3 +49,5 @@ On `SIGTERM` or `SIGINT`, the primary stops accepting connections and signals al
 `ctx.publish()` relays across workers when given `{ seq: false }` (or explicit external ordering) and across separate processes with [Redis](redis.md). For targeted messaging, prefer `publish()` with a user-specific topic over `sendTo()`.
 
 Each worker keeps its own list of room members. Set [`platform.redis`](redis.md#share-room-lists-between-instances) so `live.room` and `live.multiplayer` show one list, even on a single machine with several workers.
+
+A room host (`owner: true`) needs that shared list. With several workers and no `platform.redis`, no room has a host and `ownerOnly` actions answer `FORBIDDEN`; each worker logs the reason once. See [room ownership](rooms.md#room-ownership-owner-true).

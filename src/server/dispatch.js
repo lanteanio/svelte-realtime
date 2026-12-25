@@ -15,7 +15,7 @@ import { reportObserverFailure } from './runtime-failure.js';
 import { _serializationError, _reportUnserializableResponse } from './response-serialize.js';
 import { _bindResponseFence, _fenceResponse, _responseFenceFailure } from './response-fence.js';
 import { _subscribeTracked } from './membership.js';
-import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, TENANT_GUARD_REQUIRED, TENANT_GUARD_CLIENT_MESSAGE } from './subscribe-gate.js';
+import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, TENANT_GUARD_REQUIRED, TENANT_GUARD_CLIENT_MESSAGE, _subscribeAnswer } from './subscribe-gate.js';
 import { copyErrorIssues, copyErrorMetadata } from '../shared/error-metadata.js';
 import { _IS_DEV } from './env.js';
 import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './validate.js';
@@ -32,7 +32,7 @@ import { _getIdentityKey, _getSurfaceIdentityKey, _getAuthenticatedId } from './
 import { _bindAlarmCtx } from './alarm.js';
 import { topicFamily, beginTopicAdmission, endTopicAdmission } from './topic-reservations.js';
 import { _reserveReplayTopic } from './replay-routing.js';
-import { _checkProjectionOwner, _reserveRedactTopic } from './publish-helpers.js';
+import { _checkProjectionOwner, _reserveRedactTopic, _resolveRedactor } from './publish-helpers.js';
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
 import { _stripAnyTenantTopic, _resolveSurfaceTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
@@ -43,7 +43,8 @@ import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _h
 import { _isShuttingDown, _enterInFlight, _exitInFlight, _isRetiredLifecyclePlatform, _observeLifecyclePlatform, _linkLifecyclePlatform } from './lifecycle.js';
 import { protocolMismatchMessage, protocolMismatchReason } from './protocol-policy.js';
 import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authorization.js';
-import { RPC_ROUTE, _RPC_DISCONNECTED, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc } from './rpc-admission.js';
+import { RPC_ROUTE, _RPC_DISCONNECTED, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc, _QUEUE_FULL, _CONNECTION_QUEUE_FULL, _CLOSED_WAITING } from './rpc-admission.js';
+import { _roughSize } from './early-events.js';
 
 const textDecoder = new TextDecoder();
 
@@ -116,6 +117,96 @@ async function _resolveForCall(path, requestId) {
 		}
 		return { failure: { ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error' }, error: err };
 	}
+}
+
+// Calls that wait for the import of their live module. Their route is not
+// known yet, so the admission cannot count them, and an import can take for
+// ever: a top-level await on a database that does not answer. They are limited
+// by the data they hold, and a connection that closes gives its place back.
+/** The most data that waits on this worker, and for one connection. */
+const _LOADING_MAX_BYTES = 64 * 1024 * 1024;
+const _LOADING_MAX_CONNECTION_BYTES = 4 * 1024 * 1024;
+/** About what a waiting call takes besides its frame. */
+const _LOADING_CALL_BYTES = 2048;
+let _loadingBytes = 0;
+/** @typedef {{ settle: (result: any) => void }} LoadingCall */
+/** @type {WeakMap<object, { bytes: number, calls: Set<LoadingCall> }>} */
+const _loadingConnections = new WeakMap();
+/** As many calls to one function start a load of their own. A later one may finish first; further calls share the newest. */
+const _LOADING_MAX_LOADS = 16;
+/**
+ * The loads under way for a registry entry, each with the calls that wait for
+ * it. A development reload registers a new entry, so an edited module does not
+ * wait for the version that hangs.
+ * @type {WeakMap<Function, Set<LoadingCall>[]>}
+ */
+const _loadingEntries = new WeakMap();
+
+/**
+ * Resolve the function of a call whose module is not loaded yet. Answers a
+ * rejection instead when the call may not wait, because its connection or the
+ * worker already holds as much as may wait, or when its connection closes.
+ * @param {object} ws
+ * @param {Function} entry - the lazy registry entry of the path
+ * @param {string} path
+ * @param {string | undefined} requestId
+ * @param {number} bytes - about what the call holds
+ * @returns {Promise<any>}
+ */
+export function _resolveWhenLoaded(ws, entry, path, requestId, bytes) {
+	// A batch goes on with its next entry after a close, and nothing would drop that one.
+	if (_closedWs.has(ws)) return Promise.resolve(_CLOSED_WAITING);
+	const cost = bytes + _LOADING_CALL_BYTES;
+	let waiting = _loadingConnections.get(ws);
+	let loads = _loadingEntries.get(entry);
+	if (loads === undefined) _loadingEntries.set(entry, loads = []);
+	// The first call to a function may always wait, so that calls which wait for one
+	// module cannot keep another module from loading. The adapter limits its size.
+	if (loads.length !== 0) {
+		if (waiting && waiting.bytes !== 0 && waiting.bytes + cost > _LOADING_MAX_CONNECTION_BYTES) return Promise.resolve(_CONNECTION_QUEUE_FULL);
+		if (_loadingBytes !== 0 && _loadingBytes + cost > _LOADING_MAX_BYTES) return Promise.resolve(_QUEUE_FULL);
+	}
+	if (!waiting) _loadingConnections.set(ws, waiting = { bytes: 0, calls: new Set() });
+	/** @type {Set<LoadingCall>} */
+	let calls;
+	if (loads.length < _LOADING_MAX_LOADS) {
+		// A load that never settles keeps its place, so at most this many stay behind for a function.
+		const own = calls = new Set(), under = loads;
+		under.push(own);
+		const load = _resolveForCall(path, requestId);
+		/** @param {any} result */
+		const end = result => {
+			under.splice(under.indexOf(own), 1);
+			for (const call of own) call.settle(result);
+		};
+		load.then(end, () => end(load));
+	} else calls = loads[loads.length - 1];
+	const connection = waiting;
+	connection.bytes += cost;
+	_loadingBytes += cost;
+	return new Promise(resolve => {
+		/** @type {LoadingCall} */
+		const call = {
+			settle(result) {
+				connection.calls.delete(call);
+				calls.delete(call);
+				connection.bytes -= cost;
+				_loadingBytes -= cost;
+				resolve(result);
+			}
+		};
+		connection.calls.add(call);
+		calls.add(call);
+	});
+}
+
+/** What the calls that wait for an import hold, in bytes. */
+export function _loadingBytesForTest() { return _loadingBytes; }
+
+/** The connection closed, so nobody waits for its calls any more. @param {object} ws */
+export function _dropLoadingCalls(ws) {
+	const waiting = _loadingConnections.get(ws);
+	if (waiting) for (const call of [...waiting.calls]) call.settle(_CLOSED_WAITING);
 }
 
 function diagnosticError(error) {
@@ -1545,6 +1636,18 @@ function _continuesApplicationLog(read, since) {
 	return read.seq === since;
 }
 
+/**
+ * The redactor for rows that a stream reads itself: its own, or else the one
+ * another stream declared for the topic. Every live event and reload of the
+ * topic goes through that one, so a load must not show what they hide.
+ * @param {any} fn @param {any} topic - the wire name
+ * @returns {{ redact: Function, onError?: Function | null } | null}
+ */
+function _loadRedactor(fn, topic) {
+	if (fn.__streamPiiRedact) return { redact: fn.__streamPiiRedact, onError: fn.__streamOnError };
+	return _resolveRedactor(topic, !!fn.__derivedDynamic);
+}
+
 // A diff has the loader's row shape. Keep deletion markers outside both
 // projections, which can return fresh or frozen objects and lists.
 function _projectDiff(rows, transform, redact, key = 'id') {
@@ -1811,7 +1914,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			for (;;) {
 				const releases = _streamReleaseGeneration(ws);
 				if (ctx.tenantId || (_isTenancyEnabled() && isShared)) _guard = _beginGuardedSubscribe(ws, topic);
-				_subscribeDenial = await platform.subscribe(ws, topic);
+				_subscribeDenial = _subscribeAnswer(await platform.subscribe(ws, topic));
 				if (!_subscribeDenial && _closedWs.has(ws)) _subscribeDenial = 'CONNECTION_CLOSED';
 				if (_subscribeDenial || _streamReleaseGeneration(ws) === releases || state.registrationRevision !== registrationRevision) break;
 				if (_guard) {
@@ -2011,7 +2114,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 				_assertRegistrationRevision(registrationRevision);
 				// A null diff permits log recovery. A failed projection requires a snapshot.
 				snapshot = rows != null;
-				const diff = Array.isArray(rows) && _projectDiff(rows, transform, redact, streamOpts.key);
+				const diff = Array.isArray(rows) && _projectDiff(rows, transform, _loadRedactor(fn, topic)?.redact, streamOpts.key);
 				if (diff) {
 					armReloads();
 					return { id, ok: true, data: diff, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, delta: true, version: currentVersion, ...(roomSelf !== undefined && { self: roomSelf }) };
@@ -2104,6 +2207,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 				// The log supplies original event payloads. Buffered events
 				// above already passed through both hooks at publish time.
 				// Arrays and empty payloads follow the same rules as live events.
+				const redact = _loadRedactor(fn, topic)?.redact;
 				if (transform || redact) {
 					events = events.map(({ event, data, seq }) => {
 						if (transform) data = _applyInitTransform(transform, data);
@@ -2172,12 +2276,12 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// is non-mutating and handles arrays itself, so it applies to the whole
 	// result. Fail-closed: a throwing redactor must never return un-redacted
 	// initial data, so drop to null and surface to the stream's onError.
-	if (redact && resultData != null) {
+	const redactor = resultData == null ? null : _loadRedactor(fn, topic);
+	if (redactor) {
 		try {
-			resultData = redact(resultData);
+			resultData = redactor.redact(resultData);
 		} catch (err) {
-			const onErr = /** @type {any} */ (fn).__streamOnError;
-			if (onErr) { try { onErr(err, ctx, topic); } catch {} }
+			if (redactor.onError) { try { redactor.onError(err, ctx, topic); } catch {} }
 			resultData = null;
 		}
 	}
@@ -2296,7 +2400,8 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 	const args = rawArgs || [];
 	let fn = registry.get(path);
 	if (fn === undefined || /** @type {any} */ (fn).__lazy) {
-		const resolved = await _resolveForCall(path, requestId);
+		const resolved = fn === undefined ? await _resolveForCall(path, requestId) : await _resolveWhenLoaded(ws, fn, path, requestId, _roughSize(msg));
+		if (resolved.reason !== undefined) return { id, ..._overloaded(path, resolved, _metricsStart, ws) };
 		if (resolved.failure) {
 			if (options?.onError) {
 				try { options.onError(path, resolved.error, _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, requestId)); } catch {}
@@ -2600,7 +2705,11 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 	const registrationRevision = state.registrationRevision;
 	let fn = registry.get(path);
 	if (fn === undefined || /** @type {any} */ (fn).__lazy) {
-		const resolved = await _resolveForCall(path, requestId);
+		const resolved = fn === undefined ? await _resolveForCall(path, requestId) : await _resolveWhenLoaded(ws, fn, path, requestId, payload.byteLength + _roughSize(header));
+		if (resolved.reason !== undefined) {
+			_respond(ws, platform, id, _overloaded(path, resolved, _metricsStart, ws), requestId, path);
+			return;
+		}
 		if (resolved.failure) {
 			if (options?.onError) {
 				try { options.onError(path, resolved.error, _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), null, null, requestId)); } catch {}
@@ -3191,17 +3300,18 @@ async function _runDirectCall(path, args, platform, options, execution) {
 		// PII redaction on the resume/unchanged egress, after transform. Mirrors
 		// the paginated-vs-whole split above. Fail-closed: a throwing redactor
 		// nulls the data rather than returning un-redacted resume payload.
-		const initRedact = /** @type {any} */ (fn).__streamPiiRedact;
-		if (initRedact && result != null) {
+		let wireTopic = topic;
+		try { if (typeof topic === 'string') wireTopic = _resolveSurfaceTopic(/** @type {any} */ (fn).__streamScope, ctx.tenantId, topic); } catch {}
+		const redactor = result == null ? null : _loadRedactor(fn, wireTopic);
+		if (redactor) {
 			try {
 				if (result && typeof result === 'object' && !Array.isArray(result) && 'data' in result && 'hasMore' in result) {
-					result = { ...result, data: initRedact(result.data) };
+					result = { ...result, data: redactor.redact(result.data) };
 				} else {
-					result = initRedact(result);
+					result = redactor.redact(result);
 				}
 			} catch (err) {
-				const onErr = /** @type {any} */ (fn).__streamOnError;
-				if (onErr) { try { onErr(err, ctx, topic); } catch {} }
+				if (redactor.onError) { try { redactor.onError(err, ctx, topic); } catch {} }
 				if (result && typeof result === 'object' && !Array.isArray(result) && 'data' in result && 'hasMore' in result) result = { ...result, data: null };
 				else result = null;
 			}

@@ -99,7 +99,7 @@ import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-ad
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
 import { installPush, pushHooks, _openPushConnection, _resetPushRegistry } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig, _closeRateLimitGuest } from './server/rate-limit.js';
-import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _exportOf, _handlerOf, _hasNestedStream, _routeWrapperOf, _setExport, _setRouteWrapper, _shownRouteWrapper, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
+import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _exportOf, _handlerOf, _hasNestedStream, _isOwnLayer, _markLayer, _routeWrapperOf, _setExport, _setRouteWrapper, _shownRouteWrapper, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
 import { CALL_PATH, ON_CALL_REFUSED } from './server/registration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
@@ -165,7 +165,7 @@ export { configureWebhooks, getDeadLetter, replayDeadLetter, createDeadLetterSto
 import { _multiplayerRegister, installMultiplayer } from './server/multiplayer.js';
 import { _roomRegister, installRoom } from './server/room.js';
 import { _flagRegister, _derivedRegister, _configureDynamicDerived, _effectRegister, _aggregateRegister, installReactiveFamilies } from './server/reactive-families.js';
-import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy, _registerFixedMessageAlias, _registerPayloadHandler } from './server/dispatch.js';
+import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy, _registerFixedMessageAlias, _registerPayloadHandler, _resolveWhenLoaded, _dropLoadingCalls } from './server/dispatch.js';
 export { handleRpc, guard, __directCall, message, createMessage };
 installDispatch({ isLazyResolved: _isLazyResolved, isHmrReloading: _isHmrReloading, trackStreamSub: _trackStreamSub, rollbackStreamSubscribe: _rollbackStreamSubscribe, streamReleaseGeneration: _streamReleaseGeneration, registerStaleWatch: _registerStaleWatch, registerInvalidationWatch: _registerInvalidationWatch, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, hasModuleGuard: (/** @type {string} */ path) => guards.has(path) && guards.get(path) !== _noModuleGuard, resolveAllLazy: _resolveAllLazy, runWithMiddleware: _runWithMiddleware, hasMiddleware: () => _globalMiddleware.length > 0, validate: _validate, callTopicFn: _callTopicFn, applyInitTransform: _applyTransform });
 installAlarms({ resolveRegistryEntry: _resolveRegistryEntry });
@@ -1646,6 +1646,29 @@ function _propagateWrapperPath(fn, path) {
 /** The route name for what runs when a subscriber leaves. @param {any} fn */
 const _leavePath = (fn) => (fn.__routePath === undefined ? undefined : fn.__routePath + '//unsubscribe');
 
+/** Paths already named by the warning below. @type {Set<string>} */
+const _jobRouteWarned = new Set();
+
+/**
+ * A cron job or an effect runs on its schedule or on a publish, never as a
+ * call. `live.deprecate()` and `live.public()` return the job itself, so an
+ * export such as `live.deprecate(importedJob)` reaches the registry as if it
+ * were a route. It gets none; only `live(job)` makes a job callable.
+ * @param {string} path
+ * @param {any} fn
+ * @returns {boolean}
+ */
+function _isJobNotRoute(path, fn) {
+	if ((fn.__isCron !== true && fn.__isEffect !== true) || fn.__isLive === true) return false;
+	if (_IS_DEV && !_jobRouteWarned.has(path) && _jobRouteWarned.size < 64) {
+		_jobRouteWarned.add(path);
+		console.warn('[svelte-realtime] "' + path + '" exports ' + (fn.__isCron ? 'a cron job' : 'an effect') +
+			' through live.deprecate() or live.public(). Such an export cannot be called from a page. ' +
+			'To make the job callable on purpose, export live(job).\n  See: https://svti.me/cron');
+	}
+	return true;
+}
+
 /**
  * Register a live function in the registry.
  * Called by the Vite-generated registry module.
@@ -1655,7 +1678,10 @@ const _leavePath = (fn) => (fn.__routePath === undefined ? undefined : fn.__rout
  * @param {string} [modulePath] - Explicit module path for guard resolution (used by room sub-handlers)
  */
 export function __register(path, fn, modulePath) {
-	if (!/** @type {any} */ (fn).__lazy) _assertGateRoute(fn);
+	if (!/** @type {any} */ (fn).__lazy) {
+		_assertGateRoute(fn);
+		if (_isJobNotRoute(path, fn)) return;
+	}
 	state.registrationRevision++;
 	if (/** @type {any} */ (fn).__lazy) _keepLoaded(registry.get(path), fn);
 	else _replaceStreamProjection(path, registry.get(path), fn);
@@ -1727,7 +1753,7 @@ async function _resolveRegistryEntry(path, bypassHmrBarrier = false) {
 	if (registry.get(path) !== entry) return _resolveRegistryEntry(path, bypassHmrBarrier);
 	// The module still fails to load: serve the loaded entry, keep the loader.
 	if (fallback) { _registerStreamProjection(fn); return fn; }
-	if (!fn) {
+	if (!fn || _isJobNotRoute(path, fn)) {
 		registry.delete(path);
 		return null;
 	}
@@ -3516,6 +3542,7 @@ live.validated = function validated(schema, fn) {
 	// enumerable metadata from its input but must retain its own call boundary.
 	Object.defineProperty(wrapper, '__isValidated', { value: true });
 	Object.defineProperty(wrapper, '__schema', { value: schema });
+	_markLayer(wrapper);
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
 	_copyUploadMeta(wrapper, fn);
 	return wrapper;
@@ -4649,6 +4676,7 @@ live.gate = function gate(predicate, fn) {
 			return Boolean(await prior(ctx, ...args));
 		}
 		: predicate);
+	_markLayer(wrapper);
 	// Registration walks this chain to stamp the path onto rate-limit and
 	// idempotency wrappers inside the gated function.
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
@@ -4798,6 +4826,7 @@ live.scoped = function scoped(predicate, fn) {
 	};
 	/** @type {any} */ (wrapper).__isLive = true;
 	/** @type {any} */ (wrapper).__isScoped = true;
+	_markLayer(wrapper);
 	/** @type {any} */ (wrapper).__scopedPredicate = predicate;
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
 	_copyUploadMeta(wrapper, fn);
@@ -4939,7 +4968,7 @@ function _nestedStreamError(primitive = 'live.stream()') {
  */
 function _unwrapStaticDerivedCompute(fn, seen = new Set()) {
 	let cur = /** @type {any} */ (fn);
-	while (typeof cur === 'function' && !seen.has(cur) && typeof cur.__wrappedFn === 'function') {
+	while (typeof cur === 'function' && !seen.has(cur) && typeof cur.__wrappedFn === 'function' && _isOwnLayer(cur)) {
 		const rewrap = cur.__isDerivedWrapper ? null : cur.__breakerRewrap || cur.__pipeRewrap;
 		if (typeof rewrap === 'function') {
 			seen.add(cur);
@@ -5433,6 +5462,7 @@ export function pipe(stream, ...transforms) {
 	_copyStreamMeta(wrapper, stream);
 	/** @type {any} */ (wrapper).__isPiped = true;
 	/** @type {any} */ (wrapper).__pipeRewrap = wrap;
+	_markLayer(wrapper);
 	/** @type {any} */ (wrapper).__wrappedFn = stream;
 	if (hasPerSubscriberTransform) /** @type {any} */ (wrapper).__hasPerSubscriberPipe = true;
 	if (stream && /** @type {any} */ (stream).__isAggregate && /** @type {any} */ (stream).__windowStreams) {
@@ -5646,7 +5676,7 @@ installBreaker({ copyStreamMeta: _copyStreamMeta, scopedLoaderChecks: _scopedLoa
 // probe or receives a fallback.
 live.breaker = function breaker(options, fn) {
 	const input = /** @type {any} */ (fn);
-	if (input?.__isValidated !== true) return _breakerRegister(options, fn);
+	if (input?.__isValidated !== true || !_isOwnLayer(input)) return _breakerRegister(options, fn);
 	_assertRpcWrapperTarget('live.breaker()', input);
 	const guarded = live.breaker(options, input.__wrappedFn);
 	const schema = input.__schema;
@@ -6217,7 +6247,7 @@ live.webhooks = {
 	outbound(...args) { return _webhooksOutboundRegister(...args); }
 };
 
-installUpload({ unknownPathReply: _unknownPathReply, resolveAllLazy: _resolveAllLazy, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, runGuard: _runGuard, runWithMiddleware: _runWithMiddleware });
+installUpload({ unknownPathReply: _unknownPathReply, resolveAllLazy: _resolveAllLazy, resolveRegistryEntry: _resolveRegistryEntry, resolveWhenLoaded: _resolveWhenLoaded, resolveGuard: _resolveGuard, runGuard: _runGuard, runWithMiddleware: _runWithMiddleware });
 
 /**
  * Run global middleware chain, then call `handler`.
@@ -6446,6 +6476,8 @@ function _drainConnectionState(ws, ctx, forTest) {
 		// and drop its queued calls; running calls keep their permits until their
 		// handlers settle.
 		_closeRpcConnection(user, ws);
+		// Drop the calls that still wait for the import of their module, too.
+		_dropLoadingCalls(ws);
 	}
 	_closeRateLimitGuest(ws);
 

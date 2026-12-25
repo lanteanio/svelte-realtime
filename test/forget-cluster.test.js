@@ -4,6 +4,7 @@ import { live, configureForget, startForgetCluster, pushHooks, _resetPushRegistr
 import { _setForgetClusterActive } from '../src/server/aggregate-generation.js';
 import { _revocationByUserId } from '../src/server/revoke.js';
 import { state } from '../src/server/state.js';
+import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 
 let client;
 afterEach(async () => {
@@ -14,6 +15,7 @@ afterEach(async () => {
 	state.webhookDeadLetter = null;
 	realtime({ aggregateGenerationStore: null });
 	_resetPushRegistry();
+	resetRuntimeEnv();
 });
 
 function register() {
@@ -158,4 +160,87 @@ it('refuses a local-only roster and a response missing a participant', async () 
 	await open(store);
 	store.get.mockImplementation(async id => ({ id, origin: 'local', workers: { local: { status: 'completed' } } }));
 	await expect(live.forget('target')).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+});
+
+// A request is never dropped, so one that cannot finish must not run again on
+// every poll. Polls are 5 ms apart here; only the clock decides when a failed
+// request is due.
+it('tries a failing request again after one second, then after twice as long each time, up to an hour', async () => {
+	let now = 0;
+	setRuntimeEnv({ clock: { monotonic: () => now } });
+	const store = fixture();
+	const purgeUser = vi.fn(async () => { throw new Error('private'); });
+	configureForget({ store: { purgeUser } });
+	await open(store, { pollIntervalMs: 5 });
+	const error = await live.forget('target', { tenantId: null }).catch(e => e);
+	expect(error).toMatchObject({ code: 'FORGET_INCOMPLETE', workers: { local: { status: 'failed' } } });
+	const polled = async () => {
+		const reads = store.pending.mock.calls.length;
+		await vi.waitFor(() => expect(store.pending.mock.calls.length).toBeGreaterThanOrEqual(reads + 3));
+	};
+	let tries = 1;
+	let pause = 1000;
+	for (let round = 0; round < 21; round++) {
+		now += pause - 1;
+		await polled();
+		expect(purgeUser).toHaveBeenCalledTimes(tries);
+		expect(store.record).toHaveBeenCalledTimes(tries);
+		now += 1;
+		await vi.waitFor(() => expect(purgeUser).toHaveBeenCalledTimes(tries + 1));
+		tries++;
+		pause = Math.min(pause * 2, 3600000);
+	}
+	// Ten hours of polling a request that cannot finish stay within 24 tries.
+	expect(now).toBeGreaterThan(10 * 3600000);
+	expect(tries).toBeLessThanOrEqual(24);
+	expect((await client.status(error.job)).workers.local.status).toBe('failed');
+});
+
+it('tries a failing request at once on an explicit drain and completes it once the cause is gone', async () => {
+	let now = 0;
+	setRuntimeEnv({ clock: { monotonic: () => now } });
+	const store = fixture();
+	let broken = true;
+	const purgeUser = vi.fn(async () => { if (broken) throw new Error('private'); return 1; });
+	configureForget({ store: { purgeUser } });
+	await open(store, { pollIntervalMs: 5 });
+	const error = await live.forget('target', { tenantId: null }).catch(e => e);
+	expect(error.code).toBe('FORGET_INCOMPLETE');
+	await expect(client.drain()).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+	expect(purgeUser).toHaveBeenCalledTimes(2);
+
+	// A request that arrives meanwhile does not wait for the failing one.
+	broken = false;
+	const other = await live.forget('other', { tenantId: null });
+	expect(other.workers.local.status).toBe('completed');
+	expect(purgeUser).toHaveBeenCalledTimes(3);
+	expect((await client.status(error.job)).workers.local.status).toBe('failed');
+
+	// The failed request completes by itself when its pause has passed.
+	now += 2000;
+	await expect.poll(async () => (await client.status(error.job)).workers.local.status).toBe('completed');
+	expect(purgeUser).toHaveBeenCalledTimes(4);
+});
+
+it('tries a failing request again when a drain is called while a poll still reads the queue', async () => {
+	setRuntimeEnv({ clock: { monotonic: () => 0 } });
+	const store = fixture();
+	const purgeUser = vi.fn(async () => { throw new Error('private'); });
+	configureForget({ store: { purgeUser } });
+	await open(store, { pollIntervalMs: 5 });
+	await live.forget('target', { tenantId: null }).catch(() => {});
+	expect(purgeUser).toHaveBeenCalledTimes(1);
+	const read = store.pending.getMockImplementation();
+	let release, reading;
+	const started = new Promise(resolve => { reading = resolve; });
+	store.pending.mockImplementationOnce(async () => {
+		reading();
+		await new Promise(resolve => { release = resolve; });
+		return read();
+	});
+	await started;
+	const drained = client.drain().catch(e => e.code);
+	release();
+	expect(await drained).toBe('FORGET_INCOMPLETE');
+	expect(purgeUser).toHaveBeenCalledTimes(2);
 });

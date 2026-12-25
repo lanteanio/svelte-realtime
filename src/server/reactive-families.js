@@ -10,7 +10,7 @@ import { _awaitAggregateGeneration } from './aggregate-generation.js';
 import { _setResponseFence } from './response-fence.js';
 import { _declareReplayTopic } from './replay-routing.js';
 import { UNSEQUENCED } from './publish-helpers.js';
-import { _assertMergeStrategy, _assertStreamLoaderTransport } from './stream-declaration.js';
+import { _assertMergeStrategy, _assertStreamLoaderTransport, _markLayer } from './stream-declaration.js';
 import { _validateLaneLimit, _validateLaneTimeout, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
 import { _validateScope, _sharedTopic, _assertLogicalSharedTopic, _SHARED_TOPIC_NS } from './tenant.js';
 import { LiveError } from './live-error.js';
@@ -280,6 +280,7 @@ export const _derivedRegister = function derived(sources, fn, options) {
 		delete w.__isScoped;
 		delete w.__scopedPredicate;
 		w.__isDerivedWrapper = true;
+		_markLayer(w);
 		w.__wrappedFn = inner;
 	}
 

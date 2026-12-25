@@ -74,6 +74,10 @@ A refused call runs nothing and holds nothing: no guard, no middleware, no handl
 
 On the client it rejects with `RpcError` code `OVERLOADED` carrying `reason` and `scope`. Retry only calls that are safe to repeat, after a backoff; an idempotency key makes a mutation safe to repeat.
 
+### Calls to a module that is still loading
+
+A file of live functions is imported at the first call to one of them. Until the import has finished the function is not known, so the limits above cannot count the call. Such calls are limited by the data they hold instead: 4 MiB for one connection and 64 MiB for a worker. The first call to a function may always wait. A call beyond that is refused at once with `queue_full` and the scope `connection` or `global`. A connection that closes frees what its waiting calls held. When the top level of such a file never finishes, for example an `await` on a database that does not answer, its callers get `OVERLOADED` or their own timeout, and the other files keep answering. An upload counts with the arguments it sends; its chunks have the [limits of uploads](uploads.md).
+
 ## What counts
 
 - RPC calls, binary calls and each entry of a `batch()` take places, and each is admitted or refused on its own. A parallel batch of 50 calls from one connection runs 32 and queues the rest. A refused entry of a sequential batch fails like any other failing entry, and the batch goes on with the next one.

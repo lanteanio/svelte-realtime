@@ -13,6 +13,11 @@ import { _currentLock, _runLocked } from './lock-signal.js';
 import { createHash } from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { workerData } from 'node:worker_threads';
+import { reportDeploymentFault } from './deployment-error.js';
+
+// Compute workers count too: a cron job there can take the key of a call.
+const _multiWorker = Number.isInteger(workerData?.totalWorkers) && workerData.totalWorkers > 1;
 
 // Reserved keys for the cached-value envelope that carries the request
 // fingerprint. Every committed entry is wrapped with `_ENV: 1` so user results
@@ -858,6 +863,17 @@ function _withLockDeadline(lock, key, invoke, ctx, opts, maxExecutionMs) {
 /** @type {ReturnType<typeof _createInMemoryLock> | null} */
 let _defaultLock = null;
 
+// The default lock queues its callers in the memory of this thread. With
+// several workers one caller in each of them would hold the same key at once,
+// so a call that needs the lock is refused instead of running without it.
+function _lockFault() {
+	reportDeploymentFault('lock-workers', new LiveError('UNAVAILABLE',
+		'live.lock() needs its lock option when the server runs several workers (CLUSTER_WORKERS), because the default lock holds a key inside one worker only. ' +
+		'Pass lock: createDistributedLock(redis) from svelte-adapter-uws-extensions/redis/lock to hold it for all workers and servers, or ' +
+		'lock: createLock() from svelte-adapter-uws/plugins/lock to keep one lock in each worker on purpose. Until then these calls are refused.'));
+	return new LiveError('UNAVAILABLE', 'No lock is configured for several workers; the server log names the options');
+}
+
 function _getDefaultLock() {
 	if (_defaultLock) return _defaultLock;
 	_defaultLock = _createInMemoryLock();
@@ -1232,6 +1248,10 @@ const _liveLock = function lock(keyOrConfig, fn) {
 		throw new Error('[svelte-realtime] live.lock: first argument must be a key string, key function, or config object');
 	}
 
+	const refused = !customLock && _multiWorker;
+	// Tell the operator when the file loads, not only when somebody calls.
+	if (refused) _lockFault();
+
 	const lockOpts = maxWaitMs != null || maxWaitersPerKey != null ? { ...(maxWaitMs != null ? { maxWaitMs } : {}), ...(maxWaitersPerKey != null ? { maxWaitersPerKey } : {}) } : undefined;
 
 	const wrapper = async function lockedWrapper(ctx, ...args) {
@@ -1243,6 +1263,7 @@ const _liveLock = function lock(keyOrConfig, fn) {
 		if (rawKey.includes('\0')) {
 			throw new LiveError('VALIDATION', '[svelte-realtime] live.lock: key must not contain NUL');
 		}
+		if (refused) throw _lockFault();
 		// Tenant-scope the lock key so two tenants whose resolvers return the same
 		// string (e.g. 'leaderboard') hold INDEPENDENT locks - the framework owns
 		// the isolation, not app discipline. Null tenant -> unchanged.
