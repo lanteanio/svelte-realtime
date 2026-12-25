@@ -1,16 +1,17 @@
 // A WebSocket in front of the platform one that lets a test lose, repeat and
 // reorder inbound frames between a real server and the real client. The test
 // sets `link.inbound(event, deliver, socket)` to decide what reaches the
-// client's onmessage handler; without it every frame passes through. Text
+// client's onmessage handler; without it every frame passes through.
+// `link.outbound(data, send)` does the same for what the client sends. Text
 // frames the client sends are kept, parsed, in `link.sent`.
 
 /**
  * Install the lossy socket as the global WebSocket.
- * @returns {{ link: { inbound: null | ((event: any, deliver: (event?: any) => void, socket: any) => void), sockets: any[], sent: any[] }, Native: typeof WebSocket, restore: () => void }}
+ * @returns {{ link: { inbound: null | ((event: any, deliver: (event?: any) => void, socket: any) => void), outbound: null | ((data: any, send: () => void) => void), sockets: any[], sent: any[] }, Native: typeof WebSocket, restore: () => void }}
  */
 export function installLossyWebSocket() {
 	const Native = globalThis.WebSocket;
-	const link = { inbound: null, sockets: [], sent: [] };
+	const link = { inbound: null, outbound: null, sockets: [], sent: [] };
 	class LossyWebSocket extends Native {
 		// The client saves and restores this handler around the welcome frame.
 		#handler = null;
@@ -27,7 +28,9 @@ export function installLossyWebSocket() {
 					link.sent.push(...(Array.isArray(frame.batch) ? frame.batch : [frame]));
 				} catch { /* not JSON */ }
 			}
-			super.send(data);
+			const send = () => super.send(data);
+			if (link.outbound) link.outbound(data, send);
+			else send();
 		}
 
 		get onmessage() {

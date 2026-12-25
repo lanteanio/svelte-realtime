@@ -1,4 +1,4 @@
-import { randomBytes as runtimeRandomBytes, randomFloat, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
+import { randomBytes as runtimeRandomBytes, randomFloat, monotonicNow, setTimer, clearTimer, setImmediateTimer } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 
@@ -15,33 +15,41 @@ import { emitRuntimeFailure } from './runtime-failure.js';
 // builds them again.
 
 /**
- * @typedef {{ bytes: Uint8Array | number[], ctx: any, owner: object, mountId: unknown, allowed: boolean | null,
+ * @typedef {{ bytes: Uint8Array | number[], ctx: any, owner: DocWriter, mountId: unknown, allowed: boolean | null, failing?: number,
  *   settle: (error: unknown, retry: boolean) => void }} DocEdit
- * @typedef {{ owner: object, mountId: unknown, edits: DocEdit[], waiting: boolean }} EditGroup
- * @typedef {{ group: EditGroup, edits: DocEdit[], updates: Uint8Array[] }} AcceptedEdits
+ * @typedef {{ queued?: number }} DocWriter one connection's access to one document
+ * @typedef {{ owner: DocWriter, mountId: unknown, edits: DocEdit[], waiting: boolean }} EditGroup
+ * @typedef {{ group: EditGroup, edits: DocEdit[], updates: Uint8Array[], merged: Uint8Array[] }} AcceptedEdits `merged` is what is stored and sent
  * @typedef {{ edits: DocEdit[], bytes: number, refresh: { promise: Promise<void>, resolve: () => void, reject: (error: unknown) => void } | null,
  *   running: boolean, closed: boolean, stale: boolean, controller: AbortController, store: any, revision: string | null, ahead: boolean,
- *   scratch: any, candidate: any, copied: number, spare: number, refilled: number }} DocAdmissions
+ *   scratch: any, candidate: any, known: Map<number, number> | null, exact: boolean,
+ *   spoiler: object | null }} DocAdmissions
  */
 
 const DEADLINE_MS = 10000;
+/** One writer's share of a queue. All writers of a document share twice as much. */
 const MAX_QUEUE_BYTES = 2097152;
 /** Memory a queued edit holds besides its bytes. */
 const EDIT_OVERHEAD_BYTES = 256;
 /** A document without content encodes to two zero bytes. */
 const EMPTY_BYTES = 2;
 const MERGE_FAN_IN = 16;
+/** A batch takes no more edits after this long, and other work gets a turn. */
+const TURN_MS = 20;
 /**
- * What failed attempts may cost a document in a row, and how much of that comes
- * back every second. An attempt counts for the size of the copies it spoiled
- * and 1 KiB for each edit it tried, within the two bounds. Eight of the largest
- * fit, enough to find one refused edit among a hundred.
+ * What the refused edits of one connection may cost in a row, and the share of
+ * the time after that. The debt is bounded, so that nobody waits for long.
  */
-const RETRY_BYTES = 4 * 1024 * 1024;
-const RETRY_BYTES_PER_SECOND = 1024 * 1024;
-const RETRY_BYTES_PER_EDIT = 1024;
-const MIN_RETRY_BYTES = 32 * 1024;
-const MAX_RETRY_BYTES = RETRY_BYTES / 8;
+const REFUSED_MS = 100;
+const REFUSED_SHARE = 0.1;
+const MAX_DEBT_MS = 500;
+
+/** @type {WeakMap<object, { left: number, at: number }>} */
+const refusals = new WeakMap();
+/** Time worked since other work had a turn, and the wait for the next one. */
+let worked = 0;
+/** @type {Promise<void> | null} */
+let resting = null;
 
 /** @type {typeof import('yjs') | undefined} */
 let Y;
@@ -85,8 +93,8 @@ function admissions(rec, name) {
 	if (!state) {
 		state = {
 			edits: [], bytes: 0, refresh: null, running: false, closed: false, stale: false, controller: new AbortController(),
-			store: null, revision: null, ahead: false, scratch: null, candidate: null,
-			copied: 0, spare: RETRY_BYTES, refilled: 0
+			store: null, revision: null, ahead: false, scratch: null, candidate: null, known: null, exact: false,
+			spoiler: null
 		};
 		rec.admissions.set(name, state);
 	}
@@ -96,7 +104,7 @@ function admissions(rec, name) {
 /** @param {DocAdmissions} state */
 function dropCopies(state) {
 	const { scratch, candidate } = state;
-	state.scratch = state.candidate = null;
+	state.scratch = state.candidate = state.known = null;
 	scratch?.destroy();
 	candidate?.destroy();
 }
@@ -112,7 +120,10 @@ export function closeDocAdmissions(rec, name) {
 	state.closed = true;
 	state.controller.abort();
 	const released = retry('UNAVAILABLE', 'Document was released');
-	for (const edit of state.edits.splice(0)) edit.settle(released, true);
+	for (const edit of state.edits.splice(0)) {
+		count(state, edit, -1);
+		edit.settle(released, true);
+	}
 	state.refresh?.reject(released);
 	state.refresh = null;
 	if (!state.running) dropCopies(state);
@@ -145,15 +156,27 @@ export function reportDocFailure(config, error, topic, op) {
 /**
  * Reserve an edit's place in arrival order. `allowed` stays null while its
  * guard runs, which holds back later edits of the same mount and no others.
- * Throws OVERLOADED when the queue is full.
+ * Throws OVERLOADED when the queue is full. A writer with nothing in it always
+ * finds a place.
  * @param {any} rec @param {string} name @param {DocEdit} edit
  */
 export function queueDocEdit(rec, name, edit) {
 	const state = admissions(rec, name);
 	const size = edit.bytes.length + EDIT_OVERHEAD_BYTES;
-	if (state.bytes !== 0 && state.bytes + size > MAX_QUEUE_BYTES) throw retry('OVERLOADED', 'Document admission queue is full');
-	state.bytes += size;
+	const queued = edit.owner.queued ?? 0;
+	if (queued !== 0 && (queued + size > MAX_QUEUE_BYTES || state.bytes + size > 2 * MAX_QUEUE_BYTES)) throw retry('OVERLOADED', 'Document admission queue is full');
+	count(state, edit, 1);
 	state.edits.push(edit);
+}
+
+/**
+ * Note that an edit entered the queue, or with -1 that it left.
+ * @param {DocAdmissions} state @param {DocEdit} edit @param {1 | -1} sign
+ */
+function count(state, edit, sign) {
+	const size = sign * (edit.bytes.length + EDIT_OVERHEAD_BYTES);
+	state.bytes += size;
+	edit.owner.queued = (edit.owner.queued ?? 0) + size;
 }
 
 /** @param {any} rec @param {string} name @param {DocEdit} edit @param {boolean} allowed */
@@ -185,7 +208,8 @@ export function refreshDoc(rec, name) {
 /**
  * Take the edits whose guard has answered, grouped by mount. An edit can only
  * build on its own mount's earlier edits or on edits already committed, so
- * mounts can be decided one after the other.
+ * mounts can be decided one after the other. Whoever had an edit refused lately
+ * comes last.
  * @param {DocAdmissions} state @returns {EditGroup[]}
  */
 function takeEdits(state) {
@@ -204,11 +228,15 @@ function takeEdits(state) {
 			waiting.push(edit);
 			continue;
 		}
-		state.bytes -= edit.bytes.length + EDIT_OVERHEAD_BYTES;
+		count(state, edit, -1);
 		if (edit.allowed) last.edits.push(edit);
 	}
 	state.edits = waiting;
-	return groups.filter(group => group.edits.length > 0);
+	// Most often one edit waits.
+	if (groups.length === 1 && groups[0].edits.length > 0) return groups;
+	const taken = groups.filter(group => group.edits.length > 0);
+	const behind = new Set(taken.filter(group => owes(group.edits[0].ctx.ws)));
+	return behind.size === 0 ? taken : [...taken.filter(group => !behind.has(group)), ...behind];
 }
 
 /** @param {any} rec @param {string} name @param {DocAdmissions} state */
@@ -225,6 +253,7 @@ async function run(rec, name, state) {
 		acquired = true;
 		await loadYjs();
 		for (;;) {
+			while (resting) await resting;
 			if (state.closed) return;
 			if (state.stale) {
 				state.stale = false;
@@ -252,10 +281,12 @@ async function run(rec, name, state) {
 	} catch (error) {
 		const refusal = error instanceof LiveError ? error : retry('UNAVAILABLE', 'Document admission failed');
 		if (!(error instanceof LiveError) && !state.closed) reportDocFailure(rec.current, error, name, 'load');
-		for (const edit of state.edits.splice(0)) edit.settle(refusal, true);
+		for (const edit of state.edits.splice(0)) {
+			count(state, edit, -1);
+			edit.settle(refusal, true);
+		}
 		state.refresh?.reject(refusal);
 		state.refresh = null;
-		state.bytes = 0;
 	} finally {
 		state.running = false;
 		if (state.closed) dropCopies(state);
@@ -312,9 +343,22 @@ async function decide(rec, name, state, groups, limit) {
 		/** @type {Array<{ edit: DocEdit, error: unknown }>} */
 		const refused = [];
 		try {
-			for (const group of groups) await stage(rec, name, state, config, group, accepted, refused);
+			const started = monotonicNow();
+			const until = started + TURN_MS;
+			for (let i = 0; i < groups.length; i++) {
+				const group = groups[i];
+				// What is accepted goes out before the copies are put at risk again.
+				const now = i === 0 ? started : monotonicNow();
+				const turn = i === 0 || (now < until && !(accepted.length > 0 && owes(group.edits[0].ctx.ws)));
+				const later = turn ? await stage(rec, name, state, config, group, accepted, refused, now, until) : group.edits;
+				if (state.closed) throw retry('UNAVAILABLE', 'Document was released');
+				if (later.length === 0) continue;
+				postpone(state, groups, i, turn, later);
+				break;
+			}
 			if (state.closed) throw retry('UNAVAILABLE', 'Document was released');
-			const updates = accepted.flatMap(part => part.updates);
+			for (const part of accepted) part.merged = mergeWithin(part.updates, rec.maxUpdateBytes);
+			const updates = accepted.flatMap(part => part.merged);
 			if (store && updates.length > 0) {
 				let committed = false;
 				// A refusal of the last edits may have dropped them.
@@ -365,157 +409,265 @@ function refuse(config, name, edit, error, again = false) {
 }
 
 /**
- * Whether the document can afford another failed attempt. A refused edit spoils
+ * Whether a connection may cost another failed attempt. A refused edit spoils
  * the copies, and building them again costs the size of the document however
- * small the edit was. Without a bound a writer could keep the server busy with
- * a few bytes at a time.
- * @param {DocAdmissions} state
+ * small the edit was. Without a bound one writer could keep the server busy
+ * with a few bytes at a time. It follows the connection, not the document, so
+ * nobody else is held up and another document or mount brings nothing back.
+ * @param {object} ws
  */
-function mayRetry(state) {
-	if (state.spare === RETRY_BYTES) return true;
+function mayFail(ws) {
+	return !owes(ws) || refusals.get(ws).left > 0;
+}
+
+/** Whether a connection has not made up yet for what its refused edits cost. @param {object} ws */
+function owes(ws) {
+	const entry = refusals.get(ws);
+	if (!entry) return false;
+	if (allowance(entry, monotonicNow()) < REFUSED_MS) return true;
+	refusals.delete(ws);
+	return false;
+}
+
+/** @param {{ left: number, at: number }} entry @param {number} now */
+function allowance(entry, now) {
+	entry.left = Math.min(REFUSED_MS, entry.left + (now - entry.at) * REFUSED_SHARE);
+	entry.at = now;
+	return entry.left;
+}
+
+/** @param {object} ws @param {number} ms */
+function charge(ws, ms) {
 	const now = monotonicNow();
-	state.spare = Math.min(RETRY_BYTES, state.spare + (now - state.refilled) / 1000 * RETRY_BYTES_PER_SECOND);
-	state.refilled = now;
-	return state.spare >= MAX_RETRY_BYTES;
+	let entry = refusals.get(ws);
+	if (!entry) refusals.set(ws, entry = { left: REFUSED_MS, at: now });
+	entry.left = Math.max(-MAX_DEBT_MS, allowance(entry, now) - ms);
 }
 
 /**
- * Drop the copies after an attempt with `count` edits that failed. The search
- * continues from the replica.
- * @param {DocAdmissions} state @param {number} count
+ * Count time that nothing else could run, for all documents together. After a
+ * turn's worth of it, whoever goes on waits for `resting` until other work ran.
+ * @param {number} ms
  */
-function spoilCopies(state, count) {
-	const bytes = state.copied + count * RETRY_BYTES_PER_EDIT;
-	state.spare -= Math.min(MAX_RETRY_BYTES, Math.max(MIN_RETRY_BYTES, bytes));
-	// The time the attempt itself took brings nothing back.
-	state.refilled = monotonicNow();
-	dropCopies(state);
+function work(ms) {
+	worked = Math.max(0, worked + ms);
+	if (worked < TURN_MS || resting) return;
+	resting = new Promise(done => setImmediateTimer(() => {
+		resting = null;
+		worked = 0;
+		done();
+	}));
 }
 
-/** Rebuild the copies from the served replica and what this batch accepted so far. */
-async function prepareCopies(rec, name, state, config, accepted) {
+/**
+ * Put the edits that a batch did not get to back into the queue, behind the
+ * writers who have not had a turn. Edits of one mount stay in order.
+ * @param {DocAdmissions} state @param {EditGroup[]} groups @param {number} at the first group with edits left
+ * @param {boolean} turn whether that group had a turn @param {DocEdit[]} later its remaining edits
+ */
+function postpone(state, groups, at, turn, later) {
+	const had = new Set(groups.slice(0, turn ? at + 1 : at).map(group => group.owner));
+	const [cut, ...rest] = groups.splice(at);
+	const left = new Set(later);
+	const edits = cut.edits.filter(edit => !left.has(edit));
+	if (edits.length > 0) groups.push({ ...cut, edits });
+	const back = [...later, ...rest.flatMap(group => group.edits)];
+	for (const edit of back) count(state, edit, 1);
+	const all = [...back, ...state.edits];
+	state.edits = [...all.filter(edit => !had.has(edit.owner)), ...all.filter(edit => had.has(edit.owner))];
+}
+
+/**
+ * New copies are at the expense of whoever spoiled the last ones, although
+ * somebody else can be the first to need them.
+ * @param {DocAdmissions} state @param {number} started
+ */
+function built(state, started) {
+	const ms = monotonicNow() - started;
+	if (state.spoiler) charge(state.spoiler, ms);
+	work(ms);
+}
+
+/**
+ * Rebuild the copies from the served replica and what this batch accepted so
+ * far. False when `ws` is given and may not cost another attempt by then.
+ */
+async function prepareCopies(rec, name, state, config, accepted, ws) {
 	if (!state.scratch) {
-		const base = rec.authority.diff(name, null);
-		if (base === null) throw retry('UNAVAILABLE', 'Document was released');
 		const scratch = rec.createAuthority(rec.limits);
 		await scratch.acquire(name);
+		while (resting) await resting;
+		if (ws && !mayFail(ws)) {
+			scratch.destroy();
+			return false;
+		}
+		const started = monotonicNow();
+		const base = state.closed ? null : rec.authority.diff(name, null);
+		if (base === null) {
+			scratch.destroy();
+			throw retry('UNAVAILABLE', 'Document was released');
+		}
 		state.scratch = scratch;
-		state.copied = base.length;
 		const admit = (bytes, source) => {
 			const result = scratch.admitUpdate(name, bytes, { source });
 			if (!result.ok) throw rec.refusal(result.code, result.limit, result.actual);
 		};
 		if (base.length > EMPTY_BYTES) admit(base, 'cluster');
 		for (const { updates } of accepted) for (const bytes of updates) admit(bytes, 'client');
+		built(state, started);
 	}
 	if (config.validate && !state.candidate) {
+		while (resting) await resting;
+		if (state.closed) throw retry('UNAVAILABLE', 'Document was released');
+		const started = monotonicNow();
 		state.candidate = new Y.Doc({ gc: rec.limits.gc ?? true });
 		// Nested binary values alias the decoder input. A validator that keeps
 		// or changes one must not reach bytes that are served or stored.
 		Y.applyUpdate(state.candidate, new Uint8Array(state.scratch.diff(name, null)));
+		built(state, started);
 	}
+	state.spoiler = null;
+	return true;
 }
 
 /**
  * Find out which edits of one mount can be accepted on top of `accepted`.
  * Edits that wait together are validated once, as one change. When that fails,
  * a search finds the first edit that made it invalid, so that the edits before
- * it are kept. An edit that lacks an earlier one ends the mount's turn: what
- * it sent after that builds on it. While the document cannot afford another
- * failed attempt (`mayRetry`), edits go back to their editors undecided, who
- * sync and send them again.
+ * it are kept. A connection whose refused edits cost too much gets the rest
+ * back undecided, and its client syncs and sends them again.
+ * @returns {Promise<DocEdit[]>} the edits left when the turn is over
  */
-async function stage(rec, name, state, config, group, accepted, refused) {
-	let edits = group.edits;
-	while (edits.length > 0) {
-		let good = 0, bad = edits.length + 1, count = edits.length;
-		let error = null;
-		/** @type {Uint8Array[]} */
-		let updates = [];
-		let cut = false;
-		while (count > 0) {
-			if (state.closed) throw retry('UNAVAILABLE', 'Document was released');
-			if (!mayRetry(state)) {
-				for (const edit of edits) refused.push({ edit, error: busy() });
-				return;
-			}
-			await prepareCopies(rec, name, state, config, accepted);
-			if (state.closed) throw retry('UNAVAILABLE', 'Document was released');
-			const result = tryEdits(rec, name, state, config, edits, count);
-			if (!result.kept) spoilCopies(state, count);
-			if (result.gap) {
-				// The edits before it are tried again without it.
-				for (const edit of edits.slice(result.bad - 1)) refused.push({ edit, error: result.error });
-				edits = edits.slice(0, result.bad - 1);
-				cut = true;
-				break;
-			}
-			if (result.bad !== 0) {
-				bad = result.bad;
-				error = result.error;
-				if (bad <= good) good = bad - 1;
-			}
-			if (result.kept) {
-				updates = result.updates;
-				good = result.bad === 0 ? count : result.bad - 1;
-				if (bad === good + 1) { count = good; break; }
-				spoilCopies(state, count);
-			}
-			updates = [];
-			count = result.kept ? (good + bad) >> 1 : Math.max(good, (good + bad) >> 1);
+async function stage(rec, name, state, config, group, accepted, refused, started, until) {
+	let { edits } = group;
+	const { ws } = edits[0].ctx;
+	/** @type {DocEdit[]} Edits that lack an earlier one. */
+	let early = [];
+	let again = false, took = false;
+	// So many of the edits fail together, the last of them on its own.
+	let failing = Math.min(edits[0].failing ?? 0, edits.length);
+	let error = null;
+	for (;;) {
+		if (edits.length === 0) {
+			if (again || !took || early.length === 0) break;
+			// What they lacked can have come after them.
+			again = true;
+			edits = early;
+			early = [];
+			failing = 0;
 		}
-		if (cut) continue;
-		if (count > 0) accepted.push({ group, edits: edits.slice(0, count), updates });
-		if (count === edits.length) return;
-		refused.push({ edit: edits[count], error });
-		edits = edits.slice(count + 1);
+		const ready = state.scratch && (state.candidate || !config.validate);
+		if (!mayFail(ws) || !(ready || await prepareCopies(rec, name, state, config, accepted, ws))) {
+			for (const edit of edits) refused.push({ edit, error: busy() });
+			edits = [];
+			break;
+		}
+		if (state.closed) throw retry('UNAVAILABLE', 'Document was released');
+		if (!ready) started = monotonicNow();
+		const result = tryEdits(rec, name, state, config, edits, failing > 1 ? failing >> 1 : failing || edits.length, early, until);
+		const { tried, end } = result;
+		if (!result.kept) {
+			charge(ws, monotonicNow() - started);
+			dropCopies(state);
+			state.spoiler = ws;
+			({ error } = result);
+			const rest = edits.slice(end);
+			if (tried.length === 1) {
+				refused.push({ edit: tried[0], error });
+				edits = rest;
+				failing = 0;
+			} else {
+				edits = [...tried, ...rest];
+				failing = tried.length;
+			}
+		} else {
+			if (tried.length > 0) {
+				accepted.push({ group, edits: tried, updates: result.updates, merged: [] });
+				took = true;
+			}
+			edits = edits.slice(end);
+			failing = Math.max(0, failing - end);
+			const verdict = result.error ?? (failing === 1 ? error : null);
+			if (verdict !== null) {
+				if (result.error !== null) charge(ws, monotonicNow() - started);
+				refused.push({ edit: edits[0], error: verdict });
+				edits = edits.slice(1);
+				failing = 0;
+			}
+		}
+		const now = monotonicNow();
+		work(now - started);
+		started = now;
+		if (now >= until && edits.length > 0) {
+			edits[0].failing = failing;
+			break;
+		}
 	}
+	for (const edit of early) refused.push({ edit, error: missingEdits() });
+	return edits;
 }
 
 /**
- * Apply the first `count` edits to the copies and check the result.
- * `bad` is the number of edits that cannot be accepted together, or 0.
- * `kept` tells whether the copies hold exactly the accepted edits before it.
- * With `gap` the edit at `bad` lacks an earlier one, and nothing after it was
- * tried: content that waits in the copy makes every further edit cost more.
- * @returns {{ kept: boolean, bad: number, gap?: boolean, error: unknown, updates: Uint8Array[] }}
+ * Apply up to `count` edits to the copies and check the result. The edits
+ * before `end` are in `tried`, or in `early` when they lack an earlier one.
+ * With `kept` the copies hold the tried edits, and an `error` is the reason
+ * to refuse the edit at `end`. Otherwise it is the reason to refuse the tried
+ * edits, and the copies are of no more use.
+ * @returns {{ kept: boolean, tried: DocEdit[], end: number, error: unknown, updates: Uint8Array[] }}
  */
-function tryEdits(rec, name, state, config, edits, count) {
+function tryEdits(rec, name, state, config, edits, count, early, until) {
 	const { scratch } = state;
 	/** @type {Uint8Array[]} */
 	const updates = [];
-	/** @type {number[]} */
-	const positions = [];
-	/** @type {Map<number, number> | null} */
-	let known = null;
-	let held = count;
-	let error = null;
-	for (let i = 0; i < count; i++) {
-		const result = scratch.admitUpdate(name, edits[i].bytes, { source: 'client' });
+	/** @type {DocEdit[]} */
+	const tried = [];
+	let ctx, error = null, end = 0;
+	for (; end < count; end++) {
+		if (end > 0 && monotonicNow() >= until) break;
+		const edit = edits[end];
+		// Content that waits in a copy would spoil it and make every further edit cost more.
+		let adds = state.known && follows(state.known, edit.bytes);
+		if (adds === null && !(state.known && state.exact)) adds = follows(readState(state, name), edit.bytes);
+		if (adds === null) {
+			early.push(edit);
+			continue;
+		}
+		const result = scratch.admitUpdate(name, edit.bytes, { source: 'client' });
 		if (!result.ok) {
 			if (result.code === 'UNLOADED' || result.code === 'DESTROYED') throw retry('UNAVAILABLE', 'Document was released');
-			if (result.code === 'UPDATE_TOO_COMPLEX' && onlyWaits(edits[i].bytes, scratch.stateVector(name))) {
-				return { kept: false, bad: i + 1, gap: true, error: missingEdits(), updates: [] };
-			}
-			held = i;
 			error = rec.refusal(result.code, result.limit, result.actual);
 			break;
 		}
-		if (result.applied) {
-			const content = Y.decodeUpdate(result.bytes);
-			if (known === null || !extend(known, content)) {
-				known = Y.decodeStateVector(scratch.stateVector(name));
-				if (hasGap(content, known)) return { kept: false, bad: i + 1, gap: true, error: missingEdits(), updates: [] };
+		tried.push(edit);
+		if (!result.applied) continue;
+		updates.push(result.bytes);
+		({ ctx } = edit);
+		const { known } = state;
+		adds.forEach((clock, client) => { known.set(client, clock); });
+		state.exact = false;
+		// Inserts of several writers that build on each other in a circle wait forever.
+		if (adds.size > 1) {
+			const now = readState(state, name);
+			for (const [client, clock] of adds) {
+				if ((now.get(client) ?? 0) < clock) return { kept: false, tried, end: end + 1, error: missingEdits(), updates: [] };
 			}
-			updates.push(result.bytes);
-			positions.push(i);
 		}
 	}
-	if (updates.length > 0 && config.validate) {
-		try { validate(state, config, name, updates, edits[positions[positions.length - 1]].ctx); }
-		catch (refusal) { return { kept: false, bad: held, error: refusal, updates: [] }; }
+	if (config.validate && updates.length > 0) {
+		try { validate(state, config, name, updates, ctx); }
+		catch (refusal) { return { kept: false, tried, end, error: refusal, updates: [] }; }
 	}
-	return { kept: true, bad: held === count ? 0 : held + 1, error, updates };
+	return { kept: true, tried, end, error, updates };
+}
+
+/**
+ * Read what the checking copy holds. That costs an entry for everybody who ever
+ * wrote to the document, so accepted edits only add to what is known.
+ * @param {DocAdmissions} state @param {string} name
+ */
+function readState(state, name) {
+	state.exact = true;
+	return state.known = Y.decodeStateVector(state.scratch.stateVector(name));
 }
 
 const missingEdits = () => retry('UNAVAILABLE', 'Document update is missing earlier edits');
@@ -558,23 +710,6 @@ function checkResult(result) {
 	if (result !== true && result !== undefined) throw new LiveError('VALIDATION', 'Document update rejected');
 }
 
-/**
- * Whether an update has an insert or a delete that the document could not
- * integrate, because an earlier edit never arrived. The authority has checked
- * its framing by now.
- * @param {ReturnType<typeof Y.decodeUpdate>} update @param {Map<number, number>} known the document's state after the update
- */
-function hasGap({ structs, ds }, known) {
-	for (const struct of structs) {
-		if (!(struct instanceof Y.Skip) && (known.get(struct.id.client) ?? 0) < struct.id.clock + struct.length) return true;
-	}
-	for (const [client, ranges] of ds.clients) {
-		const clock = known.get(client) ?? 0;
-		for (const range of ranges) if (clock < range.clock + range.len) return true;
-	}
-	return false;
-}
-
 /** @param {Map<number, number>} known @param {any} id of a struct, or the name of a root type, or null */
 const lacks = (known, id) => id instanceof Y.ID && id.clock >= (known.get(id.client) ?? 0);
 
@@ -614,25 +749,47 @@ export function cameTooEarly(rec, name, bytes) {
 }
 
 /**
- * Add an update to `known`, if that alone shows that nothing in it had to
- * wait. Reading the document's state again costs an entry for everybody who
- * ever wrote to it.
- * @param {Map<number, number>} known the document's state before the update
- * @param {ReturnType<typeof Y.decodeUpdate>} update
- * @returns {boolean} false when the document has to be asked. `known` is of no use then.
+ * How far an edit takes the state of its clients, or null when the document
+ * lacks something that it builds on. An edit that cannot be read is left to the
+ * authority.
+ * @param {Map<number, number>} known the document's state @param {Uint8Array | number[]} bytes
+ * @returns {Map<number, number> | null}
  */
-function extend(known, { structs, ds }) {
-	for (const struct of structs) {
+function follows(known, bytes) {
+	/** @type {Map<number, number>} */
+	const own = new Map();
+	let update;
+	try { update = Y.decodeUpdate(bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes)); }
+	catch { return own; }
+	const { structs, ds } = update;
+	// Structs come client by client, in the order they were made.
+	let writer = -1, end = 0;
+	for (let i = 0; i < structs.length; i++) {
+		const struct = structs[i];
 		if (struct instanceof Y.Skip) continue;
-		if (mustWait(struct, known)) return false;
 		const { client, clock } = struct.id;
-		known.set(client, Math.max(known.get(client) ?? 0, clock + struct.length));
+		if (client !== writer) {
+			if (writer !== -1) own.set(writer, end);
+			writer = client;
+			end = own.get(client) ?? known.get(client) ?? 0;
+		}
+		if (clock > end) return null;
+		if (clock + struct.length > end) end = clock + struct.length;
 	}
-	for (const [client, ranges] of ds.clients) {
-		const next = known.get(client) ?? 0;
-		for (const range of ranges) if (range.clock + range.len > next) return false;
+	if (writer !== -1) own.set(writer, end);
+	const lacks = id => id instanceof Y.ID && id.clock >= (own.get(id.client) ?? known.get(id.client) ?? 0);
+	// The order of the clients says nothing about who builds on whom.
+	for (let i = 0; i < structs.length; i++) {
+		const struct = structs[i];
+		if (lacks(struct.origin) || lacks(struct.rightOrigin) || lacks(struct.parent)) return null;
 	}
-	return true;
+	if (ds.clients.size > 0) {
+		for (const [client, ranges] of ds.clients) {
+			const state = own.get(client) ?? known.get(client) ?? 0;
+			for (const { clock, len } of ranges) if (clock + len > state) return null;
+		}
+	}
+	return own;
 }
 
 /**
@@ -667,8 +824,8 @@ function mergeWithin(updates, limit) {
 }
 
 /** Apply a decided change to the replica and send it to the other subscribers. */
-function serve(rec, name, state, { group, updates }) {
-	for (const bytes of mergeWithin(updates, rec.maxUpdateBytes)) {
+function serve(rec, name, state, { group, merged }) {
+	for (const bytes of merged) {
 		const result = rec.authority.admitUpdate(name, bytes, { source: 'client' });
 		if (result.applied) rec.broadcast(rec, name, result.bytes, group.edits[0].ctx.ws);
 		else if (!result.ok && state.scratch) {
@@ -797,6 +954,7 @@ async function load(rec, name, state, limit) {
 			if (result.applied) rec.broadcast(rec, name, result.bytes, undefined);
 			if (state.scratch && !state.scratch.admitUpdate(name, bytes, { source: 'cluster' }).ok) dropCopies(state);
 			else if (state.candidate) Y.applyUpdate(state.candidate, new Uint8Array(bytes));
+			state.known = null;
 		}
 	}
 	state.revision = stored.revision;

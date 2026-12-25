@@ -149,11 +149,13 @@ Validation runs synchronously on an isolated Yjs document. Returning `false` ref
 
 Keep the callback pure and do not retain the candidate. Its third argument identifies the tenant-qualified topic and the source. A `persist.load` snapshot uses a null context and source `load`. An edit uses the writer's context and source `client`.
 
-The server combines a mount's waiting edits into one candidate per turn. Rapid bursts can commit together without dropping frames.
+The server combines a mount's waiting edits into one candidate per turn. Rapid bursts can commit together without dropping frames. After 20 ms the other writers of the document get their turn, so a long burst can take several commits.
 
-An edit that builds on one the server never received is answered with `UNAVAILABLE`, together with everything else its mount sends until it syncs.
+An edit that builds on one the server never received is answered with `UNAVAILABLE`. The client syncs and uploads what is missing, also while the user types on.
 
-After each refused edit the server copies the document again to decide the next one. It does so eight times in a row and twice a second after that for a document of 512 KiB or more, and up to sixteen times as often for a smaller one. Until the next copy is due, all edits to that document are answered with `UNAVAILABLE`. They stay in their editors and arrive with the next sync.
+After a refused edit the server copies the document again to decide the next one. The refused edits of one connection may cost 100 ms in a row and a tenth of the time after that, over all documents and mounts it has open. Past that, its edits are answered with `UNAVAILABLE`, stay in the editor and arrive with a later sync. Other connections go on. At most they wait for one new copy, which takes about a tenth of a second for a document of 14,000 small values.
+
+Edits that wait for their decision take up to 2 MiB for each writer and 4 MiB for each document. Further ones are answered with `OVERLOADED` and arrive with a later sync.
 
 | Result | What the writer sees |
 | --- | --- |
