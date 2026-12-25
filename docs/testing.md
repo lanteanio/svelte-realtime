@@ -54,7 +54,7 @@ it('loads the orders', async () => {
 
 Without a mock, a live function called through `$live/...` is refused in a test too. Import the file by its path to call the function itself.
 
-A mock of the file by its path, such as `vi.mock('../src/live/orders.js')`, also replaces the live functions that other files import from `$live/orders`, but not the streams.
+A mock of the file by its path, such as `vi.mock('../src/live/orders.js')`, also replaces the live functions that other files import from `$live/orders`, but not the streams. A spy without an answer of its own runs the real handler there, which the server refuses, so give it one with `mockResolvedValue()` or `mockImplementation()`.
 
 ## Test your subscription hooks
 
