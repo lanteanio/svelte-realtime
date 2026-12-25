@@ -67,7 +67,7 @@ beforeAll(async () => {
 });
 
 afterEach(() => {
-	lossy.link.inbound = null;
+	lossy.link.inbound = lossy.link.outbound = null;
 	for (const v of views.splice(0)) v.destroy();
 	for (const w of writers.splice(0)) w.close();
 });
@@ -169,6 +169,13 @@ async function writer(base) {
 	if (diff && diff.length > 0) Y.applyUpdate(doc, typeof diff === 'string' ? Buffer.from(diff, 'base64') : Uint8Array.from(diff));
 	return {
 		updates,
+		/** Send a change of a document of its own. */
+		send(change) {
+			const other = new Y.Doc();
+			change(other);
+			ws.send(JSON.stringify({ rpc: base + '/__doc/update', args: [Array.from(Y.encodeStateAsUpdate(other)), 1] }));
+			other.destroy();
+		},
 		set(key, value) {
 			const before = Y.encodeStateVector(doc);
 			doc.getMap('root').set(key, value);
@@ -548,3 +555,84 @@ describe('document frames lost, repeated or reordered on the way to a reader', (
 		expect(view.toJSON()).toEqual({ a: 1, b: 2, c: 3 });
 	});
 });
+
+describe('an editor who types on over a slow line', () => {
+	const roundTrip = 200;
+
+	it.each(['one edit is lost', 'one store write fails'])('keeps reaching the others after %s', async what => {
+		let stored = [];
+		let fail = false;
+		const base = declare({ guard: () => true, validate: () => true, admissionStore: {
+			load(_topic, { since }) {
+				const at = stored.findIndex(entry => entry.revision === since);
+				return stored.length ? { revision: stored.at(-1).revision, updates: stored.slice(at + 1).map(entry => entry.update), complete: at === -1 } : null;
+			},
+			commit(_topic, { expected, revision, update }) {
+				if (fail) { fail = false; throw new Error('Storage offline'); }
+				if ((stored.at(-1)?.revision ?? null) !== expected) return false;
+				stored.push({ revision, update });
+				return true;
+			}
+		} });
+		const { view } = await mount(base, 0);
+		const reader = await writer(base);
+		const seen = new Y.Doc();
+		let read = 0;
+		const arrived = () => {
+			for (; read < reader.updates.length; read++) Y.applyUpdate(seen, Uint8Array.from(reader.updates[read]));
+			return seen.getMap('root').size;
+		};
+		view.set('first', 0);
+		await until(() => arrived() === 1, 'the first edit');
+
+		lossy.link.inbound = (_event, deliver) => { setTimeout(deliver, roundTrip / 2); };
+		let lose = what === 'one edit is lost';
+		if (!lose) fail = true;
+		lossy.link.outbound = (data, send) => {
+			if (lose && data.includes(base + '/__doc/update')) lose = false;
+			else setTimeout(send, roundTrip / 2);
+		};
+		// No pause is as long as a round trip.
+		const behind = [];
+		for (let i = 0; i < 40; i++) {
+			view.set('key' + i, i);
+			await sleep(50);
+			behind.push(view.size - arrived());
+		}
+		// The server lacks something at first, and has it after one more exchange.
+		expect(Math.max(...behind.slice(0, 10))).toBeGreaterThan(3);
+		expect(Math.max(...behind.slice(20))).toBeLessThan(12);
+		// Nothing is missing for good when the tab closes now.
+		const typed = view.toJSON();
+		view.destroy();
+		await until(() => arrived() === Object.keys(typed).length, 'everything that was typed');
+		expect(seen.getMap('root').toJSON()).toEqual(typed);
+		const copy = new Y.Doc();
+		for (const { update } of stored) Y.applyUpdate(copy, update);
+		expect(copy.getMap('root').toJSON()).toEqual(typed);
+	}, 20000);
+});
+
+it('serves everybody else while one connection sends edits that are refused', async () => {
+	const base = declare({ guard: () => true, validate(_ctx, doc) {
+		if (!doc.getMap('root').has('bad')) return true;
+		// A refusal has a cost that does not depend on the machine.
+		for (const end = performance.now() + 20; performance.now() < end;);
+		return false;
+	} });
+	const bad = await writer(base);
+	const { view } = await mount(base, 0);
+	const peer = await writer(base);
+	const call = __rpc(base + '/__doc/sync');
+	for (let i = 0; i < 60; i++) bad.send(update => update.getMap('root').set('bad', i));
+	let slowest = 0;
+	for (let i = 0; i < 20; i++) {
+		const start = performance.now();
+		view.set('key' + i, i);
+		await until(() => peer.updates.length > i, 'the edit to reach the other visitor');
+		await call([], 2);
+		slowest = Math.max(slowest, performance.now() - start);
+	}
+	expect(slowest).toBeLessThan(600);
+	expect(view.lastRefusal).toBeNull();
+}, 20000);
