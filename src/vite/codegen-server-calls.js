@@ -43,7 +43,9 @@ export function _serverVariant(importer, srcDir, liveDir) {
  * store is private, so nothing here relies on it: without the module, the
  * function or the flag, a call that may belong to a render stays open too.
  * So does one without a request, because SvelteKit loads the modules of a page
- * outside of it, and a module may make the call at its top.
+ * outside of it, and a module may make the call at its top. Under Vitest there
+ * is no SvelteKit around the call, so it is refused unless a component renders:
+ * a test should fail with the reason and not run into its timeout.
  * @param {{ major: number, minor: number } | null} kit - the installed SvelteKit, or null when it has no KIT_SERVER
  */
 export function _generateServerCalls(kit) {
@@ -54,6 +56,8 @@ const currentRequest = kit.try_get_request_store;
 const told = new Set();
 const cure = "Call it in the browser (in a handler, in onMount, or behind browser from $app/environment), read a stream with .load(platform, { user }), or move what both sides need to src/lib/server.\\n  See: https://svti.me/ssr";
 
+const cureInTest = "In a test, import the live file by its path to call the function, or replace it with vi.mock.\\n  See: https://svti.me/ssr";
+
 const inComponent = () => {
   try { getAllContexts(); return true; } catch { return false; }
 };
@@ -63,7 +67,7 @@ const inRender = (from, request) => {
   const state = request?.state;
   if (state?.is_in_remote_query || state?.is_in_remote_prerender) return false;
   if (inComponent()) return true;
-  if (!currentRequest || !request || (state && state.is_in_render === undefined)) return from !== 'server';
+  if (!currentRequest || !request || (state && state.is_in_render === undefined)) return from === '';
   return state?.is_in_render === true;
 };
 
@@ -83,7 +87,7 @@ export const refuse = (path, from) => {
       }
       return new Promise(() => {});
     }
-    const error = new Error("[svelte-realtime] '" + path + "' was called on the server, where no middleware and no guard would run. " + cure);
+    const error = new Error("[svelte-realtime] '" + path + "' was called on the server, where no middleware and no guard would run. " + (from === 'test' ? cureInTest : cure));
     console.error(error.message);
     const answer = Promise.reject(error);
     answer.catch(() => {}); // A call that nobody awaits must not end the server.

@@ -29,7 +29,7 @@ function _refusedCalls(names, pathOf, from) {
  * @param {string} filePath
  * @param {string} modulePath
  * @param {string} [dir] - the live directory, for messages
- * @param {string} [from] - who imports the module: 'component', 'server' or '' when unknown
+ * @param {string} [from] - who imports the module: 'component', 'server', 'test' under Vitest or '' when unknown
  * @returns {string}
  */
 export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', from = '') {

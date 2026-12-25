@@ -68,6 +68,8 @@ export default function svelteRealtime(options) {
 	let root = '';
 	/** @type {string | null} */
 	let configRoot = null;
+	/** Whether Vitest runs the modules. */
+	let testing = false;
 	/** @type {string} */
 	let liveDir = '';
 	/** @type {boolean} */
@@ -357,6 +359,7 @@ export default function svelteRealtime(options) {
 			liveDir = resolve(root, dir);
 			isSsr = !!config.build?.ssr;
 			isDev = config.command === 'serve';
+			testing = _isVitest(config.plugins);
 			if (isDev) {
 				for (const aliases of new Set([config.resolve?.alias, config.environments?.client?.resolve?.alias])) {
 					if (Array.isArray(aliases)) _mirrorServerAlias(aliases);
@@ -521,7 +524,9 @@ export default function svelteRealtime(options) {
 					if (real) return real;
 				}
 				const file = _resolveFile(liveDir, modulePath);
-				const variant = ssr ? _serverVariant(importer, resolve(root, 'src').split(sep).join('/'), liveDir.split(sep).join('/')) : '';
+				// A test mocks the module under the id that it has for the test
+				// file, so under Vitest every importer gets that one.
+				const variant = ssr && !testing ? _serverVariant(importer, resolve(root, 'src').split(sep).join('/'), liveDir.split(sep).join('/')) : '';
 				if (file) return VIRTUAL_PREFIX + relative(liveDir, file).split(sep).join('/').replace(/\.(?:[jt]s|mjs)$/, '') + variant;
 				return VIRTUAL_PREFIX + modulePath + variant;
 			}
@@ -555,7 +560,7 @@ export default function svelteRealtime(options) {
 
 			// $live/ virtual module
 			if (id.startsWith(VIRTUAL_PREFIX)) {
-				let [modulePath, from = ''] = id.slice(VIRTUAL_PREFIX.length).split('?');
+				let [modulePath, from = testing ? 'test' : ''] = id.slice(VIRTUAL_PREFIX.length).split('?');
 				const filePath = _resolveFile(liveDir, modulePath);
 
 				if (!filePath) {

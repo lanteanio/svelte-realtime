@@ -37,6 +37,23 @@ describe('chat module', () => {
 });
 ```
 
+## Replace a live file
+
+To test a `load` function, an endpoint, a hook or a component without its live file, mock the import from `$live/...`. The mock reaches every file that imports it.
+
+```js
+import { expect, it, vi } from 'vitest';
+import { load } from '../src/routes/+page.server.js';
+
+vi.mock('$live/orders', () => ({ orders: { load: vi.fn(async () => [{ id: 7 }]) } }));
+
+it('loads the orders', async () => {
+  expect(await load({ platform: {}, locals: {} })).toEqual({ orders: [{ id: 7 }] });
+});
+```
+
+Without a mock, a live function called through `$live/...` is refused in a test too. Import the file by its path to call the function itself.
+
 ## Test your subscription hooks
 
 Pass your `hooks.ws` exports or the result of `realtime(...)` as `createTestEnv({ hooks })` to exercise subscription gates.
