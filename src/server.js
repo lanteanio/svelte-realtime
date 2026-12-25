@@ -99,7 +99,7 @@ import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-ad
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
 import { installPush, pushHooks, _openPushConnection, _resetPushRegistry } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig, _closeRateLimitGuest } from './server/rate-limit.js';
-import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _exportOf, _handlerOf, _hasNestedStream, _routeWrapperOf, _setExport, _setRouteWrapper, _shownRouteWrapper, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
+import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _exportOf, _handlerOf, _hasNestedStream, _isOwnLayer, _markLayer, _routeWrapperOf, _setExport, _setRouteWrapper, _shownRouteWrapper, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
 import { CALL_PATH, ON_CALL_REFUSED } from './server/registration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
@@ -3489,6 +3489,7 @@ live.validated = function validated(schema, fn) {
 	// enumerable metadata from its input but must retain its own call boundary.
 	Object.defineProperty(wrapper, '__isValidated', { value: true });
 	Object.defineProperty(wrapper, '__schema', { value: schema });
+	_markLayer(wrapper);
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
 	_copyUploadMeta(wrapper, fn);
 	return wrapper;
@@ -4622,6 +4623,7 @@ live.gate = function gate(predicate, fn) {
 			return Boolean(await prior(ctx, ...args));
 		}
 		: predicate);
+	_markLayer(wrapper);
 	// Registration walks this chain to stamp the path onto rate-limit and
 	// idempotency wrappers inside the gated function.
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
@@ -4771,6 +4773,7 @@ live.scoped = function scoped(predicate, fn) {
 	};
 	/** @type {any} */ (wrapper).__isLive = true;
 	/** @type {any} */ (wrapper).__isScoped = true;
+	_markLayer(wrapper);
 	/** @type {any} */ (wrapper).__scopedPredicate = predicate;
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
 	_copyUploadMeta(wrapper, fn);
@@ -4912,7 +4915,7 @@ function _nestedStreamError(primitive = 'live.stream()') {
  */
 function _unwrapStaticDerivedCompute(fn, seen = new Set()) {
 	let cur = /** @type {any} */ (fn);
-	while (typeof cur === 'function' && !seen.has(cur) && typeof cur.__wrappedFn === 'function') {
+	while (typeof cur === 'function' && !seen.has(cur) && typeof cur.__wrappedFn === 'function' && _isOwnLayer(cur)) {
 		const rewrap = cur.__isDerivedWrapper ? null : cur.__breakerRewrap || cur.__pipeRewrap;
 		if (typeof rewrap === 'function') {
 			seen.add(cur);
@@ -5406,6 +5409,7 @@ export function pipe(stream, ...transforms) {
 	_copyStreamMeta(wrapper, stream);
 	/** @type {any} */ (wrapper).__isPiped = true;
 	/** @type {any} */ (wrapper).__pipeRewrap = wrap;
+	_markLayer(wrapper);
 	/** @type {any} */ (wrapper).__wrappedFn = stream;
 	if (hasPerSubscriberTransform) /** @type {any} */ (wrapper).__hasPerSubscriberPipe = true;
 	if (stream && /** @type {any} */ (stream).__isAggregate && /** @type {any} */ (stream).__windowStreams) {
@@ -5619,7 +5623,7 @@ installBreaker({ copyStreamMeta: _copyStreamMeta, scopedLoaderChecks: _scopedLoa
 // probe or receives a fallback.
 live.breaker = function breaker(options, fn) {
 	const input = /** @type {any} */ (fn);
-	if (input?.__isValidated !== true) return _breakerRegister(options, fn);
+	if (input?.__isValidated !== true || !_isOwnLayer(input)) return _breakerRegister(options, fn);
 	_assertRpcWrapperTarget('live.breaker()', input);
 	const guarded = live.breaker(options, input.__wrappedFn);
 	const schema = input.__schema;

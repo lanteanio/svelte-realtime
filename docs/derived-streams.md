@@ -61,6 +61,19 @@ At most two unresolved calls can overlap per output. If both stall, the
 latest update waits until one settles. Set a deadline on the database or
 remote call itself so it can release its resources.
 
+## A function of your own around the computation
+
+A derived stream with fixed sources recomputes once for all subscribers, so nobody's `ctx` is there. The computation, and any function you put around it or around the declaration, then runs without arguments. If that function reads `ctx.user`, the recomputation fails and the value stays as it was.
+
+Check access with `live.scoped()` on the outside. It runs for each subscriber and not on a recomputation:
+<!-- doc-code: ambient names="live" -->
+```js
+export const totals = live.scoped(
+  (ctx) => ctx.user?.role === 'admin',
+  live.derived(['orders'], withoutPrices(countOrders))
+);
+```
+
 ## Dynamic derived streams
 
 When source topics depend on runtime arguments (e.g., an org ID, a room ID), pass a source factory function instead of a static array. The factory receives the same args the client passes at subscribe time:
