@@ -709,7 +709,7 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 
 - Cause: The CRDT authority could not decode a document update or persisted snapshot.
 - Consequence: The authority keeps accepted state and refuses the bytes. RPC callers receive MALFORMED_UPDATE.
-- Automatic recovery: The mounted writer discards the refused replica and reloads accepted state.
+- Automatic recovery: The mounted writer discards the refused replica and reloads accepted state. Edits before the refused one are kept.
 - Next action: Check the document producer or restore a valid snapshot when a cold load fails.
 - Message patterns: <code>Document update is malformed</code>
 - Owning sources: [src/server/crdt.js](../src/server/crdt.js)
@@ -931,17 +931,17 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 - Cause: One client update changes so many separate places in long arrays of plain values that Yjs would copy more than 134,217,728 of them, for example deleting every other one of 20,000 numbers. `svelte-adapter-uws` releases after `0.6.0-next.99` have this limit.
 - Consequence: The authority refuses the update and leaves accepted state intact. RPC callers receive UPDATE_TOO_COMPLEX with `limit` and `actual` in `params`. A mounted writer receives the refusal in `lastRefusal`.
 - Automatic recovery: The mounted writer discards the refused local replica and reloads accepted state so subsequent edits build on accepted clocks. If the update only arrived before its predecessor, the writer keeps its changes, syncs and sends them again.
-- Next action: Split such a change into several transactions while connected, or keep the records in a map keyed by id. Edits made while disconnected or before the first sync upload as one update, whatever their transactions.
+- Next action: Split such a change into several transactions while connected, or keep the records in a map keyed by id. Edits made while disconnected or before the first sync upload together, up to maxUpdateBytes in one update, whatever their transactions.
 - Message patterns: <code>Document update exceeds its complexity limit</code>
 - Owning sources: [src/server/crdt.js](../src/server/crdt.js)
 
 <a id="live-error-update-too-large"></a>
 ### `UPDATE_TOO_LARGE`
 
-- Cause: An update exceeds the document update budget or its encoded RPC exceeds the adapter WebSocket payload limit.
+- Cause: One edit cannot be sent in parts that fit: a single value in it exceeds the document update budget or the adapter WebSocket payload limit, or the document has no room for the edit. With svelte-adapter-uws up to 0.6.0-next.99, edits also exceed the limit together.
 - Consequence: The client refuses updates beyond either limit before sending. The server independently checks the update byte budget before copying or applying bytes.
-- Automatic recovery: The mounted writer discards the refused replica and reloads accepted state.
-- Next action: Send a smaller transaction. When larger edits are intentional, configure the applicable update or WebSocket payload limit.
+- Automatic recovery: The mounted writer discards the refused replica and reloads accepted state. Edits before the refused one are kept.
+- Next action: Keep large values in several smaller ones. When larger edits are intentional, configure the applicable update, document or WebSocket payload limit.
 - Message patterns: <code>Document update exceeds its byte limit</code>
 - Owning sources: [src/server/crdt.js](../src/server/crdt.js)
 

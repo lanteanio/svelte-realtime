@@ -218,7 +218,7 @@ export const CODE_GUIDANCE = Object.freeze({
 	MALFORMED_UPDATE: Object.freeze({
 		cause: 'The CRDT authority could not decode a document update or persisted snapshot.',
 		consequence: 'The authority keeps accepted state and refuses the bytes. RPC callers receive MALFORMED_UPDATE.',
-		automaticRecovery: 'The mounted writer discards the refused replica and reloads accepted state.',
+		automaticRecovery: 'The mounted writer discards the refused replica and reloads accepted state. Edits before the refused one are kept.',
 		nextAction: 'Check the document producer or restore a valid snapshot when a cold load fails.'
 	}),
 	PAYLOAD_TOO_LARGE: Object.freeze({
@@ -315,13 +315,13 @@ export const CODE_GUIDANCE = Object.freeze({
 		cause: 'One client update changes so many separate places in long arrays of plain values that Yjs would copy more than 134,217,728 of them, for example deleting every other one of 20,000 numbers. `svelte-adapter-uws` releases after `0.6.0-next.99` have this limit.',
 		consequence: 'The authority refuses the update and leaves accepted state intact. RPC callers receive UPDATE_TOO_COMPLEX with `limit` and `actual` in `params`. A mounted writer receives the refusal in `lastRefusal`.',
 		automaticRecovery: 'The mounted writer discards the refused local replica and reloads accepted state so subsequent edits build on accepted clocks. If the update only arrived before its predecessor, the writer keeps its changes, syncs and sends them again.',
-		nextAction: 'Split such a change into several transactions while connected, or keep the records in a map keyed by id. Edits made while disconnected or before the first sync upload as one update, whatever their transactions.'
+		nextAction: 'Split such a change into several transactions while connected, or keep the records in a map keyed by id. Edits made while disconnected or before the first sync upload together, up to maxUpdateBytes in one update, whatever their transactions.'
 	}),
 	UPDATE_TOO_LARGE: Object.freeze({
-		cause: 'An update exceeds the document update budget or its encoded RPC exceeds the adapter WebSocket payload limit.',
+		cause: 'One edit cannot be sent in parts that fit: a single value in it exceeds the document update budget or the adapter WebSocket payload limit, or the document has no room for the edit. With svelte-adapter-uws up to 0.6.0-next.99, edits also exceed the limit together.',
 		consequence: 'The client refuses updates beyond either limit before sending. The server independently checks the update byte budget before copying or applying bytes.',
-		automaticRecovery: 'The mounted writer discards the refused replica and reloads accepted state.',
-		nextAction: 'Send a smaller transaction. When larger edits are intentional, configure the applicable update or WebSocket payload limit.'
+		automaticRecovery: 'The mounted writer discards the refused replica and reloads accepted state. Edits before the refused one are kept.',
+		nextAction: 'Keep large values in several smaller ones. When larger edits are intentional, configure the applicable update, document or WebSocket payload limit.'
 	}),
 	VALIDATION: Object.freeze({
 		cause: 'Arguments fail a `live.validated` or stream-args schema, or a server API is misused: invalid `live.push` or `live.notify` targets or options, alarm, tenant, `ctx.publish` jitter, publish data with no JSON form (a BigInt, a circular reference, a function or a symbol), `ctx.compensate` or `live.breaker` configuration.',

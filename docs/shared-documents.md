@@ -6,14 +6,14 @@ The helpers share a namespace per tenant and one for the untenanted scope. Use o
 
 Set `maxUpdateBytes` (positive safe integer, defaults to the smaller of 256 KiB and the document limit) and `maxDocumentBytes` (safe integer of at least two bytes, defaults to 1 MiB) to set per-declaration limits. The document limit also covers pending state and snapshots loaded from persistence or other workers.
 
-During sync the server tells the client the update limit and the adapter's configured WebSocket payload limit. If the reply omits them, the client uses 256 KiB for the update and 1 MiB for the encoded frame. A transaction or reconnect upload above either limit is discarded locally with `UPDATE_TOO_LARGE` before it is sent.
+During sync the server tells the client the update limit and the adapter's configured WebSocket payload limit. If the reply omits them, the client uses 256 KiB for the update and 1 MiB for the encoded frame. Edits that exceed a limit together [go up in parts](#large-uploads).
 
 `svelte-adapter-uws` releases after `0.6.0-next.99` add two limits with fixed values that `live.doc`, `live.map` and `live.array` cannot change:
 
 - A document holds at most 1,024 distinct root types (`ROOT_TYPES_LIMIT_EXCEEDED`). Store rows in one shared root map keyed by id, for example `doc.map('cards').set(id, card)`, instead of creating a root container per row.
 - One update may make Yjs copy at most 134,217,728 array values (`UPDATE_TOO_COMPLEX`). Yjs copies the rest of a long run of plain values at every place where an update changes it, so deleting every other one of 20,000 numbers in one transaction is refused. Values next to each other count as one place, so a large paste or import does not. Split such a change into several transactions while connected, or keep the records in a map.
 
-Edits made while disconnected or before the first sync upload as one update, so together they have to stay within the limits. The view's `lastRefusal` exposes client-side size refusals and the authority's `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `ROOT_TYPES_LIMIT_EXCEEDED`, `UPDATE_TOO_COMPLEX`, and `MALFORMED_UPDATE` refusals. The affected replica reloads accepted state.
+Edits made while disconnected or before the first sync upload together, up to `maxUpdateBytes` in one update, whatever their transactions. The view's `lastRefusal` exposes client-side size refusals and the authority's `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `ROOT_TYPES_LIMIT_EXCEEDED`, `UPDATE_TOO_COMPLEX`, and `MALFORMED_UPDATE` refusals. The affected replica reloads accepted state.
 
 In development, a document keeps its replica across a hot reload when the
 topic string or resolver source stays the same. Editing the resolver source
@@ -77,7 +77,7 @@ const doc = board.doc(boardId);
 const layers = doc.array('layers');   // ordered
 const meta   = doc.map('meta');       // keyed
 const title  = doc.text('title');     // collaborative text (concurrent character edits)
-doc.transact(() => { meta.set('a', 1); meta.set('b', 2); });  // one atomic wire update
+doc.transact(() => { meta.set('a', 1); meta.set('b', 2); });  // one atomic wire update up to maxUpdateBytes
 ```
 
 Named containers share one update stream per topic. Rune-backed reads track individual map keys, so a change re-renders only components reading that key.
@@ -185,9 +185,23 @@ The browser's own undo knows nothing of the edits of others. After one of them i
 ## Local edits and reconnects
 
 - **Read and write offline.** The page reads from its local replica without waiting for the network. A write returns synchronously and the template updates in the same tick. Accepted edits merge across replicas. A size refusal discards unaccepted changes and reloads the document on the current connection.
-- **Sync on connect.** The replica doubles as the offline queue. Whenever a connection opens, the client sends a compact state vector. It downloads missing changes and uploads edits the server lacks, within the negotiated limits.
+- **Sync on connect.** The replica doubles as the offline queue. Whenever a connection opens, the client sends a compact state vector. It downloads missing changes and uploads edits the server lacks.
 
   Repeating the exchange is safe. Overlapping changes merge once. If a frame goes missing, for example under backpressure, a dependency gap triggers the same exchange.
+
+### Large uploads
+
+After an outage, or when a user pastes faster than the server decides, the server can lack more than one update may hold. The client then uploads in parts, up to `maxDocumentBytes` in all. It sends one part, asks what the server has and goes on from there, so a part that got lost is sent again and the order stays. What the user types meanwhile goes along.
+
+- A part is made of whole transactions. `validate`, the store and other people only see the document as the user had it at some time.
+- If a part is refused, the parts before it stay. The client discards that part and everything after it, and `lastRefusal` says why.
+- Until all parts are up, the view is `degraded`, or not yet `synced` after a reconnect. Closing or reloading the page in that time loses the rest. Unmounting the component does not: the client sends the rest at once.
+
+One transaction above `maxUpdateBytes`, such as a large paste, goes up in several updates as well. It is not atomic then: others can see it arrive in steps, and `validate` checks each step. The user keeps the text that way, and the server checks every update against the same limits. Raise `maxUpdateBytes` if large transactions have to stay whole.
+
+The client discards such a transaction with `UPDATE_TOO_LARGE` before any of it is sent if the document has no room for it, or if a single value in it, such as one large map value, exceeds the limit. Edits before it are kept.
+
+With `svelte-adapter-uws` up to 0.6.0-next.99 the client uploads everything as one update and discards all of it above the limit.
 
 ## Document permissions
 
@@ -258,7 +272,7 @@ The server combines a mount's waiting edits into one candidate per turn. Rapid b
 
 An edit that builds on one the server never received is answered with `UNAVAILABLE`. The client syncs and uploads what is missing, also while the user types on.
 
-After a refused edit the server copies the document again to decide the next one. The refused edits of one connection may cost 100 ms in a row and a tenth of the time after that, over all documents and mounts it has open. Past that, its edits are answered with `UNAVAILABLE`, stay in the editor and arrive with a later sync. That sync sends them as one update. If one of them is refused then, the client discards all of them. A writer whose edits are refused again and again in such a heavy document therefore loses more of their own later edits. Other connections go on. At most they wait for one new copy, which takes about a tenth of a second for a document of 14,000 small values.
+After a refused edit the server copies the document again to decide the next one. The refused edits of one connection may cost 100 ms in a row and a tenth of the time after that, over all documents and mounts it has open. Past that, its edits are answered with `UNAVAILABLE`, stay in the editor and arrive with a later sync. That sync sends them together. If one of them is refused then, the client discards the update it is in and everything after it. A writer whose edits are refused again and again in such a heavy document therefore loses more of their own later edits. Other connections go on. At most they wait for one new copy, which takes about a tenth of a second for a document of 14,000 small values.
 
 Edits that wait for their decision take up to 2 MiB for each writer and 4 MiB for each document. Further ones are answered with `OVERLOADED` and arrive with a later sync.
 
@@ -268,7 +282,7 @@ Edits that wait for their decision take up to 2 MiB for each writer and 4 MiB fo
 | Transient admission failures (`OVERLOADED`, `UNAVAILABLE`) or missing earlier edits | A state-vector resync preserves local edits. An application `LiveError` with the same code still refuses the edit. |
 | `VALIDATION`, `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `ROOT_TYPES_LIMIT_EXCEEDED`, `UPDATE_TOO_COMPLEX` or `MALFORMED_UPDATE` | The client discards optimistic changes, reloads the accepted version and exposes `lastRefusal`. |
 
-The adapter also answers `UPDATE_TOO_COMPLEX` when an update arrives before its predecessor and the document has no room left for updates that wait. The client then keeps its changes, syncs and sends them again in one update. If the same happens after two syncs in a row, the refusal stands and the row above applies.
+The adapter also answers `UPDATE_TOO_COMPLEX` when an update arrives before its predecessor and the document has no room left for updates that wait. The client then keeps its changes, syncs and sends them again in order. If the same happens after two syncs in a row, the refusal stands and the row above applies.
 
 Validation and incremental store admission reuse a separate checking replica per document. Only the incremental update commits. For a single-key edit the store received about 25 bytes in this benchmark.
 
