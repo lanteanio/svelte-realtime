@@ -679,7 +679,7 @@ This removes the `{#if}/{:else}` boilerplate from every page that uses a stream.
 
 ## Per-module auth
 
-Every file in `src/live/` can export a `_guard` that runs before all functions in that file, and only in that file. It can be made with `guard()`, be a plain function, or be imported from a module that several live files share. It refuses a call by throwing, or by returning `false` or `null`.
+Every file in `src/live/` can export a `_guard` that runs before all functions in that file, and only in that file. It can be made with `guard()`, be a plain function, or be imported from a module that several live files share. It refuses a call by throwing, or by returning `false` or `null`. It runs for calls from the browser and for `.load()`, but not when your own server code calls a live function directly, see [SSR hydration](#ssr-hydration).
 
 ```js
 // src/live/admin.js
@@ -894,7 +894,9 @@ Two effects: per-event seq stamping is skipped for the topic (so reconnect with 
 
 ## SSR hydration
 
-Read a stream in `+page.server.js` with `.load()`, then hydrate the client-side stream store to avoid loading spinners. Do not call a live function itself there: on the server that is a plain function call, without `ctx`, guards or middleware.
+Read a stream in `+page.server.js` with `.load()`, then hydrate the client-side stream store to avoid loading spinners.
+
+> **Do not call a live function, such as `await listOrders()`, in a `load`, a form action or a `+server.js`.** On the server that is a plain function call: `_guard` and middleware do not run, and your first argument arrives as `ctx`. The `load` of a `+page.js` runs on the server too, on the first visit. Read a stream with `.load(platform, { user })` instead, call the function in the browser (`onMount`, an event handler), or put the shared work into a module in `src/lib/server/` and check `locals.user` before you call it.
 
 ```js
 // src/routes/chat/+page.server.js
@@ -1277,7 +1279,7 @@ Resolution: `keyFrom(ctx, ...args)` if defined, otherwise the client envelope's 
 
 Each function keeps its own results, so the same key sent to two functions gives two results. This also holds when a function of your own stands in between, as in `live(audited(live.idempotent(config, handler)))`. One wrapper that several of your functions call shares its results between them. When they run in several processes with a common `store`, a process shares only between the functions that have already called the wrapper there.
 
-A key does not belong to a user by itself: whoever sends the same key to the same function gets the stored result. Put the user id into `keyFrom`, as above, when a result is meant for one user.
+A key does not belong to a user by itself. Put the user id into `keyFrom`, as above, when a result is meant for one user.
 
 > **Field name divergence with `live.lock`.** `live.idempotent` uses `keyFrom`; `live.lock` uses `key` (which accepts a string OR a function). Mistakenly mirroring the wrong helper's shape used to silently fall through to the no-key bypass, breaking the one-per-key guarantee with no warning. Unknown config fields now throw at registration time with a cross-helper hint:
 >
