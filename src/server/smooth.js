@@ -3,7 +3,7 @@ import { live } from '../server.js';
 import { monotonicNow, wallEpoch, setTimer, clearTimer, setImmediateTimer } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
-import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic } from './subscribe-gate.js';
+import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic, _subscribeAnswer } from './subscribe-gate.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 import { _setResponseFence } from './response-fence.js';
 import { _subscribeTracked, releaseSubscription } from './membership.js';
@@ -3121,7 +3121,7 @@ function _reserveCellGrant(rec, tab, request, key, entry, topic, token, result, 
 			catch { /* the socket may have closed during subscription */ }
 		}
 		Promise.resolve(result).then(
-			reason => _settleCellGrant(rec, tab, key, grant, reason, undefined, true),
+			reason => _settleCellGrant(rec, tab, key, grant, _subscribeAnswer(reason), undefined, true),
 			err => _settleCellGrant(rec, tab, key, grant, null, err || new LiveError('FORBIDDEN', 'Smooth cell subscribe denied'))
 		);
 	} else _settleCellGrant(rec, tab, key, grant, result, failure);
@@ -3132,7 +3132,7 @@ function _subscribeCell(rec, tab, key, entry) {
 	const topic = entry?.topic ?? rec.cells.allTopic;
 	const token = rec.cells.tenantScoped ? _beginGuardedSubscribe(ws, topic) : null;
 	let result;
-	try { result = rec.platform.subscribe(ws, topic); }
+	try { result = _subscribeAnswer(rec.platform.subscribe(ws, topic)); }
 	catch (err) {
 		_reserveCellGrant(rec, tab, request, key, entry, topic, token, null,
 			err || new LiveError('FORBIDDEN', 'Smooth cell subscribe denied'));
@@ -7126,7 +7126,7 @@ export const _smoothRegister = function smooth(config) {
 				let denial;
 				try {
 					const admission = ctx.platform.subscribe(ctx.ws, rec.wireTopic);
-					denial = admission && typeof admission.then === 'function' ? await admission : admission;
+					denial = _subscribeAnswer(admission && typeof admission.then === 'function' ? await admission : admission);
 				} catch (err) {
 					if (tenantGuard) _cancelGuardedSubscribe(ctx.ws, rec.wireTopic, tenantGuard);
 					// A wrapper can start an immediately settling admission and then

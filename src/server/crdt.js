@@ -10,7 +10,7 @@ import { closeDocAdmissions, decideDocEdit, issueDocWrite, queueDocEdit, refresh
 import { CALL_ONE_WAY, ON_CALL_REFUSED } from './registration.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
-import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic } from './subscribe-gate.js';
+import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic, _subscribeAnswer } from './subscribe-gate.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { _subscribeTracked, trackedUnsubscribe } from './membership.js';
@@ -1419,7 +1419,7 @@ export function _crdtRegister(kind, config) {
 				const tenantGuard = (ctx.tenantId || (_isTenancyEnabled() && isShared)) ? _beginGuardedSubscribe(ctx.ws, wireTopic) : null;
 				let denial;
 				try {
-					denial = await ctx.platform.subscribe(ctx.ws, wireTopic);
+					denial = _subscribeAnswer(await ctx.platform.subscribe(ctx.ws, wireTopic));
 				} catch (err) {
 					if (tenantGuard) _cancelGuardedSubscribe(ctx.ws, wireTopic, tenantGuard);
 					throw err;

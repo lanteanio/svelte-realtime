@@ -215,7 +215,7 @@ When a server denies a subscription, the stream store's `error` holds an `RpcErr
 {/if}
 ```
 
-Custom denial reasons returned from a server-side `subscribe` hook (e.g. `'KYC_PENDING'`) flow through verbatim as the `code` field. The same denial fans out to every stream subscribed to the topic.
+Custom denial reasons returned from a server-side `subscribe` hook (e.g. `'KYC_PENDING'`) flow through verbatim as the `code` field. Any string refuses, the empty string included: a hook that builds its reason and ends up with none, such as `errors.join(', ')`, refuses with the code `FORBIDDEN`. Return nothing, `null` or `true` to admit. The same denial fans out to every stream subscribed to the topic.
 
 ## Revoking access to open subscriptions
 
