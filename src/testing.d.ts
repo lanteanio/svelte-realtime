@@ -141,8 +141,9 @@ export interface TestEnv {
 	register(moduleName: string, moduleExports: Record<string, any>): void;
 
 	/**
-	 * Create a fake connected user.
-	 * @param userData - User data (like what upgrade() returns)
+	 * Create a fake connected user. Without data, or with `null`, it is a guest,
+	 * as after an `upgrade()` that returned `{}`.
+	 * @param userData - User data (the object that upgrade() returns)
 	 */
 	connect(userData?: RegisteredUser | null): TestClient;
 
