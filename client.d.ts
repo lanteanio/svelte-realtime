@@ -84,20 +84,24 @@ export function __rpc(path: string): ((...args: any[]) => Promise<any>) & {
 	 * ```js
 	 * import { sendMessage, messages } from '$live/chat';
 	 *
-	 * // Direct form - one-shot
+	 * // Direct form - one-shot. The server keeps the id it is sent.
+	 * const message = { id: crypto.randomUUID(), text: 'Hello!' };
 	 * await sendMessage.createOptimistic(
 	 *   messages,
-	 *   ['Hello!'],
-	 *   (current, args) => [...current, { id: tempId(), text: args[0] }]
+	 *   [message],
+	 *   { event: 'created', data: message }
 	 * );
 	 *
-	 * // Curried form - bind once, call many times
+	 * // Curried form - bind once, call many times. The change runs again after
+	 * // server events, so it adds the row only when it is not there yet.
 	 * const optimisticSend = sendMessage.createOptimistic(
 	 *   messages,
-	 *   (current, args) => [...current, { id: tempId(), text: args[0] }]
+	 *   (current, [message]) => current.some((m) => m.id === message.id)
+	 *     ? current
+	 *     : [...current, message]
 	 * );
-	 * await optimisticSend('Hi');
-	 * await optimisticSend('There');
+	 * await optimisticSend({ id: crypto.randomUUID(), text: 'Hi' });
+	 * await optimisticSend({ id: crypto.randomUUID(), text: 'There' });
 	 * ```
 	 */
 	createOptimistic: {
@@ -203,26 +207,32 @@ export interface StreamStore<T = any> extends Readable<T> {
 	 * Apply an optimistic update + run an async operation with auto-rollback.
 	 * The optimistic change applies synchronously; the asyncOp runs after.
 	 * On success, returns the asyncOp's result and leaves the store as-is
-	 * (the server's confirming event will reconcile via the merge strategy).
+	 * (the server's confirming event will reconcile via the merge strategy
+	 * when it carries the same key).
 	 * On failure, the optimistic change is rolled back and the rejection
 	 * propagates to the caller.
 	 *
 	 * Two patterns for the optimistic change:
 	 *
 	 * 1. Event-based (uses the stream's merge strategy):
-	 *    `{ event: 'created', data: { id: tempId(), title: 'X' } }`
+	 *    `{ event: 'created', data: { id, title: 'X' } }`, with an id made
+	 *    before the call and sent with it.
 	 *
 	 * 2. Free-form mutator (bypasses merge strategy; full control):
 	 *    `(current) => current.filter(t => t.id !== 'foo')`
 	 *    The mutator receives a copy of the current value. It can mutate
-	 *    and return undefined, OR return a new value.
+	 *    and return undefined, OR return a new value. It runs again after
+	 *    every server event and when the call succeeds, so it must not create
+	 *    ids or have other side effects.
 	 *
 	 * @example
 	 * ```js
-	 * // Event-based: server's confirming `created` event replaces the placeholder.
+	 * // Event-based: the server's confirming `created` event replaces the
+	 * // placeholder only when the server keeps the client's id.
+	 * const id = crypto.randomUUID();
 	 * const todo = await todos.mutate(
-	 *   () => createTodo({ title: 'Buy milk' }),
-	 *   { event: 'created', data: { id: tempId(), title: 'Buy milk' } }
+	 *   () => createTodo({ id, title: 'Buy milk' }),
+	 *   { event: 'created', data: { id, title: 'Buy milk' } }
 	 * );
 	 * ```
 	 *
@@ -264,10 +274,11 @@ export interface StreamStore<T = any> extends Readable<T> {
 	 * ```js
 	 * import { sendMessage, messages } from '$live/chat';
 	 *
+	 * const message = { id: crypto.randomUUID(), text: 'Hello!' };
 	 * await messages.createOptimistic(
 	 *   sendMessage,
-	 *   ['Hello!'],
-	 *   (current, args) => [...current, { id: tempId(), text: args[0] }]
+	 *   [message],
+	 *   { event: 'created', data: message }
 	 * );
 	 * ```
 	 */

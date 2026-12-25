@@ -1060,12 +1060,12 @@ Apply changes to a stream store instantly, then roll back if the server call fai
   import { todos, addTodo } from '$live/todos';
 
   async function add(text) {
-    const tempId = 'temp-' + Date.now();
-    const rollback = todos.optimistic('created', { id: tempId, text });
+    const id = crypto.randomUUID();
+    const rollback = todos.optimistic('created', { id, text });
 
     try {
-      await addTodo(text);
-      // Server broadcasts the real 'created' event, which replaces the
+      await addTodo({ id, text });
+      // Server keeps the same id and broadcasts 'created', which replaces the
       // optimistic entry (matched by key) with the confirmed data.
     } catch {
       rollback();
@@ -1073,6 +1073,8 @@ Apply changes to a stream store instantly, then roll back if the server call fai
   }
 </script>
 ```
+
+Make the id on the client and send it with the call. The server has to keep it: under an id of its own the new row shows up next to the optimistic one, and the sender sees it twice until the page reloads. Let the server check the id like any other input, for example that it is a UUID and not taken.
 
 `optimistic(event, data)` returns a rollback function that restores the store to its previous state. It works with all merge strategies:
 
@@ -1087,10 +1089,11 @@ Apply changes to a stream store instantly, then roll back if the server call fai
 `store.mutate(asyncOp, optimisticChange)` wraps the apply-await-rollback pattern. Applies the optimistic change synchronously, awaits the RPC, and on rejection rolls back and re-throws.
 
 ```js
-// Event-based: server's confirming event reconciles the placeholder by key
+// Event-based: the server keeps this id, so its event replaces the placeholder
+const id = crypto.randomUUID();
 const todo = await todos.mutate(
-  () => addTodo(text),
-  { event: 'created', data: { id: tempId(), text } }
+  () => addTodo({ id, text }),
+  { event: 'created', data: { id, text } }
 );
 
 // Free-form mutator: arbitrary local change, no merge-strategy assumptions
@@ -1104,17 +1107,20 @@ Returns the result of `asyncOp` on success. The free-form mutator receives a sha
 
 **Concurrent mutates roll back independently.** Pending mutations are tracked in an in-flight queue and the displayed value is recomputed by replaying that queue against the un-overlaid server state after every server event and every settle. If `mutate` A and `mutate` B are both in flight and both fail, the displayed state returns to the latest server state with no phantom traces of either A or B. Server events with a key matching a queue entry's optimistic key absorb the entry, so the typical "client generates UUID, server confirms with same id" flow does not flicker.
 
+A change written as a function runs again after every server event and once more when the call succeeds, on a list that may already hold the server's row. It must not create ids or have other side effects, and one that adds a row leaves the list as it is when a row with that id is there. For a single new row the `{ event, data }` form does this for you.
+
 ### RPC-bound shorthand: `rpc.createOptimistic()`
 
-Every generated RPC stub also exposes a `.createOptimistic(store, callArgs, optimisticChange)` method. It threads `callArgs` into the optimistic-change callback so the call site doesn't have to capture them in a closure:
+Every generated RPC stub also exposes a `.createOptimistic(store, callArgs, optimisticChange)` method. It passes `callArgs` to the RPC, and to the change when that is a function:
 
 ```js
 import { sendMessage, messages } from '$live/chat';
 
+const message = { id: crypto.randomUUID(), text: 'Hello!' };
 await sendMessage.createOptimistic(
   messages,
-  ['Hello!'],
-  (current, args) => [...current, { id: tempId(), text: args[0] }]
+  [message],
+  { event: 'created', data: message }
 );
 ```
 
@@ -1131,19 +1137,22 @@ so behavior on success/rollback/server-confirmation is identical to `store.mutat
 ```js
 const optimisticSend = sendMessage.createOptimistic(
   messages,
-  (current, args) => [...current, { id: tempId(), text: args[0] }]
+  (current, [message]) => current.some((m) => m.id === message.id)
+    ? current
+    : [...current, message]
 );
-await optimisticSend('Hello!');
-await optimisticSend('There!');
+await optimisticSend({ id: crypto.randomUUID(), text: 'Hello!' });
+await optimisticSend({ id: crypto.randomUUID(), text: 'There!' });
 ```
 
 **Stream-side spelling** - the same flow can be expressed from the stream's perspective via `store.createOptimistic(rpc, callArgs, change)`:
 
 ```js
+const message = { id: crypto.randomUUID(), text: 'Hello!' };
 await messages.createOptimistic(
   sendMessage,
-  ['Hello!'],
-  (current, args) => [...current, { id: tempId(), text: args[0] }]
+  [message],
+  { event: 'created', data: message }
 );
 ```
 

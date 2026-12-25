@@ -291,7 +291,7 @@ function _unregisterTopicErrorSetter(topic, setError) {
  * Attach the subscribe-denial listener once. Routes each adapter denial
  * (`{topic, reason, ref}`) to the per-topic error setters registered by
  * stream stores, so apps see a typed `error.code` (the denial reason)
- * instead of the generic `INTERNAL_ERROR` the framework's pre-A6 error
+ * instead of the generic `INTERNAL_ERROR` the framework's earlier error
  * mapping produced.
  */
 function ensureDenialsListener() {
@@ -1751,7 +1751,7 @@ export function _createStreamAtSchemaVersion(path, options, dynamicArgs, schemaV
 /**
  * Wrap a subscribable in a `{ subscribe, rune, map }` object whose `.map()`
  * projects per-item over the source's array (matching the
- * `($source ?? []).map(fn)` semantic from the plan body).
+ * `($source ?? []).map(fn)` semantic).
  *
  * Lifecycle: lazy. Source is subscribed on first downstream consumer and
  * unsubscribed on the last; the projection is recomputed per emission.
@@ -2897,18 +2897,21 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * The optimistic change applies synchronously; the asyncOp runs after.
 		 * If the asyncOp resolves, returns its result and leaves the change
 		 * baked in (the server's confirming event will reconcile via the
-		 * merge strategy). If the asyncOp rejects (or throws), the optimistic
+		 * merge strategy when it carries the same key). If the asyncOp rejects (or throws), the optimistic
 		 * change is rolled back and the rejection propagates to the caller.
 		 *
 		 * Two patterns for the optimistic change:
 		 *
 		 * 1. Event-based (uses the stream's merge strategy):
-		 *    `{ event: 'created', data: { id: tempId(), title: 'X' } }`
+		 *    `{ event: 'created', data: { id, title: 'X' } }`, with an id made
+		 *    before the call and sent with it.
 		 *
 		 * 2. Free-form mutator (bypasses merge strategy; full control):
 		 *    `(current) => current.filter(t => t.id !== 'foo')`
 		 *    The mutator receives a copy of the current value. It can mutate
 		 *    and return undefined, OR return a new value. Both styles work.
+		 *    It runs again after every server event and when the call succeeds,
+		 *    so it must not create ids or have other side effects.
 		 *
 		 * Replay-safety: pending mutations are tracked in an in-flight
 		 * queue and the displayed value is recomputed by replaying the
