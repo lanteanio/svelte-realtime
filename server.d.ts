@@ -2086,7 +2086,7 @@ export interface RoomExport {
  * Webhook configuration for `live.webhook()`.
  */
 export interface WebhookConfig {
-	/** Verify the incoming request. Throw to reject. */
+	/** Return the verified event. Throw, or return `false` or `null`, to answer 400. */
 	verify(req: { body: string; headers: Record<string, string> }): any;
 	/** Transform the verified event. Return null to ignore. */
 	transform(event: any): { event: string; data: any } | null;

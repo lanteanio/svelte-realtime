@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `live.idempotent()` and `live.rateLimit()` keep functions apart when a function of the app stands in front of them, for example an audit wrapper: `live(audited(live.idempotent(config, handler)))`. All of an app's functions written this way shared one set of stored results and one budget per user. A key used on one function could return the result of another, also to another user when `keyFrom` did not contain the user id, and a call to one function could reset the limit of another. Affected are all 0.5 versions. Functions that are exported with the wrapper itself, as in the README, were always apart and keep their keys. The others miss their stored results once after the update, because the keys in a Redis or Postgres store get a new name.
 
+- `live.webhook()` answers 400 when `verify` returns `false` or `null`, does not call `transform` and publishes nothing. Only a throw used to count, so a `verify` such as `signatureIsValid(...) && JSON.parse(body)` let forged requests through. If your `verify` returns `false` or `null` for a request that is fine, return `true` or the event instead.
+
 - The README examples check `ctx.user?.id` instead of `ctx.user`, and its `upgrade` hooks await the session lookup and return `false` when it finds nobody. If you copied one of the old ones, check your hook: `return validateSession(...)` and `validateSession(...) || false` accept visitors whose session is unknown when the lookup is async or answers `null`.
 
 ### Fixed

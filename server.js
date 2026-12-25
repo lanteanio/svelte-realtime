@@ -6905,7 +6905,7 @@ live.webhook = function webhook(topic, config) {
 			try {
 				event = await config.verify({ body: req.body, headers: req.headers });
 			} catch {
-				return { status: 400, body: 'Verification failed' };
+				event = false;
 			}
 
 			const mapped = await config.transform(event);
@@ -6935,6 +6935,9 @@ live.webhook = function webhook(topic, config) {
  *
  * @param {...(Function | { authenticated?: boolean })} parts
  * @returns {Function}
+			// `signatureIsValid(...) && JSON.parse(body)` and `ok ? event : null`
+			// say no without a throw. `undefined` goes on to transform.
+			if (event === false || event === null) return { status: 400, body: 'Verification failed' };
  */
 export function guard(...parts) {
 	const fns = [];

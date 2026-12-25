@@ -168,3 +168,34 @@ describe('a _guard that guard() did not make', () => {
 		}
 	});
 });
+
+describe('live.webhook() on a real server', () => {
+	/** Post one request to a webhook with this verify; returns the answer and what a subscribed client got. */
+	async function deliver(verify) {
+		const topic = 'hook' + (++seq);
+		__register(topic + '/rows', live.stream(topic, () => [], { merge: 'latest' }));
+		const client = await serve(() => ({ id: 'u1' }));
+		await client.subscribe(topic + '/rows');
+		const seen = [];
+		const hook = live.webhook(topic, { verify, transform: (event) => { seen.push(event); return { event: 'created', data: { event } }; } });
+		const answer = await hook.handle({ body: '{"id":1}', headers: {}, platform: open.findLast((o) => o.platform).platform });
+		// The next frame on the same socket shows that nothing else is on its way.
+		await client.call(topic + '/none');
+		return { status: answer.status, seen, received: client.events.filter((e) => e.topic === topic).length };
+	}
+
+	const signed = (ok) => ({ body }) => ok && JSON.parse(body);
+
+	it('refuses when verify answers false or null, or throws', async () => {
+		for (const verify of [signed(false), async () => false, () => null, () => { throw new Error('bad signature'); }]) {
+			expect(await deliver(verify)).toEqual({ status: 400, seen: [], received: 0 });
+		}
+	});
+
+	it('hands every other answer to transform', async () => {
+		expect(await deliver(signed(true))).toEqual({ status: 200, seen: [{ id: 1 }], received: 1 });
+		for (const event of [undefined, true, 0, '']) {
+			expect(await deliver(() => event)).toEqual({ status: 200, seen: [event], received: 1 });
+		}
+	});
+});

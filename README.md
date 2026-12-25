@@ -2901,6 +2901,17 @@ export const stripeEvents = live.webhook('payments', {
 });
 ```
 
+`verify` returns the verified event. To refuse a request it throws, as Stripe's `constructEvent` does, or returns `false` or `null`: the answer is 400, `transform` does not run and nothing is published. With a helper that only says whether the signature is right, throw yourself:
+
+```js
+verify({ body, headers }) {
+  if (!signatureIsValid(body, headers['x-signature'], secret)) throw new Error('bad signature');
+  return JSON.parse(body);
+}
+```
+
+Do not return `undefined` for a bad signature. It goes to `transform` like any other value.
+
 Use the handler in a SvelteKit endpoint:
 
 ```js
