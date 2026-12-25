@@ -76,6 +76,17 @@ export function __holdForInit(hook) {
 	}));
 }
 
+/**
+ * Run what init only starts and does not wait for, such as a poll, so that it
+ * waits for the end of init like a visitor.
+ * @template T
+ * @param {() => T} fn
+ * @returns {T}
+ */
+export function _afterInit(fn) {
+	return _initHold === null ? fn() : _insideInit.run(undefined, fn);
+}
+
 /** After this long a module that has not loaded is reported, and its events are no longer kept. */
 const _STALLED_MS = 60_000;
 const _WATCHER_TYPES = new Set(['effect', 'webhookOut', 'aggregate', 'derived']);
@@ -346,7 +357,7 @@ export function _loadForEvents() {
 	const done = () => {
 		if (generation === _lazyGeneration && (_hmrReload !== null || _lazyWatchers.size === 0)) _loadingForEvents = false;
 	};
-	_resolveAllLazy().then(done, done);
+	_afterInit(_resolveAllLazy).then(done, done);
 }
 
 /** Capture queued declarations and the uncommitted tail of an active drain. */

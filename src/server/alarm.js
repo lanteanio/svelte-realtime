@@ -18,7 +18,7 @@ import { _assertPlainOption, _plainValue } from './plain-value.js';
 import { wallEpoch, monotonicNow, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { _MAX_TIMER_DELAY_MS } from '../shared/function-timeout.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
-import { _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
+import { _afterInit, _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
 import { _getCtxHelpers, _buildPersistedCtx } from './ctx.js';
 import { _outsideLocks } from './lock-signal.js';
 import { CALL_PATH } from './registration.js';
@@ -957,7 +957,7 @@ async function _pollAlarmRows() {
 /** Start the recovery poll (idempotent). Only meaningful when a store with `due` is wired. */
 function _ensureAlarmPoll() {
 	if (_alarmPollTimer) return;
-	const poll = () => { _pollAlarms().catch(() => {}); };
+	const poll = () => { _afterInit(_pollAlarms).catch(() => {}); };
 	_alarmPollTimer = setIntervalTimer(poll, _alarmPollMs);
 	if (_alarmPollTimer && _alarmPollTimer.unref) _alarmPollTimer.unref();
 	// A short startup tick so a freshly-(re)started leader recovers overdue orphans

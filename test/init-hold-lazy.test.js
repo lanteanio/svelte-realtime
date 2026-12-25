@@ -1,7 +1,9 @@
 // The server side of the wait: who waits, and when the wait ends.
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { __holdForInit, __registerSetup, live, __register, _prepareHmr } from '../src/server.js';
+import { __holdForInit, __registerSetup, __registerEffect, live, __register, _prepareHmr, configureAlarm, _activateDerived, _tickCron, __registerCron, _clearCron } from '../src/server.js';
+import { memoryAlarmStore } from './helpers/alarm-store.js';
+import { mockPlatform } from './helpers/mock-platform.js';
 import { _resolveAllLazy, _resetLazy } from '../src/server/lazy.js';
 
 let loaded;
@@ -28,6 +30,30 @@ it('loads setup files after init, but at once for what init calls itself', async
 	__registerSetup('again', async () => { loaded++; return null; }, false);
 	await __holdForInit(async () => { await null; await _resolveAllLazy(); })();
 	expect(loaded).toBe(2);
+});
+
+it.each([
+	['a poll of the alarm store', () => { configureAlarm({ store: memoryAlarmStore() }); }],
+	['an event for an effect', (platform) => { platform.publish('orders', 'created', { id: 1 }); }],
+	['a cron tick', () => { _tickCron(); }]
+])('lets %s that init only started wait for its end', async (_, start) => {
+	const lazy = (fn) => Object.assign(async () => fn, { __lazy: true });
+	__registerEffect('jobs/onOrder', lazy(live.effect(['orders'], () => {})));
+	__registerCron('jobs/nightly', lazy(live.cron('* * * * *', 'nightly', async () => 1)));
+	const platform = mockPlatform();
+	// A faked timer would lose the context in which init set it.
+	vi.useRealTimers();
+	const init = __holdForInit(async () => {
+		_activateDerived(platform);
+		start(platform);
+		await new Promise((done) => setTimeout(done, 1500));
+		expect(loaded).toBe(0);
+	});
+	try {
+		await init();
+		await _resolveAllLazy();
+		expect(loaded).toBe(1);
+	} finally { configureAlarm(null); _clearCron(); }
 });
 
 it('waits no longer for an init that failed, never ends or never runs', async () => {
