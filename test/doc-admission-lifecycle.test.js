@@ -1,8 +1,8 @@
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import { live, configureForget, _prepareHmr, _restoreHmr, _resetCrdt } from '../src/server.js';
-import { _drainCrdtOnClose } from '../src/server/crdt.js';
+import { _drainCrdtOnClose, _crdtDecls } from '../src/server/crdt.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 
@@ -188,7 +188,9 @@ describe.each([['without a validator', {}], ['with a validator', { validate: () 
 		['is stopped when the connection loses write access meanwhile', {}, {
 			async meanwhile(test) {
 				test.answer = { read: true, write: false };
-				await read(test.board, test.writer, 23);
+				// This view opens once the edits of the closing one are decided.
+				void read(test.board, test.writer, 23);
+				for (let i = 0; i < 5; i++) await nextTurn();
 			}
 		}],
 		['is stopped by an erasure', {}, {
@@ -224,6 +226,77 @@ describe.each([['without a validator', {}], ['with a validator', { validate: () 
 		await Promise.allSettled([test.board.__docUpdate(writer, edit('later'), 21)]);
 		expect(await read(test.board, test.reader, 24)).toEqual(left);
 	});
+});
+
+it.each([['a guard', {}], ['a guard and a validator', { validate: () => true }]])('opens the next view with what was typed in the one that closes, with %s', async (_kind, options) => {
+	const writer = client('writer'), reader = client('reader', writer.platform), decision = Promise.withResolvers();
+	let answer = true;
+	const board = live.doc({ topic, guard: () => answer, ...options });
+	await read(board, writer, 21);
+	await read(board, reader, 24);
+	answer = decision.promise;
+	const calls = [board.__docUpdate(writer, edit('typed'), 21), board.__docClose(writer, 21)];
+	answer = true;
+	const next = read(board, writer, 22);
+	for (let i = 0; i < 5; i++) await nextTurn();
+	decision.resolve(true);
+	expect(await next).toEqual({ typed: true });
+	await Promise.all(calls);
+	await board.__docUpdate(writer, edit('more'), 22);
+	expect(await read(board, reader, 24)).toEqual({ typed: true, more: true });
+});
+
+it('does not open a view on a document that was erased while the one before it closed', async () => {
+	const writer = client('writer'), decision = Promise.withResolvers();
+	let answer = true;
+	const board = live.doc({ topic, guard: () => answer });
+	await read(board, writer, 21);
+	answer = decision.promise;
+	const calls = [board.__docUpdate(writer, edit('typed'), 21), board.__docClose(writer, 21)];
+	answer = true;
+	const next = read(board, writer, 22);
+	const refused = expect(next).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+	for (let i = 0; i < 5; i++) await nextTurn();
+	await erase();
+	decision.resolve(true);
+	await Promise.all([refused, ...calls]);
+	// Nothing keeps the document loaded.
+	expect([..._crdtDecls.values()].some(({ authority }) => authority?.has(topic))).toBe(false);
+	expect(await read(board, writer, 22)).toEqual({});
+});
+
+it.each([['a guard', {}], ['a guard and a validator', { validate: () => true }]])('answers a sync and closes a view although a guard never does, with %s', async (_kind, options) => {
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+	try {
+		const writer = client('writer'), decision = Promise.withResolvers();
+		let answer = true;
+		const board = live.doc({ topic, guard: () => answer, ...options });
+		await read(board, writer, 21);
+		const hang = (gate, key, id) => {
+			answer = gate;
+			void board.__docUpdate(writer, edit(key), id).catch(() => {});
+			answer = true;
+		};
+		hang(decision.promise, 'lost', 21);
+		// Edits behind it do not wait for ever either.
+		const behind = board.__docUpdate(writer, edit('behind'), 21);
+		const synced = read(board, writer, 21);
+		await vi.advanceTimersByTimeAsync(11_000);
+		await behind;
+		expect(await synced).toEqual({ behind: true });
+		// The page sends it again, and nothing waits for the first one any more.
+		await board.__docUpdate(writer, edit('again'), 21);
+		expect(await read(board, writer, 21)).toEqual({ behind: true, again: true });
+		// The guard is still the one that decides.
+		decision.resolve(false);
+		await nextTurn();
+		expect(await read(board, writer, 21)).toEqual({ behind: true, again: true });
+		hang(new Promise(() => {}), 'last', 21);
+		const closed = board.__docClose(writer, 21);
+		await vi.advanceTimersByTimeAsync(11_000);
+		await closed;
+		expect(await read(board, writer, 22)).not.toHaveProperty('last');
+	} finally { vi.useRealTimers(); }
 });
 
 it('keeps an authorized write in flight when another writable mount joins the same socket', async () => {

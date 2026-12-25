@@ -211,7 +211,7 @@ Return `{ read, write, comment }` from `guard` for each connection and document.
 
 A refused page gets `UNAUTHENTICATED` without a signed-in user and `FORBIDDEN` with one. This also applies when the guard throws a plain `Error`; throw a `LiveError` to choose code and message. If the check of a write throws a plain `Error`, for example because a database is down, the edit stays on the page and is sent again.
 
-The server checks current permissions at sync and before every inbound write. Keep guards cheap, side-effect free and up to date. A pending write repeats its check after a sync refusal. A superseded mount, declaration or permission invalidates pending checks. Closing a view does not: the guard still decides on what the view sent before.
+The server checks current permissions at sync and before every inbound write. Keep guards cheap, side-effect free and up to date. A pending write repeats its check after a sync refusal. A superseded mount, declaration or permission invalidates pending checks. Closing a view does not: the guard still decides on what the view sent before, and a view that the same page opens right after waits for that. A guard that does not answer holds up a sync and the edits behind it for 10 seconds. After that the client sends the edit again, and the guard is asked again.
 
 The client refreshes displayed access on sync. Disable inputs when `readOnly` is set. Mutators on a read-only mount throw.
 

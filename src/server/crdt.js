@@ -181,8 +181,9 @@ export const _crdtDecls = new Map();
  * connection can resolve to one document); the slot holds exactly one
  * authority reference and one subscription until the LAST mount closes.
  * `deciding` holds the decision on the last edit that each mount has queued,
- * `guarding` the edits outside the queue that wait for their guard.
- * @type {WeakMap<any, Map<string, { rec: any, name: string, generation: { refs: number }, mounts: Set<number>, resyncing?: Set<number>, refused?: Map<number, LiveError>, early?: Map<number, number>, deciding?: Map<number, Promise<void>>, guarding?: Map<number, Set<Promise<void>>> }>>}
+ * `guarding` the edits outside the queue that wait for their guard, `closing`
+ * settles when the mounts that close have let go.
+ * @type {WeakMap<any, Map<string, { rec: any, name: string, generation: { refs: number }, mounts: Set<number>, resyncing?: Set<number>, refused?: Map<number, LiveError>, early?: Map<number, number>, deciding?: Map<number, Promise<void>>, guarding?: Map<number, Set<Promise<void>>>, closing?: Promise<unknown> }>>}
  */
 const _crdtWsDocs = new WeakMap();
 /** @typedef {{ count: number, current: number, version: number, config: any }} CrdtSyncReservation */
@@ -1157,6 +1158,9 @@ function _queueDocUpdate(ctx, rec, name, bytes, mountId, owner, held) {
 	return edit;
 }
 
+/** How long a sync or a close waits for the guard of an edit before it. */
+const GUARD_WAIT_MS = 10_000;
+
 /**
  * Note an edit that waits for its guard until it is decided.
  * @param {{ guarding?: Map<number, Set<Promise<void>>> }} held @param {number} mountId @param {Promise<void>} edit
@@ -1169,14 +1173,31 @@ function _holdDocEdit(held, mountId, edit) {
 }
 
 /**
- * Settles once every edit that a mount has sent so far is decided.
+ * Settles once every edit that a mount has sent so far is decided. A guard that
+ * does not answer holds this up only for a while. Its edit then leaves the queue,
+ * where the later ones of the mount stand behind it, and the client sends it
+ * again when a sync answer lacks it.
+ * @param {any} ctx @param {any} rec @param {string} name
  * @param {{ deciding?: Map<number, Promise<void>>, guarding?: Map<number, Set<Promise<void>>> } | undefined} held
  * @param {number} mountId
  * @returns {Promise<unknown> | undefined} undefined when none waits
  */
-function _docEditsDecided(held, mountId) {
-	const edits = held?.guarding?.get(mountId), queued = held?.deciding?.get(mountId);
-	return edits?.size ? Promise.allSettled([...edits, queued]) : queued;
+function _docEditsDecided(ctx, rec, name, held, mountId) {
+	const guarding = held?.guarding, edits = guarding?.get(mountId), queued = held?.deciding?.get(mountId);
+	if (!edits?.size && !queued) return;
+	/** @type {any} */
+	let timer;
+	const timeUp = new Promise((resolve) => {
+		timer = setTimer(() => {
+			// The next sync does not wait for these again.
+			if (edits && guarding?.get(mountId) === edits) guarding.delete(mountId);
+			const stuck = rec.admissions.get(name)?.edits.filter((/** @type {any} */ edit) => edit.allowed === null && edit.mountId === mountId && edit.ctx.ws === ctx.ws) ?? [];
+			for (const edit of stuck) _dropDocEdit(edit.ctx, rec, name, edit, new LiveError('UNAVAILABLE', 'Document guard did not answer'), true);
+			resolve(undefined);
+		}, GUARD_WAIT_MS);
+		timer?.unref?.();
+	});
+	return Promise.race([Promise.allSettled(edits ?? []), timeUp]).then(() => queued).finally(() => clearTimer(timer));
 }
 
 /** @param {any} ctx @param {any} rec @param {string} name @param {any} edit @param {LiveError} error @param {boolean} again */
@@ -1603,7 +1624,7 @@ export function _crdtRegister(kind, config) {
 			rec.accessByWs.get(ctx.ws)?.delete(name);
 			heldAtStart = undefined;
 		}
-		const alreadyHeld = !!heldAtStart;
+		let alreadyHeld = !!heldAtStart;
 		heldAtStart?.resyncing?.delete(mountId);
 		const wireTopic = rec.prefix + name;
 		function assertCurrent() {
@@ -1619,6 +1640,14 @@ export function _crdtRegister(kind, config) {
 		generation.refs++;
 		rec.generations.set(name, generation);
 		try {
+			// A page that closes a view and opens the next one gets what was typed
+			// in the first. Its edits are decided before it lets go of the document.
+			if (heldAtStart?.closing) {
+				await heldAtStart.closing;
+				heldAtStart = docs?.get(wsKey);
+				alreadyHeld = !!heldAtStart;
+				assertCurrent();
+			}
 			if (!alreadyHeld) {
 				// The adapter only exposes loaded replicas through has(). Hold
 				// the name across acquire until the load succeeds or fails.
@@ -1645,7 +1674,7 @@ export function _crdtRegister(kind, config) {
 			assertCurrent();
 			// The answer tells the mount which of its edits the document has, so
 			// those it has sent before are decided first.
-			const deciding = _docEditsDecided(heldAtStart, mountId);
+			const deciding = _docEditsDecided(ctx, rec, name, heldAtStart, mountId);
 			if (deciding) {
 				await deciding;
 				assertCurrent();
@@ -1970,7 +1999,7 @@ export function _crdtRegister(kind, config) {
 				throw error;
 			}
 			if (rec.generations.get(name) !== access.generation || signal?.aborted || _crdtClosedWs.has(ctx.ws) || _crdtDecls.get(declKey) !== rec || _crdtCurrentConfigs.get(declKey) !== current
-				|| acc.get(name) !== access || access.permissionVersion !== permissionVersion || (mounts && !mounts.has(mountId))) {
+				|| acc.get(name) !== access || access.permissionVersion !== permissionVersion || (mounts && !mounts.has(mountId)) || edit?.allowed === false) {
 				if (edit) _dropDocEdit(ctx, rec, name, edit, new LiveError('UNAVAILABLE', 'Document admission changed'), true);
 				return;
 			}
@@ -2083,21 +2112,24 @@ export function _crdtRegister(kind, config) {
 			return;
 		}
 		// What the page sent before it closed the view is decided first.
-		const deciding = _docEditsDecided(held, mountId);
-		if (deciding) {
-			await deciding;
-			if (docs.get(key) !== held) return;
+		const deciding = _docEditsDecided(ctx, rec, name, held, mountId);
+		if (!deciding) return letGo();
+		const closed = deciding.then(() => { if (docs.get(key) === held) letGo(); });
+		held.closing = Promise.allSettled([held.closing, closed]);
+		await closed;
+
+		function letGo() {
+			held.mounts.delete(mountId);
+			held.refused?.delete(mountId);
+			held.early?.delete(mountId);
+			held.deciding?.delete(mountId);
+			held.guarding?.delete(mountId);
+			// Other stores on this connection still mount the document: keep the
+			// subscription, the authorization, and the reference.
+			if (held.mounts.size > 0) return;
+			_crdtRelease(rec, ctx.ws, name);
+			if (!_hasCrdtSyncOwner(ctx.ws, key, _crdtCurrentConfigs.get(declKey))) _unsubscribeCrdtTopic(ctx, rec, name);
 		}
-		held.mounts.delete(mountId);
-		held.refused?.delete(mountId);
-		held.early?.delete(mountId);
-		held.deciding?.delete(mountId);
-		held.guarding?.delete(mountId);
-		// Other stores on this connection still mount the document: keep the
-		// subscription, the authorization, and the reference.
-		if (held.mounts.size > 0) return;
-		_crdtRelease(rec, ctx.ws, name);
-		if (!_hasCrdtSyncOwner(ctx.ws, key, _crdtCurrentConfigs.get(declKey))) _unsubscribeCrdtTopic(ctx, rec, name);
 	});
 
 	return docExport;
