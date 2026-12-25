@@ -176,6 +176,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- `live.idempotent()` with a Redis or PostgreSQL store no longer repeats work whose answer the store refuses, because it is larger than `maxResultBytes` (262,144 by default) or has no JSON form. The first call got `IDEMPOTENCY_COMMIT_UNKNOWN`, and a retry after the store's claim time (60 seconds by default) ran the handler again. The first call now gets its answer, and a retry gets the new `IDEMPOTENCY_RESULT_NOT_KEPT`. A call that takes longer than the claim time can still run twice, so set `acquireTtl` of the store above your longest call. See [idempotency](docs/idempotency.md#storage-and-capacity).
 - The [cluster push](docs/push.md#cluster-routing) and `enableSignals` examples in the docs and types keep the `open` and `close` of `realtime()`. The old ones replaced them, 0.5 included: rooms kept closed tabs, and pushes to other servers or to users with signals failed. Compare your `hooks.ws.js`.
 - Cron jobs, alarms and unsubscribe hooks wrapped in `live.idempotent()` no longer share their stored results. Two jobs with the same `keyFrom` value, such as the date, both run.
 - The [error reference](docs/errors.md) lists the deployment fault reason `shared-platform`, reported when `live.shared.publish` runs before the server is wired, and drops `smooth-server-entities`, which is no longer reported.

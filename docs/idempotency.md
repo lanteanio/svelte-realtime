@@ -59,7 +59,8 @@ Realtime uses `keyFrom(ctx, ...args)` when defined, then the client envelope's `
 | --- | --- |
 | Successful handler and commit | Reuse the key with the same arguments to get the cached result. |
 | Handler throws before commit | The slot is released. The next caller runs the handler again. |
-| `IDEMPOTENCY_COMMIT_UNKNOWN` | The handler already ran. A lost acknowledgement can hide a durable commit. The slot stays intact. Reconcile the effect before retrying. |
+| `IDEMPOTENCY_COMMIT_UNKNOWN` | The handler already ran. A lost acknowledgement can hide a durable commit. The claim is not released. With a durable store it runs out after `acquireTtl` (60 seconds by default), and a retry after that runs the handler again unless the commit landed. Reconcile the effect before retrying. |
+| `IDEMPOTENCY_RESULT_NOT_KEPT` | The handler ran once, but the store could not keep its answer: it was larger than the store's `maxResultBytes` or has no JSON form. Only the first call was given it. The handler is not run again. Read the result from your own data. |
 | `IDEMPOTENCY_KEY_REUSED` | The request payload changed. Send the original arguments or start a new operation with a fresh key. Fingerprints ignore object key order. |
 
 ## Storage and capacity
@@ -69,6 +70,11 @@ The in-process store shares 10,000 slots between running calls and cached result
 At a store, tenant or reserve limit, or with nothing replaceable, a new key gets `IDEMPOTENCY_CAPACITY` before execution. Cached results stay. See the [capacity model](capacity.md) for `retryAfter` and eviction rules.
 
 For multiple instances, pass `store: createIdempotencyStore(redis)` from `svelte-adapter-uws-extensions/redis/idempotency` or use `svelte-adapter-uws-extensions/postgres/idempotency`.
+
+The durable stores have two limits that the in-process store does not have, so a development setup does not show them.
+
+- **Answer size.** They keep an answer of at most `maxResultBytes` (262,144 by default) that has a JSON form. The first call still gets a larger answer, and the handler does not run again; a retry gets `IDEMPOTENCY_RESULT_NOT_KEPT`. Return an id or a count instead of the rows. A retry gets the same code for an answer without a JSON form, such as a BigInt, which cannot be sent to the browser in the first place.
+- **Claim time.** A running call holds its key for `acquireTtl` (60 seconds by default). A call that takes longer loses the claim: a retry runs the handler a second time, and the first call ends with `IDEMPOTENCY_COMMIT_UNKNOWN`. Set `acquireTtl` above your longest call, for example for uploads.
 
 Store keys now start with `rpc2:`. They separate the tenant, RPC path, caller and request key without NUL bytes, so PostgreSQL can store them as text. Anonymous calls, authenticated calls and application-defined `keyFrom` values use separate namespaces. Treat the full stored key as opaque.
 
