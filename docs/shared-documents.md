@@ -151,6 +151,10 @@ Keep the callback pure and do not retain the candidate. Its third argument ident
 
 The server combines a mount's waiting edits into one candidate per turn. Rapid bursts can commit together without dropping frames.
 
+An edit that builds on one the server never received is answered with `UNAVAILABLE`, together with everything else its mount sends until it syncs.
+
+After each refused edit the server copies the document again to decide the next one. It does so eight times in a row and twice a second after that for a document of 512 KiB or more, and up to sixteen times as often for a smaller one. Until the next copy is due, all edits to that document are answered with `UNAVAILABLE`. They stay in their editors and arrive with the next sync.
+
 | Result | What the writer sees |
 | --- | --- |
 | Unexpected exception | The error stays on the server. The writer receives `INTERNAL`. |

@@ -1529,6 +1529,9 @@ export function _crdtRegister(kind, config) {
 			catch (error) { _refuseDocUpdate(ctx, rec, name, mountId, /** @type {LiveError} */ (error)); }
 		}
 		const permissionVersion = access.permissionVersion;
+		// A mount that was asked to sync uploads everything then. Until that
+		// request arrives, its edits build on the one that was sent back.
+		const early = held?.resyncing?.has(mountId);
 		let edit = null;
 		if (current.validate || current.admissionStore) {
 			if (mountId !== undefined && !mounts?.has(mountId)) return;
@@ -1589,6 +1592,11 @@ export function _crdtRegister(kind, config) {
 			try { _assertCrdtLiteralTopic(declKey, name, ctx.tenantId); }
 			catch (error) {
 				_dropDocEdit(ctx, rec, name, edit, /** @type {LiveError} */ (error), false);
+				throw error;
+			}
+			if (early) {
+				const error = new LiveError('UNAVAILABLE', 'Document update is missing earlier edits');
+				_dropDocEdit(ctx, rec, name, edit, error, true);
 				throw error;
 			}
 			decideDocEdit(rec, name, edit, true);
