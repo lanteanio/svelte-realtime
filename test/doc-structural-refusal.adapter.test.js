@@ -33,7 +33,8 @@ const CLIENT_REACTIVITY = resolve(import.meta.dirname, '../node_modules/svelte/s
 const runeProbeRoot = resolve(import.meta.dirname, '__doc_structural_refusal_rune__');
 
 const DEFAULT_MAX_ROOT_TYPES = 1024;
-const DEFAULT_MAX_UPDATE_STRUCTS = 4096;
+// Set for every document here: how many an adapter allows by default differs.
+const MAX_UPDATE_STRUCTS = 4096;
 
 /** Compile the shipped document runes for the browser and import them. */
 async function loadDocRunes() {
@@ -65,7 +66,9 @@ function buildStructuralRuntime() {
 		documentBudget: realCrdtReplica.features?.documentBudget === true,
 		CrdtAuthorityError: realCrdtReplica.CrdtAuthorityError
 	};
-	if (realCrdtReplica.features?.rootTypesLimit) return baseMod;
+	if (realCrdtReplica.features?.rootTypesLimit) {
+		return { ...baseMod, createCrdtAuthority: (options) => realCrdtReplica.createCrdtAuthority({ maxUpdateStructs: MAX_UPDATE_STRUCTS, ...options }) };
+	}
 
 	const collectRoots = (u8, into) => {
 		const decoded = Y.decodeUpdate(u8);
@@ -129,10 +132,10 @@ function buildStructuralRuntime() {
 					try {
 						const incomingRoots = new Set();
 						const structs = collectRoots(u8, incomingRoots);
-						if (source !== 'cluster' && structs > DEFAULT_MAX_UPDATE_STRUCTS) {
+						if (source !== 'cluster' && structs > MAX_UPDATE_STRUCTS) {
 							return {
 								ok: false, applied: false, bytes: null,
-								code: 'UPDATE_TOO_COMPLEX', limit: DEFAULT_MAX_UPDATE_STRUCTS, actual: structs
+								code: 'UPDATE_TOO_COMPLEX', limit: MAX_UPDATE_STRUCTS, actual: structs
 							};
 						}
 						let existing = rootsByTopic.get(topic);
@@ -322,8 +325,8 @@ describe('live.doc structural refusals on real server and client', () => {
 
 		await until(() => ann.lastRefusal !== null, 'ann to receive UPDATE_TOO_COMPLEX refusal');
 		expect(ann.lastRefusal.code).toBe('UPDATE_TOO_COMPLEX');
-		expect(ann.lastRefusal.params).toMatchObject({ limit: 4096 });
-		expect(ann.lastRefusal.params.actual).toBeGreaterThan(4096);
+		expect(ann.lastRefusal.params).toMatchObject({ limit: MAX_UPDATE_STRUCTS });
+		expect(ann.lastRefusal.params.actual).toBeGreaterThan(MAX_UPDATE_STRUCTS);
 
 		// View reloads accepted state: refused 5,000 keys are gone, accepted seed remains
 		await until(() => ann.synced && annRoot.size === 1 && annRoot.get('seed') === 'v0', 'ann to reload accepted state');
@@ -473,7 +476,7 @@ describe('live.doc structural refusals on real server and client', () => {
 			for (let i = 0; i < 5000; i++) annRoot.set('k' + i, i);
 		});
 		await until(() => ann.lastRefusal?.code === 'UPDATE_TOO_COMPLEX', 'validated UPDATE_TOO_COMPLEX');
-		expect(ann.lastRefusal.params).toMatchObject({ limit: 4096 });
+		expect(ann.lastRefusal.params).toMatchObject({ limit: MAX_UPDATE_STRUCTS });
 		await until(() => ann.synced && annRoot.size === 0, 'validated view reload');
 
 		const bigDoc = new Y.Doc();
@@ -483,7 +486,7 @@ describe('live.doc structural refusals on real server and client', () => {
 		});
 		const rpcComplex = await bob.rpcUpdate(Y.encodeStateAsUpdate(bigDoc));
 		bigDoc.destroy();
-		expect(rpcComplex).toMatchObject({ ok: false, code: 'UPDATE_TOO_COMPLEX', params: { limit: 4096 } });
+		expect(rpcComplex).toMatchObject({ ok: false, code: 'UPDATE_TOO_COMPLEX', params: { limit: MAX_UPDATE_STRUCTS } });
 
 		// 2. ROOT_TYPES_LIMIT_EXCEEDED via direct RPC
 		const manyRoots = new Y.Doc();
@@ -561,7 +564,7 @@ describe('live.doc structural refusals on real server and client', () => {
 			for (let i = 0; i < 5000; i++) annRoot.set('k' + i, i);
 		});
 		await until(() => ann.lastRefusal?.code === 'UPDATE_TOO_COMPLEX', 'admissionStore UPDATE_TOO_COMPLEX');
-		expect(ann.lastRefusal.params).toMatchObject({ limit: 4096 });
+		expect(ann.lastRefusal.params).toMatchObject({ limit: MAX_UPDATE_STRUCTS });
 		await until(() => ann.synced && annRoot.size === 0, 'admissionStore view reload after complex refusal');
 		expect(log).toHaveLength(0);
 
@@ -572,7 +575,7 @@ describe('live.doc structural refusals on real server and client', () => {
 		});
 		const rpcComplex = await bob.rpcUpdate(Y.encodeStateAsUpdate(bigDoc));
 		bigDoc.destroy();
-		expect(rpcComplex).toMatchObject({ ok: false, code: 'UPDATE_TOO_COMPLEX', params: { limit: 4096 } });
+		expect(rpcComplex).toMatchObject({ ok: false, code: 'UPDATE_TOO_COMPLEX', params: { limit: MAX_UPDATE_STRUCTS } });
 
 		// 2. ROOT_TYPES_LIMIT_EXCEEDED via direct RPC and mounted writer
 		const manyRoots = new Y.Doc();
