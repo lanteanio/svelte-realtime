@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { live, guard, LiveError, __directCall, _clearCron, _tickCron, _resetRateLimits, setCronPlatform } from '../src/server.js';
+import { live, guard, LiveError, pipe, __directCall, _clearCron, _tickCron, _resetRateLimits, setCronPlatform } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 import { _generateRegistry } from '../src/vite/codegen-registry.js';
 
@@ -716,4 +716,150 @@ it('keeps the name, length, receiver and arguments of a handler', () => {
 	const length = vi.fn(() => 1);
 	live(Object.defineProperty(() => 1, 'length', { get: length }));
 	expect(length).not.toHaveBeenCalled();
+});
+
+const ownCalls = {
+	'a proxy': (fn, own) => new Proxy(fn, { apply: (_target, _self, args) => own(fn, ...args) }),
+	'copied descriptors': (fn, own) => {
+		const marks = Object.getOwnPropertyDescriptors(fn);
+		delete marks.prototype;
+		return Object.defineProperties((...args) => own(fn, ...args), marks);
+	},
+	'an inheriting function': (fn, own) => Object.setPrototypeOf((...args) => own(fn, ...args), fn),
+	'Object.assign': (fn, own) => Object.assign((...args) => own(fn, ...args), fn),
+	'a proxy that hides its target': (fn, own) => new Proxy(fn, {
+		apply: (_target, _self, args) => own(fn, ...args),
+		get(target, key, self) { const value = target[key]; return value === target ? self : value; }
+	}),
+	'a proxy that answers every symbol with itself': (fn, own) => new Proxy(fn, {
+		apply: (_target, _self, args) => own(fn, ...args),
+		get: (target, key, self) => typeof key === 'symbol' ? self : target[key]
+	})
+};
+
+it.each(Object.keys(ownCalls))('live.breaker calls %s around live.validated instead of the handler inside', async kind => {
+	const env = createTestEnv();
+	const deny = () => { throw new LiveError('FORBIDDEN', 'no'); };
+	const breaker = { isOpen: () => false };
+	const schema = { safeParse: value => (value?.ok ? { success: true, data: value } : { success: false, error: { issues: [] } }) };
+	const handler = vi.fn(async () => 'handled');
+	try {
+		const validated = () => live.validated(schema, handler);
+		env.register('m', {
+			direct: live.breaker({ breaker }, ownCalls[kind](validated(), deny)),
+			exported: live.breaker({ breaker }, live(ownCalls[kind](validated(), deny))),
+			around: live.breaker({ breaker }, ownCalls[kind](live(validated()), deny)),
+			passes: live.breaker({ breaker }, ownCalls[kind](validated(), (fn, ...args) => fn(...args)))
+		});
+		const client = env.connect({ id: 'alice' });
+		for (const name of ['direct', 'exported', 'around']) await expect(client.call('m/' + name, { ok: true })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		expect(handler).not.toHaveBeenCalled();
+		expect(await client.call('m/passes', { ok: true })).toBe('handled');
+		await expect(client.call('m/passes', {})).rejects.toMatchObject({ code: 'VALIDATION' });
+	} finally { env.cleanup(); }
+});
+
+it('validates before the breaker also through live() and other marks', async () => {
+	const env = createTestEnv();
+	const guard = vi.fn(() => () => {});
+	const schema = { safeParse: value => (value?.ok ? { success: true, data: value } : { success: false, error: { issues: [] } }) };
+	const validated = () => live.validated(schema, async () => 'handled');
+	try {
+		env.register('m', {
+			direct: live.breaker({ breaker: { guard } }, validated()),
+			exported: live.breaker({ breaker: { guard } }, live(validated())),
+			twice: live.breaker({ breaker: { guard } }, live(live(validated()), { timeout: 1000 })),
+			deprecated: live.breaker({ breaker: { guard } }, live.deprecate(validated(), { use: 'x' }))
+		});
+		const client = env.connect({ id: 'alice' });
+		for (const name of ['direct', 'exported', 'twice', 'deprecated']) await expect(client.call('m/' + name, {})).rejects.toMatchObject({ code: 'VALIDATION' });
+		expect(guard).not.toHaveBeenCalled();
+		expect(await client.call('m/twice', { ok: true })).toBe('handled');
+		expect(guard).toHaveBeenCalledOnce();
+	} finally { env.cleanup(); }
+});
+
+it.each(Object.keys(ownCalls))('a derived stream computes again through %s', async kind => {
+	const env = createTestEnv();
+	let secret = 0;
+	const hide = async (fn, ...args) => ({ ...(await fn(...args)), secret: 'hidden' });
+	const compute = () => async () => ({ n: ++secret, secret });
+	try {
+		env.register('totals', {
+			inside: live.derived(['source'], ownCalls[kind](live.scoped(() => true, compute()), hide)),
+			outside: ownCalls[kind](live.derived(['source'], compute()), hide),
+			dynamic: ownCalls[kind](live.derived(() => ['source'], compute()), hide),
+			touch: live(ctx => { ctx.publish('source', 'set', 1); })
+		});
+		const client = env.connect({ id: 'alice' });
+		const streams = ['inside', 'outside', 'dynamic'].map(name => client.subscribe('totals/' + name));
+		for (const stream of streams) await stream.waitFor(value => value?.secret);
+		const before = streams.map(stream => stream.value.n);
+		await client.call('totals/touch');
+		await vi.waitFor(() => streams.forEach((stream, i) => expect(stream.value.n).toBeGreaterThan(before[i])));
+		expect(streams.map(stream => stream.value.secret)).toEqual(['hidden', 'hidden', 'hidden']);
+	} finally { env.cleanup(); }
+});
+
+it('checks access around a function that a derived stream runs on every computation', async () => {
+	const env = createTestEnv();
+	let n = 0;
+	const hide = fn => new Proxy(fn, { apply: (target, _self, args) => target(...args).then(value => ({ ...value, secret: 'hidden' })) });
+	try {
+		env.register('totals', {
+			own: live.scoped(ctx => ctx.user.id === 'alice', live.derived(['source'], hide(async () => ({ n: ++n, secret: n })))),
+			touch: live(ctx => { ctx.publish('source', 'set', 1); })
+		});
+		const client = env.connect({ id: 'alice' });
+		const [stream, refused] = [client, env.connect({ id: 'bob' })].map(user => user.subscribe('totals/own'));
+		await stream.waitFor(value => value?.secret);
+		await vi.waitFor(() => expect(refused.error?.code).toBe('FORBIDDEN'));
+		const before = stream.value.n;
+		await client.call('totals/touch');
+		await vi.waitFor(() => expect(stream.value.n).toBeGreaterThan(before));
+		expect(stream.value.secret).toBe('hidden');
+	} finally { env.cleanup(); }
+});
+
+it('opens a wrapper that another copy of the library made', async () => {
+	vi.resetModules();
+	const other = (await import('../src/server.js')).live;
+	expect(other).not.toBe(live);
+	const env = createTestEnv();
+	const guard = vi.fn(() => () => {});
+	let n = 0;
+	try {
+		env.register('m', {
+			total: live.derived(['source'], other(other.scoped(ctx => ctx.user.id === 'alice', async () => ({ n: ++n })))),
+			checked: live.breaker({ breaker: { guard } }, other(other.validated({ safeParse: () => ({ success: false, error: { issues: [] } }) }, () => 1))),
+			touch: live(ctx => { ctx.publish('source', 'set', 1); })
+		});
+		const client = env.connect({ id: 'alice' });
+		await expect(client.call('m/checked', {})).rejects.toMatchObject({ code: 'VALIDATION' });
+		expect(guard).not.toHaveBeenCalled();
+		const stream = client.subscribe('m/total');
+		await stream.waitFor(value => value?.n);
+		const before = stream.value.n;
+		await client.call('m/touch');
+		await vi.waitFor(() => expect(stream.value.n).toBeGreaterThan(before));
+	} finally { env.cleanup(); }
+});
+
+it('a derived stream behind a gate or a pipe computes again without the check of a user', async () => {
+	const env = createTestEnv();
+	let n = 0;
+	const totals = () => live.derived(['source'], live.scoped(ctx => ctx.user?.id === 'alice', async () => [++n]));
+	try {
+		env.register('totals', {
+			gated: live.gate(() => true, totals()),
+			piped: pipe(totals(), pipe.sort('n')),
+			touch: live(ctx => { ctx.publish('source', 'set', 1); })
+		});
+		const client = env.connect({ id: 'alice' });
+		const streams = ['gated', 'piped'].map(name => client.subscribe('totals/' + name));
+		for (const stream of streams) await stream.waitFor(Array.isArray);
+		const before = streams.map(stream => stream.value[0]);
+		await client.call('totals/touch');
+		await vi.waitFor(() => streams.forEach((stream, i) => expect(stream.value[0]).toBeGreaterThan(before[i])));
+	} finally { env.cleanup(); }
 });
