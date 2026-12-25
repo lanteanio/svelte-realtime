@@ -161,6 +161,8 @@ After each refused edit the server copies the document again to decide the next 
 | Transient admission failures (`OVERLOADED`, `UNAVAILABLE`) or missing earlier edits | A state-vector resync preserves local edits. An application `LiveError` with the same code still refuses the edit. |
 | `VALIDATION`, `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `ROOT_TYPES_LIMIT_EXCEEDED`, `UPDATE_TOO_COMPLEX` or `MALFORMED_UPDATE` | The client discards optimistic changes, reloads the accepted version and exposes `lastRefusal`. |
 
+The adapter also answers `UPDATE_TOO_COMPLEX` when an update arrives before its predecessor and the document has no room left for updates that wait. The client then keeps its changes, syncs and sends them again in one update. If the same happens after two syncs in a row, the refusal stands and the row above applies.
+
 Validation and incremental store admission reuse a separate checking replica per document. Only the incremental update commits. For a single-key edit the store received about 25 bytes in this benchmark.
 
 | Map size and write path | Median edit time | With `validate` |

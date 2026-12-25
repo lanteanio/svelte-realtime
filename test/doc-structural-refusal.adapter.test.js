@@ -22,6 +22,7 @@ const {
 	_resetCrdt,
 	_setCrdtRuntime
 } = await import('../src/server.js');
+const { _crdtDecls } = await import('../src/server/crdt.js');
 const { state } = await import('../src/server/state.js');
 const { setOperationalEventSink } = await import('../src/shared/diagnostic.js');
 const { __rpc, status } = await import('../src/client.js');
@@ -176,6 +177,10 @@ let server, conn, runes;
 let docSeq = 0;
 const peers = [];
 const views = [];
+/** Set by a test to see each update before it is sent. The update is lost when it returns false. */
+let onSend = null;
+/** Set by a test to act right after a sync request was sent. */
+let onSync = null;
 
 beforeAll(async () => {
 	_resetCrdt();
@@ -193,6 +198,7 @@ beforeAll(async () => {
 
 afterEach(() => {
 	lossy.link.inbound = null;
+	onSend = onSync = null;
 	for (const v of views.splice(0)) v.destroy();
 	for (const p of peers.splice(0)) p.close();
 });
@@ -220,7 +226,11 @@ function declare(options = {}) {
 async function mountDoc(base, kind = 'doc', opens = true) {
 	const call = __rpc(base + '/__doc/sync');
 	let answered = 0;
-	const sync = (...args) => call(...args).finally(() => { answered++; });
+	const sync = (...args) => {
+		const answer = call(...args).finally(() => { answered++; });
+		onSync?.();
+		return answer;
+	};
 	const updatePath = base + '/__doc/update';
 	const update = __rpc(updatePath);
 	const close = __rpc(base + '/__doc/close');
@@ -230,7 +240,7 @@ async function mountDoc(base, kind = 'doc', opens = true) {
 			reconcileIntervalMs: 0,
 			transport: {
 				sendUpdate: (bytes) => sendUpdate(updatePath, [], bytes, mountId, (...args) => {
-					update.send(...args);
+					if (onSend?.() !== false) update.send(...args);
 				}),
 				sync: async (sv, id) => {
 					mountId = id;
@@ -345,6 +355,43 @@ describe('live.doc structural refusals on real server and client', () => {
 		annRoot.set('postReconnect', true);
 		await until(() => bob.doc.getMap('root').get('postReconnect') === true, 'bob to receive post-reconnect edit');
 		expect(carol.doc.getMap('root').get('postReconnect')).toBe(true);
+	}, 20000);
+
+	it('keeps the text of a user who types on while an update that came too early is sent again', async () => {
+		const base = declare();
+		const { view: ann } = await mountDoc(base, 'doc');
+		const bob = await connectPeer(base);
+		const root = ann.map('root');
+		root.set('one', 1);
+		await until(() => bob.doc.getMap('root').get('one') === 1, 'bob to receive the first edit');
+		// Every place for updates that wait for an earlier one is taken from here on.
+		const { authority } = [..._crdtDecls.values()].at(-1);
+		const { admitUpdate } = authority;
+		let early = 0;
+		authority.admitUpdate = (topic, bytes, options) => {
+			const copy = new Y.Doc();
+			Y.applyUpdate(copy, authority.diff(topic, null));
+			Y.applyUpdate(copy, Uint8Array.from(bytes));
+			const waits = copy.store.pendingStructs !== null;
+			copy.destroy();
+			if (!waits) return admitUpdate(topic, bytes, options);
+			early++;
+			return { ok: false, applied: false, bytes: null, code: 'UPDATE_TOO_COMPLEX', limit: 1024, actual: 1025 };
+		};
+		onSend = () => false;
+		root.set('two', 2);
+		onSend = null;
+		let typed = 0;
+		onSync = () => {
+			if (typed < 2) root.set('typed' + typed++, true);
+		};
+		root.set('three', 3);
+		await until(() => bob.doc.getMap('root').size === 5 && ann.synced && !ann.degraded, 'bob to receive everything');
+		expect(early).toBeGreaterThanOrEqual(2);
+		expect(typed).toBe(2);
+		expect(ann.lastRefusal).toBeNull();
+		expect(root.toJSON()).toEqual({ one: 1, two: 2, three: 3, typed0: true, typed1: true });
+		expect(bob.doc.getMap('root').toJSON()).toEqual(root.toJSON());
 	}, 20000);
 
 	it('refuses what a mount sent on top of a refused edit instead of applying only its deletes', async () => {

@@ -658,3 +658,86 @@ it('counts only refused edits, not the copies built after another worker committ
 		expect(await outcome(a.set('own' + i))).toBe('stored');
 	}
 });
+
+/** A document in which no more edits can wait for an earlier one, as in an adapter with a bound for them. */
+function noRoomToWait(authority) {
+	const { admitUpdate } = authority;
+	authority.admitUpdate = (name, bytes, options) => {
+		const copy = new Y.Doc();
+		Y.applyUpdate(copy, authority.diff(name, null));
+		Y.applyUpdate(copy, Uint8Array.from(bytes));
+		const waits = copy.store.pendingStructs !== null;
+		copy.destroy();
+		if (waits) return { ok: false, applied: false, bytes: null, code: 'UPDATE_TOO_COMPLEX', limit: 1024, actual: 1025 };
+		return admitUpdate(name, bytes, options);
+	};
+	return authority;
+}
+
+const events = editor => editor.notices().map(frame => [frame.event, frame.data.code]);
+const resync = ['document-resync', 'UPDATE_TOO_COMPLEX'];
+
+it('keeps the edits of an editor when one comes before its predecessor and cannot wait', async () => {
+	const platform = mockPlatform();
+	const board = live.doc({ topic, guard: () => true });
+	const a = await editor(board, platform, 1);
+	noRoomToWait([..._crdtDecls.values()].at(-1).authority);
+	expect(await outcome(a.set('one'))).toBe('stored');
+	a.edit('two');
+	expect(await outcome(a.set('three'))).toBe('UPDATE_TOO_COMPLEX');
+	expect(await outcome(a.set('four'))).toBe('UPDATE_TOO_COMPLEX');
+	expect(events(a)).toEqual([resync]);
+	const { missing } = await a.sync();
+	// Typed before the answer arrived, so it reaches the server ahead of the upload.
+	expect(await outcome(a.set('five'))).toBe('UPDATE_TOO_COMPLEX');
+	expect(await outcome(a.set('six'))).toBe('UPDATE_TOO_COMPLEX');
+	expect(await outcome(a.send(missing))).toBe('stored');
+	const again = await a.sync();
+	expect(await outcome(a.send(again.missing))).toBe('stored');
+	expect(events(a)).toEqual([resync, resync]);
+	const b = await editor(board, platform, 2);
+	expect(b.doc.getMap('root').toJSON()).toEqual({ one: true, two: true, three: true, four: true, five: true, six: true });
+	// Taken edits start the count again.
+	a.edit('seven');
+	expect(await outcome(a.set('eight'))).toBe('UPDATE_TOO_COMPLEX');
+	expect(events(a)).toEqual([resync, resync, resync]);
+});
+
+it('refuses an editor for good that has nothing else to send after two syncs', async () => {
+	const board = live.doc({ topic, guard: () => true });
+	const a = await editor(board, mockPlatform(), 1);
+	noRoomToWait([..._crdtDecls.values()].at(-1).authority);
+	a.edit('lost');
+	for (let i = 0; i < 2; i++) {
+		expect(await outcome(a.set('late' + i))).toBe('UPDATE_TOO_COMPLEX');
+		await a.sync();
+	}
+	expect(events(a)).toEqual([resync, resync]);
+	expect(await outcome(a.set('late'))).toBe('UPDATE_TOO_COMPLEX');
+	expect(events(a)).toEqual([resync, resync, ['document-refusal', 'UPDATE_TOO_COMPLEX']]);
+});
+
+it('refuses an update at once that is too complex by itself', async () => {
+	const board = live.doc({ topic, guard: () => true });
+	const a = await editor(board, mockPlatform(), 1);
+	await a.set('one');
+	const rec = [..._crdtDecls.values()].at(-1);
+	vi.spyOn(rec.authority, 'admitUpdate').mockReturnValueOnce({ ok: false, applied: false, bytes: null, code: 'UPDATE_TOO_COMPLEX', limit: 1024, actual: 1025 });
+	expect(await outcome(a.set('two'))).toBe('UPDATE_TOO_COMPLEX');
+	expect(events(a)).toEqual([['document-refusal', 'UPDATE_TOO_COMPLEX']]);
+});
+
+it('asks for a sync instead of refusing a validated edit that cannot wait', async () => {
+	const board = live.doc({ topic, guard: () => true, validate: () => true });
+	const a = await editor(board, mockPlatform(), 1);
+	const rec = [..._crdtDecls.values()].at(-1);
+	const create = rec.createAuthority;
+	rec.createAuthority = options => noRoomToWait(create(options));
+	const one = a.edit('one');
+	a.edit('lost');
+	const late = a.edit('late');
+	expect(await Promise.all([outcome(a.send(one)), outcome(a.send(late))])).toEqual(['stored', 'UNAVAILABLE']);
+	expect(events(a)).toEqual([['document-resync', 'UNAVAILABLE']]);
+	const { missing } = await a.sync();
+	expect(await outcome(a.send(missing))).toBe('stored');
+});

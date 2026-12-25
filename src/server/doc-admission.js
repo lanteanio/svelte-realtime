@@ -46,6 +46,11 @@ const MAX_RETRY_BYTES = RETRY_BYTES / 8;
 /** @type {typeof import('yjs') | undefined} */
 let Y;
 
+/** A mount loads Yjs with its first sync, so that no edit has to wait for it. */
+export async function loadYjs() {
+	Y ??= await import('yjs');
+}
+
 /** Errors after which the edit is still wanted: the client syncs and sends it again. */
 const retryable = new WeakSet();
 
@@ -218,7 +223,7 @@ async function run(rec, name, state) {
 	try {
 		await rec.authority.acquire(name);
 		acquired = true;
-		Y ??= await import('yjs');
+		await loadYjs();
 		for (;;) {
 			if (state.closed) return;
 			if (state.stale) {
@@ -489,6 +494,9 @@ function tryEdits(rec, name, state, config, edits, count) {
 		const result = scratch.admitUpdate(name, edits[i].bytes, { source: 'client' });
 		if (!result.ok) {
 			if (result.code === 'UNLOADED' || result.code === 'DESTROYED') throw retry('UNAVAILABLE', 'Document was released');
+			if (result.code === 'UPDATE_TOO_COMPLEX' && onlyWaits(edits[i].bytes, scratch.stateVector(name))) {
+				return { kept: false, bad: i + 1, gap: true, error: missingEdits(), updates: [] };
+			}
 			held = i;
 			error = rec.refusal(result.code, result.limit, result.actual);
 			break;
@@ -567,6 +575,44 @@ function hasGap({ structs, ds }, known) {
 	return false;
 }
 
+/** @param {Map<number, number>} known @param {any} id of a struct, or the name of a root type, or null */
+const lacks = (known, id) => id instanceof Y.ID && id.clock >= (known.get(id.client) ?? 0);
+
+/** Whether a struct builds on content beyond `known`. */
+function mustWait(struct, known) {
+	return lacks(known, struct.origin) || lacks(known, struct.rightOrigin) || lacks(known, struct.parent) ||
+		struct.id.clock > (known.get(struct.id.client) ?? 0);
+}
+
+/**
+ * Whether all that a refused update would add builds on earlier edits that the
+ * document does not have. The refusal then says nothing about the edit, only
+ * that it came too early.
+ * @param {Uint8Array | number[]} bytes @param {Uint8Array} stateVector of the document
+ */
+function onlyWaits(bytes, stateVector) {
+	let waits = false;
+	try {
+		const { structs } = Y.decodeUpdate(bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes));
+		const known = Y.decodeStateVector(stateVector);
+		for (const struct of structs) {
+			if (struct instanceof Y.Skip || struct.id.clock + struct.length <= (known.get(struct.id.client) ?? 0)) continue;
+			if (!mustWait(struct, known)) return false;
+			waits = true;
+		}
+	} catch { return false; }
+	return waits;
+}
+
+/**
+ * `onlyWaits` for an edit that did not go through a queue.
+ * @param {any} rec @param {string} name @param {Uint8Array | number[]} bytes
+ */
+export function cameTooEarly(rec, name, bytes) {
+	const stateVector = rec.authority.stateVector(name);
+	return stateVector !== null && onlyWaits(bytes, stateVector);
+}
+
 /**
  * Add an update to `known`, if that alone shows that nothing in it had to
  * wait. Reading the document's state again costs an entry for everybody who
@@ -576,13 +622,11 @@ function hasGap({ structs, ds }, known) {
  * @returns {boolean} false when the document has to be asked. `known` is of no use then.
  */
 function extend(known, { structs, ds }) {
-	const missing = id => id instanceof Y.ID && id.clock >= (known.get(id.client) ?? 0);
 	for (const struct of structs) {
 		if (struct instanceof Y.Skip) continue;
+		if (mustWait(struct, known)) return false;
 		const { client, clock } = struct.id;
-		const next = known.get(client) ?? 0;
-		if (clock > next || (struct instanceof Y.Item && (missing(struct.origin) || missing(struct.rightOrigin) || missing(struct.parent)))) return false;
-		known.set(client, Math.max(next, clock + struct.length));
+		known.set(client, Math.max(known.get(client) ?? 0, clock + struct.length));
 	}
 	for (const [client, ranges] of ds.clients) {
 		const next = known.get(client) ?? 0;
@@ -780,7 +824,7 @@ export async function validateLoadedDoc(rec, config, name, bytes) {
 	if (bytes == null || !bytes.length) return bytes;
 	const { maxDocumentBytes, gc } = rec.limits;
 	if (bytes.length > maxDocumentBytes) throw rec.refusal('DOCUMENT_TOO_LARGE', maxDocumentBytes, bytes.length);
-	Y ??= await import('yjs');
+	await loadYjs();
 	const scratch = rec.createAuthority(rec.limits);
 	const doc = new Y.Doc({ gc: gc ?? true });
 	try {

@@ -6,7 +6,7 @@ import { _acceptsIngressRpcBinding, _executeIngressRpc, _runGuard } from './disp
 import { registry, state, _closedWs as _crdtClosedWs } from './state.js';
 import { _validPathRe } from './validate.js';
 import { wallEpoch, monotonicNow, randomBytes as runtimeRandomBytes, setTimer, clearTimer } from '../shared/runtime.js';
-import { closeDocAdmissions, decideDocEdit, queueDocEdit, refreshDoc, renewDocAdmissions, validateLoadedDoc } from './doc-admission.js';
+import { cameTooEarly, closeDocAdmissions, decideDocEdit, loadYjs, queueDocEdit, refreshDoc, renewDocAdmissions, validateLoadedDoc } from './doc-admission.js';
 import { CALL_ONE_WAY, ON_CALL_REFUSED } from './registration.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
@@ -172,7 +172,7 @@ export const _crdtDecls = new Map();
  * `mounts` is the set of live mount ids (several client stores on one
  * connection can resolve to one document); the slot holds exactly one
  * authority reference and one subscription until the LAST mount closes.
- * @type {WeakMap<any, Map<string, { rec: any, name: string, generation: { refs: number }, mounts: Set<number>, resyncing?: Set<number>, refused?: Map<number, LiveError> }>>}
+ * @type {WeakMap<any, Map<string, { rec: any, name: string, generation: { refs: number }, mounts: Set<number>, resyncing?: Set<number>, refused?: Map<number, LiveError>, early?: Map<number, number> }>>}
  */
 const _crdtWsDocs = new WeakMap();
 /** @typedef {{ count: number, current: number, version: number, config: any }} CrdtSyncReservation */
@@ -190,6 +190,12 @@ const DOC_SYNC_ENVELOPE_RESERVE = 4096;
 const DOC_SYNC_FRAME_LIMIT = DEFAULT_DOC_FRAME_BYTES - DOC_SYNC_ENVELOPE_RESERVE;
 const DOC_SYNC_MIN_PART_B64 = 5464;
 const DOC_SYNC_MAX_PARTS = 16;
+/**
+ * How often in a row a mount is asked to sync for edits that came before their
+ * predecessor. While the first answer is on its way the user may type on, so
+ * once is not enough.
+ */
+const MAX_EARLY_EDITS = 2;
 /** Renewed for each further part. A client waits this long for one answer. */
 const DOC_SYNC_SNAPSHOT_TTL_MS = 30000;
 const MAX_CONNECTION_SYNC_SNAPSHOT_BYTES = 16 * 1024 * 1024;
@@ -1208,6 +1214,7 @@ export function _crdtRegister(kind, config) {
 		let rt, access;
 		try {
 			rt = await _loadCrdtRuntime();
+			await loadYjs();
 			if (guard) {
 				access = rt.normalizeCrdtAccess(await _runGuard(guard, ctx, roomArgs));
 			} else {
@@ -1675,8 +1682,22 @@ export function _crdtRegister(kind, config) {
 				_notifyDocRefusal(ctx.ws, ctx.platform, rec, name, mountId, error, true);
 				throw error;
 			}
+			// A document has only so much room for edits that wait for an earlier
+			// one. The editor keeps its replica, syncs and sends all of it in
+			// order. What it still sends before that is looked at as well, because
+			// the upload is not marked as such.
+			if (admitted.code === 'UPDATE_TOO_COMPLEX' && held?.mounts.has(mountId) && cameTooEarly(rec, name, bytes)) {
+				const told = held.resyncing?.has(mountId);
+				const asked = held.early?.get(mountId) ?? 0;
+				if (told || asked < MAX_EARLY_EDITS) {
+					if (!told) (held.early ??= new Map()).set(mountId, asked + 1);
+					_notifyDocRefusal(ctx.ws, ctx.platform, rec, name, mountId, error, true);
+					throw error;
+				}
+			}
 			_refuseDocUpdate(ctx, rec, name, mountId, error);
 		}
+		held?.early?.delete(mountId);
 		if (!admitted.applied) return;
 		const out = admitted.bytes;
 		if (rec.platform !== ctx.platform) {
@@ -1733,6 +1754,7 @@ export function _crdtRegister(kind, config) {
 		}
 		held.mounts.delete(mountId);
 		held.refused?.delete(mountId);
+		held.early?.delete(mountId);
 		// Other stores on this connection still mount the document: keep the
 		// subscription, the authorization, and the reference.
 		if (held.mounts.size > 0) return;

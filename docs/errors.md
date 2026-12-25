@@ -919,7 +919,7 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 
 - Cause: A CRDT update exceeds the adapter authority's structural complexity limits (such as 4,096 structs in one client transaction or 256 concurrent inserts targeting the same position on adapter builds that enforce those caps).
 - Consequence: The authority refuses the update and leaves accepted state intact. RPC callers receive UPDATE_TOO_COMPLEX with `limit` and `actual` in `params`. A mounted writer receives the refusal in `lastRefusal`.
-- Automatic recovery: The mounted writer discards the refused local replica and reloads accepted state so subsequent edits build on accepted clocks.
+- Automatic recovery: The mounted writer discards the refused local replica and reloads accepted state so subsequent edits build on accepted clocks. If the update only arrived before its predecessor, the writer keeps its changes, syncs and sends them again.
 - Next action: Split large imports and bulk mutations into smaller transactions. Edits made while disconnected or before the first sync upload as one update, whatever their transactions.
 - Message patterns: <code>Document update exceeds its complexity limit</code>
 - Owning sources: [src/server/crdt.js](../src/server/crdt.js)
