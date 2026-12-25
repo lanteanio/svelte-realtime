@@ -3515,6 +3515,8 @@ export const message = createMessage({
 });
 ```
 
+`onUnhandled` and `onJsonMessage` may be async. A failure, thrown or rejected, is reported once and closes the connection that sent the frame with code 1011; other connections are not touched. Catch the failures you expect inside the callback, such as a missing field or a database that is away. If your own `message` export calls the hook, return its result: `return hook(ws, ctx)`.
+
 **With handleRpc:**
 ```js
 import { handleRpc } from 'svelte-realtime/server';

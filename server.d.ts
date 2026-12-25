@@ -587,6 +587,9 @@ export interface CreateMessageOptions {
 	 * The adapter's `websocket.maxPayloadLength` already bounds the bytes
 	 * `JSON.parse` ever sees, so there's no separate size cap here.
 	 *
+	 * May be async. A failure, thrown or rejected, is reported by the adapter
+	 * and closes this connection with code 1011, so catch what you expect.
+	 *
 	 * @example
 	 * ```js
 	 * createMessage({
@@ -597,7 +600,7 @@ export interface CreateMessageOptions {
 	 * })
 	 * ```
 	 */
-	onJsonMessage?(ws: WebSocket<any>, msg: any, platform: Platform): void;
+	onJsonMessage?(ws: WebSocket<any>, msg: any, platform: Platform): void | Promise<void>;
 
 	/**
 	 * Maximum nesting depth allowed in a parsed `onJsonMessage` envelope.
@@ -612,9 +615,10 @@ export interface CreateMessageOptions {
 	 * Called when a message is not an RPC request and either no
 	 * `onJsonMessage` is set, or the frame is binary / non-JSON / parses
 	 * to a non-object / exceeds `maxJsonDepth`.
-	 * Use for mixing RPC with custom message handling.
+	 * Use for mixing RPC with custom message handling. May be async; a
+	 * failure closes this connection with code 1011, as for `onJsonMessage`.
 	 */
-	onUnhandled?(ws: WebSocket<any>, data: ArrayBuffer, platform: Platform): void;
+	onUnhandled?(ws: WebSocket<any>, data: ArrayBuffer, platform: Platform): void | Promise<void>;
 }
 
 /**
@@ -2278,7 +2282,7 @@ export function message(
  */
 export function createMessage(
 	options?: CreateMessageOptions
-): (ws: WebSocket<any>, ctx: { data: ArrayBuffer; isBinary?: boolean; platform: Platform }) => void;
+): (ws: WebSocket<any>, ctx: { data: ArrayBuffer; isBinary?: boolean; platform: Platform }) => void | Promise<void>;
 
 /**
  * Execute a live function directly (in-process), without WebSocket.

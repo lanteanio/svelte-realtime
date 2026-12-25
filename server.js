@@ -9132,7 +9132,7 @@ export function message(ws, { data, platform }) {
  * Create a custom message hook with options baked in.
  *
  * @param {{ platform?: (p: import('svelte-adapter-uws').Platform) => import('svelte-adapter-uws').Platform, beforeExecute?: (ws: any, rpcPath: string, args: any[]) => Promise<void> | void, onError?: (path: string, error: unknown, ctx: any) => void, onJsonMessage?: (ws: any, msg: any, platform: import('svelte-adapter-uws').Platform) => void, maxJsonDepth?: number, onUnhandled?: (ws: any, data: ArrayBuffer, platform: import('svelte-adapter-uws').Platform) => void }} [options]
- * @returns {(ws: any, ctx: { data: ArrayBuffer, msg?: any, platform: import('svelte-adapter-uws').Platform }) => void}
+ * @returns {(ws: any, ctx: { data: ArrayBuffer, msg?: any, platform: import('svelte-adapter-uws').Platform }) => void | Promise<void>}
  */
 export function createMessage(options) {
 	if (!options) return message;
@@ -9226,15 +9226,13 @@ export function createMessage(options) {
 					} catch { /* fall through to onUnhandled */ }
 				}
 			}
-			if (dispatchMsg !== undefined) {
-				onJsonMessage(ws, dispatchMsg, p);
-				return;
-			}
+			// What the callback returns goes back to the adapter, which contains
+			// a rejected promise as it contains a throw: one report, and only
+			// this connection is closed.
+			if (dispatchMsg !== undefined) return onJsonMessage(ws, dispatchMsg, p);
 		}
 
-		if (onUnhandled) {
-			onUnhandled(ws, data, p);
-		}
+		if (onUnhandled) return onUnhandled(ws, data, p);
 	};
 }
 

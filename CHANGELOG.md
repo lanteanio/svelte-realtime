@@ -21,6 +21,8 @@ The last release of the 0.5 line. Nothing has to change in an app that updates, 
 
 - `live.webhook()` answers 400 when `verify` returns `false` or `null`, does not call `transform` and publishes nothing. Only a throw used to count, so a `verify` such as `signatureIsValid(...) && JSON.parse(body)` let forged requests through. If your `verify` returns `false` or `null` for a request that is fine, return `true` or the event instead.
 
+- An async `onJsonMessage` or `onUnhandled` callback of `createMessage()` that fails no longer ends the server process. The adapter reports the failure and closes that one connection with code 1011, as it does for a callback that throws. Catch inside the callback what should not close the connection. This also holds for an app that has its own `unhandledRejection` handler, as error trackers install one: such a connection used to stay open, and the failure goes to the server log now and not to that handler. If your own `message` export calls the hook, return its result.
+
 - The README examples check `ctx.user?.id` instead of `ctx.user`, and its `upgrade` hooks await the session lookup and return `false` when it finds nobody. If you copied one of the old ones, check your hook: `return validateSession(...)` and `validateSession(...) || false` accept visitors whose session is unknown when the lookup is async or answers `null`.
 
 ### Fixed
