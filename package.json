@@ -1,6 +1,6 @@
 {
   "name": "svelte-realtime",
-  "version": "0.5.16",
+  "version": "0.5.17",
   "publishConfig": {
     "tag": "latest"
   },
