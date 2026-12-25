@@ -33,7 +33,7 @@ export function installCrdt(seams) {
 	_callTopicFn = seams.callTopicFn;
 }
 
-/** @type {{ createCrdtAuthority: Function, normalizeCrdtAccess: Function, createCrdtWireCodec: Function, CRDT_TOPIC_PREFIX: string, documentBudget?: boolean, CrdtAuthorityError?: typeof Error } | null} */
+/** @type {{ createCrdtAuthority: Function, normalizeCrdtAccess: Function, createCrdtWireCodec: Function, applySyncAnswer?: Function, CRDT_TOPIC_PREFIX: string, documentBudget?: boolean, CrdtAuthorityError?: typeof Error } | null} */
 let _crdtRuntime = null;
 /** @type {Promise<any> | null} */
 let _crdtRuntimePromise = null;
@@ -43,6 +43,7 @@ let _crdtRuntimePromise = null;
 // subpaths natively server-side.
 const _CRDT_REPLICA_SPECIFIER = adapterPackage + '/plugins/crdt/replica';
 const _CRDT_CODEC_SPECIFIER = adapterPackage + '/plugins/crdt';
+const _CRDT_SYNC_SPECIFIER = adapterPackage + '/plugins/crdt/sync';
 
 // Only generated document update handlers can receive this ingress kind.
 const _docUpdateArity = new WeakMap();
@@ -91,13 +92,16 @@ function _loadCrdtRuntime() {
 		// clobber the injected module.
 		const p = Promise.all([
 			import(/* @vite-ignore */ _CRDT_REPLICA_SPECIFIER),
-			import(/* @vite-ignore */ _CRDT_CODEC_SPECIFIER)
+			import(/* @vite-ignore */ _CRDT_CODEC_SPECIFIER),
+			// An adapter without this entry point has no answers in pieces either.
+			import(/* @vite-ignore */ _CRDT_SYNC_SPECIFIER).catch(() => null)
 		]).then(
-			([replica, codec]) => {
+			([replica, codec, sync]) => {
 				const mod = {
 					createCrdtAuthority: replica.createCrdtAuthority,
 					normalizeCrdtAccess: replica.normalizeCrdtAccess,
 					createCrdtWireCodec: codec.createCrdtWireCodec,
+					applySyncAnswer: sync?.applySyncAnswer,
 					CRDT_TOPIC_PREFIX: codec.CRDT_TOPIC_PREFIX,
 					documentBudget: replica.features?.documentBudget === true,
 					CrdtAuthorityError: replica.CrdtAuthorityError
@@ -1292,6 +1296,7 @@ export function _crdtRegister(kind, config) {
 				maxUpdateBytes,
 				accessByWs: new WeakMap(),
 				createAuthority: rt.createCrdtAuthority,
+				applySyncAnswer: rt.applySyncAnswer,
 				limits: { maxUpdateBytes, maxDocumentBytes, gc: cfg.gc },
 				refusal: _docRefusalError,
 				generations: new Map(),

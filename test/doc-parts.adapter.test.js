@@ -418,4 +418,52 @@ describe.runIf(cuts)('a document that takes long to build from one update', () =
 		view.text('body').insert(0, 'typed ');
 		await saved(base, view);
 	}, 40_000);
+
+	const stores = [
+		['persist', (snapshot) => ({ persist: { load: () => snapshot } })],
+		['admissionStore', (snapshot) => {
+			const store = memoryStore();
+			store.log.push({ revision: 'first.1', update: snapshot });
+			return { admissionStore: store };
+		}]
+	];
+	it.each(stores)('comes to a validator in pieces too, with %s', async (_name, stored) => {
+		const book = guestbook(), snapshot = Y.encodeStateAsUpdate(book);
+		const asOne = await compared(() => Y.applyUpdate(new Y.Doc(), snapshot));
+		/** What the validator got, as bytes. */
+		const checked = [];
+		const base = declare({
+			...stored(snapshot),
+			validate(_ctx, doc) {
+				expect([doc.gc, doc.store.pendingStructs, doc.store.pendingDs]).toEqual([true, null, null]);
+				checked.push(Buffer.from(Y.encodeStateAsUpdate(doc)));
+				return !doc.getMap('cards').has('refused');
+			}
+		});
+		let view;
+		expect(await compared(async () => {
+			view = await mount(base);
+			const cards = view.map('cards');
+			cards.set('first', 1);
+			await until(() => checked.at(-1)?.includes('first'), 'the first edit to be checked');
+			// A refused edit spoils the copies, so the next one needs new ones.
+			for (let i = 1; i <= 3; i++) {
+				view.map('cards').set('refused', i);
+				await until(() => view.lastRefusal !== null && view.synced && !view.map('cards').has('refused'), 'the refusal');
+				view.map('cards').set('after ' + i, i);
+				await until(() => checked.at(-1).includes('after ' + i), 'the next edit to be checked');
+			}
+		})).toBeLessThan(asOne / 2);
+		// Each time it was the whole document, the same bytes as from one update.
+		const loaded = new Y.Doc();
+		Y.applyUpdate(loaded, snapshot);
+		if (_name === 'persist') expect(checked[0].equals(Y.encodeStateAsUpdate(loaded))).toBe(true);
+		const last = new Y.Doc(), again = new Y.Doc();
+		Y.applyUpdate(last, checked.at(-1));
+		Y.applyUpdate(again, Y.encodeStateAsUpdate(last));
+		expect(checked.at(-1).equals(Y.encodeStateAsUpdate(again))).toBe(true);
+		expect(read(last).order).toEqual(book.getArray('order').toArray());
+		expect(await reopened(base)).toEqual(read(last));
+		expect(read(last).cards).toEqual({ first: 1, 'after 1': 1, 'after 2': 2, 'after 3': 3 });
+	}, 60_000);
 });

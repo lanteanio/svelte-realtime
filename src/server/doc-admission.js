@@ -507,10 +507,40 @@ function built(state, started) {
 }
 
 /**
+ * All that an authority holds. An adapter that counts what the order of a
+ * build costs says in `pieces` when Yjs would take long to build it from one
+ * update.
+ * @param {any} rec @param {any} authority @param {string} name
+ * @returns {{ diff: Uint8Array | null, pieces?: Uint8Array | null }}
+ */
+function wholeDocument(rec, authority, name) {
+	return rec.applySyncAnswer ? authority.answerSync(name, null, false) : { diff: authority.diff(name, null) };
+}
+
+/**
+ * Bring all that an authority holds into the validator's empty document.
+ * Nothing else runs meanwhile.
+ * @param {any} rec @param {Y.Doc} doc @param {{ diff: Uint8Array | null, pieces?: Uint8Array | null }} whole
+ */
+function fill(rec, doc, { diff, pieces }) {
+	// Nested binary values alias the decoder input. A validator that keeps
+	// or changes one must not reach bytes that are served or stored.
+	const bytes = new Uint8Array(/** @type {Uint8Array} */ (diff));
+	if (pieces) {
+		// It refuses a document of another copy of yjs, before it changes
+		// anything. As one update that gives the same document, only later.
+		try { return rec.applySyncAnswer(doc, { diff: bytes, pieces }); } catch { /* as one update */ }
+	}
+	Y.applyUpdate(doc, bytes);
+}
+
+/**
  * Rebuild the copies from the served replica and what this batch accepted so
  * far. False when `ws` is given and may not cost another attempt by then.
  */
 async function prepareCopies(rec, name, state, config, accepted, ws) {
+	/** What the served replica said about its order holds for a fresh copy as well. @type {Uint8Array | null | undefined} */
+	let pieces;
 	if (!state.scratch) {
 		const scratch = rec.createAuthority(rec.limits);
 		await scratch.acquire(name);
@@ -520,11 +550,13 @@ async function prepareCopies(rec, name, state, config, accepted, ws) {
 			return false;
 		}
 		const started = monotonicNow();
-		const base = state.closed ? null : rec.authority.diff(name, null);
+		const served = state.closed ? { diff: null } : wholeDocument(rec, rec.authority, name);
+		const base = served.diff;
 		if (base === null) {
 			scratch.destroy();
 			throw retry('UNAVAILABLE', 'Document was released');
 		}
+		pieces = served.pieces ?? null;
 		state.scratch = scratch;
 		const admit = (bytes, source) => {
 			const result = scratch.admitUpdate(name, bytes, { source });
@@ -539,9 +571,9 @@ async function prepareCopies(rec, name, state, config, accepted, ws) {
 		if (state.closed) throw retry('UNAVAILABLE', 'Document was released');
 		const started = monotonicNow();
 		state.candidate = new Y.Doc({ gc: rec.limits.gc ?? true });
-		// Nested binary values alias the decoder input. A validator that keeps
-		// or changes one must not reach bytes that are served or stored.
-		Y.applyUpdate(state.candidate, new Uint8Array(state.scratch.diff(name, null)));
+		fill(rec, state.candidate, pieces === undefined
+			? wholeDocument(rec, state.scratch, name)
+			: { diff: state.scratch.diff(name, null), pieces });
 		built(state, started);
 	}
 	state.spoiler = null;
@@ -997,7 +1029,7 @@ export async function validateLoadedDoc(rec, config, name, bytes) {
 		await scratch.acquire(name);
 		const result = scratch.admitUpdate(name, bytes, { source: 'cluster' });
 		if (!result.ok) throw rec.refusal(result.code, result.limit, result.actual);
-		Y.applyUpdate(doc, new Uint8Array(scratch.diff(name, null)));
+		fill(rec, doc, wholeDocument(rec, scratch, name));
 		if (doc.store.pendingStructs || doc.store.pendingDs) throw missingEdits();
 		checkResult(config.validate(null, doc, { topic: name, source: 'load' }));
 		return bytes;
