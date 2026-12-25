@@ -613,7 +613,8 @@ export const board = live.multiplayer({ topic: (ctx, id) => 'board:' + id, prese
 		const { mod, stub, runtime } = await generate(`
 export const board = live.multiplayer({
   topic(ctx, id) { return 'board:' + id; },
-  async 'presence'(ctx) { return { name: ctx.user.name }; },
+  'presence'(ctx) { return { name: ctx.user.name }; },
+  async 'init'(ctx, id) { return []; },
   get owner() { return true; }
 });
 `);

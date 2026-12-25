@@ -2,11 +2,12 @@ import { afterEach, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import { live, LiveError, _prepareHmr, _resetCrdt } from '../src/server.js';
 import { _crdtDecls, _drainCrdtOnClose, _purgeCrdtDocs } from '../src/server/crdt.js';
+import { resetRuntimeEnv, setRuntimeEnv } from '../src/shared/runtime.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 
 const topic = 'board';
-afterEach(() => { _resetCrdt(); _prepareHmr(); });
+afterEach(() => { _resetCrdt(); _prepareHmr(); resetRuntimeEnv(); });
 
 /** A store that keeps every commit and can hold or fail the next ones. */
 function logStore() {
@@ -446,4 +447,297 @@ it('refuses writes when dev HMR adds validate without admissionStore on a cluste
 	_prepareHmr();
 	live.doc({ topic, guard: () => true, validate: () => true });
 	await expect(a.set('after-hmr')).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+});
+
+/** Count the copies of the document that the queue builds from here on, and the reads of what they hold. */
+function countCopies() {
+	const rec = [..._crdtDecls.values()].at(-1);
+	const create = rec.createAuthority;
+	const copies = { built: 0, read: 0 };
+	rec.createAuthority = (options) => {
+		copies.built++;
+		const authority = create(options);
+		const stateVector = authority.stateVector;
+		authority.stateVector = name => { copies.read++; return stateVector(name); };
+		return authority;
+	};
+	return copies;
+}
+
+/** Stop the clock that brings an allowance back. */
+function stopClock() {
+	let now = 0;
+	setRuntimeEnv({ clock: { monotonic: () => now } });
+	return { pass: ms => { now += ms; } };
+}
+
+const noBadKeys = (_ctx, doc) => ![...doc.getMap('root').keys()].some(key => key.startsWith('bad'));
+/** A document of this size may be copied ten times in a row. */
+const LARGE = 'x'.repeat(400_000);
+
+/** Fill the document and have one edit refused, so that the copies are as large as it is. */
+async function fill(board, platform, a) {
+	await a.set('seed', LARGE);
+	const other = await editor(board, platform, 1000);
+	expect(await outcome(other.set('bad'))).toBe('VALIDATION');
+}
+
+it('answers a burst of edits that lack an earlier one without a copy of the document for each', async () => {
+	const platform = mockPlatform();
+	const board = live.doc({ topic, guard: () => true, validate: () => true });
+	const a = await editor(board, platform, 1);
+	await a.set('seed');
+	const copies = countCopies();
+	// The first edit never arrives, so each later one builds on something the server lacks.
+	a.edit('lost');
+	const late = Array.from({ length: 60 }, (_, i) => a.edit('late' + i));
+	const answers = await Promise.all(late.map(bytes => outcome(a.send(bytes))));
+	expect(new Set(answers)).toEqual(new Set(['UNAVAILABLE']));
+	expect(copies.built).toBeLessThanOrEqual(1);
+	expect(a.notices().map(frame => [frame.event, frame.data.code])).toEqual([['document-resync', 'UNAVAILABLE']]);
+	// The editor kept everything and uploads it with its next sync.
+	const { missing } = await a.sync();
+	await a.send(missing);
+	const b = await editor(board, platform, 2);
+	expect(Object.keys(b.doc.getMap('root').toJSON())).toHaveLength(62);
+});
+
+it('does not look at the edits of a mount that was asked to sync until it does', async () => {
+	stopClock();
+	const platform = mockPlatform();
+	const validate = vi.fn(noBadKeys);
+	const board = live.doc({ topic, guard: () => true, validate });
+	const a = await editor(board, platform, 1);
+	await a.set('seed');
+	const copies = countCopies();
+	a.edit('lost');
+	for (let i = 0; i < 20; i++) expect(await outcome(a.set('late' + i))).toBe('UNAVAILABLE');
+	expect(copies.built).toBe(0);
+	expect(validate).toHaveBeenCalledTimes(1);
+	expect(a.notices()).toHaveLength(1);
+	const { missing } = await a.sync();
+	expect(await outcome(a.send(missing))).toBe('stored');
+	expect(await outcome(a.set('next'))).toBe('stored');
+	expect(copies.built).toBe(1);
+});
+
+it.each([
+	['an earlier edit of its own', (doc, capture) => {
+		capture(() => doc.getMap('root').set('lost', true));
+		return capture(() => doc.getMap('root').set('late', true));
+	}],
+	['text of another writer that never arrived', (doc, capture) => {
+		const other = new Y.Doc();
+		other.getText('text').insert(0, 'lost');
+		Y.applyUpdate(doc, Y.encodeStateAsUpdate(other));
+		return capture(() => doc.getText('text').insert(4, 'late'));
+	}],
+	['the text of another writer that it was put in front of', (doc, capture) => {
+		const other = new Y.Doc();
+		other.getText('text').insert(0, 'lost');
+		Y.applyUpdate(doc, Y.encodeStateAsUpdate(other));
+		return capture(() => doc.getText('text').insert(0, 'late'));
+	}],
+	['a list of another writer that never arrived', (doc, capture) => {
+		const other = new Y.Doc();
+		other.getMap('root').set('list', new Y.Array());
+		Y.applyUpdate(doc, Y.encodeStateAsUpdate(other));
+		return capture(() => doc.getMap('root').get('list').push(['late']));
+	}],
+	['the content that it deletes', (doc, capture) => {
+		const other = new Y.Doc();
+		other.getText('text').insert(0, 'lost');
+		Y.applyUpdate(doc, Y.encodeStateAsUpdate(other));
+		return capture(() => doc.getText('text').delete(0, 4));
+	}]
+])('keeps the edits of a burst before the one that lacks %s', async (_what, lateEdit) => {
+	const platform = mockPlatform();
+	const board = live.doc({ topic, guard: () => true, validate: () => true });
+	const a = await editor(board, platform, 1);
+	const doc = new Y.Doc();
+	const capture = change => {
+		let bytes;
+		const keep = update => { bytes = update; };
+		doc.on('update', keep);
+		change();
+		doc.off('update', keep);
+		return bytes;
+	};
+	const set = key => capture(() => doc.getMap('root').set(key, true));
+	const burst = [set('one'), set('two'), lateEdit(doc, capture), set('after')];
+	expect(await Promise.all(burst.map(bytes => outcome(a.send(bytes))))).toEqual(['stored', 'stored', 'UNAVAILABLE', 'UNAVAILABLE']);
+	const b = await editor(board, platform, 2);
+	expect(b.doc.getMap('root').toJSON()).toEqual({ one: true, two: true });
+	expect([b.doc.store.pendingStructs, b.doc.store.pendingDs]).toEqual([null, null]);
+});
+
+it('asks its copy once what a burst of edits left in it', async () => {
+	const board = live.doc({ topic, guard: () => true, validate: () => true });
+	const a = await editor(board, mockPlatform(), 1);
+	const copies = countCopies();
+	const answers = await Promise.all(Array.from({ length: 40 }, (_, i) => outcome(a.set(i % 3 ? 'same' : 'a' + i))));
+	expect(new Set(answers)).toEqual(new Set(['stored']));
+	expect(copies).toEqual({ built: 1, read: 1 });
+});
+
+it('bounds the copies of a large document when many editors are refused in one batch', async () => {
+	const clock = stopClock();
+	const platform = mockPlatform();
+	const board = live.doc({
+		topic, guard: () => true, maxUpdateBytes: 500_000,
+		validate(ctx, doc) {
+			// Time spent on a refused edit does not pay for the next one.
+			clock.pass(500);
+			return noBadKeys(ctx, doc);
+		}
+	});
+	const good = await editor(board, platform, 1);
+	await fill(board, platform, good);
+	const others = [];
+	for (let id = 2; id <= 24; id++) others.push(await editor(board, platform, id));
+	const copies = countCopies();
+	const kept = outcome(good.set('kept'));
+	const answers = await Promise.all(others.map((other, i) => outcome(other.set('bad' + i))));
+	expect(await kept).toBe('stored');
+	expect(answers).toEqual([...Array(10).fill('VALIDATION'), ...Array(13).fill('UNAVAILABLE')]);
+	// One to start with and one after each refusal.
+	expect(copies.built).toBe(11);
+	// An editor that was sent back hears the verdict once it sends the edit again.
+	const sentBack = others.at(-1);
+	clock.pass(500);
+	const { missing } = await sentBack.sync();
+	expect(await outcome(sentBack.send(missing))).toBe('VALIDATION');
+	const reader = await editor(board, platform, 99);
+	expect(Object.keys(reader.doc.getMap('root').toJSON()).sort()).toEqual(['kept', 'seed']);
+});
+
+it('stops copying a large document for edits that are refused one after the other', async () => {
+	const clock = stopClock();
+	const platform = mockPlatform();
+	const board = live.doc({ topic, guard: () => true, maxUpdateBytes: 500_000, validate: noBadKeys });
+	const a = await editor(board, platform, 1);
+	const others = [];
+	for (let id = 2; id <= 31; id++) others.push(await editor(board, platform, id));
+	await fill(board, platform, a);
+	const copies = countCopies();
+	// Each refusal comes with an accepted edit, which needs the copies again.
+	for (const [i, other] of others.entries()) await Promise.all([outcome(a.set('good' + i)), outcome(other.set('bad' + i))]);
+	expect(copies.built).toBe(11);
+	expect(a.notices().map(frame => [frame.event, frame.data.code])).toEqual([['document-resync', 'UNAVAILABLE']]);
+	// The editor beside it loses nothing.
+	clock.pass(500);
+	const { missing } = await a.sync();
+	expect(await outcome(a.send(missing))).toBe('stored');
+	const reader = await editor(board, platform, 99);
+	expect(Object.keys(reader.doc.getMap('root').toJSON())).toHaveLength(31);
+});
+
+it('sends nobody back when edits to a small document are refused', async () => {
+	stopClock();
+	const platform = mockPlatform();
+	const board = live.doc({ topic, guard: () => true, validate: noBadKeys });
+	const good = await editor(board, platform, 1);
+	for (let id = 2; id <= 41; id++) {
+		const other = await editor(board, platform, id);
+		expect(await Promise.all([outcome(good.set('good' + id)), outcome(other.set('bad' + id))])).toEqual(['stored', 'VALIDATION']);
+	}
+});
+
+it('counts only refused edits, not the copies built after another worker committed', async () => {
+	stopClock();
+	// A store may answer with the whole document every time.
+	const admissionStore = logStore();
+	const { load } = admissionStore;
+	admissionStore.load = async (name) => load(name, { since: null });
+	const a = await editor(live.doc({ topic, guard: () => true, maxUpdateBytes: 500_000, admissionStore, validate: () => true }), mockPlatform(), 1);
+	await a.set('seed', LARGE);
+	const peer = new Y.Doc();
+	for (let i = 0; i < 12; i++) {
+		peer.getMap('root').set('peer' + i, true);
+		admissionStore.log.push({ revision: admissionStore.log.at(-1).revision.split('.')[0] + '.peer' + i, update: Y.encodeStateAsUpdate(peer) });
+		expect(await outcome(a.set('own' + i))).toBe('stored');
+	}
+});
+
+/** A document in which no more edits can wait for an earlier one, as in an adapter with a bound for them. */
+function noRoomToWait(authority) {
+	const { admitUpdate } = authority;
+	authority.admitUpdate = (name, bytes, options) => {
+		const copy = new Y.Doc();
+		Y.applyUpdate(copy, authority.diff(name, null));
+		Y.applyUpdate(copy, Uint8Array.from(bytes));
+		const waits = copy.store.pendingStructs !== null;
+		copy.destroy();
+		if (waits) return { ok: false, applied: false, bytes: null, code: 'UPDATE_TOO_COMPLEX', limit: 1024, actual: 1025 };
+		return admitUpdate(name, bytes, options);
+	};
+	return authority;
+}
+
+const events = editor => editor.notices().map(frame => [frame.event, frame.data.code]);
+const resync = ['document-resync', 'UPDATE_TOO_COMPLEX'];
+
+it('keeps the edits of an editor when one comes before its predecessor and cannot wait', async () => {
+	const platform = mockPlatform();
+	const board = live.doc({ topic, guard: () => true });
+	const a = await editor(board, platform, 1);
+	noRoomToWait([..._crdtDecls.values()].at(-1).authority);
+	expect(await outcome(a.set('one'))).toBe('stored');
+	a.edit('two');
+	expect(await outcome(a.set('three'))).toBe('UPDATE_TOO_COMPLEX');
+	expect(await outcome(a.set('four'))).toBe('UPDATE_TOO_COMPLEX');
+	expect(events(a)).toEqual([resync]);
+	const { missing } = await a.sync();
+	// Typed before the answer arrived, so it reaches the server ahead of the upload.
+	expect(await outcome(a.set('five'))).toBe('UPDATE_TOO_COMPLEX');
+	expect(await outcome(a.set('six'))).toBe('UPDATE_TOO_COMPLEX');
+	expect(await outcome(a.send(missing))).toBe('stored');
+	const again = await a.sync();
+	expect(await outcome(a.send(again.missing))).toBe('stored');
+	expect(events(a)).toEqual([resync, resync]);
+	const b = await editor(board, platform, 2);
+	expect(b.doc.getMap('root').toJSON()).toEqual({ one: true, two: true, three: true, four: true, five: true, six: true });
+	// Taken edits start the count again.
+	a.edit('seven');
+	expect(await outcome(a.set('eight'))).toBe('UPDATE_TOO_COMPLEX');
+	expect(events(a)).toEqual([resync, resync, resync]);
+});
+
+it('refuses an editor for good that has nothing else to send after two syncs', async () => {
+	const board = live.doc({ topic, guard: () => true });
+	const a = await editor(board, mockPlatform(), 1);
+	noRoomToWait([..._crdtDecls.values()].at(-1).authority);
+	a.edit('lost');
+	for (let i = 0; i < 2; i++) {
+		expect(await outcome(a.set('late' + i))).toBe('UPDATE_TOO_COMPLEX');
+		await a.sync();
+	}
+	expect(events(a)).toEqual([resync, resync]);
+	expect(await outcome(a.set('late'))).toBe('UPDATE_TOO_COMPLEX');
+	expect(events(a)).toEqual([resync, resync, ['document-refusal', 'UPDATE_TOO_COMPLEX']]);
+});
+
+it('refuses an update at once that is too complex by itself', async () => {
+	const board = live.doc({ topic, guard: () => true });
+	const a = await editor(board, mockPlatform(), 1);
+	await a.set('one');
+	const rec = [..._crdtDecls.values()].at(-1);
+	vi.spyOn(rec.authority, 'admitUpdate').mockReturnValueOnce({ ok: false, applied: false, bytes: null, code: 'UPDATE_TOO_COMPLEX', limit: 1024, actual: 1025 });
+	expect(await outcome(a.set('two'))).toBe('UPDATE_TOO_COMPLEX');
+	expect(events(a)).toEqual([['document-refusal', 'UPDATE_TOO_COMPLEX']]);
+});
+
+it('asks for a sync instead of refusing a validated edit that cannot wait', async () => {
+	const board = live.doc({ topic, guard: () => true, validate: () => true });
+	const a = await editor(board, mockPlatform(), 1);
+	const rec = [..._crdtDecls.values()].at(-1);
+	const create = rec.createAuthority;
+	rec.createAuthority = options => noRoomToWait(create(options));
+	const one = a.edit('one');
+	a.edit('lost');
+	const late = a.edit('late');
+	expect(await Promise.all([outcome(a.send(one)), outcome(a.send(late))])).toEqual(['stored', 'UNAVAILABLE']);
+	expect(events(a)).toEqual([['document-resync', 'UNAVAILABLE']]);
+	const { missing } = await a.sync();
+	expect(await outcome(a.send(missing))).toBe('stored');
 });

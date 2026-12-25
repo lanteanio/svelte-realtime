@@ -5,8 +5,8 @@ import { live } from '../server.js';
 import { _acceptsIngressRpcBinding, _executeIngressRpc, _runGuard } from './dispatch.js';
 import { registry, state, _closedWs as _crdtClosedWs } from './state.js';
 import { _validPathRe } from './validate.js';
-import { wallEpoch, randomBytes as runtimeRandomBytes, setTimer, clearTimer } from '../shared/runtime.js';
-import { closeDocAdmissions, decideDocEdit, queueDocEdit, refreshDoc, renewDocAdmissions, validateLoadedDoc } from './doc-admission.js';
+import { wallEpoch, monotonicNow, randomBytes as runtimeRandomBytes, setTimer, clearTimer } from '../shared/runtime.js';
+import { cameTooEarly, closeDocAdmissions, decideDocEdit, loadYjs, queueDocEdit, refreshDoc, renewDocAdmissions, validateLoadedDoc } from './doc-admission.js';
 import { CALL_ONE_WAY, ON_CALL_REFUSED } from './registration.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
@@ -172,7 +172,7 @@ export const _crdtDecls = new Map();
  * `mounts` is the set of live mount ids (several client stores on one
  * connection can resolve to one document); the slot holds exactly one
  * authority reference and one subscription until the LAST mount closes.
- * @type {WeakMap<any, Map<string, { rec: any, name: string, generation: { refs: number }, mounts: Set<number>, resyncing?: Set<number>, refused?: Map<number, LiveError> }>>}
+ * @type {WeakMap<any, Map<string, { rec: any, name: string, generation: { refs: number }, mounts: Set<number>, resyncing?: Set<number>, refused?: Map<number, LiveError>, early?: Map<number, number> }>>}
  */
 const _crdtWsDocs = new WeakMap();
 /** @typedef {{ count: number, current: number, version: number, config: any }} CrdtSyncReservation */
@@ -180,7 +180,7 @@ const _crdtWsDocs = new WeakMap();
 let _crdtPendingSyncs = new WeakMap();
 /**
  * In-flight chunked sync snapshots per socket:
- * ws -> Map<`${wsKey}\0${mountId}`, { ws: any, slotKey: string, rec: any, name: string, generation: object, token: string, bytes: Uint8Array, firstPartSize: number, partSize: number, parts: number, part: number, timer: any }>
+ * ws -> Map<`${wsKey}\0${mountId}`, { ws: any, holder: any, at: number, slotKey: string, rec: any, name: string, generation: object, token: string, bytes: Uint8Array, firstPartSize: number, partSize: number, parts: number, part: number, timer: any }>
  * @type {WeakMap<any, Map<string, any>>}
  */
 let _crdtSyncSnapshots = new WeakMap();
@@ -190,12 +190,28 @@ const DOC_SYNC_ENVELOPE_RESERVE = 4096;
 const DOC_SYNC_FRAME_LIMIT = DEFAULT_DOC_FRAME_BYTES - DOC_SYNC_ENVELOPE_RESERVE;
 const DOC_SYNC_MIN_PART_B64 = 5464;
 const DOC_SYNC_MAX_PARTS = 16;
+/**
+ * How often in a row a mount is asked to sync for edits that came before their
+ * predecessor. While the first answer is on its way the user may type on, so
+ * once is not enough.
+ */
+const MAX_EARLY_EDITS = 2;
 /** Renewed for each further part. A client waits this long for one answer. */
 const DOC_SYNC_SNAPSHOT_TTL_MS = 30000;
 const MAX_CONNECTION_SYNC_SNAPSHOT_BYTES = 16 * 1024 * 1024;
 /** For all connections, so that clients which stop reading cannot fill the server's memory. */
 const MAX_SYNC_SNAPSHOT_BYTES = 256 * 1024 * 1024;
 let _syncSnapshotBytes = 0;
+
+/**
+ * Who a copy is counted for: the signed-in user across its connections, or the
+ * connection.
+ * @param {any} ctx
+ */
+function _syncSnapshotHolder(ctx) {
+	const id = _getAuthenticatedId(ctx);
+	return id === null ? ctx.ws : (ctx.tenantId ?? '') + '\u0000' + id;
+}
 
 /** @param {any} entry */
 function _renewSyncSnapshot(entry) {
@@ -216,6 +232,44 @@ function _clearSyncSnapshot(entry) {
 		if (bySlot.size === 0) _crdtSyncSnapshots.delete(entry.ws);
 	}
 	entry.rec?.syncSnapshots?.delete(entry);
+}
+
+/**
+ * Make room among the copies of all connections. Whoever holds the most gives
+ * way first, with the copy that has waited longest for a request, so that
+ * nobody can keep the room by asking first and never fetching. A holder is a
+ * signed-in user, or a connection without one. Somebody with a single copy
+ * never gives way: its client is in the middle of opening a document.
+ * @param {number} need bytes to free
+ * @param {unknown} holder of the copy to come @param {number} bytes its size
+ * @param {any} replaced the copy it replaces, which is not counted
+ * @returns {boolean} false if that is not enough. All copies stay then.
+ */
+function _makeSyncSnapshotRoom(need, holder, bytes, replaced) {
+	const taken = new Set();
+	while (need > 0) {
+		/** @type {Map<unknown, { bytes: number, copies: number, oldest: any }>} */
+		const held = new Map([[holder, { bytes, copies: 1, oldest: null }]]);
+		for (const rec of _crdtDecls.values()) {
+			for (const entry of rec.syncSnapshots ?? []) {
+				if (entry === replaced || taken.has(entry)) continue;
+				let sum = held.get(entry.holder);
+				if (!sum) held.set(entry.holder, sum = { bytes: 0, copies: 0, oldest: null });
+				sum.bytes += entry.bytes.byteLength;
+				sum.copies++;
+				if (sum.oldest === null || entry.at < sum.oldest.at) sum.oldest = entry;
+			}
+		}
+		let most = null;
+		for (const sum of held.values()) {
+			if (sum.copies > 1 && (most === null || sum.bytes > most.bytes)) most = sum;
+		}
+		if (most === null) return false;
+		need -= most.oldest.bytes.byteLength;
+		taken.add(most.oldest);
+	}
+	for (const entry of taken) _clearSyncSnapshot(entry);
+	return true;
 }
 
 /** @param {any} ws @param {string} wsKey @param {number} mountId */
@@ -1160,6 +1214,7 @@ export function _crdtRegister(kind, config) {
 		let rt, access;
 		try {
 			rt = await _loadCrdtRuntime();
+			await loadYjs();
 			if (guard) {
 				access = rt.normalizeCrdtAccess(await _runGuard(guard, ctx, roomArgs));
 			} else {
@@ -1223,6 +1278,7 @@ export function _crdtRegister(kind, config) {
 			if (partReq.part === parts - 1) _clearSyncSnapshot(entry);
 			else if (partReq.part > entry.part) {
 				entry.part = partReq.part;
+				entry.at = monotonicNow();
 				_renewSyncSnapshot(entry);
 			}
 			return {
@@ -1392,14 +1448,18 @@ export function _crdtRegister(kind, config) {
 					// The copy this one replaces does not count.
 					let connectionBytes = diffBytes.byteLength;
 					let totalBytes = _syncSnapshotBytes + diffBytes.byteLength;
+					let replaced = null;
 					for (const [k, held] of _crdtSyncSnapshots.get(ctx.ws) ?? []) {
-						if (k === slotKey) totalBytes -= held.bytes.byteLength;
-						else connectionBytes += held.bytes.byteLength;
+						if (k === slotKey) {
+							replaced = held;
+							totalBytes -= held.bytes.byteLength;
+						} else connectionBytes += held.bytes.byteLength;
 					}
 					if (connectionBytes > MAX_CONNECTION_SYNC_SNAPSHOT_BYTES) {
 						throw new LiveError('OVERLOADED', 'Too many document snapshots in flight on this connection');
 					}
-					if (totalBytes > MAX_SYNC_SNAPSHOT_BYTES) {
+					if (totalBytes > MAX_SYNC_SNAPSHOT_BYTES &&
+						!_makeSyncSnapshotRoom(totalBytes - MAX_SYNC_SNAPSHOT_BYTES, _syncSnapshotHolder(ctx), diffBytes.byteLength, replaced)) {
 						throw new LiveError('OVERLOADED', 'Too many document snapshots in flight on this server');
 					}
 				}
@@ -1458,6 +1518,8 @@ export function _crdtRegister(kind, config) {
 					const token = Buffer.from(runtimeRandomBytes(12)).toString('base64url');
 					const entry = {
 						ws: ctx.ws,
+						holder: _syncSnapshotHolder(ctx),
+						at: monotonicNow(),
 						slotKey,
 						mountId,
 						rec,
@@ -1529,6 +1591,9 @@ export function _crdtRegister(kind, config) {
 			catch (error) { _refuseDocUpdate(ctx, rec, name, mountId, /** @type {LiveError} */ (error)); }
 		}
 		const permissionVersion = access.permissionVersion;
+		// A mount that was asked to sync uploads everything then. Until that
+		// request arrives, its edits build on the one that was sent back.
+		const early = held?.resyncing?.has(mountId);
 		let edit = null;
 		if (current.validate || current.admissionStore) {
 			if (mountId !== undefined && !mounts?.has(mountId)) return;
@@ -1591,6 +1656,11 @@ export function _crdtRegister(kind, config) {
 				_dropDocEdit(ctx, rec, name, edit, /** @type {LiveError} */ (error), false);
 				throw error;
 			}
+			if (early) {
+				const error = new LiveError('UNAVAILABLE', 'Document update is missing earlier edits');
+				_dropDocEdit(ctx, rec, name, edit, error, true);
+				throw error;
+			}
 			decideDocEdit(rec, name, edit, true);
 			return edit.decision;
 		}
@@ -1612,8 +1682,22 @@ export function _crdtRegister(kind, config) {
 				_notifyDocRefusal(ctx.ws, ctx.platform, rec, name, mountId, error, true);
 				throw error;
 			}
+			// A document has only so much room for edits that wait for an earlier
+			// one. The editor keeps its replica, syncs and sends all of it in
+			// order. What it still sends before that is looked at as well, because
+			// the upload is not marked as such.
+			if (admitted.code === 'UPDATE_TOO_COMPLEX' && held?.mounts.has(mountId) && cameTooEarly(rec, name, bytes)) {
+				const told = held.resyncing?.has(mountId);
+				const asked = held.early?.get(mountId) ?? 0;
+				if (told || asked < MAX_EARLY_EDITS) {
+					if (!told) (held.early ??= new Map()).set(mountId, asked + 1);
+					_notifyDocRefusal(ctx.ws, ctx.platform, rec, name, mountId, error, true);
+					throw error;
+				}
+			}
 			_refuseDocUpdate(ctx, rec, name, mountId, error);
 		}
+		held?.early?.delete(mountId);
 		if (!admitted.applied) return;
 		const out = admitted.bytes;
 		if (rec.platform !== ctx.platform) {
@@ -1670,6 +1754,7 @@ export function _crdtRegister(kind, config) {
 		}
 		held.mounts.delete(mountId);
 		held.refused?.delete(mountId);
+		held.early?.delete(mountId);
 		// Other stores on this connection still mount the document: keep the
 		// subscription, the authorization, and the reference.
 		if (held.mounts.size > 0) return;

@@ -1,5 +1,6 @@
 // @ts-check
 import { serialize, deserialize } from 'node:v8';
+import { _plainValue } from './plain-value.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { now as runtimeNow, wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
@@ -72,9 +73,9 @@ export function _computeWindowState(winState, reducers, entries = Object.entries
 					if (++at >= slices.length) at = 0;
 					slices[i] = buckets[at]?.[field];
 				}
-				merged[field] = r.combine(...slices);
+				merged[field] = _plainValue(r.combine(...slices), 'live.aggregate: combine');
 			} else if (r.init) {
-				merged[field] = r.init();
+				merged[field] = _plainValue(r.init(), 'live.aggregate: init');
 			}
 		}
 		return _computeAggregateState(merged, reducers, entries);
@@ -93,7 +94,7 @@ export function _computeAggregateState(state, reducers, entries = Object.entries
 	const result = { ...state };
 	for (const [field, r] of entries) {
 		if (r.compute) {
-			result[field] = r.compute(result);
+			result[field] = _plainValue(r.compute(result), 'live.aggregate: compute');
 		}
 	}
 	return result;
@@ -108,7 +109,7 @@ export function _copyAggregateState(value) {
 export function _createAggregateState(reducers, forget) {
 	const fresh = {};
 	for (const [field, r] of Object.entries(reducers)) {
-		if (r.init) fresh[field] = r.init();
+		if (r.init) fresh[field] = _plainValue(r.init(), 'live.aggregate: init');
 	}
 	// Unlike structuredClone, this copies buffer views and rejects raw shared
 	// memory instead of keeping writable aliases. Functions also reject.
@@ -167,7 +168,7 @@ function _foldEvent(entry, target, event, data, generation) {
 		for (const [field, reducer] of reducers) {
 			if (!reducer.reduce) continue;
 			const previous = target[field];
-			const value = reducer.reduce(previous, event, data);
+			const value = _plainValue(reducer.reduce(previous, event, data), 'live.aggregate: reduce');
 			if (generation !== entry._generation) return false;
 			if (before !== null) before.push(field, previous);
 			target[field] = value;
@@ -307,7 +308,7 @@ let _localOnlyTopic = null;
 function _isReactiveLeader() {
 	const leader = _cronLeaderGet();
 	if (leader === null) return true;
-	try { return !!leader(); } catch { return false; }
+	try { return !!_plainValue(leader(), 'leader'); } catch { return false; }
 }
 
 /**

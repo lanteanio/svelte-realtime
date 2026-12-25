@@ -95,6 +95,10 @@ describe('durable alarm execution retention', () => {
 		expect(await store.requeue(topic, '1', 1, { at: 10010 })).toBe(true);
 		await vi.advanceTimersByTimeAsync(5000);
 		expect(fired).toHaveBeenCalledTimes(1);
+		// A promise is no answer, and its failure is handled.
+		leader = Promise.reject(new Error('lookup failed'));
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(fired).toHaveBeenCalledTimes(1);
 		leader = true;
 		await vi.advanceTimersByTimeAsync(4999);
 		expect(fired).toHaveBeenCalledTimes(1);

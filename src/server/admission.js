@@ -1,5 +1,6 @@
 // @ts-check
 import { state } from './state.js';
+import { _assertPlainOption, _plainValue } from './plain-value.js';
 
 /**
  * Every pressure reason emitted by the supported adapter. The tuple is the
@@ -49,6 +50,7 @@ const _liveAdmission = function admission(config) {
 			}
 			classes[name] = rule;
 		} else if (typeof rule === 'function') {
+			_assertPlainOption(rule, "live.admission: the rule of class '" + name + "'", 'Decide from the pressure snapshot it is given.');
 			classes[name] = rule;
 		} else {
 			throw new Error(
@@ -88,7 +90,8 @@ export function _shouldShed(platform, className) {
 	}
 	const snapshot = platform && platform.pressure;
 	if (!snapshot) return false;
-	if (typeof rule === 'function') return !!rule(snapshot);
+	// A promise is truthy whatever it resolves to.
+	if (typeof rule === 'function') return !!_plainValue(rule(snapshot), `live.admission: the rule of class '${className}'`);
 	return rule.includes(snapshot.reason);
 }
 

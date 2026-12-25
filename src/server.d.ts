@@ -3356,7 +3356,7 @@ export namespace live {
 				rowsAffected: number;
 				surfaces: Record<string, number>;
 				at: number;
-			}) => void;
+			}) => void | Promise<void>;
 		}
 	): Promise<ForgetResult>;
 
@@ -4254,8 +4254,8 @@ export namespace live {
 	function breaker<T extends Function>(
 		options: {
 			breaker: ({ guard: () => void | (() => void); readonly isHealthy?: boolean } | { isOpen: () => boolean }) & {
-				success?: () => void;
-				failure?: (error: any) => void;
+				success?: () => void | Promise<void>;
+				failure?: (error: any) => void | Promise<void>;
 			};
 			name?: string;
 			fallback?: any;
@@ -4444,7 +4444,7 @@ export interface RoomConfig {
 	topic: (ctx: LiveContext, ...args: any[]) => string | ResolvedTopicName;
 	/** Function that returns initial data for the room. */
 	init: (ctx: LiveContext, ...args: any[]) => any;
-	/** Function that returns presence data for the connecting user. */
+	/** Synchronous function that returns presence data for the connecting user. */
 	presence?: (ctx: LiveContext) => any;
 	/** Enable cursor tracking. Pass `true` or `{ throttle: ms }`. */
 	cursors?: boolean | { throttle?: number };
@@ -4472,7 +4472,7 @@ export interface RoomConfig {
 	 * Per-room metadata for a lobby browser, resolved once when a room opens
 	 * (its first subscriber arrives). Providing it opts the room into
 	 * enumeration, so the generated `<export>.rooms()` lists the active rooms,
-	 * each `{ args, count, meta }`. Receives the room-identifying args. A throwing
+	 * each `{ args, count, meta }`. Receives the room-identifying args and must be synchronous. A throwing
 	 * `meta` never blocks the room (the room still appears, with empty meta).
 	 */
 	meta?: (...args: any[]) => any;
@@ -4648,7 +4648,7 @@ export interface MultiplayerConfig {
 	topic: (ctx: LiveContext, ...args: any[]) => string | ResolvedTopicName;
 	/** Initial data for the room's data stream. Defaults to an empty list. */
 	init?: (ctx: LiveContext, ...args: any[]) => any;
-	/** Presence payload for the connecting user. Drives the roster. */
+	/** Presence payload for the connecting user, returned synchronously. Drives the roster. */
 	presence?: (ctx: LiveContext) => any;
 	/** Enable cursor tracking. Pass `true` or `{ throttle: ms }`. */
 	cursors?: boolean | { throttle?: number };
@@ -5250,7 +5250,7 @@ export interface SmoothHitTestConfig {
 	teleportThreshold?: number;
 	/**
 	 * Optional latency observations when a render timestamp is available.
-	 * Missing echoes use only the capped interpolation delay and a throwing hook never affects the shot. Off by default.
+	 * Missing echoes use only the capped interpolation delay and a throwing or rejecting hook never affects the shot. Off by default.
 	 */
 	detectionHook?: (info: {
 		identity: string;
@@ -5261,7 +5261,7 @@ export interface SmoothHitTestConfig {
 		divergence: number;
 		/** No usable server timestamp was echoed for this sample. */
 		ackMissing: boolean;
-	}) => void;
+	}) => void | Promise<void>;
 	/**
 	 * Opt-in, off by default. A graded benefit-of-the-doubt for a defender that broke
 	 * line of sight to the shooter in flight: a candidate visible to the shooter at the
@@ -6680,7 +6680,7 @@ export function resumeForgetJobs(opts?: {
 		rowsAffected: number;
 		surfaces: Record<string, number>;
 		at: number;
-	}) => void;
+	}) => void | Promise<void>;
 }): Promise<{
 	total: number;
 	completed: number;

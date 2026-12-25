@@ -1,6 +1,6 @@
 # Aggregates
 
-Real-time incremental aggregations. Reducers run on each event, maintaining O(1) state.
+Real-time incremental aggregations. Reducers run on each event, maintaining O(1) state. They must be synchronous: load what they need before you publish the event.
 
 ```js
 // src/live/stats.js
@@ -102,7 +102,7 @@ Erase durable snapshots and source rows through your store and coordinate all wo
 
 Use `privacy.strategy` to choose between a contributor threshold, keyed noise or both. These controls do not guarantee differential privacy.
 
-**k-anonymity** applies to `'suppress'` and `'hybrid'`. Supply `contributor(data)` to identify contributors. A window needs at least `k` distinct contributors before it can publish its current value.
+**k-anonymity** applies to `'suppress'` and `'hybrid'`. Supply `contributor(data)` to identify contributors. It must be synchronous and return a stable id: a string, a number, or an id object, which counts by its text or its bytes. An async function is refused at declaration. A promise, and an object without a text of its own, is not counted, so the output stays held. A window needs at least `k` distinct contributors before it can publish its current value.
 
 Below that threshold, even new subscribers see the last published value. Sending `null` or a marker would reveal that the cohort had fallen below `k`.
 

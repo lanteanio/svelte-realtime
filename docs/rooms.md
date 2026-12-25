@@ -209,7 +209,7 @@ How it behaves:
 - **This is the lobby occupancy read.** A room that is missing from the view has no subscribers (or, with a predicate, is hidden from this caller), so show it as 0. `count` counts connections subscribed to the room's data stream, so two tabs of one user count twice.
 
   It carries no identities, which makes it safe to show to anyone who can see the room; to see who is in a room, join it and read its `presence`. The extensions `createPresence()` store is a separate registry: its `count(topic)` and `list(topic)` do not see `live.room` presence or membership and report 0 for a room with players in it.
-- **Room details.** Opening the room runs `meta(args)`. The result is frozen, so use it for details like name, map and cap. If `meta` throws, the room still opens with empty metadata. Put changing values in the room's data stream.
+- **Room details.** Opening the room runs `meta(args)`. The result is frozen, so use it for details like name, map and cap. `meta` must be synchronous. If it throws or returns a promise, the room still opens with empty metadata. Put changing values in the room's data stream.
 - **Off by default.** Omitting both `meta` and `enumerable` skips the registry and enumeration stream.
 
 

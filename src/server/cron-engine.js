@@ -15,6 +15,7 @@ import { _requireClusterGenerationStore, _refreshAggregateTopology } from './agg
 import { _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
+import { _assertPlainOption, _plainValue } from './plain-value.js';
 
 /** @type {ReturnType<typeof setTimeout> | null} */
 let _cronInterval = null;
@@ -321,6 +322,7 @@ export function configureCron(config) {
 		} else if (typeof config.leader !== 'function') {
 			throw new Error('[svelte-realtime] configureCron: leader must be a function or null');
 		} else {
+			_assertPlainOption(config.leader, 'configureCron: leader', 'Keep the lease up to date in the background and return its cached state.');
 			_requireClusterGenerationStore('cron-leader');
 			state.cronLeader = config.leader;
 		}
@@ -526,7 +528,8 @@ export async function _tickCron(_at, epoch) {
 	if (leader !== null) {
 		let leaderFailed = false;
 		try {
-			isLeader = leader();
+			// A promise is truthy whatever it resolves to.
+			isLeader = _plainValue(leader(), 'leader');
 		} catch (err) {
 			isLeader = false;
 			leaderFailed = true;

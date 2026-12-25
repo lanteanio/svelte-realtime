@@ -91,7 +91,7 @@ export function _getAuthenticatedId(ctx) {
  * @param {any} id
  * @returns {string | null}
  */
-function _scalarId(id) {
+export function _scalarId(id) {
 	if (typeof id === 'number') return Number.isFinite(id) ? String(id) : null;
 	if (typeof id === 'bigint') return String(id);
 	if (typeof id === 'string') return id.length > 0 ? id : null;

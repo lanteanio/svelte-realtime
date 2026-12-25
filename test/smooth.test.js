@@ -4832,6 +4832,34 @@ describe('live.smooth lag-compensated shoot', () => {
 		expect(rt.calls.inject).toEqual([{ key: 'u2', cmd: { damage: 25 } }]);
 	});
 
+	it('an async detectionHook that rejects never breaks the shot and leaves no unhandled rejection', async () => {
+		// A plain function: a vi.fn() mock observes the promise it returns.
+		let calls = 0;
+		const detectionHook = async () => { calls++; throw new Error('detector offline'); };
+		const { name } = hitShape(baseOnHit, { detectionHook });
+		const p = paths(name);
+		const platform = wirePlatform();
+		const ws1 = mockWs({ id: 'u1' });
+		const ws2 = mockWs({ id: 'u2' });
+		await call(ws1, platform, p.sync, ['r1']);
+		await call(ws2, platform, p.sync, ['r1']);
+		await moveTick(platform, ws2, p.cmd, 'u2', { x: 100, y: 0 });
+		const unhandled = [];
+		const note = (err) => unhandled.push(err);
+		process.on('unhandledRejection', note);
+		try {
+			await call(ws1, platform, p.shoot, ['r1', { cmd: { aim: 0 }, rt: Date.now(), ackT: Date.now() }]);
+			expect(rt.calls.inject).toEqual([{ key: 'u2', cmd: { damage: 25 } }]);
+			// Node reports an unhandled rejection only after a real turn of the loop.
+			vi.useRealTimers();
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		} finally {
+			process.off('unhandledRejection', note);
+		}
+		expect(calls).toBe(1);
+		expect(unhandled).toEqual([]);
+	});
+
 	// defenderAllowance (opt-in, off by default): a graded benefit-of-the-doubt for a
 	// defender that broke line of sight to the shooter in flight. The app owns occlusion;
 	// here exposure() reports "in the open" as |y| < 100. A target visible at the rewind
@@ -5549,6 +5577,29 @@ describe('live.smooth forwarded shot (cluster relayShoot / onShoot)', () => {
 		sc.emit.shoot(WT, 'rs', 'B', { cmd: { aim: 0 }, reach: 100, rewindAge: 0, detect: { identity: 'attacker', minUplink: 5, maxUplink: 5, divergence: 0 } });
 		await vi.advanceTimersByTimeAsync(1);
 		expect(seen).toEqual(['rs']); // the authoritative identity wins, never the forged one
+	});
+
+	it('a forwarded shot survives an async detection hook that rejects', async () => {
+		let calls = 0;
+		const { name } = hitShape({ detectionHook: async () => { calls++; throw new Error('detector offline'); } });
+		const sc = scriptedSmoothCluster({ owner: true, instanceId: 'A' });
+		const platform = clusterPlatform(sc);
+		await call(mockWs({ id: 'u2' }), platform, paths(name).sync, ['r1']);
+		sc.emit.sync(WT, 'rs', 'B', 'c1');
+		const unhandled = [];
+		const note = (err) => unhandled.push(err);
+		process.on('unhandledRejection', note);
+		try {
+			sc.emit.shoot(WT, 'rs', 'B', { cmd: { aim: 0 }, reach: 100, rewindAge: 0, detect: { minUplink: 5, maxUplink: 5, divergence: 0 } });
+			await vi.advanceTimersByTimeAsync(1);
+			// Node reports an unhandled rejection only after a real turn of the loop.
+			vi.useRealTimers();
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		} finally {
+			process.off('unhandledRejection', note);
+		}
+		expect(calls).toBe(1);
+		expect(unhandled).toEqual([]);
 	});
 
 	it('the owner drops a forwarded shot from a shooter with no entity here (favor defender)', async () => {

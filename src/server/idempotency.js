@@ -10,6 +10,7 @@ import { _tenantKey, _isTenancyEnabled } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _workOrigin } from './ctx.js';
 import { _currentLock, _runLocked } from './lock-signal.js';
+import { _assertPlainOption, _plainValue } from './plain-value.js';
 import { createHash } from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -989,6 +990,7 @@ const _liveIdempotent = function idempotent(config, fn) {
 	if (cfg.keyFrom !== undefined && typeof cfg.keyFrom !== 'function') {
 		throw new Error('[svelte-realtime] live.idempotent: keyFrom must be a function');
 	}
+	_assertPlainOption(cfg.keyFrom, 'live.idempotent: keyFrom', 'Take the key from the arguments or from ctx.user.');
 	if (cfg.store !== undefined && (cfg.store === null || typeof cfg.store.acquire !== 'function')) {
 		throw new Error('[svelte-realtime] live.idempotent: store must implement acquire(key, ttlSec)');
 	}
@@ -1008,7 +1010,7 @@ const _liveIdempotent = function idempotent(config, fn) {
 	const customStore = cfg.store || null;
 
 	const bind = (/** @type {Function} */ target, own = _wrapperState()) => async function idempotentWrapper(ctx, ...args) {
-		const userKey = keyFrom ? keyFrom(ctx, ...args) : ctx._idempotencyKey;
+		const userKey = keyFrom ? _plainValue(keyFrom(ctx, ...args), 'live.idempotent: keyFrom') : ctx._idempotencyKey;
 		if (!userKey) return target(ctx, ...args);
 		// Cap key length at 256 UTF-16 code units. This
 		// keeps the cache key from growing into a per-attacker memory
@@ -1248,6 +1250,8 @@ const _liveLock = function lock(keyOrConfig, fn) {
 		throw new Error('[svelte-realtime] live.lock: first argument must be a key string, key function, or config object');
 	}
 
+	_assertPlainOption(keyFrom, 'live.lock: key', 'Take the key from the arguments or from ctx.user.');
+
 	const refused = !customLock && _multiWorker;
 	// Tell the operator when the file loads, not only when somebody calls.
 	if (refused) _lockFault();
@@ -1255,7 +1259,7 @@ const _liveLock = function lock(keyOrConfig, fn) {
 	const lockOpts = maxWaitMs != null || maxWaitersPerKey != null ? { ...(maxWaitMs != null ? { maxWaitMs } : {}), ...(maxWaitersPerKey != null ? { maxWaitersPerKey } : {}) } : undefined;
 
 	const wrapper = async function lockedWrapper(ctx, ...args) {
-		const rawKey = keyFrom(ctx, ...args);
+		const rawKey = _plainValue(keyFrom(ctx, ...args), 'live.lock: key');
 		if (rawKey == null || rawKey === '') return fn(ctx, ...args);
 		if (typeof rawKey !== 'string') {
 			throw new Error('[svelte-realtime] live.lock: key resolver must return a string (or null/undefined to bypass)');

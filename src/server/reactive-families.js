@@ -14,6 +14,7 @@ import { _assertMergeStrategy, _assertStreamLoaderTransport, _markLayer } from '
 import { _validateLaneLimit, _validateLaneTimeout, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
 import { _validateScope, _sharedTopic, _assertLogicalSharedTopic, _SHARED_TOPIC_NS } from './tenant.js';
 import { LiveError } from './live-error.js';
+import { _assertPlainOption } from './plain-value.js';
 
 // Seam: the flag cell/watcher, window-spec validator, and scoped-loader
 // helpers stay in server.js (shared with live.stream and live.room); the
@@ -445,6 +446,9 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 	}
 	const wireSource = isShared ? _sharedTopic(source) : source;
 	const wireBaseTopic = isShared ? _sharedTopic(topic) : topic;
+	for (const [field, reducer] of Object.entries(reducers || {})) for (const part of ['init', 'reduce', 'combine', 'compute']) {
+		_assertPlainOption(reducer?.[part], `live.aggregate: ${part} of '${field}'`, 'Look values up before you publish the event.');
+	}
 	const debounce = _validateDebounce('live.aggregate()', options?.debounce);
 	const windowsSpec = options?.windows || null;
 	if (options.relayOutput !== undefined && typeof options.relayOutput !== 'boolean') {

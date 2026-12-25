@@ -7,6 +7,8 @@ import { _getIdentityKey, _getAuthenticatedId, _SHARED_ANONYMOUS_KEY } from './i
 import { _tenantKey } from './tenant.js';
 import { _rateLimits } from './state.js';
 import { _RPC_DISCONNECTED } from './rpc-admission.js';
+import { _assertPlainOption, _plainValue } from './plain-value.js';
+import { _IS_DEV } from './env.js';
 
 /** @type {number} */
 let _rateLimitLastSweep = runtimeNow();
@@ -324,9 +326,19 @@ const _liveRateLimit = function rateLimit(config, fn) {
 	const { key: keyFn = _getIdentityKey, name } = config;
 	_assertWrapperName('live.rateLimit', name);
 	if (typeof keyFn !== 'function') throw new TypeError('[svelte-realtime] live.rateLimit: key must be a function');
+	_assertPlainOption(keyFn, 'live.rateLimit: key', 'Look the value up in the upgrade hook and keep it in ctx.user.');
+	let warnedNoKey = false;
 
 	const bind = (/** @type {Function} */ target, own = _wrapperState()) => async function rateLimitedWrapper(ctx, ...args) {
 		const userKey = keyFn(ctx);
+		// A key without a text of its own is the same for every caller.
+		if (userKey == null || typeof userKey === 'object' || typeof userKey === 'function') {
+			if (userKey != null) _refuseKey(userKey);
+			else if (_IS_DEV && !warnedNoKey && keyFn !== _getIdentityKey) {
+				warnedNoKey = true;
+				console.warn('[svelte-realtime] live.rateLimit: key returned ' + userKey + ', so all such callers share one limit. Return a string or a number, such as ctx.user.id.\n  See: https://svti.me/rate-limit');
+			}
+		}
 		// Tenant-scope the bucket so a custom `key` resolver that returns a
 		// tenant-ambiguous value cannot let one tenant spend (or evade) another's
 		// limit. Null tenant -> unchanged. The default identity key is already
@@ -526,6 +538,19 @@ export function _resetRateLimits() {
 	_guestCount = 0;
 	_rateLimitLastSweep = runtimeNow();
 	_lastPressureSweep = -Infinity;
+}
+
+/**
+ * Refuse a key that every caller would share: a promise, a function, or an
+ * object whose text is the default one. Arrays and id objects with a text of
+ * their own pass.
+ * @param {any} key
+ */
+function _refuseKey(key) {
+	_plainValue(key, 'live.rateLimit: key');
+	let text = '[object ]';
+	if (typeof key === 'object') try { text = String(key); } catch { /* no text of its own */ }
+	if (text.includes('[object ')) throw new TypeError('[svelte-realtime] live.rateLimit: key returned a value without a text of its own, so every caller would share one limit. Return a string or a number, such as ctx.user.id.');
 }
 
 export function installRateLimit(live) {
