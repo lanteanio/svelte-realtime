@@ -3,12 +3,14 @@
 // and rendered in a Node process of their own, because one mistake here is an
 // unhandled rejection that ends the server.
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { compile } from 'svelte/compiler';
+import { build } from 'vite';
+import realtime from '../src/vite.js';
 import { _generateSsrStubs } from '../src/vite/codegen-ssr.js';
 import { _generateServerCalls, _serverVariant } from '../src/vite/codegen-server-calls.js';
 import { SERVER_CALLS_PUBLIC_ID } from '../src/vite/constants.js';
@@ -145,6 +147,39 @@ describe('a live function in server code', () => {
 	}, 30_000);
 });
 
+it('names a live file that imports a live function through $live, at the build and at the call', async () => {
+	const app = join(root, 'app');
+	const files = {
+		'orders.js': LIVE,
+		'admin/shop.js': `import { live } from 'svelte-realtime/server';
+import { feed, LIMIT, list as rows, aLive } from '$live/orders';
+import { call } from '../orders.js';
+// import { refuse } from '$live/orders';
+export const limited = live.rateLimit({ points: LIMIT, window: 1000 }, rows);
+export const direct = live(aLive);
+export const byPath = live.rateLimit({ points: 5, window: 1000 }, call);
+export const all = live(async (ctx) => feed.load(ctx.platform));
+`
+	};
+	for (const [name, text] of Object.entries(files)) {
+		mkdirSync(join(app, 'src/live/admin'), { recursive: true });
+		writeFileSync(join(app, 'src/live', name), text);
+	}
+	writeFileSync(join(app, 'src/hooks.ws.js'), "export { message } from 'svelte-realtime/server';\n");
+	const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+	let lines;
+	try {
+		await build({ root: app, configFile: false, logLevel: 'silent', plugins: [realtime({ typedImports: false, devtools: false })], build: { ssr: true } });
+		lines = warn.mock.calls.map(([line]) => String(line)).filter((line) => line.includes('imports'));
+	} finally { warn.mockRestore(); }
+	expect(lines).toHaveLength(1);
+	expect(lines[0]).toContain("src/live/admin/shop.js imports 'aLive', 'list' from '$live/orders'");
+	expect(lines[0]).toContain("Import it by its path: '../orders.js'");
+
+	const { stderr } = node('live', false, {}, 'await x.list().catch(() => {});', 'live');
+	expect(stderr).toMatch(/'x\/list' was called on the server.*In another live file, import it by its path/);
+});
+
 it.each([
 	['C:/app/src/routes/+page.svelte', '?component'],
 	['/app/src/routes/+page.svelte?svelte&type=script', '?component'],
@@ -155,7 +190,8 @@ it.each([
 	['C:\\app\\src\\hooks.server.js', '?server'],
 	['/app/src/routes/list.remote.js', '?server'],
 	['/app/src/lib/server/orders.js', '?server'],
-	['/app/src/live/orders.js', '?server'],
+	['/app/src/live/orders.js', '?live'],
+	['/app/src/live/admin/orders.server.js', '?live'],
 	['/app/src/hooks.ws.ts', '?server'],
 	['/app/src/lib/hooks.js', ''],
 	['/app/src/hooks.svelte.js', ''],

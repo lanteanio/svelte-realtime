@@ -7,7 +7,9 @@ import { VIRTUAL_PREFIX, REGISTRY_ID, REGISTRY_PUBLIC_ID, DEVTOOLS_ID, DEVTOOLS_
 import { _fileCache, _codeCache, _warnedExports, _readCached, _readChangedSource } from './source-cache.js';
 import { _writeTypeDeclarations } from './codegen-types.js';
 import { _checkHooksFile, _buildTopicsRegistry, _generateRegistry, _resolveFile } from './codegen-registry.js';
-import { _generateSsrStubs } from './codegen-ssr.js';
+import { _callNames, _generateSsrStubs } from './codegen-ssr.js';
+import { _findInCode } from './scanner.js';
+import { _liveSource } from './extract-options.js';
 import { _generateServerCalls, _serverVariant, KIT_SERVER, SERVER_VARIANTS } from './codegen-server-calls.js';
 import { _generateClientStubs } from './codegen-client.js';
 import { _reportUnreadExports } from './unread-exports.js';
@@ -527,6 +529,7 @@ export default function svelteRealtime(options) {
 				// A test mocks the module under the id that it has for the test
 				// file, so under Vitest every importer gets that one.
 				const variant = ssr && !testing ? _serverVariant(importer, resolve(root, 'src').split(sep).join('/'), liveDir.split(sep).join('/')) : '';
+				if (file && variant === '?live') warnLiveImport(importer.split('?')[0], id, file);
 				if (file) return VIRTUAL_PREFIX + relative(liveDir, file).split(sep).join('/').replace(/\.(?:[jt]s|mjs)$/, '') + variant;
 				return VIRTUAL_PREFIX + modulePath + variant;
 			}
@@ -889,6 +892,30 @@ export default function svelteRealtime(options) {
 			});
 		}
 	};
+
+	/**
+	 * Name the live functions that a live file imports through `$live/...`.
+	 * They refuse every call there, also behind a wrapper such as
+	 * live.rateLimit(), so its callers would only see INTERNAL_ERROR.
+	 * @param {string} importer @param {string} specifier @param {string} file
+	 */
+	function warnLiveImport(importer, specifier, file) {
+		/** @type {string[]} */
+		let imported;
+		try {
+			const from = specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+			imported = _findInCode(new RegExp(`\\b(?:import|export)\\s*(?:\\w+\\s*,\\s*)?\\{([^}]*)\\}\\s*from\\s*['"]${from}['"]`, 'g'), _readCached(importer))
+				.filter(({ code }) => code).flatMap(({ text }) => text.slice(text.indexOf('{') + 1, text.indexOf('}')).split(',').map(name => name.trim().split(/\s+as\s+/)[0]));
+		} catch { return; }
+		const calls = _callNames(_liveSource(_readCached(file), dir + '/' + relative(liveDir, file).split(sep).join('/').replace(/\.[jt]s$/, '')).scan);
+		const names = calls.filter(name => imported.includes(name));
+		const key = 'live-import\0' + importer + '\0' + specifier + '\0' + names;
+		if (names.length === 0 || _warnedExports.has(key)) return;
+		_warnedExports.add(key);
+		const below = relative(resolve(importer, '..'), file).split(sep).join('/');
+		const path = below.startsWith('.') ? below : './' + below;
+		console.warn(`[svelte-realtime] ${relative(root, importer).split(sep).join('/')} imports ${names.map(name => `'${name}'`).join(', ')} from '${specifier}'. A live function refuses every call there, also behind a wrapper such as live.rateLimit(). Import it by its path: '${path}'. The _guard of that file does not run then.\n  See: https://svti.me/ssr`);
+	}
 
 	/**
 	 * Reload the server handlers for one write of a live file, unless an

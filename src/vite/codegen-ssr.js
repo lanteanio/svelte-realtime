@@ -23,13 +23,23 @@ function _refusedCalls(names, pathOf, from) {
 }
 
 /**
+ * The exports of a live file that are callable stubs in the browser.
+ * @param {string} scan - from _liveSource
+ */
+export function _callNames(scan) {
+	const names = (/** @type {RegExp[]} */ patterns) => patterns.flatMap(re => [...scan.matchAll(re)].map(match => match[1]));
+	const streams = new Set(names([STREAM_EXPORT_RE, CHANNEL_EXPORT_RE, DERIVED_EXPORT_RE, FLAG_EXPORT_RE, AGGREGATE_EXPORT_RE]));
+	return [...new Set(names([...RPC_EXPORT_PATTERNS, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE]))].filter(name => !streams.has(name));
+}
+
+/**
  * Generate SSR stubs for a live module.
  * Re-exports everything from the real module, adds .load() wrappers for streams
  * and refuses calls of live functions.
  * @param {string} filePath
  * @param {string} modulePath
  * @param {string} [dir] - the live directory, for messages
- * @param {string} [from] - who imports the module: 'component', 'server', 'test' under Vitest or '' when unknown
+ * @param {string} [from] - who imports the module: 'component', 'server', 'live' for another live file, 'test' under Vitest or '' when unknown
  * @returns {string}
  */
 export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', from = '') {
@@ -146,15 +156,7 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', from =
 	const safePath = JSON.stringify(normalized);
 	const safeModulePath = (name) => JSON.stringify(modulePath + '/' + name);
 
-	/** @type {string[]} */
-	const calls = [];
-	for (const re of [...RPC_EXPORT_PATTERNS, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE]) {
-		re.lastIndex = 0;
-		while ((match = re.exec(scan)) !== null) {
-			if (!calls.includes(match[1]) && !storeNames.includes(match[1])) calls.push(match[1]);
-		}
-	}
-	const refused = _refusedCalls(calls, safeModulePath, from);
+	const refused = _refusedCalls(_callNames(scan), safeModulePath, from);
 
 	// If no store-like / room / multiplayer / smooth / doc / windowed-aggregate exports, simple re-export
 	if (storeNames.length === 0 && rooms.length === 0 && multiplayers.length === 0 && smooths.length === 0 && docs.length === 0 && windowedAggregates.length === 0) {

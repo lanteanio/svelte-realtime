@@ -27,8 +27,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Compatibility:** Without it `ownerOnly` actions answer `FORBIDDEN` and `ctx.owner()` is `null`. Nothing changes with one worker or with `platform.redis`.
   - **Detail:** [Room ownership](docs/rooms.md#room-ownership-owner-true).
 - **Breaking: live functions called on the server.** A function imported from `$live/...` no longer runs in server code, where it ran without `upgrade()`, middleware and `_guard`.
-  - **Affects:** Applications that call one in a `load`, form action, endpoint, hook or component during the server render, and tests that import a handler from `$live/...`.
-  - **Action:** Move the call to the browser, read a stream with `.load()`, or share a function from `src/lib/server`. In tests, import the live file by its path or replace it with `vi.mock('$live/...')`.
+  - **Affects:** Applications that call one in a `load`, form action, endpoint, hook or component during the server render, live files that import a live function of another one, and tests that import a handler from `$live/...`.
+  - **Action:** Move the call to the browser, read a stream with `.load()`, or share a function from `src/lib/server`. In a live file, import the other file by its path, such as `./orders.js`; the build names these imports. In tests, import the live file by its path or replace it with `vi.mock('$live/...')`.
   - **Requires:** No configuration changes.
   - **Compatibility:** In a `load`, action, endpoint or hook the call rejects, and a rejection that nobody handles ends the server. In a component it gets no answer on the server. Calls from the browser and `.load()` work as before.
   - **Detail:** [Live functions called on the server](docs/0.6-upgrade.md#live-functions-called-on-the-server).
