@@ -80,3 +80,5 @@ On `SIGTERM` or `SIGINT`, the primary stops accepting connections and signals al
 `ctx.publish()` relays across workers when given `{ seq: false }` (or explicit external ordering) and across separate processes with [Redis](redis.md). For targeted messaging, prefer `publish()` with a user-specific topic over `sendTo()`.
 
 Each worker keeps its own list of room members. Set [`platform.redis`](redis.md#share-room-lists-between-instances) so `live.room` and `live.multiplayer` show one list, even on a single machine with several workers.
+
+A room host (`owner: true`) needs that shared list. With several workers and no `platform.redis`, no room has a host and `ownerOnly` actions answer `FORBIDDEN`; each worker logs the reason once. See [room ownership](rooms.md#room-ownership-owner-true).

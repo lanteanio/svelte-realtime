@@ -63,10 +63,10 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		code: null,
 		event: 'deployment.capability.missing',
 		messagePrefix: '[svelte-realtime] Required server capability is unavailable.',
-		cause: 'A framework operation needs an adapter plugin, authority or coordinator method, or an active server platform. The message names the missing capability and the reason field identifies the configuration.',
-		consequence: 'The operation fails with its existing typed response (INTERNAL, UNAVAILABLE for clustered document validation without admissionStore, or VALIDATION for live.push({ topic }) without requestTopic; fire-and-forget live.notify({ topic }) resolves without delivering). The server reports each configuration reason once per loaded runtime.',
+		cause: 'A framework operation needs an adapter plugin, authority or coordinator method, an active server platform, or a store that several workers share. The message names the missing capability and the reason field identifies the configuration.',
+		consequence: 'The operation fails with its existing typed response (INTERNAL, UNAVAILABLE for clustered document validation without admissionStore, or VALIDATION for live.push({ topic }) without requestTopic; fire-and-forget live.notify({ topic }) resolves without delivering). A room with owner: true on several I/O workers without platform.redis has no host, and its ownerOnly actions answer FORBIDDEN. The server reports each configuration reason once per loaded runtime.',
 		automaticRecovery: 'The operation can succeed after the required capability is installed or initialized. Restart the server to load a replacement dependency or authority factory.',
-		nextAction: 'Clustered document validation requires admissionStore instead of persist. For other capabilities, follow the message to install the supported adapter or coordinator, or to initialize the server platform before publishing or pushing.',
+		nextAction: 'Clustered document validation requires admissionStore instead of persist. For a room host on several workers, set platform.redis. For other capabilities, follow the message to install the supported adapter or coordinator, or to initialize the server platform before publishing or pushing.',
 		sources: Object.freeze(['src/server/deployment-error.js']),
 		anchor: 'realtime-err-deployment-capability',
 		help: 'docs/errors.md#realtime-err-deployment-capability'

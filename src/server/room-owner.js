@@ -1,5 +1,8 @@
 // @ts-check
+import { workerData } from 'node:worker_threads';
 import { _roomHashStore, _OWNER_KEY_PREFIX } from './room-redis.js';
+import { LiveError } from './live-error.js';
+import { reportDeploymentFault } from './deployment-error.js';
 import { _stripTenantTopic, _isSharedTopic, _stripSharedTopic } from './tenant.js';
 import {
 	_registerRoomInstanceOps, _instTrackMemberAcquire, _instTrackMemberRelease,
@@ -326,6 +329,13 @@ export function _resetOwnerClaimsForTests() {
  */
 const _ownerRooms = new Map();
 
+// The local map knows only the members whose sockets this thread holds. With
+// several I/O workers the members of one room are spread over threads, and
+// each thread would name the first member it meets as host. An adapter that
+// does not report the I/O workers on their own reports all its workers.
+const _ioWorkers = Number.isInteger(workerData?.ioWorkers) ? workerData.ioWorkers : workerData?.totalWorkers;
+const _severalIoWorkers = Number.isInteger(_ioWorkers) && _ioWorkers > 1;
+
 /** Reset all owner state (tests only). @internal */
 export function _resetOwnerForTests() {
 	_ownerRooms.clear();
@@ -509,6 +519,14 @@ async function _runOwnerScript(redis, script, hKey, argv, strict = false) {
  * @returns {Promise<{ owner: string | null, previous: string | null, reason: string, _hook: Function | null } | null>}
  */
 export async function _ownerOnJoin(platform, topic, key, hook) {
+	const store = _roomHashStore(platform);
+	// Without a store that all workers share, no worker can know the one host
+	// of a room. Nobody becomes host then, so an owner-only action is refused
+	// for everybody instead of running for one member per worker.
+	if (!store && _severalIoWorkers) {
+		reportDeploymentFault('room-owner-workers', new LiveError('UNAVAILABLE', 'live.room({ owner: true }) needs platform.redis when the server runs several I/O workers (CLUSTER_WORKERS). Each worker would otherwise name a host of its own. Until platform.redis is set no room has a host and ownerOnly actions answer FORBIDDEN.'));
+		return null;
+	}
 	let entry = _ownerRooms.get(topic);
 	if (!entry) {
 		entry = { owner: null, seq: 0, members: new Map(), hook: hook || null };
@@ -516,7 +534,6 @@ export async function _ownerOnJoin(platform, topic, key, hook) {
 	} else if (hook && !entry.hook) {
 		entry.hook = hook;
 	}
-	const store = _roomHashStore(platform);
 	if (store) {
 		entry.members.set(key, (entry.members.get(key) || 0) + 1);
 		const raw = await _runOwnerScript(store.redis, _OWNER_JOIN_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [key, String(_OWNER_TTL_SEC)]);
