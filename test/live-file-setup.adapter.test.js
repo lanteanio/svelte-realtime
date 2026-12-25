@@ -132,7 +132,10 @@ describe('a login check in a live file of a built app', () => {
 			for (let i = 0; i < 2; i++) expect(await client.call('orders/list')).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
 			expect(await client.call('orders/feed', { stream: true })).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
 		}
-		expect(warnings.filter((line) => line.includes('Every call is refused, because its check is missing'))).toHaveLength(1);
+		const refusal = warnings.filter((line) => line.includes('Every call is refused, because its check is missing'));
+		expect(refusal).toEqual([expect.stringMatching(/"path":"account"/)]);
+		expect(refusal[0]).toContain('no DATABASE_URL');
+		expect(refusal[0]).toContain('a call loaded it before init had finished');
 	});
 
 	it('says once that a check came too late when an imported file registers it', async () => {
