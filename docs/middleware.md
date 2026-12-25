@@ -41,6 +41,8 @@ When no middleware is registered, the chain adds no overhead.
 
 A file in `src/live` that calls `live.middleware()` loads before the first call is answered, and every call waits for it. If it fails to load, its check would be missing, so every call is refused with `UNAVAILABLE` until you fix it and restart the server. The log names the file and the reason. A call or a sharded Redis bus can load it before your `init` hook has finished, so such a file must not use at its top what `init` prepares. The Vite plugin reads the text of the live file. It does not see the call in a file that the live file imports: that middleware is missing until the live file is loaded, and the log warns once. A live file that has no exports and only imports the middleware is never loaded, without a warning: import the middleware in `src/hooks.ws.js`.
 
+The order between several such files is not fixed, because each one registers its middleware when it has finished loading. What `src/hooks.ws.js` registers at its top runs first. Where the order matters, for example when one middleware reads what another has put on `ctx`, register them all there, in that order.
+
 To keep context local to a request, run `next` inside an `AsyncLocalStorage`
 store. The module guard, `beforeExecute` and the handler can all read that
 store across awaits, even as calls from two sockets interleave.
