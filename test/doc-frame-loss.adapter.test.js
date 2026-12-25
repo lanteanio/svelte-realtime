@@ -25,6 +25,9 @@ const { __rpc, status } = await import('../src/client.js');
 const SHIPPED_RUNE_PATH = resolve(import.meta.dirname, '../src/client-doc.svelte.js');
 const CLIENT_REACTIVITY = resolve(import.meta.dirname, '../node_modules/svelte/src/reactivity/index-client.js');
 const runeProbeRoot = resolve(import.meta.dirname, '__doc_frame_loss_rune__');
+// A channel that sends a large upload in parts syncs once before it gives up an
+// edit, so that all edits before it arrive.
+const asksFirst = existsSync(resolve(import.meta.dirname, '../node_modules/svelte-adapter-uws/src/plugins/crdt/parts.js')) ? 1 : 0;
 
 /** Compile the shipped document runes for the browser and import them. */
 async function loadDocRunes() {
@@ -318,7 +321,7 @@ describe('document authority byte budgets', () => {
 		expect(view.toJSON()).toEqual({ accepted: 'first' });
 		expect(editCount()).toBe(accepted);
 		expect(lossy.link.sockets.length).toBe(sockets + (offline ? 1 : 0));
-		expect(synced()).toBe(offline ? 3 : 2);
+		expect(synced()).toBe(offline ? 3 : 2 + asksFirst);
 		view.set('later', true);
 		expect(editCount()).toBe(accepted + 1);
 		const final = await sync([], 2);
@@ -395,7 +398,7 @@ describe('document authority byte budgets', () => {
 		// An extra sync as a barrier would hold a second mount and hide
 		// loss of the server replica when the original channel closes.
 		view.set('draft', 'x'.repeat(400 * 1024));
-		await until(() => view.lastRefusal?.code === 'UPDATE_TOO_LARGE' && view.synced && synced() === 2, 'replacement after a 400 KiB edit');
+		await until(() => view.lastRefusal?.code === 'UPDATE_TOO_LARGE' && view.synced && synced() === 2 + asksFirst, 'replacement after a 400 KiB edit');
 		expect(view.lastRefusal.params.limit).toBe(262144);
 		expect(view.lastRefusal.params.actual).toBeGreaterThan(400 * 1024);
 		expect(view.toJSON()).toEqual({ accepted: 'first' });
@@ -436,7 +439,7 @@ describe('document authority byte budgets', () => {
 
 		view.set('later', 1);
 		await sleep(35);
-		expect(synced()).toBe(3);
+		expect(synced()).toBe(3 + asksFirst);
 		expect(view.toJSON()).toEqual({ committed, later: 1 });
 	});
 

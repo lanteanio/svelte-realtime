@@ -864,9 +864,10 @@ export function _acquireDoc(cacheKey, kind, makeChannel, status) {
 		entry.refs--;
 		if (entry.refs > 0) return;
 		if (_docCache.get(cacheKey) === entry) _docCache.delete(cacheKey);
-		const channel = entry.shared.channel;
+		// The channel sends what is left of an upload in parts. The shared
+		// document lets nothing through any more once it is destroyed.
+		try { entry.shared.channel.destroy(); } catch { /* never throw out of a component teardown */ }
 		entry.shared.destroy();
-		try { channel.destroy(); } catch { /* never throw out of a component teardown */ }
 	};
 	if (kind === 'map') return new DocMap(entry.shared, 'root', release);
 	if (kind === 'array') return new DocList(entry.shared, 'root', release);

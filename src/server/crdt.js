@@ -176,7 +176,8 @@ export const _crdtDecls = new Map();
  * `mounts` is the set of live mount ids (several client stores on one
  * connection can resolve to one document); the slot holds exactly one
  * authority reference and one subscription until the LAST mount closes.
- * @type {WeakMap<any, Map<string, { rec: any, name: string, generation: { refs: number }, mounts: Set<number>, resyncing?: Set<number>, refused?: Map<number, LiveError>, early?: Map<number, number> }>>}
+ * `deciding` holds the decision on the last edit that each mount has queued.
+ * @type {WeakMap<any, Map<string, { rec: any, name: string, generation: { refs: number }, mounts: Set<number>, resyncing?: Set<number>, refused?: Map<number, LiveError>, early?: Map<number, number>, deciding?: Map<number, Promise<void>> }>>}
  */
 const _crdtWsDocs = new WeakMap();
 /** @typedef {{ count: number, current: number, version: number, config: any }} CrdtSyncReservation */
@@ -1123,16 +1124,19 @@ function _refuseDocUpdate(ctx, rec, name, mountId, error) {
  * queued and a burst never waits for call permits.
  * @param {any} ctx @param {any} rec @param {string} name
  * @param {Uint8Array | number[]} bytes @param {unknown} mountId @param {object} owner
+ * @param {{ deciding?: Map<number, Promise<void>> } | null | undefined} held what this connection holds of the document
  */
-function _queueDocUpdate(ctx, rec, name, bytes, mountId, owner) {
+function _queueDocUpdate(ctx, rec, name, bytes, mountId, owner, held) {
 	const { ws, platform } = ctx;
 	const waiter = ctx[CALL_ONE_WAY] ? null : Promise.withResolvers();
+	const { promise, resolve } = Promise.withResolvers();
 	const edit = {
-		bytes, ctx, owner, mountId, allowed: null, decision: waiter?.promise,
+		bytes, ctx, owner, mountId, allowed: null, decision: waiter?.promise, decided: resolve,
 		/** @param {any} error @param {boolean} again */
 		settle(error, again) {
 			if (error !== null) _notifyDocRefusal(ws, platform, rec, name, mountId, error, again);
 			if (waiter) error === null ? waiter.resolve(undefined) : waiter.reject(error);
+			resolve();
 		}
 	};
 	// The caller awaits the decision only after its guard allowed the edit.
@@ -1144,12 +1148,14 @@ function _queueDocUpdate(ctx, rec, name, bytes, mountId, owner) {
 		_notifyDocRefusal(ws, platform, rec, name, mountId, /** @type {LiveError} */ (error), true);
 		throw error;
 	}
+	if (held && typeof mountId === 'number') (held.deciding ??= new Map()).set(mountId, promise);
 	return edit;
 }
 
 /** @param {any} ctx @param {any} rec @param {string} name @param {any} edit @param {LiveError} error @param {boolean} again */
 function _dropDocEdit(ctx, rec, name, edit, error, again) {
 	decideDocEdit(rec, name, edit, false);
+	edit.decided();
 	_notifyDocRefusal(ctx.ws, ctx.platform, rec, name, edit.mountId, error, again);
 }
 
@@ -1609,6 +1615,13 @@ export function _crdtRegister(kind, config) {
 				}
 			}
 			assertCurrent();
+			// The answer tells the mount which of its edits the document has, so
+			// those it has sent before are decided first.
+			const deciding = heldAtStart?.deciding?.get(mountId);
+			if (deciding) {
+				await deciding;
+				assertCurrent();
+			}
 			if (cfg.admissionStore) {
 				if (ctx.platform?.crdt) _ensureCrdtCluster(ctx.platform.crdt);
 				await refreshDoc(rec, name);
@@ -1680,6 +1693,7 @@ export function _crdtRegister(kind, config) {
 				access,
 				maxUpdateBytes: rec.maxUpdateBytes,
 				maxFrameBytes,
+				maxDocumentBytes: rec.limits.maxDocumentBytes,
 				t: wallEpoch(),
 				syncedAt: syncTime(name),
 				diff: '',
@@ -1869,7 +1883,7 @@ export function _crdtRegister(kind, config) {
 			}
 			// Keep arrival order before a guard can yield. An edit that depends
 			// on this one waits behind it.
-			edit = _queueDocUpdate(ctx, rec, name, bytes, mountId, access);
+			edit = _queueDocUpdate(ctx, rec, name, bytes, mountId, access, held);
 		}
 		/** @type {AbortSignal | undefined} */
 		let signal;
@@ -2017,6 +2031,7 @@ export function _crdtRegister(kind, config) {
 		held.mounts.delete(mountId);
 		held.refused?.delete(mountId);
 		held.early?.delete(mountId);
+		held.deciding?.delete(mountId);
 		// Other stores on this connection still mount the document: keep the
 		// subscription, the authorization, and the reference.
 		if (held.mounts.size > 0) return;
