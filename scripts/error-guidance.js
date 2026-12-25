@@ -86,8 +86,14 @@ export const CODE_GUIDANCE = Object.freeze({
 	IDEMPOTENCY_COMMIT_UNKNOWN: Object.freeze({
 		cause: 'The handler wrapped by `live.idempotent` finished successfully, but the store\'s `commit` threw, so the runtime cannot tell whether the result was recorded.',
 		consequence: 'The call rejects with an IDEMPOTENCY_COMMIT_UNKNOWN LiveError carrying the store error as its cause. The handler\'s side effect may already have happened, and the slot is left for the store to resolve.',
-		automaticRecovery: 'None. The slot is kept on purpose so that a retry cannot run the effect a second time.',
-		nextAction: 'Check whether the effect happened before you retry. Investigate the store failure. A retry with the same key returns the cached result if the commit actually landed.'
+		automaticRecovery: 'None. The claim is not released, so a retry cannot run the handler at once. A durable store lets an unconfirmed claim run out after its claim time (`acquireTtl`, 60 seconds by default); a retry after that runs the handler again unless the commit landed.',
+		nextAction: 'Check whether the effect happened before you retry. Investigate the store failure. A retry with the same key returns the cached result if the commit actually landed. A call that takes longer than the store\'s claim time ends this way too: raise `acquireTtl` above the longest call.'
+	}),
+	IDEMPOTENCY_RESULT_NOT_KEPT: Object.freeze({
+		cause: 'A call repeats an idempotency key whose handler already ran, and the store could not keep the answer of that run: it was larger than the store\'s `maxResultBytes` or has no JSON form, such as a BigInt.',
+		consequence: 'The call rejects with an IDEMPOTENCY_RESULT_NOT_KEPT LiveError (RpcError on the client). The handler does not run again. Only the first call was given the answer, and one without a JSON form cannot be sent to a browser either.',
+		automaticRecovery: 'None. The key answers this way until its entry expires.',
+		nextAction: 'Read the result from your own data instead of the retry. Return a smaller answer from the handler, such as an id or a count, or raise `maxResultBytes` of the store.'
 	}),
 	IDEMPOTENCY_IN_PROGRESS: Object.freeze({
 		cause: 'A call arrives with an idempotency key that a durable store still lists as pending for an earlier request, and that request does not finish within five seconds of polling.',

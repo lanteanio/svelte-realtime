@@ -67,7 +67,7 @@ Wrapper predicates and keys receive `UploadContext`. Use `ctx.abortSignal` to ch
 
 When defining an access predicate separately, give its callback the upload context explicitly, for example `live.access.org<UploadContext>({ from: (_ctx, id) => id })`. Without a surrounding endpoint, TypeScript defaults such callbacks to the RPC context.
 
-With `live.idempotent`, derive a key from the upload arguments using `keyFrom`. Use a new key for each distinct upload. The server compares the JSON arguments on a retry. The file bytes are outside that comparison, so the same key and arguments can return the previous result even if the bytes changed. Include a content digest in the arguments if you need changes to produce a key conflict. Put access checks and rate limits outside `live.idempotent` to apply them on replays too.
+With `live.idempotent`, derive a key from the upload arguments using `keyFrom`. Use a new key for each distinct upload. The server compares the JSON arguments on a retry. The file bytes are outside that comparison, so the same key and arguments can return the previous result even if the bytes changed. Include a content digest in the arguments if you need changes to produce a key conflict. Put access checks and rate limits outside `live.idempotent` to apply them on replays too. With a Redis or PostgreSQL store, set its `acquireTtl` above the longest upload: an upload that takes longer than the claim time (60 seconds by default) can be run a second time by a retry. See [storage and capacity](idempotency.md#storage-and-capacity).
 
 `live.validated` checks the first argument, never the file. The handler does not run when it refuses:
 

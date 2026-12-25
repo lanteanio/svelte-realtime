@@ -21,6 +21,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 const _ENV = '__srk_idem_env';
 const _FP = '__srk_idem_fp';
 const _VAL = '__srk_idem_v';
+// The work is done, but the store could not keep its answer. A version that
+// does not know this mark reads it as a stored value and does not run the
+// handler again either.
+const _DONE = 2;
 
 const _FINGERPRINT_MAX_NODES = 100000;
 const _FINGERPRINT_MAX_BYTES = 16 * 1024 * 1024;
@@ -145,6 +149,30 @@ function _hashStable(root) {
 		}
 	}
 	return hash.digest('hex').slice(0, 32);
+}
+
+/**
+ * Detect the mark of work that is done and whose answer the store could not
+ * keep: strictly `{ _ENV: 2, _FP }`. A handler's own return value is always
+ * stored inside an envelope, so it cannot look like this mark.
+ * @param {any} cached
+ * @returns {boolean}
+ */
+function _isDoneMark(cached) {
+	if (cached === null || typeof cached !== 'object' || Array.isArray(cached)) return false;
+	return cached[_ENV] === _DONE && typeof cached[_FP] === 'string' && Object.keys(cached).length === 2;
+}
+
+/**
+ * Whether a store refused an answer before it wrote anything: it says so with
+ * its error code, or the answer has no JSON form at all. Such a commit is not
+ * ambiguous: nothing was recorded.
+ * @param {any} err @param {unknown} data
+ */
+function _answerRefused(err, data) {
+	if (err?.code === 'IDEMPOTENCY_RESULT_TOO_LARGE') return true;
+	if (!(err instanceof TypeError)) return false;
+	try { return data !== undefined && typeof JSON.stringify(data) !== 'string'; } catch { return true; }
 }
 
 /**
@@ -1030,6 +1058,16 @@ const _liveIdempotent = function idempotent(config, fn) {
 					// masquerade as the envelope on replay.
 					await slot.commit({ [_ENV]: 1, [_FP]: fp, [_VAL]: data });
 				} catch (err) {
+					// A store that refused the answer has recorded nothing, and its
+					// claim runs out after the store's claim time: the next call with
+					// this key would run the handler again. Record under the same claim
+					// that the work is done. This caller still gets its answer.
+					if (_answerRefused(err, data)) {
+						try {
+							await slot.commit({ [_ENV]: _DONE, [_FP]: fp });
+							return data;
+						} catch { /* The claim is gone or the store is down: unknown, as below. */ }
+					}
 					const unknown = new LiveError(
 						'IDEMPOTENCY_COMMIT_UNKNOWN',
 						'the idempotency record could not be confirmed committed after the handler ran; the effect may have applied - reconcile before retrying rather than re-running'
@@ -1044,11 +1082,18 @@ const _liveIdempotent = function idempotent(config, fn) {
 				continue;
 			}
 			const cached = slot.result;
-			if (_isIdempotencyEnvelope(cached)) {
+			const done = _isDoneMark(cached);
+			if (done || _isIdempotencyEnvelope(cached)) {
 				if (/** @type {any} */ (cached)[_FP] !== fp) {
 					throw new LiveError(
 						'IDEMPOTENCY_KEY_REUSED',
 						'idempotency key reused with a different request payload; the same key must always carry the same request'
+					);
+				}
+				if (done) {
+					throw new LiveError(
+						'IDEMPOTENCY_RESULT_NOT_KEPT',
+						'the work for this idempotency key is done, but its answer could not be stored; the handler was not run again'
 					);
 				}
 				return Object.hasOwn(cached, _VAL) ? (/** @type {any} */ (cached))[_VAL] : undefined;
