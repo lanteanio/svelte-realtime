@@ -68,7 +68,10 @@ afterAll(() => removeFixture(root, '__ssr-calls-', resolve('test')));
 /** Run `body` in a Node process that has the generated module as `x`. */
 function node(name, asyncRender, pages, body, from = 'component') {
 	const source = join(root, 'x.js');
-	const generated = _generateSsrStubs(source, 'x', 'src/live', from).replace(JSON.stringify(source.replaceAll('\\', '/')), "'./x.js'").replace(SERVER_CALLS_PUBLIC_ID, './calls.mjs');
+	const generate = (kind) => _generateSsrStubs(source, 'x', 'src/live', kind).replace(JSON.stringify(source.replaceAll('\\', '/')), "'./x.js'")
+		.replace('"$live/x"', "'./shared.mjs'").replace(SERVER_CALLS_PUBLIC_ID, './calls.mjs');
+	const generated = generate(from);
+	writeFileSync(join(root, 'shared.mjs'), generate(''));
 	writeFileSync(join(root, 'calls.mjs'), _generateServerCalls(null));
 	writeFileSync(join(root, name + '-live.mjs'), generated);
 	for (const [page, text] of Object.entries(pages)) {

@@ -27,7 +27,7 @@ export default {
 `,
 	'src/app.html': '<!doctype html><html><head>%sveltekit.head%</head><body>%sveltekit.body%</body></html>',
 	'src/hooks.ws.js': "import { realtime } from 'svelte-realtime/server';\nexport const { init, open, message, close, unsubscribe, shutdown } = realtime();\n",
-	'src/live/orders.js': "import { live } from 'svelte-realtime/server';\nexport const list = live.public(async () => { console.log('HANDLER RAN'); return ['SECRET']; });\n",
+	'src/live/orders.js': "import { live } from 'svelte-realtime/server';\nexport const list = live.public(async () => { console.log('HANDLER RAN'); return ['SECRET']; });\nexport const feed = live.stream('feed', async () => [], { public: true });\n",
 	// A helper that a component and a load share.
 	'src/lib/api.js': `${LIST}\nexport async function first() { await null; return (await list())[0]; }\n`,
 	// A module that makes the call while it is loaded, before any request reaches it.
@@ -42,6 +42,10 @@ export default {
 	'src/routes/load/+page.svelte': 'loaded',
 	'src/routes/load-shared/+page.server.js': "import { first } from '../../lib/api.js';\nexport const load = async () => ({ row: await first() });\n",
 	'src/routes/load-shared/+page.svelte': 'loaded',
+	// A stream is the key of a Map that a component, a load and a helper share.
+	'src/lib/labels.js': "import { feed } from '$live/orders';\nexport const labels = new Map([[feed, 'loaded']]);\n",
+	'src/routes/label/+page.server.js': "import { feed } from '$live/orders';\nimport { labels } from '../../lib/labels.js';\nexport const load = () => ({ text: labels.get(feed).toUpperCase() });\n",
+	'src/routes/label/+page.svelte': "<script>import { feed } from '$live/orders'; import { labels } from '../../lib/labels.js';</script>{labels.get(feed)}",
 	'src/routes/api/+server.js': `${LIST}\nexport const GET = async () => { await null; return new Response((await list())[0]); };\n`
 };
 const ASYNC_APP = {
@@ -90,7 +94,7 @@ describe.each([['without experimental.async', false], ['with experimental.async'
 		};
 		try {
 			await expect.poll(() => visit('/').catch(() => log), { timeout: 30_000, interval: 100 }).toBe('200 home');
-			const cases = { '/then': '200 waiting', '/later': '200 waiting', '/shared': '200 waiting', '/loaded': '200 waiting', '/each': '200 waiting', '/load': '500', '/load-shared': '500', '/api': '500', ...(async ? { '/slow': '200 waiting', '/boundary': '200 waiting' } : {}) };
+			const cases = { '/then': '200 waiting', '/later': '200 waiting', '/shared': '200 waiting', '/loaded': '200 waiting', '/each': '200 waiting', '/label': '200 loaded', '/load': '500', '/load-shared': '500', '/api': '500', ...(async ? { '/slow': '200 waiting', '/boundary': '200 waiting' } : {}) };
 			for (const [path, expected] of Object.entries(cases)) {
 				expect([path, ...await Promise.all([visit(path), visit(path)])], log).toEqual([path, expected, expected]);
 				expect(await visit('/'), log).toBe('200 home');
