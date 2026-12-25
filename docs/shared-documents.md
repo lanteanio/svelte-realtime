@@ -191,15 +191,17 @@ The browser's own undo knows nothing of the edits of others. After one of them i
 
 ### Large uploads
 
-After an outage, or when a user pastes faster than the server decides, the server can lack more than one update may hold. The client then uploads in parts, up to `maxDocumentBytes` in all. It sends one part, asks what the server has and goes on from there, so a part that got lost is sent again and the order stays. What the user types meanwhile goes along.
+After an outage, or when a user pastes faster than the server decides, the server can lack more than one update may hold. The client then uploads in parts, up to `maxDocumentBytes` in all. It sends one part, asks what the server has and goes on from there, so a part that got lost is sent again and the order stays. If something in front of the document, such as your own limiter, keeps refusing a part, the client sends it again after 1, 2, 4 and up to 30 seconds, and at once after a reconnect. It does not give up. What the user types meanwhile goes along.
 
-- A part is made of whole transactions. `validate`, the store and other people only see the document as the user had it at some time.
+- A part is made of whole transactions. `validate`, the store and other people only see the document as the user had it at some time. The exception is a server that has lost a document that is not stored. It gets it back in parts that follow no transaction, and if `validate` refuses one of them, that part and the rest are gone from the page too.
 - If a part is refused, the parts before it stay. The client discards that part and everything after it, and `lastRefusal` says why.
-- Until all parts are up, the view is `degraded`, or not yet `synced` after a reconnect. Closing or reloading the page in that time loses the rest. Unmounting the component does not: the client sends the rest at once.
+- Until all parts are up, the view is `degraded`, or not yet `synced` after a reconnect. Closing or reloading the page in that time loses the rest. When only the component unmounts, the client sends the rest at once, and the server decides on it as if the view were still there. That does not help before the first answer after a reconnect, and with `validate` or `admissionStore` only for up to 2 MiB.
 
-One transaction above `maxUpdateBytes`, such as a large paste, goes up in several updates as well. It is not atomic then: others can see it arrive in steps, and `validate` checks each step. The user keeps the text that way, and the server checks every update against the same limits. Raise `maxUpdateBytes` if large transactions have to stay whole.
+One transaction above `maxUpdateBytes`, such as a large paste, goes up in several updates as well. It is not atomic then: others see it arrive in steps, and `validate` checks each step. What the transaction deletes goes last. While a large text is replaced, others see the new text grow beside the old one, and if a step is refused, the old one is still there, next to what came before that step. In rich text that others edit at the same time, a few characters next to a cut can keep a format too many. Raise `maxUpdateBytes` if large transactions have to stay whole.
 
-The client discards such a transaction with `UPDATE_TOO_LARGE` before any of it is sent if the document has no room for it, or if a single value in it, such as one large map value, exceeds the limit. Edits before it are kept.
+So `maxUpdateBytes` does not keep a paste small. Check its length in the page before the edit, and use `maxDocumentBytes` or `validate` for what the server must not accept.
+
+The client discards such a transaction with `UPDATE_TOO_LARGE` before any of it is sent if the document has no room for it beside what it replaces, or if a single value in it, such as one large map value, exceeds the limit. Edits before it are kept.
 
 With `svelte-adapter-uws` up to 0.6.0-next.99 the client uploads everything as one update and discards all of it above the limit.
 
@@ -209,7 +211,7 @@ Return `{ read, write, comment }` from `guard` for each connection and document.
 
 A refused page gets `UNAUTHENTICATED` without a signed-in user and `FORBIDDEN` with one. This also applies when the guard throws a plain `Error`; throw a `LiveError` to choose code and message. If the check of a write throws a plain `Error`, for example because a database is down, the edit stays on the page and is sent again.
 
-The server checks current permissions at sync and before every inbound write. Keep guards cheap, side-effect free and up to date. A pending write repeats its check after a sync refusal. A superseded mount, declaration or permission invalidates pending checks.
+The server checks current permissions at sync and before every inbound write. Keep guards cheap, side-effect free and up to date. A pending write repeats its check after a sync refusal. A superseded mount, declaration or permission invalidates pending checks. Closing a view does not: the guard still decides on what the view sent before.
 
 The client refreshes displayed access on sync. Disable inputs when `readOnly` is set. Mutators on a read-only mount throw.
 
@@ -237,7 +239,7 @@ Keep temporary information such as presence and cursor positions out of the docu
 
 | Option | Default | Counts |
 | --- | ---: | --- |
-| `maxUpdateBytes` | 256 KiB | One update. When omitted, the default is capped at the document limit. |
+| `maxUpdateBytes` | 256 KiB | One update. A larger edit goes up in several, so this does not keep a paste small. When omitted, the default is capped at the document limit. |
 | `maxDocumentBytes` | 1 MiB | The retained document, including pending edits. |
 
 Set both limits in bytes. The negotiated WebSocket frame limit also applies. On JSON connections, allow for the extra space to encode bytes as numbers.

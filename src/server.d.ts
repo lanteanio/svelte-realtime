@@ -5592,7 +5592,7 @@ export function createRedisDocAdmissionStore(redis: DocRedisClient | { readonly 
 export interface DocConfig {
 	/** Topic name, or a function computing it from context and room args. */
 	topic: string | ((ctx: LiveContext, ...args: any[]) => string | ResolvedTopicName);
-	/** Max bytes in one client update. Positive safe integer. Defaults to min(256 KiB, maxDocumentBytes). Overrides require an adapter with features.documentBudget. */
+	/** Max bytes in one client update. A larger edit goes up in several, so this does not keep a paste small. Positive safe integer. Defaults to min(256 KiB, maxDocumentBytes). Overrides require an adapter with features.documentBudget. */
 	maxUpdateBytes?: number;
 	/** Max retained and pending document bytes. Safe integer >= 2. Defaults to 1 MiB on an adapter with features.documentBudget.
 	 * Enforced per worker. Use admissionStore for an atomic cluster-wide decision. */
