@@ -22,6 +22,7 @@ import { request as httpsRequest } from 'node:https';
 import { lookup as nodeDnsLookup } from 'node:dns';
 import { taggedContextField, topicInput } from './server/topic-input.js';
 import { LiveError } from './server/live-error.js';
+import { _assertPlainOption, _isPromised } from './server/plain-value.js';
 import { LIVE_ERROR_BRAND, hasErrorBrand } from './shared/error-brand.js';
 import { reportDeploymentFault } from './server/deployment-error.js';
 import { emitOperationalEvent } from './shared/diagnostic.js';
@@ -555,7 +556,7 @@ function _checkTopicResult(fn, ctx, args, result, report) {
 	}
 	if (typeof result !== 'string') {
 		throw new LiveError('INVALID_REQUEST',
-			'Topic function must return a string, got ' + (result && typeof result === 'object' && typeof result.then === 'function' ? 'Promise (topic functions must not be async)' : typeof result)
+			'Topic function must return a string, got ' + (_isPromised(result) ? 'Promise (topic functions must not be async)' : typeof result)
 		);
 	}
 	const objectMarker = result.includes('[object Object]');
@@ -2589,6 +2590,7 @@ live.stream = function stream(topic, initFn, options) {
 	if (coalesceBy !== undefined && typeof coalesceBy !== 'function') {
 		throw new Error('[svelte-realtime] live.stream coalesceBy must be a function (data) => key');
 	}
+	_assertPlainOption(coalesceBy, 'live.stream: coalesceBy', 'Put the key on the event before you publish it.');
 	if (classOfService !== undefined && typeof classOfService !== 'string') {
 		throw new Error('[svelte-realtime] live.stream classOfService must be a string naming a class registered via live.admission()');
 	}
@@ -2598,6 +2600,7 @@ live.stream = function stream(topic, initFn, options) {
 	if (transform !== undefined && typeof transform !== 'function') {
 		throw new Error('[svelte-realtime] live.stream transform must be a function (data) => projection');
 	}
+	_assertPlainOption(transform, 'live.stream: transform', 'Look values up in the loader, or before you publish.');
 	if (transformTopic !== undefined && (typeof transformTopic !== 'function' || transformTopic.constructor?.name === 'AsyncFunction' || !transform || typeof topic !== 'function')) {
 		throw new TypeError('[svelte-realtime] live.stream transformTopic requires a synchronous selector, a topic factory and a transform');
 	}

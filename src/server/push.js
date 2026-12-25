@@ -9,6 +9,7 @@ import { state, _closedWs } from './state.js';
 import { _isTenancyEnabled, _resolveTenant } from './tenant.js';
 import { _armWireSubscribe } from './reactive.js';
 import { hasPlatformCapability } from './platform-contract.js';
+import { _assertPlainOption, _plainValue } from './plain-value.js';
 import { _ensureTopicBroadcastWired, _tryTopicBroadcast } from './topic-broadcast.js';
 import { close } from '../server.js';
 
@@ -154,6 +155,7 @@ const _liveConfigurePush = function configurePush(config) {
 		} else if (typeof config.identify !== 'function') {
 			throw new Error('[svelte-realtime] live.configurePush: identify must be a function or null');
 		} else {
+			_assertPlainOption(config.identify, 'live.configurePush: identify', 'Look the id up in the upgrade hook and keep it in the user data.');
 			state.pushIdentify = config.identify;
 		}
 	}
@@ -163,6 +165,7 @@ const _liveConfigurePush = function configurePush(config) {
 		} else if (typeof config.sessionIdentify !== 'function') {
 			throw new Error('[svelte-realtime] live.configurePush: sessionIdentify must be a function or null');
 		} else {
+			_assertPlainOption(config.sessionIdentify, 'live.configurePush: sessionIdentify', 'Look the id up in the upgrade hook and keep it in the user data.');
 			state.pushSessionIdentify = config.sessionIdentify;
 		}
 	}
@@ -198,8 +201,8 @@ export function _openPushConnection(ws, ctx) {
 
 	// Resolve and validate every identity before changing either registry. A
 	// failed session or tenant lookup must not replace a working user route.
-	const userId = _getPushIdentify()(ws);
-	const sessionId = _getPushSessionIdentify()(ws);
+	const userId = _plainValue(_getPushIdentify()(ws), 'live.configurePush: identify');
+	const sessionId = _plainValue(_getPushSessionIdentify()(ws), 'live.configurePush: sessionIdentify');
 	if (userId != null && userId !== '') {
 		const reason = _validIdReason(userId, 'userId');
 		if (reason !== null) {
@@ -312,8 +315,8 @@ export function _purgePushUser(tenantId, userId) {
 // Only for sockets still open after their indexed routes were erased.
 /** @param {any} ws @param {'userId' | 'sessionId' | 'tenantId'} field */
 function readLiveIdentity(ws, field) {
-	if (field === 'userId') return _getPushIdentify()(ws) || null;
-	if (field === 'sessionId') return _getPushSessionIdentify()(ws) || null;
+	if (field === 'userId') return _plainValue(_getPushIdentify()(ws), 'live.configurePush: identify') || null;
+	if (field === 'sessionId') return _plainValue(_getPushSessionIdentify()(ws), 'live.configurePush: sessionIdentify') || null;
 	return _isTenancyEnabled() ? _resolveTenant(ws.getUserData?.()) : null;
 }
 

@@ -23,6 +23,7 @@ import {
 } from './room-instances.js';
 import { _withReplayTopic } from './replay-routing.js';
 import { _bindAlarmCtx } from './alarm.js';
+import { _assertPlainOption, _plainValue } from './plain-value.js';
 import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport } from './stream-declaration.js';
 
 // Reserve optional surfaces too, so enabling one cannot change an action's meaning.
@@ -134,6 +135,8 @@ export const _roomRegister = function room(config) {
 	if (metaFn !== undefined && typeof metaFn !== 'function') {
 		throw new Error('[svelte-realtime] live.room() meta must be a function (args) => ({ ... })\n  See: https://svti.me/rooms');
 	}
+	_assertPlainOption(metaFn, 'live.room: meta', 'Build it from the arguments of the room.');
+	_assertPlainOption(presenceFn, 'live.room: presence', 'Look the value up in the upgrade hook and keep it in ctx.user.');
 	if (enumerableFlag !== undefined && typeof enumerableFlag !== 'boolean' && typeof enumerableFlag !== 'function') {
 		throw new Error('[svelte-realtime] live.room() enumerable must be true, false, or a predicate (ctx, room) => boolean\n  See: https://svti.me/rooms');
 	}
@@ -332,7 +335,7 @@ export const _roomRegister = function room(config) {
 	const _roomMeta = (args) => {
 		if (typeof metaFn !== 'function') return undefined;
 		try {
-			const m = metaFn(...args);
+			const m = _plainValue(metaFn(...args), 'live.room: meta');
 			return m && typeof m === 'object' ? Object.freeze({ ...m }) : m;
 		} catch {
 			return {};
@@ -580,7 +583,7 @@ export const _roomRegister = function room(config) {
 			// to the :presence topic. An owner-only room stores a null payload:
 			// the entry drives membership transitions but never appears in a
 			// roster (the presence list skips null data).
-			const presenceData = presenceFn ? presenceFn(ctx) : null;
+			const presenceData = presenceFn ? _plainValue(presenceFn(ctx), 'live.room: presence') : null;
 			// The member's sends wait on `joining` until the join below is
 			// published (see __isMember): a field update published ahead of it
 			// reaches every client before the entry it belongs to.

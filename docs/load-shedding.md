@@ -45,8 +45,8 @@ If several conditions apply, the first one in this precedence order wins.
 
 The frozen `PRESSURE_REASONS` array lists the same values from least to
 most severe. It defines both the runtime validation rules and the exported
-`live.PressureReason` type. Use a predicate to inspect the full pressure
-snapshot.
+`live.PressureReason` type. Use a synchronous predicate to inspect the full
+pressure snapshot.
 
 `live.admission()` checks your rules at registration. An unknown reason
 throws an error prefixed with `[svelte-realtime]` at startup. Pass `null`

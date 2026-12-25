@@ -32,7 +32,7 @@ import { _getIdentityKey, _getSurfaceIdentityKey, _getAuthenticatedId } from './
 import { _bindAlarmCtx } from './alarm.js';
 import { topicFamily, beginTopicAdmission, endTopicAdmission } from './topic-reservations.js';
 import { _reserveReplayTopic } from './replay-routing.js';
-import { _checkProjectionOwner, _reserveRedactTopic } from './publish-helpers.js';
+import { _checkProjectionOwner, _reserveRedactTopic, _transformRow } from './publish-helpers.js';
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
 import { _stripAnyTenantTopic, _resolveSurfaceTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
@@ -1514,7 +1514,7 @@ function _projectDiff(rows, transform, redact, key = 'id') {
 	for (let i = 0; i < length; i++) {
 		const row = rows[i];
 		const removed = row?._deleted === true;
-		if (transform) projected[i] = transform(row);
+		if (transform) projected[i] = _transformRow(transform, row);
 		if (removed) (deleted ??= []).push({ index: i, id: projected[i]?.[key] });
 	}
 	const data = redact ? redact(projected) : projected;

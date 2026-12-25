@@ -99,7 +99,7 @@ export async function shutdown() {
 }
 ```
 
-Only a worker whose `leader()` returns `true` runs the tick. A job on the elected worker still runs at most once per slot and skips a tick if its previous run is active.
+Only a worker whose `leader()` returns `true` runs the tick. `leader` must answer at once: an async function is refused when it is configured, and a promise counts as a failed check, reported as `cron.leader.failed`. A job on the elected worker still runs at most once per slot and skips a tick if its previous run is active.
 
 - Other workers skip the tick and increment `cron{status:'not-leader'}` when metrics are enabled.
 - If `leader()` throws, that worker skips the tick to avoid duplicate work and reports `cron.leader.failed`.

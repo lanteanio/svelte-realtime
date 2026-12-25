@@ -4422,7 +4422,7 @@ export interface RoomConfig {
 	topic: (ctx: LiveContext, ...args: any[]) => string | ResolvedTopicName;
 	/** Function that returns initial data for the room. */
 	init: (ctx: LiveContext, ...args: any[]) => any;
-	/** Function that returns presence data for the connecting user. */
+	/** Synchronous function that returns presence data for the connecting user. */
 	presence?: (ctx: LiveContext) => any;
 	/** Enable cursor tracking. Pass `true` or `{ throttle: ms }`. */
 	cursors?: boolean | { throttle?: number };
@@ -4450,7 +4450,7 @@ export interface RoomConfig {
 	 * Per-room metadata for a lobby browser, resolved once when a room opens
 	 * (its first subscriber arrives). Providing it opts the room into
 	 * enumeration, so the generated `<export>.rooms()` lists the active rooms,
-	 * each `{ args, count, meta }`. Receives the room-identifying args. A throwing
+	 * each `{ args, count, meta }`. Receives the room-identifying args and must be synchronous. A throwing
 	 * `meta` never blocks the room (the room still appears, with empty meta).
 	 */
 	meta?: (...args: any[]) => any;
@@ -4626,7 +4626,7 @@ export interface MultiplayerConfig {
 	topic: (ctx: LiveContext, ...args: any[]) => string | ResolvedTopicName;
 	/** Initial data for the room's data stream. Defaults to an empty list. */
 	init?: (ctx: LiveContext, ...args: any[]) => any;
-	/** Presence payload for the connecting user. Drives the roster. */
+	/** Presence payload for the connecting user, returned synchronously. Drives the roster. */
 	presence?: (ctx: LiveContext) => any;
 	/** Enable cursor tracking. Pass `true` or `{ throttle: ms }`. */
 	cursors?: boolean | { throttle?: number };

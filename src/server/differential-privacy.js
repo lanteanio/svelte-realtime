@@ -1,6 +1,15 @@
 import { createHmac } from 'node:crypto';
 import { _IS_DEV } from './env.js';
 import { state } from './state.js';
+import { _assertPlainOption, _isPromised } from './plain-value.js';
+import { _scalarId } from './identity.js';
+
+/** An array counts by its text. @param {any[]} id */
+function _arrayId(id) {
+	let text;
+	try { text = String(id); } catch { return null; }
+	return text === '' || text.includes('[object ') ? null : 'a:' + text;
+}
 
 /**
  * Aggregate publication controls: contributor thresholds and keyed noise.
@@ -72,6 +81,7 @@ export function _normalizeAggregatePrivacy(privacy, label) {
 		if (typeof privacy.contributor !== 'function') {
 			throw new Error(`[svelte-realtime] live.aggregate '${label}': privacy.contributor must be a function (data) => id`);
 		}
+		_assertPlainOption(privacy.contributor, "live.aggregate '" + label + "': privacy.contributor", 'Put the id of the contributor on the event before you publish it.');
 		cfg.contributor = privacy.contributor;
 	}
 	if (privacy.fields !== undefined) {
@@ -328,11 +338,15 @@ let _contributorWarned = false;
  * @param {number} k
  */
 export function _cohortAdd(set, id, k) {
+	// A Set compares objects by identity, so an object that is built for each
+	// event, and a promise, would count one person once per event. An object
+	// counts by its text or its bytes, as an id of a connection does.
+	if (id !== null && typeof id === 'object') id = _isPromised(id) ? null : Array.isArray(id) ? _arrayId(id) : _scalarId(id);
 	if (id == null) {
 		if (_IS_DEV && !_contributorWarned) {
 			_contributorWarned = true;
 			console.warn(
-				'[svelte-realtime] live.aggregate privacy.contributor returned null/undefined; ' +
+				'[svelte-realtime] live.aggregate privacy.contributor returned no id that can be counted (null, undefined, a promise or an object without a text of its own); ' +
 				'k-anonymity cannot count this contributor, so the aggregate may stay suppressed. ' +
 				'Return a stable id (e.g. a user id) from contributor(data).'
 			);

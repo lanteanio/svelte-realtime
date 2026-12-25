@@ -168,8 +168,12 @@ describe('live.alarm', () => {
 			expect(fired).toBe(1);
 		});
 
-		it('a throwing leader fails closed (no fire)', async () => {
-			configureAlarm({ leader: () => { throw new Error('boom'); } });
+		it.each([
+			['a throwing leader', () => { throw new Error('boom'); }],
+			['a leader that returns a promise', () => Promise.resolve(true)],
+			['a leader whose lookup rejects', () => Promise.reject(new Error('boom'))]
+		])('%s fails closed (no fire)', async (_, leader) => {
+			configureAlarm({ leader });
 			let fired = 0;
 			const ctx = alarmCtx('room:leadererr', () => { fired++; });
 			ctx.setAlarm(Date.now() + 5);

@@ -6,6 +6,7 @@ import { _IS_DEV } from './env.js';
 import { registry, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredStreamTopic, _silentTopicWatch, _declaredCoalesce, _declaredCoalescePattern, _topicTransform, _declaredTransform, _declaredTransformPatterns, _otherTransformOwners, _transformMatches } from './state.js';
 import { _stripAnyTenantTopic, _isSharedTopic, _SHARED_TOPIC_NS, _TENANT_TOPIC_NS } from './tenant.js';
 import { _observeSilentTopicPublish } from './dev-warnings.js';
+import { _isPromised } from './plain-value.js';
 import { createTopicReservations, topicFamily } from './topic-reservations.js';
 
 /** Framework frames do not use an adapter worker's local sequence counter. */
@@ -280,17 +281,24 @@ export function _applyTransform(transform, data) {
 	if (data == null) return data;
 	if (_isArray(data)) {
 		const out = new Array(data.length);
-		for (let i = 0; i < data.length; i++) out[i] = transform(data[i]);
+		for (let i = 0; i < data.length; i++) out[i] = _transformRow(transform, data[i]);
 		return out;
 	}
-	return transform(data);
+	return _transformRow(transform, data);
 }
 
-/** A field redactor would turn a Promise into an empty row. */
-function _isAsyncRow(/** @type {any} */ row) {
-	if (typeof row?.then !== 'function') return false;
-	Promise.resolve(row).catch(() => {});
-	return true;
+/**
+ * Project one row. A promise reaches the page as an empty row, and a field
+ * redactor would turn it into one.
+ * @param {Function} transform @param {any} row
+ */
+export function _transformRow(transform, row) {
+	const out = transform(row);
+	if (out !== null && typeof out === 'object' && typeof out.then === 'function') {
+		_isPromised(out);
+		throw new LiveError('VALIDATION', 'Stream transforms must be synchronous');
+	}
+	return out;
 }
 
 /**
@@ -304,13 +312,7 @@ export function _projectAndRedactOrDrop(topic, data, deferred = true, ownedOutpu
 	if (_hasTransforms()) {
 		try {
 			entry = _resolveTransform(topic, undefined, ownedOutput);
-			if (entry && data != null) {
-				const list = _isArray(data);
-				data = list ? _applyTransform(entry.transform, data) : entry.transform(data);
-				let late = !list && _isAsyncRow(data);
-				if (list) for (let i = 0; i < data.length; i++) if (_isAsyncRow(data[i])) late = true;
-				if (late) throw new LiveError('VALIDATION', 'Stream transforms must be synchronous');
-			}
+			if (entry) data = _applyTransform(entry.transform, data);
 		} catch (error) {
 			if (entry?.onError) { try { Promise.resolve(entry.onError(error, null, topic)).catch(() => {}); } catch {} }
 			else if (!deferred) throw error;
