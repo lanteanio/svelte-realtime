@@ -20,9 +20,14 @@ const DEVTOOLS_DEPS = [CLIENT_ID, 'svelte-realtime/devtools'];
 const ADAPTER_CLIENT_DEPS = ['svelte-adapter-uws/client'];
 const SERVER_PUBLIC_ID = '/@svelte-realtime-server';
 const SERVER_ID = '\0live-server';
+const FORGET_FAILED = 'svelte-realtime.forget-failed';
 const LIVE_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\s*\(/g;
 const VALIDATED_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.validated\s*\(/g;
 const STREAM_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.stream\s*\(/g;
+// Calls that set something up for the whole app: `live.middleware(...)`, or the
+// name taken out of `live` first.
+const SETUP_CALL_RE = /\blive\s*(?:\?\s*)?\.\s*(?:middleware|rateLimits|admission)\b|\{[^{}]*\b(?:middleware|rateLimits|admission)\b[^{}]*\}\s*=\s*live\b/;
+const MIDDLEWARE_CALL_RE = /\blive\s*(?:\?\s*)?\.\s*middleware\b|\{[^{}]*\bmiddleware\b[^{}]*\}\s*=\s*live\b/;
 // Only for the build-time hint about a missing guard. The registry asks the
 // loaded module, so a guard in a form this pattern does not know still runs.
 const GUARD_EXPORT_RE = /export\s+(?:(?:const|let|var|function|async\s+function)\s+_guard\b|\{[^}]*\b_guard\s*[,}])/;
@@ -811,7 +816,7 @@ export default function svelteRealtime(options) {
 			if (id === REGISTRY_ID) {
 				const srcDir = resolve(root, 'src');
 				const topicsRegistry = _buildTopicsRegistry(srcDir, liveDir);
-				return _generateRegistry(liveDir, dir, topicsRegistry);
+				return _generateRegistry(liveDir, dir, topicsRegistry, isDev);
 			}
 
 			// $live/ virtual module
@@ -915,6 +920,12 @@ export default function svelteRealtime(options) {
 					next();
 				});
 			}
+
+			globalThis[Symbol.for(FORGET_FAILED)] = async (file) => {
+				for (const mod of _serverModuleGraph(server).getModulesByFile(file) ?? []) {
+					await _forgetFailed(server, mod, new Set()).catch(() => {});
+				}
+			};
 
 			// On first transform, load the registry to populate server-side state
 			let registryLoaded = false;
@@ -1182,6 +1193,26 @@ function _nearestPackage(dir) {
 		if (parent === dir) return undefined;
 		dir = parent;
 	}
+}
+
+/**
+ * Vite keeps the failure of a module until the module changes. Forget it for
+ * this module and the import that caused it, so the next call runs them again:
+ * in development a call can come before the first page, and with it the
+ * `init` hook of src/hooks.server.js, has run. Modules that loaded stay.
+ * @param {import('vite').ViteDevServer} server
+ * @param {any} mod
+ * @param {Set<any>} seen
+ */
+async function _forgetFailed(server, mod, seen) {
+	seen.add(mod);
+	for (const dep of mod.ssrImportedModules ?? mod.importedModules) {
+		// Not fetched means not run yet: do not run it from here.
+		if (seen.has(dep) || !dep.file || dep.id?.startsWith('\0') || !(dep.ssrTransformResult ?? dep.transformResult)) continue;
+		if (await _loadServerModule(server, dep.url).then(() => true, () => false)) continue;
+		await _forgetFailed(server, dep, seen);
+	}
+	_serverModuleGraph(server).invalidateModule(mod);
 }
 
 /** Insert once without buffering a streamed page or splitting UTF-8 characters. */
@@ -2204,17 +2235,33 @@ function _extractBraceContent(str) {
 }
 
 /**
+ * The source without comments, strings and regex literals.
+ * @param {string} source
+ * @returns {string}
+ */
+function _onlyCode(source) {
+	let code = '';
+	for (let i = 0; i < source.length; i++) {
+		const skipped = _skipNonCode(source, i);
+		if (skipped < 0) { code += source[i]; continue; }
+		code += ' ';
+		i = skipped;
+	}
+	return code;
+}
+
+/**
  * Generate the registry module that imports all live functions.
  * @param {string} liveDir
  * @param {string} dir
  * @returns {string}
  */
-function _generateRegistry(liveDir, dir, topicsRegistry) {
+function _generateRegistry(liveDir, dir, topicsRegistry, isDev = false) {
 	if (!existsSync(liveDir)) return '// No live modules found\n';
 
 	const files = _findLiveFiles(liveDir);
 	const lines = [
-		`import { __register, __registerGuard, __registerCron, __registerDerived, __registerEffect, __registerAggregate, __registerRoomActions } from 'svelte-realtime/server';`,
+		`import { __register, __registerGuard, __registerCron, __registerDerived, __registerEffect, __registerAggregate, __registerRoomActions, __registerSetup } from 'svelte-realtime/server';`,
 		`const __L = fn => (fn.__lazy = true, fn);\n`
 	];
 
@@ -2424,6 +2471,14 @@ function _generateRegistry(liveDir, dir, topicsRegistry) {
 		// module without one is found to have none on its first call.
 		if (lines.length > linesBefore) {
 			lines.push(`__registerGuard(${JSON.stringify(rel)}, ${_lazy('_guard')});`);
+		}
+
+		// What such a file sets up counts for every call, so it loads before the
+		// first one. If a file with middleware fails to load, calls are refused.
+		// A mention in a comment only loads the file earlier.
+		if (SETUP_CALL_RE.test(source)) {
+			const forget = isDev ? `.catch(async (err) => { await globalThis[Symbol.for('${FORGET_FAILED}')]?.(${_importPath}); throw err; })` : '';
+			lines.push(`__registerSetup(${JSON.stringify(rel)}, __L(() => import(${_importPath}).then(() => null)${forget}), ${MIDDLEWARE_CALL_RE.test(_onlyCode(source))});`);
 		}
 
 		// Warn about exports with non-path-safe names (pass registered to avoid

@@ -155,6 +155,11 @@ try {
 			assert.notEqual(reported, kitRoot, 'Vite kept the working directory spelling, so this run proves nothing');
 		});
 	}
+	await check('middleware of a live file runs before the first call', async () => {
+		await connectSocket(origin, '?as=blocked');
+		assert.equal((await rpc('echo', ['first'])).code, 'BLOCKED');
+		assert.equal((await rpc('counter/counter', [], { stream: true })).code, 'BLOCKED');
+	});
 	await check('cold WebSocket RPC before HTTP', async () => {
 		await connectSocket(origin);
 		const response = await rpc('echo', ['cold-start']);

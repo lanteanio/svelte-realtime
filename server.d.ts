@@ -1056,6 +1056,8 @@ export namespace live {
 
 	/**
 	 * Register a global middleware that runs before per-module guards for every RPC/stream call.
+	 * Call it in `src/hooks.ws.js` or a file that this one imports, where it is
+	 * in place before the first call.
 	 * Middleware receives `(ctx, next)` - call `next()` to continue the chain.
 	 * Throw a LiveError to reject the call.
 	 *
@@ -1063,6 +1065,7 @@ export namespace live {
 	 *
 	 * @example
 	 * ```js
+	 * // src/hooks.ws.js
 	 * live.middleware(async (ctx, next) => {
 	 *   const start = Date.now();
 	 *   const result = await next();
@@ -2505,6 +2508,13 @@ export function __registerAggregate(path: string, fn: Function): void;
  * @internal
  */
 export function __registerRoomActions(basePath: string, loader: Function): void;
+
+/**
+ * Load a live module before the first call, because it sets something up for
+ * every call. Called by the Vite-generated registry module.
+ * @internal
+ */
+export function __registerSetup(path: string, loader: Function, middleware: boolean): void;
 
 /**
  * Activate derived stream listeners after platform is available.

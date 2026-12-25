@@ -318,7 +318,7 @@ export const messages = live.stream('messages', async (ctx) => []);
 		const plugin = createPlugin();
 		const code = plugin.load('\0live:__registry', {});
 
-		expect(code).toContain("import { __register, __registerGuard, __registerCron, __registerDerived, __registerEffect, __registerAggregate, __registerRoomActions } from 'svelte-realtime/server'");
+		expect(code).toContain("import { __register, __registerGuard, __registerCron, __registerDerived, __registerEffect, __registerAggregate, __registerRoomActions, __registerSetup } from 'svelte-realtime/server'");
 		expect(code).toContain('__register("chat/sendMessage"');
 		expect(code).toContain('__register("chat/messages"');
 		expect(code).toContain('__registerGuard("chat"');
@@ -335,6 +335,21 @@ export const messages = live.stream('messages', async (ctx) => []);
 		expect(code).toContain('__registerGuard("chat"');
 		expect(code).toContain('__registerGuard("deep/rooms"');
 		expect(code).not.toContain('guards');
+	});
+
+	it.each([
+		['live.middleware(check);', true],
+		['live.rateLimits({ default: null });\nlive\n\t.middleware(check);', true],
+		['const { middleware: use } = live;\nuse(check);', true],
+		['live.rateLimits({ default: null });', false],
+		['live.admission({ classes: {} });', false],
+		['// live.middleware(check) stands in hooks.ws.js', false]
+	])('loads a file with %j before the first call', (line, middleware) => {
+		setup({ 'check.js': "import { live } from 'svelte-realtime/server';\n" + line, 'other.js': 'export const send = live(async () => {});' });
+		const code = createPlugin().load('\0live:__registry', {});
+		expect(code).toMatch(new RegExp('^__registerSetup\\("check", __L\\(\\(\\) => import\\(.*\\)\\), ' + middleware + '\\);$', 'm'));
+		expect(code).not.toContain('__registerSetup("other"');
+		expect(code).not.toContain('__registerGuard("check"');
 	});
 
 	it.each([
@@ -2052,7 +2067,7 @@ export const refreshStats = live.cron('*/5 * * * *', 'stats', async () => {});
 		const code = plugin.load('\0live:__registry', {});
 
 		expect(code).toContain('__registerCron("jobs/refreshStats"');
-		expect(code).toContain("import { __register, __registerGuard, __registerCron, __registerDerived, __registerEffect, __registerAggregate, __registerRoomActions }");
+		expect(code).toContain("import { __register, __registerGuard, __registerCron, __registerDerived, __registerEffect, __registerAggregate, __registerRoomActions, __registerSetup }");
 	});
 
 	it('does not generate client stub for cron exports', () => {
@@ -3006,7 +3021,7 @@ export const handler = live(async (ctx) => 'ok');
 		expect(() => new Function(
 			'__register', '__registerGuard', '__registerCron',
 			'__registerDerived', '__registerEffect', '__registerAggregate',
-			'__registerRoomActions',
+			'__registerRoomActions', '__registerSetup',
 			body
 		)).not.toThrow();
 	});

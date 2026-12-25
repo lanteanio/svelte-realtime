@@ -630,6 +630,15 @@ const _silentTopicWarned = new Set();
 /** @type {Array<(ctx: any, next: () => Promise<any>) => Promise<any>>} */
 const _globalMiddleware = [];
 
+/** Stands first in the chain after a live module with middleware failed to load. */
+const _refuseEveryCall = async () => {
+	throw new LiveError('UNAVAILABLE', 'The server could not load a check that runs before every call');
+};
+
+function _refuseCalls() {
+	if (_globalMiddleware[0] !== _refuseEveryCall) _globalMiddleware.unshift(_refuseEveryCall);
+}
+
 /**
  * Copy stream metadata from a source function to a wrapper.
  * Single source of truth for all metadata properties - add new fields here.
@@ -2210,6 +2219,7 @@ live.upload = function upload(fn, options) {
 
 /**
  * Register a global middleware that runs before per-module guards for every RPC/stream call.
+ * Call it in `src/hooks.ws.js` or a file that this one imports.
  * Middleware receives `(ctx, next)` - call `next()` to continue the chain.
  * Throw a LiveError to reject the call.
  *
@@ -6444,10 +6454,11 @@ function _upgradeCronTo1Hz() {
 }
 
 /**
- * Queue of deferred registrations for cron/derived/effect/aggregate/room-actions.
+ * Queue of deferred registrations for cron/derived/effect/aggregate/room-actions,
+ * and of live modules that set something up for every call.
  * Populated when lazy loaders are passed to __registerCron, __registerDerived, etc.
  * Resolved on first RPC call or cron tick via _resolveAllLazy().
- * @type {Array<{ type: string, path: string, loader: Function }>}
+ * @type {Array<{ type: string, path: string, loader: Function, middleware?: boolean }>}
  */
 const _lazyQueue = [];
 
@@ -6466,9 +6477,11 @@ async function _resolveAllLazy() {
 	if (_lazyResolved) return;
 	if (_lazyInitPromise) return _lazyInitPromise;
 	if (_lazyQueue.length === 0) { _lazyResolved = true; return; }
-	_lazyInitPromise = (async () => {
+	const pass = (async () => {
 		const queue = _lazyQueue.splice(0);
-		for (const { type, path, loader } of queue) {
+		const failed = [];
+		for (const entry of queue) {
+			const { type, path, loader, middleware } = entry;
 			try {
 				const fn = await loader();
 				if (!fn) continue;
@@ -6500,12 +6513,30 @@ async function _resolveAllLazy() {
 					}
 				}
 			} catch (err) {
-				console.error(`[svelte-realtime] Failed to resolve lazy registration for '${path}':`, err);
+				if (middleware) {
+					failed.push(entry);
+					// The next calls try again; say the same failure only once.
+					if (entry.error === String(err)) continue;
+					entry.error = String(err);
+				}
+				console.error(`[svelte-realtime] Failed to resolve lazy registration for '${path}'${middleware ? '. The file calls live.middleware(), so every call is refused until it loads. Fix the cause and restart the server' : ''}:`, err);
 			}
 		}
+		// A development reload has started over: this pass has no say any more.
+		if (_lazyInitPromise !== pass) return;
+		if (failed.length > 0) {
+			_refuseCalls();
+			// Node keeps the failure until a restart; the development server
+			// loads a mended file.
+			_lazyQueue.push(...failed);
+			_lazyInitPromise = null;
+			return;
+		}
+		if (_globalMiddleware[0] === _refuseEveryCall) _globalMiddleware.shift();
 		_lazyResolved = true;
 	})();
-	return _lazyInitPromise;
+	_lazyInitPromise = pass;
+	return pass;
 }
 
 /**
@@ -6516,6 +6547,17 @@ async function _resolveAllLazy() {
  */
 export function __registerRoomActions(basePath, loader) {
 	_lazyQueue.push({ type: 'room-actions', path: basePath, loader });
+}
+
+/**
+ * Load a live module before the first call, because it sets something up for
+ * every call. Called by the Vite-generated registry module.
+ * @param {string} path
+ * @param {Function} loader
+ * @param {boolean} middleware - refuse all calls when the module does not load
+ */
+export function __registerSetup(path, loader, middleware) {
+	_lazyQueue.push({ type: 'setup', path, loader, middleware });
 }
 
 /**
@@ -6561,7 +6603,10 @@ export function _prepareHmr() {
 		effects: new Map(effectRegistry),
 		aggregates: new Map(aggregateRegistry),
 		hadCron: _cronInterval !== null,
+		refusesCalls: _globalMiddleware[0] === _refuseEveryCall,
 	};
+	// The reload loads the module with the missing middleware again.
+	if (snap.refusesCalls) _globalMiddleware.shift();
 
 	// Clear debounce timers
 	for (const e of derivedRegistry.values()) {
@@ -6617,6 +6662,7 @@ export function _prepareHmr() {
  * @param {object} snap
  */
 export function _restoreHmr(snap) {
+	if (snap.refusesCalls) _refuseCalls();
 	for (const [k, v] of snap.registry) {
 		registry.set(k, v);
 		if (/** @type {any} */ (v).__isStream && /** @type {any} */ (v).__onUnsubscribe) {

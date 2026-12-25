@@ -1533,7 +1533,13 @@ Compose multiple stream stores into a single derived store. When any source upda
 
 ## Global middleware
 
-Use `live.middleware()` to register cross-cutting logic that runs before per-module guards on every RPC and stream call. Register it in `src/hooks.ws.js` or in a file that it imports. A file in `src/live/` loads with the first call of one of its functions, so a check registered there is missing until then.
+Use `live.middleware()` to register cross-cutting logic that runs before per-module guards on every RPC and stream call. Register it in `src/hooks.ws.js` or in a file that it imports. There it is in place before the first call, and a file that fails to load stops the start.
+
+A file in `src/live/` that calls `live.middleware()`, `live.rateLimits()` or `live.admission()` itself is loaded before the first call of any function. If such a file with middleware fails to load, every call is refused with `UNAVAILABLE`, because its check is missing, and the log names the file. Node keeps the failure, also when a database was only away for a moment, so restart the server when the cause is gone. `vite dev` takes a mended file with the next call.
+
+The top of such a file can use `$env/dynamic/private` and what `init` in `src/hooks.server.js` prepares: both are ready before a built server accepts connections. Do not use there what `init` in `src/hooks.ws.js` prepares, because a call can arrive while that hook still runs. In `vite dev` the `init` of `src/hooks.server.js` runs with the first page: a call that comes before it, from a tab that was still open, is refused, and the next call after the page loads the file again.
+
+A helper outside `src/live/` that only a live file imports is not seen: its middleware is missing until that live file is called.
 
 ```js
 // src/hooks.ws.js
