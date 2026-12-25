@@ -157,9 +157,14 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', from =
 	const safeModulePath = (name) => JSON.stringify(modulePath + '/' + name);
 
 	const refused = _refusedCalls(_callNames(scan), safeModulePath, from);
-	// Only the calls depend on the importer. Everything else comes from one
+	// Only the calls depend on the importer. What is generated comes from one
 	// module, so a stream is the same object in a route, a component and a helper.
-	if (from !== '' && from !== 'test') return `export * from ${JSON.stringify('$live/' + modulePath)};\n` + refused;
+	// The rest comes from the file itself: while two live files import each other,
+	// a star export of the generated module would miss it in vite dev.
+	if (from !== '' && from !== 'test') {
+		const shared = [...storeNames, ...[...windowedAggregates, ...rooms, ...multiplayers, ...docs].map(({ name }) => name), ...smooths];
+		return `export * from ${safePath};\n` + (shared.length > 0 ? `export { ${shared.join(', ')} } from ${JSON.stringify('$live/' + modulePath)};\n` : '') + refused;
+	}
 
 	// If no store-like / room / multiplayer / smooth / doc / windowed-aggregate exports, simple re-export
 	if (storeNames.length === 0 && rooms.length === 0 && multiplayers.length === 0 && smooths.length === 0 && docs.length === 0 && windowedAggregates.length === 0) {
