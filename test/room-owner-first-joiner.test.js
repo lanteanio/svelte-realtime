@@ -14,6 +14,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { live } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 import { handleRpc } from '../src/server/dispatch.js';
+import { createRoomRedis } from './helpers/room-redis.js';
 
 const textEncoder = new TextEncoder();
 const settle = () => new Promise((r) => setTimeout(r, 20));
@@ -89,6 +90,24 @@ describe('live.room owner - first-joiner delivery (real dispatch, batched subscr
 		const res = await subscribeRoomBatch(env, bob, 7); // no ownership change
 		expect(res.o.ok).toBe(true);
 		expect(res.o.data).toEqual({ key: 'alice', reason: null });
+	});
+
+	it.each(['read', 'since'])('names the owner of the room and not the one a replay buffer kept after it refused the change (%s)', async (reads) => {
+		let kept = [{ seq: 1, event: 'set', data: { key: 'gone', reason: 'claimed' } }];
+		env.platform.redis = createRoomRedis();
+		env.platform.replay = {
+			publish: async () => ({ outcome: 'storage-rejected', persisted: false, broadcasted: false }),
+			seq: async () => 1,
+			since: async () => kept,
+			...(reads === 'read' && { read: async () => ({ events: kept, seq: 1, epoch: 5, complete: false }) })
+		};
+		await subscribeRoomBatch(env, openConn(env, { id: 'alice' }), 7);
+		const bob = openConn(env, { id: 'bob' });
+		expect((await subscribeRoomBatch(env, bob, 7)).o.data).toEqual({ key: 'alice', reason: null });
+		// The event of the present owner still brings its reason.
+		kept = [{ seq: 1, event: 'set', data: { key: 'alice', reason: 'claimed' } }];
+		const seeded = (await subscribeRoomBatch(env, openConn(env, { id: 'carol' }), 7)).o;
+		expect(JSON.stringify(seeded.data)).toContain('"reason":"claimed"');
 	});
 
 	it('wires __hasOwner onto the resolved data-stream handler dispatch reads, not only the export', () => {
