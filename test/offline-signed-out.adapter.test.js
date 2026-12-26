@@ -223,6 +223,34 @@ describe('a page that reconnects by itself', () => {
 		expect(saved).toEqual(['ann:a']);
 	});
 
+	it('sends the edit when the app pauses and resumes the page while it waits to reconnect', async () => {
+		const { tab, call } = await leftBehind();
+		let status;
+		tab.client.status.subscribe((v) => { status = v; });
+		account = 'ann';
+		socket.end(1012, 'restart');
+		await poll(() => status).toBe('disconnected');
+		tab.client.simulateOffline();
+		tab.client.resumeOnline();
+		expect(await call).toBe('saved a');
+		expect(saved).toEqual(['ann:a']);
+	});
+
+	it('does not count a resume without a pause, before or after the connection is back', async () => {
+		const { tab } = await leftBehind();
+		let status;
+		tab.client.status.subscribe((v) => { status = v; });
+		account = 'bob';
+		tab.client.resumeOnline();
+		socket.end(1012, 'restart');
+		await poll(() => status).toBe('disconnected');
+		tab.client.resumeOnline();
+		await poll(() => status).toBe('open');
+		await dropAll(1012);
+		expect(saved).toEqual([]);
+		expect(tab.waiting).toBe(1);
+	});
+
 	it('answers the waiting page when ann loads another one', async () => {
 		const { createMemoryStore } = await import('../src/client.js');
 		const persist = createMemoryStore();
