@@ -49,7 +49,7 @@ overrides:
   "svelte-adapter-uws>uWebSockets.js": "-"
 ```
 
-In `package.json`, add `uWebSockets.js` as a direct production dependency. Use the upstream archive URL for the version your adapter requires. Then run `pnpm install` and `pnpm exec svelte-adapter-uws-preflight`.
+In the `package.json` of the app, not the one of the workspace root, add `uWebSockets.js` as a direct production dependency. `pnpm deploy` copies only what the app itself declares. Use the upstream archive URL for the version your adapter requires. Then run `pnpm install` and `pnpm exec svelte-adapter-uws-preflight`.
 
 You need both changes. A direct dependency alone leaves the blocked transitive URL in the graph. Setting `blockExoticSubdeps: false` allows transitive URLs across the entire workspace.
 

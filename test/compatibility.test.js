@@ -82,6 +82,15 @@ describe('package compatibility', () => {
 		expect(() => checkCompatibility(facts)).not.toThrow();
 	});
 
+	it('names every place that a new uWebSockets.js version of the adapter has to reach', () => {
+		const facts = structuredClone(actual);
+		expect(facts.guideArchives.map(({ file }) => file)).toContain('docs/manual-setup.md');
+		const version = semver.inc(facts.lockedNative.version, 'minor');
+		facts.lockedNative.version = version;
+		facts.lockedAdapter.optionalDependencies[native] = 'https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v' + version + '.tar.gz';
+		expect(() => checkCompatibility(facts)).toThrow(/SCAFFOLD_UWS_SPEC[^]*docs\/manual-setup\.md installs uWebSockets\.js/);
+	});
+
 	it.each(['SCAFFOLD_ADAPTER_SPEC', 'SCAFFOLD_REALTIME_SPEC', 'SCAFFOLD_EXTENSIONS_SPEC', 'SCAFFOLD_UWS_SPEC'])(
 		'refuses a stale CLI %s', (key) => {
 			expect(() => checkCompatibility(actual, { ...cli, [key]: 'latest' })).toThrow(key);

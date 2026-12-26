@@ -588,6 +588,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `live.forget` reads `cascade.crdt` once, including document names supplied by a class getter or a non-enumerable property.
 - The lockfile check reports missing dependencies even when npm runs the suite with `--silent`.
 - The declaration error for a `live.flag` topic that starts with `__` or `@t/` names `live.flag` instead of `live.stream`.
+- The [pnpm steps](docs/compatibility.md) say that `uWebSockets.js` belongs into the `package.json` of the app, not the one of the workspace root. `pnpm deploy` copies only what the app declares, and the copied server did not start.
 
 ## [0.6.0-next.93] - 2026-12-11
 
