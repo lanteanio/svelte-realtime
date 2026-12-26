@@ -484,8 +484,7 @@ This repository owns the npm README, package guides and
 first-run instructions consistent with the CLI. Run `npm run verify:docs`
 to check links, compatibility and runnable examples.
 
-The [svelte-realtime-docs repository](https://github.com/lanteanio/svelte-realtime-docs)
-owns the website. Its guides and tutorials live under `src/routes`. Package
+The website has a private repository of its own with the guides and tutorials. Package
 edits do not update those pages automatically. When a shared example or
 installation step changes, tell the site maintainer which page and package
 version it affects. Include the tested command and its expected result.
