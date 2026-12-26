@@ -961,6 +961,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'Later deliveries and dead-letter replays check the gate again. Replaying a refused record leaves it in the store until delivery succeeds.',
 		nextAction: 'Check the destination allowance and recent traffic. Replay retained events with replayDeadLetter() once the gate admits them.'
 	}),
+	'webhook.leader.taken-over': Object.freeze({
+		cause: 'A worker that had left events of an outbound webhook to the leader has become the leader itself, for example because the previous leader stopped or lost Redis. Reported with the first such event after the change.',
+		consequence: 'Outbound webhooks for events published while no worker led were not sent. They have no retry, no `onFailure` call and no dead letter.',
+		automaticRecovery: 'This worker sends the webhooks from now on.',
+		nextAction: 'After a crash or a Redis outage, compare the receiver with your own records for the time without a leader. Stop the leader in `onShutdown` and set a shorter lease to make that time shorter. Enqueue a durable task for events that must arrive.'
+	}),
 	'webhook.dead-letter.key-unavailable': Object.freeze({
 		cause: 'An outbound webhook delivery failed and its idempotency key could not be determined for the dead-letter capture: the `idempotencyKey` callback threw or did not settle within `callbackTimeoutMs` (default 10 seconds). The `webhookId` attribute names the webhook.',
 		consequence: 'The failed event is captured once without a key. If that single write fails, the event is lost and `webhook.dead-letter.persist-failed` follows; a repeated capture of the same delivery is not merged with it.',

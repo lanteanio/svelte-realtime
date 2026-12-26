@@ -589,6 +589,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - The lockfile check reports missing dependencies even when npm runs the suite with `--silent`.
 - The declaration error for a `live.flag` topic that starts with `__` or `@t/` names `live.flag` instead of `live.stream`.
 - The [pnpm steps](docs/compatibility.md) say that `uWebSockets.js` belongs into the `package.json` of the app, not the one of the workspace root. `pnpm deploy` copies only what the app declares, and the copied server did not start.
+- [Outbound webhooks](docs/outbound-webhooks.md#cluster-delivery-and-retries) no longer promise at-least-once delivery. With a leader, webhooks for events published while no server leads are not sent, for 20 to 40 seconds after a crash of the leader with the default lease. The server that takes over now logs `webhook.leader.taken-over`.
 
 ## [0.6.0-next.93] - 2026-12-11
 

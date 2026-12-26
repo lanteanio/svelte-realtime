@@ -354,6 +354,8 @@ let _localOnlyTopic = null;
 /** The leader function whose failure has been reported, until it answers again. @type {any} */
 let _failedLeader = null;
 let _warnedLeaderWithoutBus = false;
+/** Whether this worker left an event of an outbound webhook to the leader since it last led itself. */
+let _webhookEventSkipped = false;
 
 /**
  * Whether this worker runs `leaderOnly` watchers and outbound webhooks. True
@@ -386,6 +388,20 @@ function _isReactiveLeader() {
 		});
 	}
 	return false;
+}
+
+/**
+ * Name the one moment at which a worker can know that webhooks may be missing:
+ * it left events to a leader and leads now. Nobody posts what was published
+ * after the previous leader stopped and before this one took over.
+ */
+function _reportWebhookTakeover() {
+	_webhookEventSkipped = false;
+	emitOperationalEvent({
+		source: 'svelte-realtime', component: 'server.reactive', event: 'webhook.leader.taken-over',
+		severity: 'warn', dataClass: 'operational',
+		message: 'This worker leads now and sends the outbound webhooks. No worker has sent those for events published while nobody led.'
+	});
 }
 
 /**
@@ -1396,8 +1412,11 @@ function _wrapPlatformPublish(platform) {
 		// scheduling, so the other workers do almost nothing. Each POST carries an
 		// idempotency-key header, because a retry can deliver an event twice.
 		const webhookOutEntries = only ? only.webhookOut : _webhookOutBySource.get(topic);
-		if (webhookOutEntries && _isReactiveLeader()) {
-			for (const entry of webhookOutEntries) _submitWebhookOut(entry, topic, event, data, platform);
+		if (webhookOutEntries) {
+			if (_isReactiveLeader()) {
+				if (_webhookEventSkipped) _reportWebhookTakeover();
+				for (const entry of webhookOutEntries) _submitWebhookOut(entry, topic, event, data, platform);
+			} else _webhookEventSkipped = true;
 		}
 
 		// An unrelated reducer must still see the event if a sibling throws.
