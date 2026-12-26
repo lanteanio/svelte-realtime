@@ -96,6 +96,8 @@ Choose one mode per view. The default push mode schedules frames for you and exp
 - **Remote motion.** Peers render slightly in the past. A server-synced clock lets the client interpolate `x` and `y` between updates to cover late or missing frames. Other fields use the latest values.
 
   The default `interpolationMs: 'auto'` tracks twice the measured update interval. As updates approach display rate, the delay approaches its minimum.
+
+  The server sends an entity only while it changes. When it stops, its last state goes out once more after two ticks without a change, so that viewers hold it there and do not take the silence for lost frames. The server waits longer when the entity pauses between its changes, for example because commands arrive less often than the room ticks. After a single change it waits half a second. An entity at rest costs nothing after that.
 - **Broadcast rate.** By default every tick broadcasts. Lower `broadcastHz` to send motion less often while the simulation keeps ticking at `tickMs`. Each broadcast combines skipped updates and sends the current state. Interpolation covers the gap. Events and removals still go out each tick.
 
   For example, a 60 Hz simulation broadcasting at 20 Hz sends continuous motion every third tick. This cuts motion traffic to about a third when bandwidth limits the number of viewers.
@@ -170,9 +172,9 @@ Choose one mode per view. The default push mode schedules frames for you and exp
 
   Without a handler, [`REALTIME-ERR-SMOOTH-DRAIN`](errors.md#realtime-err-smooth-drain) reaches the operational sink at most once a minute per declaration, with phase and suppression count.
 - **Recovery.** Prediction stops if outstanding commands exceed the window (`windowCap` defaults to 256 commands and `windowMaxAgeMs` to 3000ms). The view shows the last authoritative state and resyncs. During recovery `view.overflowed` is true and the shared `health` store reads `'degraded'`. The next acknowledgement restarts prediction.
-- **The remote world has its own health signal.** `view.overflowed` watches the *local* command window; a blackout where the server stops sending *remote* frames on a still-open socket is invisible to it. `view.stalled` covers that gap - true once no authority frame has arrived for the channel's stall window (`stallMs`, default 1000) while remote entities are tracked, clearing when frames resume, and folding into the same `health` `'degraded'` state so one banner covers both.
+- **The remote world has its own health signal.** `view.overflowed` watches the *local* command window; a blackout where the server stops sending *remote* frames on a still-open socket is invisible to it. `view.stalled` covers that gap - true once no authority frame has arrived for the channel's stall window (`stallMs`, default 1000) while a remote entity was moving, clearing when frames resume, and folding into the same `health` `'degraded'` state so one banner covers both. A room in which everybody stands still is healthy. States without numeric `x` and `y` always count as moving, and with `svelte-adapter-uws` up to `0.6.0-next.99` every entity does.
 
-  Per entity, `view.freshness(key)` reports `'live'`, `'coasting'` (dead-reckoned within the extrapolation cap), or `'stale'` (frozen on stale data), so a renderer can dim a coasting ghost: `<Box ... class:stale={view.freshness(key) === 'stale'} />`. The same tag also rides each `remote` state under the exported `SMOOTH_FRESHNESS` Symbol.
+  Per entity, `view.freshness(key)` reports `'live'` (also at rest), `'coasting'` (dead-reckoned within the extrapolation cap), or `'stale'` (frozen on stale data), so a renderer can dim a coasting ghost: `<Box ... class:stale={view.freshness(key) === 'stale'} />`. The same tag also rides each `remote` state under the exported `SMOOTH_FRESHNESS` Symbol.
 - **`view.now()`** is the estimated server wall-clock time, maintained from the server's frame stamps and the acknowledgement round trips. It is the right stamp for lag-compensated action arguments (see below).
 - **The wire is negotiated.** Binary frames engage per connection (`smooth.protocol:1`); everything degrades to JSON additively - old clients ignore the new events, and a server without the smooth plugin fails the first sync or command with an actionable version message, never a resolution crash.
 
@@ -508,7 +510,7 @@ In `onTick`, `world.tickHealth()` reports current `lagMs`, `peakLagMs`, `lateTic
 
 Use `tickMs` for fixed simulation steps and the hook's `t` for wall-clock deadlines. Catch-up ticks can share a wall timestamp.
 
-Three things to know. Ticking stays demand-armed: when every entity rests, ticks - and `onTick` - stop until the next command or sync; return `true` from `onTick` to request the next tick anyway (the heartbeat for time-based logic like respawn timers - return it while timers are pending, and the topic goes fully idle when you stop).
+Three things to know. Ticking stays demand-armed: when every entity rests, ticks - and `onTick` - stop within about half a second until the next command or sync; return `true` from `onTick` to request the next tick anyway (the heartbeat for time-based logic like respawn timers - return it while timers are pending, and the topic goes fully idle when you stop).
 
 In a cluster only the topic owner runs `onTick`. Server entities live with that tick. After a handoff, call `ensure` again on the new owner's first tick. With `snapshot: true`, server entities recover through the same warm handoff as client entities.
 

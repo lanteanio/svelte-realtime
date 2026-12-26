@@ -452,6 +452,8 @@ it('paces continuous acknowledgements separately, flushes corrections and sends 
 	expect(ackIds()).toEqual([2, 3, 5]);
 	fire(); // idle after the last command
 	expect(ackIds()).toEqual([2, 3, 5, 7]);
+	fire(); // the last place once more
+	expect(ackIds()).toEqual([2, 3, 5, 7]);
 	expect(timers.size).toBe(0);
 });
 

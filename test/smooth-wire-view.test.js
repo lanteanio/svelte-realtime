@@ -398,6 +398,8 @@ describe('live.smooth wire views', () => {
 			expect(packCalls).toBe(1);
 			expect(platform.wirePublished.find((f) => f.event === 'update').data.data).toBe(falsy);
 			expect(platform.wireSent.find((f) => f.event === 'ack').data.state).toBe(falsy);
+			// All rooms read the one scripted drain, so let this one come to rest first.
+			await vi.advanceTimersByTimeAsync(1000);
 		}
 
 		// -0 and +0 primitive states must not alias in the per-tick pack cache.

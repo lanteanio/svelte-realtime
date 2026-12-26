@@ -125,6 +125,9 @@ Sequences are nonnegative safe integers. The receiver shares one watermark acros
 both topic families, rejects lower epochs and duplicate/regressing sequences,
 and resets the sequence only for a greater epoch. Changing instance identity
 alone cannot reopen a sequence range. The same epoch cannot name two owners.
+Pass `data` on whole: in rooms with interest per viewer an update can carry
+`rest: true`, which tells the other servers that it repeats the last state of an
+entity that has stopped.
 
 `onAck(topic, identity, payload, epoch)` and
 `onSyncReply(topic, correlation, payload, epoch)` also reject lower epochs. Their
