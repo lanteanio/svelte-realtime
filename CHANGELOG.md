@@ -29,7 +29,7 @@ The last release of the 0.5 line. Nothing has to change in an app that updates, 
 
 ### Fixed
 
-- A live module that fails while it loads, for example because an environment variable is missing, no longer ends the server process with the first call to it. The caller gets `INTERNAL_ERROR`, and in production the error is reported once per function through `onError` or the console.
+- A live module that fails while it loads, for example because an environment variable is missing, no longer ends the server process with the first call to it. The caller gets `INTERNAL_ERROR`, and in production the error is reported once per function through `onError` or the console. The functions of that file keep failing until the server is restarted, also when the cause was short, such as a database that was away. If you relied on the process ending and being started again, watch for that report instead.
 
 - A user with several open tabs or devices can be reached with `live.push()` and `live.notify()` after the newest one closed. The connection opened before it takes over. Until now the user was unreachable (`NOT_FOUND`) until another connection was opened, and closing the older one logged a `realtime/push-registry.entry-tracked` assertion.
 
