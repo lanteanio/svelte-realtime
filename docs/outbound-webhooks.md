@@ -27,7 +27,7 @@ export const { open, close, message, unsubscribe, init, shutdown } = realtime({ 
 **A webhook can be lost.** With a leader, no webhook is sent while no server leads, and none is sent later:
 
 - After the leading server crashes, for 20 to 40 seconds with the defaults of `createLeader`. That is what is left of its lease (`leaseMs`, 30 seconds) and the wait until another server asks for it (`renewMs`, 10 seconds).
-- After it stops with `await leader.stop()` in [`onShutdown`](graceful-shutdown.md), for up to `renewMs`.
+- After it stops cleanly, for up to `renewMs`. The lease has to be [released when the server stops](redis.md#when-a-server-stops), which versions of the extensions up to `0.6.0-next.66` do not do by themselves.
 - While Redis is away. After an outage longer than `leaseMs`, for up to another `leaseMs`.
 
 There is no retry, no `onFailure` and no dead letter for these events. The server that takes over logs [`webhook.leader.taken-over`](errors.md#diagnostic-webhook.leader.taken-over) with its first event. A shorter lease such as `createLeader(redis, { leaseMs: 9000, renewMs: 3000 })` makes the gap 6 to 12 seconds. A crash also loses the deliveries that the server had not finished, with a leader or without. For an event that must arrive, enqueue a [durable task](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/docs/extensions/tasks.md) in the handler that publishes it.

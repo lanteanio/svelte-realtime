@@ -6343,7 +6343,9 @@ export function setCronPlatform(platform: Platform): Promise<void> | void;
  * maintains a Redis SETNX lease in the background and exposes the
  * cached state as `leader.isLeader`. svelte-realtime intentionally does
  * not bundle the leader implementation; the cluster transport (Redis
- * or otherwise) is the extensions package's domain.
+ * or otherwise) is the extensions package's domain. Pass `leader.isLeader`
+ * itself and not a wrapper around it: it also tells which jobs another
+ * worker has started, so a job runs once when the leader changes.
  *
  * Pass `null` (in place of the whole config object) to clear the
  * leader and revert to "every worker fires" behavior.

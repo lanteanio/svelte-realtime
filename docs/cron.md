@@ -94,8 +94,8 @@ export async function init({ platform }) {
 }
 
 export async function shutdown() {
-  // Best-effort lease release so a sibling can take over within renewMs
-  // (default 10s) instead of waiting for the full lease to expire.
+  // Release the lease, so that another server leads within renewMs
+  // (10 seconds by default) and does not wait until the lease runs out.
   await leader.stop();
   await bus.deactivate();
 }
@@ -105,6 +105,24 @@ Only a worker whose `leader()` returns `true` runs the tick. `leader` must answe
 
 - Other workers skip the tick and increment `cron{status:'not-leader'}` when metrics are enabled.
 - If `leader()` throws, that worker skips the tick to avoid duplicate work and reports `cron.leader.failed`.
+
+### When the leader changes
+
+No server runs jobs while none holds the lease. With the defaults of `createLeader` that is:
+
+| The leading server | No leader for |
+| --- | --- |
+| stops cleanly | usually 1.5 to 4 seconds, at most 10 (`renewMs`) |
+| crashes, or loses Redis before it stops | 20 to 40 seconds (what is left of `leaseMs`, plus `renewMs`) |
+
+A clean stop releases the lease. [Redis multi-instance](redis.md#when-a-server-stops) says when that happens and what older versions of the extensions need.
+
+- **A job with five fields runs once per minute across the change.** The next leader leaves out what the old one has started. It makes up for a job that came due after the old leader stopped, if it leads before the minute is over.
+- **After a crash, a job that came due without a leader is left out.** Only a server that starts in that minute and leads at once still runs it. A job whose minute ended without a leader is left out in any case. `0 9 * * *` then runs the next day.
+- **A job with seconds is left out in the gap.** Write a rare job with five fields, `0 9 * * *` and not `0 0 9 * * *`.
+- **A job that was cut off is not repeated.** It counts as run once it has started. Use a [durable task](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/docs/extensions/tasks.md) for work that has to finish.
+
+This takes a version of the extensions after `0.6.0-next.66` on the old and on the new server, and `leader.isLeader` itself as the option. With an older version, a wrapper such as `() => leader.isLeader()` or a leader of your own, nothing is made up for, and a server that starts and leads at once runs the jobs of the current minute again. Make such jobs safe to repeat. The same holds when Redis does not answer within half a second as the job starts.
 
 ### Why also pass `bus`?
 
