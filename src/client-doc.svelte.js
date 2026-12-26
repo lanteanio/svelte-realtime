@@ -35,7 +35,7 @@ import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, D
 /** @typedef {(topic: string, mountId: number, limits?: DocSendLimits) => void} BindDocMount */
 /** @typedef {(path: string, roomArgs: any[], bytes: number[], mountId: number, send: (...args: any[]) => void) => void} SendDocUpdate */
 /** @typedef {(length: number) => boolean} CanSendBinaryUpdate */
-/** @typedef {(sv: number[], id: number, callSync: (sv: number[] | null, id: number, part?: { token: string, part: number }, syncedAt?: number | null) => Promise<any>) => Promise<any>} SyncDoc */
+/** @typedef {(sv: number[], id: number, callSync: (sv: number[] | null, id: number, part?: { token: string, part: number } | null, syncedAt?: number | null) => Promise<any>) => Promise<any>} SyncDoc */
 const frameEncoder = new TextEncoder();
 
 /** @param {unknown} value @returns {Uint8Array} */
@@ -228,7 +228,7 @@ class SharedDoc {
 			let claimed = false;
 			this.#releaseParkedSync();
 			try {
-				const first = await callSync(sv, id, undefined, syncedAt);
+				const first = await callSync(sv, id, null, syncedAt);
 				if (first && typeof first === 'object') claimed = true;
 				if (stale()) return claimed ? {} : null;
 				if (!claimed) return first;

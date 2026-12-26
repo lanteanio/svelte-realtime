@@ -3,7 +3,7 @@
 // the same topic. Real server, client connection, document channel and compiled
 // document runes.
 
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -191,4 +191,20 @@ describe.each(options)('two views of one document, with %s', (_kind, extra) => {
 			if (!writer.degraded) expect(Object.keys(stored()).length).toBe(200);
 		}
 	}, 15_000);
+});
+
+it('syncs without a warning about its arguments', async () => {
+	const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+	try {
+		const { writer, stored } = await open(async () => true);
+		writer.map('words').set('first', 1);
+		writer.resync();
+		await until(() => stored().first === 1, 'the edit');
+		const about = () => warn.mock.calls.map(String).filter((text) => text.includes('called with non-JSON-serializable argument'));
+		expect(about()).toEqual([]);
+		// The check itself is on.
+		__register('views/ping', live.public(async () => 1));
+		await __rpc('views/ping')(undefined);
+		expect(about()).toHaveLength(1);
+	} finally { warn.mockRestore(); }
 });
