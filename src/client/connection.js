@@ -359,6 +359,8 @@ export function ensureDisconnectListener() {
 		send: () => false, sendQueued: () => false
 	} : openConnection();
 	disconnectListenerAttached = true;
+	clientState.bindEpoch?.();
+	clientState.bindEpoch = false;
 	let restartingServer = false;
 	_following.failure.subscribe((failure) => {
 		if (__devtools) _devtoolsConnectionFailure(failure);
@@ -578,17 +580,14 @@ export function simulateOffline() {
 	_conn();
 	const conn = _bound;
 	if (typeof conn.simulateOffline !== 'function') return;
-	const before = _read(conn.status);
 	const wasPaused = _offlinePaused;
 	// Set before the call: the 'disconnected' the pause emits reaches the
 	// status listener while it runs.
 	_offlinePaused = true;
 	conn.simulateOffline();
-	// The adapter does nothing on a connection closed for good, already
-	// paused, or without a URL during SSR; only a live status it took down
-	// marks a pause. A pause of a socket already waiting to reconnect emits
-	// nothing and needs no mark.
-	if (before === 'disconnected' || before === 'failed' || _read(conn.status) !== 'disconnected') _offlinePaused = wasPaused;
+	// The adapter does nothing on a connection closed for good. One that was
+	// waiting to reconnect is paused like an open one.
+	if (_read(conn.status) !== 'disconnected') _offlinePaused = wasPaused;
 }
 
 /**
@@ -598,6 +597,7 @@ export function simulateOffline() {
  */
 export function resumeOnline() {
 	_conn();
+	if (_offlinePaused) clientState.resumed++;
 	_offlinePaused = false;
 	_bound.resumeOnline?.();
 }

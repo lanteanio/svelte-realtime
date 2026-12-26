@@ -421,7 +421,7 @@ async function decide(rec, name, state, groups, limit) {
 function refuse(config, name, edit, error, again = false) {
 	if (!(error instanceof LiveError)) {
 		reportDocFailure(config, error, name, 'validate');
-		error = new LiveError('INTERNAL', 'Document admission failed');
+		error = new LiveError('INTERNAL_ERROR', 'Document admission failed');
 	}
 	edit.settle(error, again || retryable.has(/** @type {object} */ (error)));
 }

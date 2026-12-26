@@ -131,6 +131,44 @@ describe('leaderOnly multi-node gating for reactive watchers', () => {
 		} finally { setOperationalEventSink(null); }
 	});
 
+	it('says that webhooks may be missing when it leads after it has left events to somebody else', async () => {
+		const events = [];
+		setOperationalEventSink((event) => events.push(event));
+		const sent = [];
+		try {
+			const platform = mockPlatform();
+			__registerEffect('effects/plain', live.effect(['stock'], () => {}, { leaderOnly: true }));
+			__registerWebhookOut('hooks/orders', live.webhooks.outbound(['orders'], { url: 'https://example.com/hook', urlMode: 'off', transform: (_event, data) => { sent.push(data); return null; } }));
+			_activateDerived(platform);
+			const notes = () => events.filter(({ event }) => event === 'webhook.leader.taken-over');
+			let isLeader = true;
+			configureCron({ leader: () => isLeader, bus: { wrap: (target) => target } });
+			platform.publish('orders', 'created', 1);
+			// An earlier test of this file may have left events to a leader.
+			events.length = 0;
+			isLeader = false;
+			// Events without a webhook lose nothing.
+			platform.publish('stock', 'created', 2);
+			isLeader = true;
+			platform.publish('orders', 'created', 3);
+			expect(notes()).toEqual([]);
+			isLeader = false;
+			platform.publish('orders', 'created', 4);
+			platform.publish('orders', 'created', 5);
+			expect(notes()).toEqual([]);
+			isLeader = true;
+			platform.publish('orders', 'created', 6);
+			platform.publish('orders', 'created', 7);
+			expect(notes()).toEqual([expect.objectContaining({ severity: 'warn', component: 'server.reactive' })]);
+			isLeader = false;
+			platform.publish('orders', 'created', 8);
+			isLeader = true;
+			platform.publish('orders', 'created', 9);
+			expect(notes()).toHaveLength(2);
+			await vi.waitFor(() => expect(sent).toEqual([1, 3, 6, 7, 9]));
+		} finally { setOperationalEventSink(null); setBus(null); }
+	});
+
 	it.each([['effect'], ['derived']])('runs a debounced %s on the worker that leads when the wait ends', async (kind) => {
 		vi.useFakeTimers();
 		let isLeader = false, runs = 0, asked = 0;

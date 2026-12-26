@@ -144,18 +144,26 @@ The returned `MultiplayerView` shows the same reactive roster without joining th
 
 ## Cursor sample limits
 
-Pass an object to `room.move({ x, y })`. `x` and `y` must be finite numbers, or `null` when the pointer has no position. Both are optional, so a text or grid cursor can send `{ line, ch }` or `{ row, col }`. The same rule applies to `width`, `height`, `w` and `h` in `reportViewport`.
+Pass an object to `room.move({ x, y })` or something with a JSON form, such as `room.reportViewport(el.getBoundingClientRect())`. `x` and `y` must be finite numbers, or `null` when the pointer has no position. Both are optional, so a text or grid cursor can send `{ line, ch }` or `{ row, col }`. The same rule applies to `width`, `height`, `w` and `h` in `reportViewport`.
 
 The client and server drop the entire sample when it exceeds a limit. The browser warns once, and the server warns once in development. Keep large content in a separate stream and send a short reference with the position.
 
 | Limit | What counts |
 | --- | --- |
 | 2,048 UTF-8 bytes | The serialized JSON sample, including escaping, before the server adds `key`, `viewport`, `_p` or `_n`. The client cannot set these fields. |
-| 32 entries | All coordinates, dimensions, metadata properties and array elements together. |
+| 32 entries | All coordinates, dimensions, metadata properties and array elements together. A single array can hold 31, because `value` counts too, also as a level. |
 | 4 levels | Objects and arrays, including the sample itself. |
 | 64 UTF-8 bytes | Each field name. |
 
-Use JSON values in the other fields. Undefined object properties are omitted. An empty sample, a sparse array, a non-finite number or a nested object that is not plain invalidates the sample. Positional calls still accept up to two finite numbers for moves or four for viewport reports and publish them under `value`.
+Everything is copied as `JSON.stringify` would write it. An object with a `toJSON()` sends only what that returns, a class instance sends its own fields, and undefined properties and functions are left out. The limits count the result. These invalidate the sample:
+
+- No fields at all
+- A number that is not finite
+- An array with gaps, `undefined` or functions in it
+- An object that keeps its content elsewhere, such as a `Map` or a `new String()`
+- A `toJSON()` or getter that throws
+
+A single array, text, boolean or `null` is published under `value`. Positional calls accept up to two finite numbers for moves or four for viewport reports and publish them under `value` too.
 
 ## Ordering cursor and field updates
 
@@ -247,6 +255,10 @@ In `'crdt'` mode, `setSelection` encodes the range as a document anchor. As the 
 - An edit at either edge stays outside the selection.
 - An edit strictly inside extends the selection.
 - Deleting the selected text collapses the range to a caret.
+- A caret, with `start` equal to `end`, stays a caret in front of text that others type at the same place. While its owner types, the others see it in front of the new text until your next `setSelection`.
+- `start` and `end` may come in either order, as the anchor and focus of a browser selection do.
+
+The last two need `svelte-adapter-uws` later than `0.6.0-next.99`. Up to that version a caret turned into a selection of the text that others typed there.
 
 The server treats anchors as opaque values. The client skips any anchor it cannot resolve. Sending a CRDT selection without `bindDoc` drops the selection and warns in development.
 
@@ -260,7 +272,7 @@ If an effect releases a lock in cleanup, use `room.here()` for both calls. See [
 
 ### Reactions
 
-Send an emote with `room.react('heart', { x, y })`. Use a non-empty token of at most 256 UTF-8 bytes. Optional metadata such as `{ x, y, color }` must be a plain JSON object. The client and server limit the serialized `{ token, ...metadata }` to 2,048 UTF-8 bytes after removing reserved fields and before adding the sender's key.
+Send an emote with `room.react('heart', { x, y })`. Use a non-empty token of at most 256 UTF-8 bytes. Optional metadata such as `{ x, y, color }` must be an object, not an array or text. It is copied by the [rules of cursor samples](#cursor-sample-limits). The client and server limit the serialized `{ token, ...metadata }` to 2,048 UTF-8 bytes after removing reserved fields and before adding the sender's key.
 
 Each tap sends a separate reaction. While a join is pending, the view keeps the latest 64 taps in order. `room.reactions` holds a bounded list of recent emotes and drops older ones as new ones arrive.
 

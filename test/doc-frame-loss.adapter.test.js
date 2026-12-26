@@ -216,7 +216,7 @@ describe.each(['JSON', 'negotiated'])('document validation over %s updates', mod
 		} finally { copy.destroy(); }
 	}
 
-	it.each(['VALIDATION', 'CARD_LOCKED', 'INTERNAL'])(
+	it.each(['VALIDATION', 'CARD_LOCKED', 'INTERNAL_ERROR'])(
 		'replaces the only optimistic writer after %s and accepts the next edit', async code => {
 			const snapshots = [];
 			const candidates = [];
@@ -257,7 +257,7 @@ describe.each(['JSON', 'negotiated'])('document validation over %s updates', mod
 			await until(() => view.lastRefusal && view.synced && synced() >= 2, 'the rejected writer to recover');
 			expect(view.lastRefusal.code).toBe(code);
 			if (code === 'CARD_LOCKED') expect(view.lastRefusal.message).toBe('Card is locked');
-			if (code === 'INTERNAL') expect(errors).toContainEqual(new TypeError('Private validation detail'));
+			if (code === 'INTERNAL_ERROR') expect(errors).toContainEqual(new TypeError('Private validation detail'));
 			expect(view.lastRefusal.message).not.toContain('Private validation detail');
 			expect(cards.toJSON()).toEqual({ title: 'First' });
 			expect(lossy.link.sent.filter(f => f.rpc === base + '/__doc/update')).toHaveLength(binary ? 0 : 2);

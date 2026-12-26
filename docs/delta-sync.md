@@ -154,7 +154,7 @@ The subscribe reply confirms the sequence and generation that make up a checked 
 A frame from another generation, such as an unbuffered worker publish, triggers one resume after a random delay. The client checks the cursor before changing the view.
 
 - If the buffer still holds the original generation, the client keeps its view and cursor.
-- If the buffer restarted, the loader replaces the view.
+- If the buffer restarted or was cleared, the loader replaces the view.
 
 A `rehydrate` notice, a truncated replay or a persistent sequence gap also triggers recovery over the open socket. Application logs can number events sparsely, so a jump in their live numbers requests a snapshot on the next resume.
 
@@ -177,7 +177,7 @@ Further markers received before that request share the same reload.
 
 ### Auto-routing: `replay: true` is the only declaration you need
 
-Set `platform.replay = createReplay(redisClient)` in your hooks. A worker that loads the module uses `platform.replay.publish` for eligible topics. `ctx.tenant(id).publish(topic, ...)` writes to the tenant's buffer.
+Set `platform.replay = createReplay(redisClient)` in your hooks. The buffer keeps the events of 100 topics unless you [set `maxTopics`](#more-topics-than-the-buffer-holds). A worker that loads the module uses `platform.replay.publish` for eligible topics. `ctx.tenant(id).publish(topic, ...)` writes to the tenant's buffer.
 
 | Declaration | When replay starts |
 | --- | --- |
@@ -195,6 +195,26 @@ With a shared or async buffer or several workers, Realtime reports each stream o
 A stream with a `transform` follows its [projection](stream-options.md) instead: a static topic, a plain template or `transformTopic` is stored from declaration.
 
 Topics a worker recognizes consume no exact-topic capacity.
+
+### More topics than the buffer holds
+
+A replay buffer keeps the events of `maxTopics` topics, 100 by default. Redis and PostgreSQL buffers share that number among all servers. When one more topic gets its first event, the topic that was idle longest loses its events. An app with a topic per board, room or user can reach this limit soon. Set it above the number of topics in use at the same time:
+
+<!-- doc-code: ambient names="redisClient" -->
+```js
+import { createReplay } from 'svelte-adapter-uws-extensions/redis/replay';
+
+export const replay = createReplay(redisClient, { maxTopics: 5000 });
+```
+
+The rows of a dropped topic stay right, it only costs loads:
+
+- With `svelte-adapter-uws` later than `0.6.0-next.99` and extensions later than `0.6.0-next.66`, the topic keeps its number and epoch for 24 hours. An open page takes the next event as usual. A page that was away and missed one runs the loader.
+- Older buffers start the topic over. Its next event makes every page that shows it run the loader.
+
+Later versions warn once per process when dropped topics keep getting events. The error references of the [adapter](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/errors.md#adapter-err-replay-dropped-topics-in-use) and the [extensions](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/docs/replay-topics.md#the-topic-limit) say when.
+
+This `maxTopics` is not the one of `topicMetadata` below, which counts names and not events.
 
 ## Size exact-topic registries
 
@@ -275,7 +295,7 @@ What the pages see when the buffer fails depends on what it could confirm:
 | `indeterminate`, `fanout-failed`, or the buffer rejects | Does not send the event a second time, only has the pages load again |
 | `degraded`, `retention-failed` | Nothing, the buffer has sent the event |
 
-The pages load again through a [gap notice](#external-change-source-gaps) for the topic, which spreads the loads over five seconds. It goes out once no publish has failed for two seconds, or after 30 seconds while publishes keep failing, but not before the buffer answers again. Until then Realtime asks it with `replay.seq(topic)`, after two seconds and then with growing pauses of up to ten. A question that is refused, or not answered within 30 seconds, is followed by one about another topic. The first answer stands for all topics. Two rounds of notices are at least 30 seconds apart, because a buffer can answer and still refuse to write. A buffer without `seq` is not asked.
+The pages load again through a [gap notice](#external-change-source-gaps) for the topic, which spreads the loads over five seconds. It goes out once no publish has failed for two seconds, or after 30 seconds while publishes keep failing, but not before the buffer answers again. Until then Realtime asks it with `replay.seq(topic)`, after two seconds and then with growing pauses of up to ten. A question that is refused, or not answered within 30 seconds, is followed by one about another topic. The first answer stands for all topics. Each worker keeps at least 30 seconds between two rounds of its notices, because a buffer can answer and still refuse to write. While it does, a page can load about once per publishing worker in that time. A buffer without `seq` is not asked.
 
 A loader that reads another database than the buffer can still meet one that is away. The same happens in an app with two buffers, or with one on a cluster, while only a part of it answers, because the pages of all topics are told together. The page then keeps its rows, but `store.status` is `error` and it gets no more events until it reconnects or is loaded again. Throw `new LiveError('UNAVAILABLE')` from the loader when its database does not answer: the page then [asks again by itself](reconnection.md#when-the-server-refuses-a-subscription).
 

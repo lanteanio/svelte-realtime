@@ -138,7 +138,7 @@ it('reports an incompatible smooth coordinator once while every sync receives it
 		const platform = mockPlatform();
 		platform.smooth = { ownershipVersion: 2 };
 		expect(await reply(smooth.__smoothSync, observation, platform, [])).toMatchObject({
-			ok: false, code: 'INTERNAL', error: message
+			ok: false, code: 'INTERNAL_ERROR', error: message
 		});
 	}
 	const faults = observation.records.filter(record => record.event === 'deployment.capability.missing');
@@ -151,7 +151,7 @@ it('reports distinct missing plugins separately and excludes private import cont
 	const missing = Object.assign(new Error(marker), { code: 'ERR_MODULE_NOT_FOUND' });
 	for (const classify of [server._crdtLoadError, server._smoothLoadError, server._crdtLoadError]) {
 		const response = await reply(server.live(() => { throw classify(missing); }), observation);
-		expect(response.code).toBe('INTERNAL');
+		expect(response.code).toBe('INTERNAL_ERROR');
 	}
 	const faults = observation.records.filter(record => record.event === 'deployment.capability.missing');
 	expect(faults).toHaveLength(2);
@@ -189,7 +189,7 @@ it('reports live.tenant().publish without an active server platform once', async
 	for (let i = 0; i < 2; i++) {
 		const platform = mockPlatform();
 		expect(await reply(handler, observation, platform, [])).toMatchObject({
-			ok: false, code: 'INTERNAL', error: message
+			ok: false, code: 'INTERNAL_ERROR', error: message
 		});
 	}
 	const faults = observation.records.filter(record => record.event === 'deployment.capability.missing');
@@ -203,7 +203,7 @@ it('reports live.shared.publish without an active server platform once', async (
 	const handler = server.live(() => server.live.shared.publish('feed-' + marker, 'created', { secret: marker }));
 	for (let i = 0; i < 2; i++) {
 		expect(await reply(handler, observation, mockPlatform(), [])).toMatchObject({
-			ok: false, code: 'INTERNAL', error: message
+			ok: false, code: 'INTERNAL_ERROR', error: message
 		});
 	}
 	const faults = observation.records.filter(record => record.event === 'deployment.capability.missing');
@@ -235,7 +235,7 @@ it('reports smooth-command-drain once when the smooth authority lacks command dr
 	for (let i = 0; i < 2; i++) {
 		const platform = mockPlatform();
 		expect(await reply(smooth.__smoothSync, observation, platform, [])).toMatchObject({
-			ok: false, code: 'INTERNAL', error: message
+			ok: false, code: 'INTERNAL_ERROR', error: message
 		});
 	}
 	const faults = observation.records.filter(record => record.event === 'deployment.capability.missing');
@@ -286,7 +286,7 @@ it('reports crdt-document-budget once when the CRDT authority lacks documentBudg
 	for (let i = 0; i < 2; i++) {
 		const platform = mockPlatform();
 		expect(await reply(doc.__docSync, observation, platform)).toMatchObject({
-			ok: false, code: 'INTERNAL', error: message
+			ok: false, code: 'INTERNAL_ERROR', error: message
 		});
 	}
 	const faults = observation.records.filter(record => record.event === 'deployment.capability.missing');

@@ -27,7 +27,7 @@ it('rejects an explicit budget when an older adapter ignores it without creating
 	_setSmoothRuntime({ ...installed, createSmoothAuthority: factory });
 	for (const topic of ['budget-old-a', 'budget-old-b']) {
 		const { result } = await sync(live.smooth({ ...config, topic, maxCommandsPerTick: 1 }), topic);
-		expect(result).toMatchObject({ ok: false, code: 'INTERNAL' });
+		expect(result).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
 		expect(result.error).toContain('maxCommandsPerTick requires an adapter');
 		expect(_smoothTopics.has(topic)).toBe(false);
 	}

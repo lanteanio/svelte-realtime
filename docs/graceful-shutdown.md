@@ -4,6 +4,8 @@ Export `shutdown` from `realtime()` to drain work, even if you have no custom te
 
 When the adapter receives `SIGTERM`, it calls the hook before closing the listen socket and flushing WebSockets.
 
+**Start the server with `node build`, not with `npm start`.** npm gives the signal to the shell that runs the script, and in many container images that shell ends without telling the server. Connections are then cut and the steps below do not finish. Whatever stops the server also has to wait for `SHUTDOWN_DELAY_MS` plus `SHUTDOWN_TIMEOUT`, by default 0 and 30 seconds. `docker stop` kills after 10 seconds and PM2 after 1.6, so use `docker stop -t 35` or `pm2 start build/index.js --kill-timeout 35000`. [Start and stop](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/deployment.md#start-and-stop) in the adapter's guide has the rest.
+
 1. New RPC, SSR, upload and cron work is refused with `UNAVAILABLE`.
 2. In-flight work gets time to settle.
 3. Values held by `ctx.publishThrottled` and `ctx.publishDebounced` are sent.

@@ -275,7 +275,7 @@ export function _smoothLoadError(err) {
 	try { code = err?.code; } catch {}
 	if (code === 'ERR_MODULE_NOT_FOUND' || code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
 		return reportDeploymentFault('smooth-plugin', new LiveError(
-			'INTERNAL',
+			'INTERNAL_ERROR',
 			'live.smooth() could not load the smooth plugin. Check the svelte-adapter-uws installation.'
 		));
 	}
@@ -552,6 +552,13 @@ function _smoothBudgetOf(rec, budget) {
  * the whole check in production (a single boolean read; a bundler that inlines
  * NODE_ENV drops it entirely), so the per-command path pays nothing.
  */
+/** How many ticks pass between two broadcasts. @param {{ tickMs: number, broadcastHz?: number }} cfg */
+function _broadcastEvery(cfg) {
+	return cfg.broadcastHz
+		? Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.round(1000 / cfg.tickMs / cfg.broadcastHz)))
+		: 1;
+}
+
 let _warnedLegacyFanout = false;
 
 /** Test seam: re-arm the legacy-fan-out dev warning. @internal */
@@ -971,7 +978,7 @@ function _requireSmoothBudget(rt) {
 		_smoothBudgetSupport.set(factory, supported);
 	}
 	if (!supported) {
-		throw reportDeploymentFault('smooth-command-drain', new LiveError('INTERNAL', 'live.smooth() maxCommandsPerTick requires an adapter with command drain limits; upgrade svelte-adapter-uws before enabling this option'));
+		throw reportDeploymentFault('smooth-command-drain', new LiveError('INTERNAL_ERROR', 'live.smooth() maxCommandsPerTick requires an adapter with command drain limits; upgrade svelte-adapter-uws before enabling this option'));
 	}
 }
 
@@ -1001,9 +1008,7 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 		const cellCodecOptions = useNumericCellIds
 			? (codecOptions ? { ...codecOptions, numericIds: true } : { numericIds: true })
 			: codecOptions;
-		const broadcastEvery = cfg.broadcastHz
-			? Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.round(1000 / cfg.tickMs / cfg.broadcastHz)))
-			: 1;
+		const broadcastEvery = _broadcastEvery(cfg);
 		// Personal interest uses a single catalog and cadence for all viewers.
 		const sharedCells = cfg.interest?.cells && !cfg.interest.perViewer;
 		const phased = cfg.stagger && broadcastEvery > 1 && (!cfg.interest || sharedCells);
@@ -1124,6 +1129,11 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 			interestTick: 0,
 			interestDirty: false,
 			quietTicks: 0,
+			// When relayed changes were last delivered and the counter above last
+			// moved on, and whether the pending timer comes in time for new ones.
+			culledAt: -Infinity,
+			interestTickAt: null,
+			cullSoon: false,
 			// Per-identity re-sync allowance (see _smoothSyncAdmit). Entries follow
 			// the registry's lifecycle (dropped on close / purge).
 			syncRate: new Map(),
@@ -1706,10 +1716,12 @@ function _observeSmoothDrop(rec, count, backoff = false) {
 }
 
 function _scheduleSmoothTick(rec) {
+	rec.cullSoon = false;
 	rec.timer = setTimer(rec.onTimer, Math.max(0, Math.round(rec.tickDue - monotonicNow())));
 }
 
-function _armSmoothTick(rec) {
+/** @param {any} rec @param {number} [due] a full tick from now without it */
+function _armSmoothTick(rec, due) {
 	if (rec.ticking) {
 		// During a callback reserve the next deadline once. The burst schedules
 		// one physical timer when it yields back to I/O.
@@ -1724,8 +1736,32 @@ function _armSmoothTick(rec) {
 		rec.tickHealth.windowTicks = 0;
 		rec.tickHealth.achievedHz = null;
 	}
-	rec.tickDue = now + rec.tickMs;
+	rec.tickDue = due ?? now + rec.tickMs;
 	_scheduleSmoothTick(rec);
+}
+
+/** The relayed changes of one tick arrive within a few milliseconds. */
+const SMOOTH_RELAY_GATHER_MS = 4;
+
+/**
+ * Deliver relayed changes soon after the first one of a tick. A wait of a whole
+ * tick ends when the next one arrives, which then replaces a change that nobody
+ * has seen. Deliveries stay half a tick apart, so a tick that arrives in parts
+ * causes two of them at most. Called for every relayed change.
+ * @param {any} rec
+ */
+function _armSmoothCull(rec) {
+	if (rec.cullSoon && rec.timer !== null) return;
+	if (rec.ticking) return _armSmoothTick(rec);
+	const half = rec.tickMs / 2;
+	const due = Math.max(monotonicNow() + Math.min(SMOOTH_RELAY_GATHER_MS, half), rec.culledAt + half);
+	if (rec.timer === null) _armSmoothTick(rec, due);
+	else if (rec.tickDue > due) {
+		clearTimer(rec.timer);
+		rec.tickDue = due;
+		_scheduleSmoothTick(rec);
+	}
+	rec.cullSoon = true;
 }
 
 function _runSmoothTicks(rec) {
@@ -3866,10 +3902,10 @@ function _smoothCullTick(rec) {
 		rec.pendingRelay = new Map();
 		return;
 	}
-	// No separate idle frame travels over the relay. Allow time for the
-	// next regular publication, bounding the wait at very low rates.
+	// No separate idle frame travels over the relay. Wait clearly longer than
+	// until the next regular publication, bounding the wait at very low rates.
 	if (rec.shadowDirty) rec.quietTicks = 0;
-	const final = waiting && ++rec.quietTicks >= Math.min(rec.broadcastEvery, 60);
+	const final = waiting && ++rec.quietTicks >= Math.min(rec.broadcastEvery, 60) * 1.5;
 	if (waiting && !final && !rec.interestDirty) {
 		_armSmoothTick(rec);
 		return;
@@ -3894,9 +3930,16 @@ function _smoothCullTick(rec) {
 		catalogLen++;
 	}
 	catalog.length = catalogLen;
+	// The second part of a tick is no tick of its own for the far entities.
+	const now = rec.culledAt = monotonicNow();
+	if (rec.interestTickAt === null) rec.interestTickAt = now;
+	else if (now - rec.interestTickAt >= rec.tickMs * 0.75) {
+		rec.interestTickAt = now;
+		rec.interestTick++;
+	}
 	let relevancy;
 	try {
-		relevancy = rec.interest.compute(catalog, rec.registry.keys(), rec.interestTick++, rec.budgetOf ?? undefined, rec.sleeping, final, rec.noEcho ? rec.pendingRelay : undefined);
+		relevancy = rec.interest.compute(catalog, rec.registry.keys(), rec.interestTick, rec.budgetOf ?? undefined, rec.sleeping, final, rec.noEcho ? rec.pendingRelay : undefined);
 	} finally {
 		for (let i = 0; i < catalogLen; i++) catalog[i].state = undefined;
 	}
@@ -5597,7 +5640,7 @@ function _ensureSmoothCluster(smooth) {
 	if (!smooth) return;
 	const preV1 = smooth.ownershipVersion === undefined;
 	if ((smooth.ownershipVersion !== 1 && !preV1) || typeof smooth.acquireOwner !== 'function' || typeof smooth.renewOwner !== 'function' || typeof smooth.releaseOwner !== 'function') {
-		throw reportDeploymentFault('smooth-cluster-ownership', new LiveError('INTERNAL', 'Smooth cluster requires ownershipVersion: 1 and fenced lease methods; upgrade the coordinator to the SmoothCluster contract'));
+		throw reportDeploymentFault('smooth-cluster-ownership', new LiveError('INTERNAL_ERROR', 'Smooth cluster requires ownershipVersion: 1 and fenced lease methods; upgrade the coordinator to the SmoothCluster contract'));
 	}
 	if (preV1 && !_smoothPreV1Warned.has(smooth)) {
 		_smoothPreV1Warned.add(smooth);
@@ -5808,7 +5851,7 @@ function _ensureSmoothCluster(smooth) {
 					rec.shadow.set(data.key, data.data);
 					rec.pendingRelay.set(data.key, { state: data.data, exclude: excludeIdentity });
 					rec.shadowDirty = true;
-					_armSmoothTick(rec);
+					_armSmoothCull(rec);
 					return;
 				}
 				if (event === 'remove' && data) {
@@ -7060,6 +7103,17 @@ export const _smoothRegister = function smooth(config) {
 	};
 	if (config.onAction !== undefined && typeof config.onAction !== 'function') {
 		throw new Error('live.smooth() onAction must be a function');
+	}
+	if (_IS_DEV && hitTest) {
+		const interval = tickMs * _broadcastEvery(cfg);
+		const delay = targetDelayMs(interval);
+		if (hitTest.maxRewindMs < delay) {
+			console.warn(
+				'[svelte-realtime] live.smooth() hitTest.maxRewindMs (' + hitTest.maxRewindMs + ') is shorter than the ' + delay + ' ms by which a view draws the others late ' +
+				'with ' + interval + ' ms between two broadcasts. Shots are then tested against newer positions than the player saw. ' +
+				'Raise maxRewindMs, or set interpolationMs on the views to less than maxRewindMs. If they set it already, ignore this.\n  See: https://svti.me/smooth'
+			);
+		}
 	}
 	const onAction = config.onAction;
 	const guard = config.guard;

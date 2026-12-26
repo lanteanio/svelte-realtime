@@ -21,7 +21,7 @@ export const items = live.stream('items',
 
 When `live.validated(schema, handler)` is passed directly to `live.breaker`, the schema runs before admission. Invalid input returns `VALIDATION` with its issues, even when a fallback is configured. Valid input reaches the handler in its transformed form. `guard()` admits each operation, including recovery probes.
 
-A guard-based breaker counts unexpected throws and four `LiveError` codes as failures. Those codes are `SERVICE_UNAVAILABLE`, `INTERNAL_ERROR`, `INTERNAL` and `LOCK_EXECUTION_TIMEOUT`.
+A guard-based breaker counts unexpected throws and four `LiveError` codes as failures. Those codes are `SERVICE_UNAVAILABLE`, `INTERNAL_ERROR`, `INTERNAL` and `LOCK_EXECUTION_TIMEOUT`. For a dependency that is down, throw `SERVICE_UNAVAILABLE` in your own code. `UNAVAILABLE`, the answer of a server that stops or reloads, is neutral.
 
 Other typed replies are neutral. Examples include application errors, capacity refusals, a lock waiter timing out and a peer answering `TIMEOUT` during `live.push`. If the caller disconnects first, a subsequent rejection or deadline is also neutral. So is an [upload](uploads.md#wrapping-an-upload) that ends before its handler.
 
@@ -42,7 +42,7 @@ The first refusal after registration or an admitted operation emits one `breaker
 
 ## Streams during an outage
 
-On a stream, the fallback fills a page that has nothing to show yet. It never replaces what is on the screen: a page with rows keeps them, together with `hasMore` and its place in the list. The stream stays `connected` and asks again by itself, first after about 2 seconds and later at most 30 seconds apart, until the loader answers. While the breaker is open, these questions do not run the loader. A load that the breaker lets through as a test and that fails gets the same answer, and its error still reaches `onError`.
+On a stream, the fallback fills a page that has nothing to show yet. It never replaces what is on the screen: a page with rows keeps them, together with `hasMore` and its place in the list. The exception is an answer for another topic, for example after a reconnect as another user: the old rows go and the fallback shows. The stream stays `connected` and asks again by itself, first after about 2 seconds and later at most 30 seconds apart, until the loader answers. While the breaker is open, these questions do not run the loader. A load that the breaker lets through as a test and that fails gets the same answer, and its error still reaches `onError`.
 
 - `.load()` returns the fallback, so a page that runs `load()` again passes it to `hydrate()`. Rows that were on the page come back after one round trip, if the fallback is the same each time. See [SSR hydration](ssr-hydration.md).
 - `loadMore()` rejects with `SERVICE_UNAVAILABLE` and changes nothing, so it can be called again.

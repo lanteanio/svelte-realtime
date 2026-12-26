@@ -24,7 +24,15 @@ import { createLeader } from 'svelte-adapter-uws-extensions/redis/leader';
 export const { open, close, message, unsubscribe, init, shutdown } = realtime({ bus, leader: createLeader(redis).isLeader });
 ```
 
-Delivery is **at-least-once**. If the sender loses the response, it cannot tell whether the receiver got the request. Retrying can deliver the same event twice. A leadership change can also cause two replicas to send the same event.
+**A webhook can be lost.** With a leader, no webhook is sent while no server leads, and none is sent later:
+
+- After the leading server crashes, for 20 to 40 seconds with the defaults of `createLeader`. That is what is left of its lease (`leaseMs`, 30 seconds) and the wait until another server asks for it (`renewMs`, 10 seconds).
+- After it stops with `await leader.stop()` in [`onShutdown`](graceful-shutdown.md), for up to `renewMs`.
+- While Redis is away. After an outage longer than `leaseMs`, for up to another `leaseMs`.
+
+There is no retry, no `onFailure` and no dead letter for these events. The server that takes over logs [`webhook.leader.taken-over`](errors.md#diagnostic-webhook.leader.taken-over) with its first event. A shorter lease such as `createLeader(redis, { leaseMs: 9000, renewMs: 3000 })` makes the gap 6 to 12 seconds. A crash also loses the deliveries that the server had not finished, with a leader or without. For an event that must arrive, enqueue a [durable task](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/docs/extensions/tasks.md) in the handler that publishes it.
+
+**A webhook can arrive twice.** If the sender loses the response, it cannot tell whether the receiver got the request, and it sends the event again. A leadership change can also cause two replicas to send the same event.
 
 **Deduplicate at the receiver** using the `idempotency-key` header. The key stays the same across retries and leadership changes. The signature does not cover this header, so it says nothing about a [replayed request](#verify-signatures).
 

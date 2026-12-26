@@ -97,6 +97,8 @@ function room({ observer = key => key === 'viewer', seed = initial, ...options }
 		const reply = await sync(viewer);
 		await rpc(viewer, 'center', { x: 0, y: 0 });
 		await tick();
+		// Relayed changes that come at once would still belong to the first tick.
+		if (edge) await tick();
 		// Let any budget-limited first sights finish before measuring motion.
 		if (options.budget) await vi.advanceTimersByTimeAsync(80);
 		platform.sent.length = platform.published.length = 0;
@@ -137,6 +139,8 @@ it.each([
 	expect(frames('overflow')).toHaveLength(1);
 	expect(frames('overflow')[0].x).toBeLessThan(75);
 	await tick();
+	// The edge cannot tell a quiet tick from a late one and waits longer.
+	if (edge) await tick();
 	expect(frames('overflow').at(-1)).toEqual({ x: 75, y: 0 });
 	await vi.advanceTimersByTimeAsync(200);
 	expect(frames('overflow')).toHaveLength(2);
@@ -153,6 +157,9 @@ it('waits a publication interval before declaring the edge quiet at a reduced br
 	relay('overflow', { x: 72, y: 0 });
 	await tick();
 	await vi.advanceTimersByTimeAsync(80);
+	expect(frames('overflow')).toEqual([]);
+	// One and a half intervals, so that a late publication is not taken for the end.
+	await vi.advanceTimersByTimeAsync(60);
 	expect(frames('overflow')).toEqual([]);
 	await tick();
 	expect(frames('overflow')).toEqual([{ x: 72, y: 0 }]);
@@ -543,6 +550,7 @@ it('still counts an owner-driven update to the viewer against its edge budget', 
 	expect(frames('viewer')).toEqual([{ x: 1, y: 0 }]);
 	expect(frames('near')).toEqual([]);
 	await tick();
+	await tick();
 	expect(frames('near').at(-1)).toEqual({ x: 11, y: 0 });
 });
 
@@ -561,6 +569,7 @@ it.each([false, true])('drains simultaneous sleeping transitions within budget e
 	expect(changed('near')).toHaveLength(1);
 	expect(changed('overflow')).toHaveLength(0);
 	await tick();
+	if (edge) await tick();
 	expect(changed('overflow')).toHaveLength(1);
 	await vi.advanceTimersByTimeAsync(100);
 	expect(changed('near')).toHaveLength(1);

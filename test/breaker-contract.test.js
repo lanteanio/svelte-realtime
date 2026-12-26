@@ -296,6 +296,23 @@ describe('circuit breaker integration', () => {
 		expect(cb.state).toBe('broken');
 	});
 
+	it.each([
+		['itself', (error) => error],
+		['in an error of the handler', ({ code, message }) => new LiveError(code, message)]
+	])('counts the refusal of another open breaker that a handler passes on %s', async (_label, passOn) => {
+		const inner = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
+		const outer = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 60000 });
+		cleanups.push(() => { inner.destroy(); outer.destroy(); });
+		const load = live.breaker({ breaker: inner }, async () => 'rows');
+		const page = live.breaker({ breaker: outer }, async (ctx) => {
+			try { return await load(ctx); } catch (error) { throw passOn(error); }
+		});
+		await expect(page({})).resolves.toBe('rows');
+		inner.failure();
+		for (let i = 0; i < 2; i++) await expect(page({})).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' });
+		expect(outer.state).toBe('broken');
+	});
+
 	it('keeps rate-limit table saturation neutral for the default identity key', async () => {
 		const cb = breaker();
 		const wrapped = live.breaker({ breaker: cb }, live.rateLimit({ points: 1, window: 60000 }, async () => 'ok'));

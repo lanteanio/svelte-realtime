@@ -98,6 +98,8 @@ Choose one mode per view. The default push mode schedules frames for you and exp
   The default `interpolationMs: 'auto'` tracks twice the measured update interval. As updates approach display rate, the delay approaches its minimum.
 - **Broadcast rate.** By default every tick broadcasts. Lower `broadcastHz` to send motion less often while the simulation keeps ticking at `tickMs`. Each broadcast combines skipped updates and sends the current state. Interpolation covers the gap. Events and removals still go out each tick.
 
+  A view draws the others late by twice the time between two broadcasts, about 100 ms at 20 Hz and 200 ms at 10 Hz. With [hit detection](#set-a-rewind-limit), set `maxRewindMs` above that. For a shorter delay, set `interpolationMs` on the view; the others then jump more often when an update is late.
+
   For example, a 60 Hz simulation broadcasting at 20 Hz sends continuous motion every third tick. This cuts motion traffic to about a third when bandwidth limits the number of viewers.
 - **Spread publication work** with `stagger: true` alongside a lower `broadcastHz` on broadcast or cell rooms. A 60 Hz simulation broadcasting at 20 Hz spreads continuous motion over three ticks, with 50 ms between samples of each entity. Cell arrivals and crossings publish immediately. Set `interpolationMs: 100` on the client for this example, twice the interval between samples. Automatic interpolation measures the shorter gap between frames across all entities and can render too early.
 
@@ -139,7 +141,7 @@ Choose one mode per view. The default push mode schedules frames for you and exp
     }
   });
   ```
-- **Side effects in `apply` must guard on `ctx.firstTime`** - reconciliation replays commands, and the flag is true only on a command's first application. Randomness inside `apply` must come from `ctx.rng` (reseeded per command id, identical on prediction, replay, and the server); `Math.random()` there is the documented mistake that turns every random command into a misprediction.
+- **Side effects in `apply` must guard on `ctx.firstTime`** - reconciliation replays commands, and the flag is true only on a command's first application. Randomness inside `apply` must come from `ctx.rng` (reseeded per command id, identical on prediction, replay, and the server); `Math.random()` there is the documented mistake that turns every random command into a misprediction. The page knows the numbers of `ctx.rng` before it sends a command, and a changed page can pick them. Use them for what a player may choose, such as spread or sparks, and [draw everything of value on the server](#draw-dice-and-loot-on-the-server).
 
   `ctx.key` names the entity whose command is being applied - the attribution handle for authoritative side effects (who fired the shot, whose action to log): the server sets it for every application, and the owner's own prediction reports the same key (null until the first sync reply announces the identity).
 - **One-shot events.** Use `ctx.emitEvent(type, data, opts?)` inside `apply` for a muzzle flash, hit or pickup. Listen with `const off = view.onEvent((e) => { if (e.type === 'shot') flash(e.data); })`.
@@ -428,7 +430,7 @@ How it behaves:
 
 The one knob to understand is **`maxRewindMs`** (default `100`): the furthest back any shot may rewind, i.e. the worst-case "shot around the corner" a defender can eat. It is the security-critical setting - a latency-faker can at most look like a real player at this latency.
 
-The default is competitive and defender-friendly for a ~60Hz topic (it fully compensates a good connection - uplink plus interpolation - while bounding the peeker's advantage to about one body-width at speed); raise it to favor the shooter or support a high-ping community (the casual value is `1000`), but keep it at or above one interpolation delay (~`2 x tickMs`) or honest players whose interp buffer alone exceeds it clamp every shot.
+The default is competitive and defender-friendly for a ~60Hz topic (it fully compensates a good connection - uplink plus interpolation - while bounding the peeker's advantage to about one body-width at speed); raise it to favor the shooter or support a high-ping community (the casual value is `1000`), but keep it above the delay with which views draw the others, or honest players are clamped on every shot. That delay is twice the time between two broadcasts: `2 x tickMs`, or `2000 / broadcastHz` with `broadcastHz`. A room with `broadcastHz: 10` needs 200 ms plus the time on the network. In development, `live.smooth()` warns when `maxRewindMs` is below the delay. It does not see an `interpolationMs` that your views set.
 
 Other knobs (all optional): `teleportThreshold` (position units - abort the rewind for a candidate whose path jumps more than this across the rewind bracket; off by default, since the always-on gap guard already covers respawns), `broadphase: { maxDist, cone }` (tune the distance / cone-of-fire cull; `cone` is a cosine in `[-1, 1]`), `position` (the function the rewind and candidate gate read; defaults to `interest.position`), and `detectionHook`.
 
@@ -497,6 +499,44 @@ Server entities appear as remote peers to every client, participate in hit tests
 Everything composes downstream unchanged - interest culls NPCs like players, cells mode routes their updates to cell topics, `hitTest` rewinds them.
 
 An NPC that shoots needs no lag compensation (server aim has zero latency): resolve its attack in `onTick` and `applyTo` the victim.
+
+### Draw dice and loot on the server
+
+The command only asks for a roll. The server draws the number in `onTick`, after the commands of the tick, and keeps it.
+
+```js
+// src/lib/dice.js - imported by the page as well
+export const apply = (state, cmd) => cmd?.roll && state.die === 0 ? { ...state, die: -1 } : state;
+```
+
+```js
+// src/live/table.js
+import { randomInt } from 'node:crypto';
+import { live } from 'svelte-realtime/server';
+import { apply } from '$lib/dice.js';
+
+const MAX_ROLLED = 10000;
+const rolled = new Map();
+
+export const table = live.smooth({
+  topic: 'table',
+  apply,
+  initial: (key) => ({ die: rolled.get(key) ?? 0 }),
+  onTick(world) {
+    for (const { key, state } of world.catalog()) {
+      if (state.die !== -1) continue;
+      const die = randomInt(1, 7);
+      rolled.set(key, die);
+      if (rolled.size > MAX_ROLLED) rolled.delete(rolled.keys().next().value);
+      world.set(key, { ...state, die });
+    }
+  }
+});
+```
+
+- An entity starts from `initial` again when its connection closes. Without the `Map`, reconnecting would give a new roll. A guest gets a new key with every connection, so a result that has to stay needs a signed-in user.
+- The `Map` lives in one process. Draw in a `live()` function and store the result in your database if it has to survive a restart or a move of the room to another server.
+- The page chooses the whole command, not only its id. `apply` cannot tell a command of the page from one that the server sends with `applyTo`: with `{ type: 'damage', amount: 25 }` as in [hit detection](#hit-detection), a changed page can send `amount: -900` and heal itself. Throw in [`wire.command.unpack`](#compact-wire-views) for commands that only the server may send. The server then drops them, and its own `applyTo` still works.
 
 ## Tick scheduling
 

@@ -13,6 +13,8 @@ import { randomFloat } from '../client-runtime.js';
  *   batchCollector: { calls: Array<{ rpc: string, id: string, args: any[] }>, error: RpcError | null, timer: any, remaining: number } | null,
  *   terminated: boolean,
  *   closedEpoch: number,
+ *   bindEpoch?: any,
+ *   resumed: number,
  *   config: any,
  *   isOffline: boolean,
  *   socketUp: boolean,
@@ -27,6 +29,8 @@ export const clientState = {
 	// with CONNECTION_CLOSED and one-way sends drop. Kept by connection.js.
 	terminated: false,
 	closedEpoch: 0,
+	// How often the app resumed a page it had paused with simulateOffline().
+	resumed: 0,
 	config: {},
 	isOffline: false,
 	// The adapter socket is open (or open behind a hidden tab), as its status

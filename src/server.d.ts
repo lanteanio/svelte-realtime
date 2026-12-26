@@ -105,7 +105,8 @@ export interface SharedRandom {
  * Create a reseedable deterministic generator (re-exported from the adapter's
  * smooth plugin). Reseed from a stable id - a command id, an entity id, a world
  * seed - to get the identical draw sequence on the server, the client, and every
- * replay. The same generator `live.smooth`'s `apply` receives as `ctx.rng`.
+ * replay. The same generator `live.smooth`'s `apply` receives as `ctx.rng`. Who
+ * knows the seed knows every number, so it is not for draws of value.
  */
 export function createSharedRandom(seed?: number): SharedRandom;
 
@@ -997,10 +998,12 @@ export interface StreamOptions<
 	 * sets it from a monotonic source (a counter in the shared store, a row
 	 * revision); a `created` or `updated` row whose version is not greater
 	 * than the held row's is dropped, and a `deleted` below it is ignored.
-	 * Versions compare as numbers or as strings; a row without a comparable
-	 * version applies. An `updated` for a row the page does not have is
-	 * ignored, so publish saves that can meet another server or worker as
-	 * `created`. Without it, crud applies writes in arrival order, and
+	 * Whole numbers compare by value, also as text, which is how database
+	 * drivers return a BIGINT column. Other text (ULIDs, ISO times) compares by
+	 * character and needs a fixed width. A row without a comparable version
+	 * applies. An `updated` for a row the page does not have is ignored, so
+	 * publish saves that can meet another server or worker as `created`.
+	 * Without it, crud applies writes in arrival order, and
 	 * `seq` cannot order them: it numbers delivery per subscriber.
 	 */
 	rowVersion?: string;
@@ -4964,7 +4967,9 @@ export interface SmoothConfig {
 	 * The shared simulation step: pure `(state, command, ctx) -> state`.
 	 * Reconciliation replays commands, so one-shot side effects must guard on
 	 * `ctx.firstTime`, and randomness must come from `ctx.rng` (reseeded per
-	 * command id - identical on prediction, replay, and the server).
+	 * command id - identical on prediction, replay, and the server). The page
+	 * knows these numbers before it sends a command, and a changed page can pick
+	 * them. Draw what has value on the server, for example in `onTick`.
 	 * `ctx.key` names the entity whose command is being applied - the
 	 * attribution handle for authoritative side effects (who fired the shot);
 	 * the same value on the authority and on the owner's own prediction (null
@@ -5416,7 +5421,9 @@ export interface SmoothHitTestConfig {
 	/**
 	 * The furthest back any shot may rewind, in milliseconds - the security-critical
 	 * defender-protection cap (a latency-faker can at most look like a real player at
-	 * this latency). Keep it at or above one interpolation delay (~`2 x tickMs`).
+	 * this latency). Keep it above the delay with which views draw the others:
+	 * `2 x tickMs`, or `2000 / broadcastHz` with `broadcastHz`. Below it,
+	 * development warns at the declaration.
 	 * @default 100
 	 */
 	maxRewindMs?: number;
