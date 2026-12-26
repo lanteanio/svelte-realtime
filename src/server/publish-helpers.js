@@ -450,7 +450,11 @@ export function _projectEvent(topic, event, data, deferred = true, ownedOutput =
 
 /** Whether a publish of the application carries a row a stream may project. */
 const _carriesRow = (/** @type {any} */ topic, /** @type {any} */ event, /** @type {any} */ data) =>
-	data != null && typeof topic === 'string' && !topic.startsWith('__') && !(typeof event === 'string' && event.startsWith('__'));
+	data != null && _isOwnEvent(topic, event);
+
+/** Whether the application publishes it, not the framework. One without a value still has its place in the order. */
+const _isOwnEvent = (/** @type {any} */ topic, /** @type {any} */ event) =>
+	typeof topic === 'string' && !topic.startsWith('__') && !(typeof event === 'string' && event.startsWith('__'));
 
 /**
  * What an application hands to `platform.publish` itself, after the stream's
@@ -557,7 +561,7 @@ export function _projectBusWrapper(platform) {
 const _projectingTopic = (scope) => _withEntry((/** @type {string} */ name) => {
 	const target = scope(name), scoped = Object.create(target);
 	const send = (/** @type {string} */ event, /** @type {any} */ data, /** @type {(wire: any) => any} */ pass) => {
-		if (heldPublishes !== null && _carriesRow(name, event, data)) return _wait(name, data, copy => send(event, copy, pass));
+		if (heldPublishes !== null && _isOwnEvent(name, event)) return _wait(name, send, [event, data, pass], 1);
 		const wire = _projectDirect(name, event, data);
 		if (wire === REDACT_DROP) return false;
 		return _handOver([{ topic: name, event, data: wire }], () => pass(wire));
@@ -578,8 +582,8 @@ export function _projecting(send, last = false) {
 	const { name } = send;
 	const publish = { [name]: (/** @type {string} */ topic, /** @type {string} */ event, /** @type {any} */ data, /** @type {any} */ options) => {
 		if (_hasTransforms() || _hasRedactors()) {
-			if (heldPublishes !== null && _carriesRow(topic, event, data)) {
-				return _wait(topic, data instanceof HeldRow ? data.row : data, copy => publish(topic, event, copy, options));
+			if (heldPublishes !== null && _isOwnEvent(topic, event)) {
+				return _wait(topic, publish, [topic, event, data instanceof HeldRow ? data.row : data, options], 2);
 			}
 			const wire = _projectDirect(topic, event, data);
 			if (wire === REDACT_DROP) return false;
@@ -600,7 +604,7 @@ export function _projectingBatch(send, last = false, receives = false) {
 	const { name } = send;
 	const publish = { [name]: (/** @type {any} */ messages, /** @type {any} */ options) => {
 		const received = receives && _isReceivedBatch(messages);
-		if (heldPublishes !== null && !received && _carriesRows(messages)) return _wait(messages[0]?.topic, messages, copy => publish(copy, options));
+		if (heldPublishes !== null && !received && _hasOwnEvents(messages)) return _wait(messages[0]?.topic, publish, [messages, options], 0);
 		const list = received ? messages : _projectDirectBatch(messages);
 		return last && _open !== null ? _apart(() => send(list, options)) : send(list, options);
 	} }[name];
@@ -617,8 +621,8 @@ export function _projectingList(send, last = false) {
 		(last && _open !== null ? _apart(() => send(list, options)) : send(list, options));
 	const { name } = send;
 	const publish = { [name]: (/** @type {any} */ messages, /** @type {any} */ options) => {
-		if (heldPublishes !== null && _carriesRows(messages)) {
-			_wait(messages[0]?.topic, messages, copy => publish(copy, options));
+		if (heldPublishes !== null && _hasOwnEvents(messages)) {
+			_wait(messages[0]?.topic, publish, [messages, options], 0);
 			return messages.map(() => true);
 		}
 		/** @type {number[]} */
@@ -752,11 +756,22 @@ export function _holdForPolicies(load, isBroken = false) {
 }
 
 /** @param {any} messages */
-const _carriesRows = (messages) => _isArray(messages) && messages.some((entry) => entry != null && _carriesRow(entry.topic, entry.event, entry.data));
+const _hasOwnEvents = (messages) => _isArray(messages) && messages.some((entry) => entry != null && _isOwnEvent(entry.topic, entry.event));
 
-/** Hold a publish, and load what it waits for if nothing else does. @type {typeof _holdPublish} */
-export function _wait(topic, data, send) {
-	_holdPublish(topic, data, send);
+/**
+ * Hold a publish, and load what it waits for if nothing else does. It takes the
+ * call as a function and its arguments: a closure in the caller would cost
+ * every publish, also when nothing waits.
+ * @param {unknown} topic
+ * @param {(...args: any[]) => unknown} send
+ * @param {any[]} args
+ * @param {number} at - where the data is
+ */
+export function _wait(topic, send, args, at) {
+	_holdPublish(topic, args[at], copy => {
+		args[at] = copy;
+		return send(...args);
+	});
 	missingPolicies?.();
 	return true;
 }
@@ -1141,7 +1156,7 @@ export function _flushDeferredPublishes() {
 export function _throttlePublish(platform, topic, event, data, ms, before) {
 	_assertPublishNames(topic, event);
 	_assertDelay('publishThrottled', ms);
-	if (heldPublishes !== null) return void _wait(topic, data, copy => _throttlePublish(platform, topic, event, copy, ms, before));
+	if (heldPublishes !== null) return void _wait(topic, _throttlePublish, [platform, topic, event, data, ms, before], 3);
 	_assertPoliciesLoaded();
 	const key = _deferredKey(topic, event, data);
 	// Uniform PII redaction: redact ONCE here (after the dedup key is taken from
@@ -1211,7 +1226,7 @@ function _sendAndWait(entry) {
 export function _debouncePublish(platform, topic, event, data, ms, before) {
 	_assertPublishNames(topic, event);
 	_assertDelay('publishDebounced', ms);
-	if (heldPublishes !== null) return void _wait(topic, data, copy => _debouncePublish(platform, topic, event, copy, ms, before));
+	if (heldPublishes !== null) return void _wait(topic, _debouncePublish, [platform, topic, event, data, ms, before], 3);
 	_assertPoliciesLoaded();
 	const key = _deferredKey(topic, event, data);
 	// Uniform PII redaction (see _throttlePublish): redact once, fail-closed.

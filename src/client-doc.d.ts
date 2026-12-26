@@ -32,7 +32,11 @@ export abstract class DocView {
 	readonly access: DocAccess | null;
 	/** True when the guard granted read but not write (disable inputs up front). */
 	readonly readOnly: boolean;
-	/** The most recent edit refused locally or by the document authority, if any. */
+	/**
+	 * Why the most recent edit was refused, locally or by the document authority, if any.
+	 * With `degraded` and not `synced`, the server cannot open the stored document. The view
+	 * asks again after `resync()` or a reconnect.
+	 */
 	readonly lastRefusal: DocRefusal | null;
 	/** Re-run the sync exchange now (also runs on every reconnect). */
 	resync(): void;

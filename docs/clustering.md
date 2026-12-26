@@ -29,7 +29,7 @@ A publish needs no option. The event reaches the pages of every worker once, and
 
 Two visitors press a button at the same moment, each on another worker. Both events reach every page, but some pages can get them in the opposite order. A page that keeps the last event then shows the older value until the next event for it, or until it loads the stream again. A [bus](redis.md) does not change that, and separate processes behave the same.
 
-Give such a value a number that only grows and name it with [`rowVersion`](merge-strategies.md#ordering-writes-to-one-row). A single value becomes a list with one row:
+Give such a value a number that only grows and name it with [`rowVersion`](merge-strategies.md#ordering-writes-to-one-row). Publish each save as `created`, also for a row that exists: it replaces the row on the page unless that one is newer. A page ignores an `updated` for a row it does not have, so an `updated` that arrives before the `created` of a new row would be lost. A single value becomes a list with one row:
 
 <!-- doc-code: ambient names="live, db" -->
 ```js
@@ -39,7 +39,7 @@ export const counter = live.stream('count', async () => {
 
 export const increment = live(async (ctx) => {
   const n = await db.counter.increment();
-  ctx.publish('count', 'updated', { id: 1, n });
+  ctx.publish('count', 'created', { id: 1, n });
   return n;
 });
 ```
@@ -48,11 +48,15 @@ The page reads `counter.current[0].n`.
 
 | Stream | When two workers change the same thing at the same moment |
 |---|---|
-| `merge: 'crud'` with `rowVersion`, `created` and `updated` | Every page ends with the newest row |
-| The same, `deleted` | A late `created` can bring the row back, because its version went with it. Publish the row as `updated` with a mark such as `deleted: true` and a higher version, and hide marked rows in the page |
+| `merge: 'crud'` with `rowVersion`, each save published as `created` | Every page ends with the newest row |
+| The same, `updated` | Right for a row that the page has. A page without the row ignores the event and can keep an older `created` that comes later |
+| The same, `deleted` | A late `created` can bring the row back, because its version went with it. Publish the row as `created` with a mark such as `deleted: true` and a higher version, and hide marked rows in the page |
 | `merge: 'crud'` without `rowVersion`, `merge: 'set'`, also in rooms and channels | Pages can keep the older value |
+| [`live.flag()`](feature-flags.md) | Pages can keep the older value, unless the workers have a bus and share a replay store |
 | `merge: 'latest'` | Every page has every event, not always in the same order |
 | `merge: 'presence'` and `merge: 'cursor'` | The last event for a key stays. This is right as long as one worker publishes for each key |
+
+A `created` also adds the row to a page that has not loaded it yet, for example in a list with `loadMore`.
 
 Nothing can go wrong while each value is published from one worker at a time, for example by a [cron job](cron.md) with a leader. A stream with [`staleAfterMs`](stream-lifecycle.md#staleness-watchdog-and-per-stream-onerror) loads again after a quiet time and puts such pages right.
 

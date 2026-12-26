@@ -37,6 +37,8 @@ export const avatar = live.scoped(live.access.owner(), live.upload(async (ctx, n
 }));
 ```
 
+`maxSize` is a number of bytes above 0 and `maxConcurrentPerSession` a positive integer. Either can be `Infinity`. Anything else, such as `'50MB'` or the `NaN` that a missing environment variable gives, throws when the file loads: such a limit would never apply. A plain number as text, such as `'52428800'`, works.
+
 The server chooses where the file goes, and the name from the browser is only a label. A path built from that name could contain `../` or hit another user's file. The same goes for `ctx.user.id` if your login fills it with a name or an email address: use an ID that your server assigned.
 
 The handler signature is `(ctx, ...args)` like a regular RPC. `ctx` carries the usual fields plus these upload fields:

@@ -998,7 +998,9 @@ export interface StreamOptions<
 	 * revision); a `created` or `updated` row whose version is not greater
 	 * than the held row's is dropped, and a `deleted` below it is ignored.
 	 * Versions compare as numbers or as strings; a row without a comparable
-	 * version applies. Without it, crud applies writes in arrival order, and
+	 * version applies. An `updated` for a row the page does not have is
+	 * ignored, so publish saves that can meet another server or worker as
+	 * `created`. Without it, crud applies writes in arrival order, and
 	 * `seq` cannot order them: it numbers delivery per subscriber.
 	 */
 	rowVersion?: string;
@@ -1496,6 +1498,9 @@ export interface HandleRpcOptions {
 	 * - it bounds the bytes `JSON.parse` ever sees. This is a second
 	 * line of defense for the post-parse shape.
 	 *
+	 * A number above 0 or `Infinity`. `0` and `NaN` mean the default. With a
+	 * value that is no number, such as `'deep'`, every `handleRpc` call throws.
+	 *
 	 * @default 64
 	 */
 	maxEnvelopeDepth?: number;
@@ -1582,7 +1587,8 @@ export interface CreateMessageOptions {
 	/**
 	 * Maximum nesting depth allowed in a parsed `onJsonMessage` envelope.
 	 * Frames deeper than this fall through to `onUnhandled` unparsed.
-	 * Mirrors `handleRpc`'s `maxEnvelopeDepth` semantics; same default.
+	 * Mirrors `handleRpc`'s `maxEnvelopeDepth` semantics; same default. A
+	 * value that is no number throws in `createMessage()`.
 	 *
 	 * @default 64
 	 */
@@ -2072,7 +2078,8 @@ export const pushHooks: {
 export interface UploadOptions extends Omit<LiveOptions, 'perRouteConcurrent'> {
 	/**
 	 * Hard cap on total bytes per upload. Bytes received past this point
-	 * abort the upload with `LiveError('PAYLOAD_TOO_LARGE')`.
+	 * abort the upload with `LiveError('PAYLOAD_TOO_LARGE')`. A number above 0
+	 * or `Infinity`; anything else throws at the declaration.
 	 * @default 104857600 (100 MB)
 	 */
 	maxSize?: number;
@@ -2605,6 +2612,7 @@ export namespace live {
 			 * Largest payload in bytes. The call is one WebSocket frame, and one above the
 			 * adapter's `websocket.maxPayloadLength` (1 MiB by default) closes the connection
 			 * before this limit is checked. Use `live.upload` for larger files.
+			 * A number above 0 or `Infinity`; anything else throws at the declaration.
 			 * @default 10485760
 			 */
 			maxSize?: number;
@@ -5607,6 +5615,10 @@ export interface DocConfig {
 	/** Max retained and pending document bytes. Safe integer >= 2. Defaults to 1 MiB on an adapter with features.documentBudget.
 	 * Enforced per worker. Use admissionStore for an atomic cluster-wide decision. */
 	maxDocumentBytes?: number;
+	/** How many inserts at one place Yjs compares a new one with; raise it when a stored document is refused with
+	 * `UPDATE_TOO_COMPLEX` because it takes too long to build. Above the default of 256 a document may take the server
+	 * that much longer to open. Positive safe integer or `Infinity`. Requires an adapter with features.samePositionInsertLimit. */
+	maxSamePositionInserts?: number;
 	/** Decide synchronously on an isolated candidate before commit. Return false or throw a LiveError to refuse.
 	 * Edits of one mount that wait together are checked once, as one change. A refused change can be checked again in parts
 	 * to keep the valid edits before it, and a commit conflict repeats the check. Read the candidate, never change it.
@@ -6260,8 +6272,9 @@ export function __directCall(
  * cron jobs, also wire a leader gate via
  * `configureCron({ leader })`.
  *
- * Await the result before publishing: it is a promise while modules that
- * declare `transform`, `piiRedact` or `replay` still load.
+ * Return or await the result. Modules that declare `transform`, `piiRedact` or
+ * `replay` load once `init` has ended, and publishes wait for them. Called
+ * elsewhere, it starts loading them and answers a promise until they are there.
  *
  * @example
  * ```js
@@ -7852,7 +7865,9 @@ export interface MemoryDeadLetterStore extends DeadLetterStore {
  * (Redis / Postgres) exposing the same interface.
  */
 export function createDeadLetterStore(options?: {
+	/** Events to keep; the oldest goes first. A positive integer, else it throws. Default 1000. */
 	max?: number;
+	/** Lifetime of an event in whole milliseconds, else it throws. 0 (the default) and `Infinity` set no limit. */
 	ttlMs?: number;
 	/**
 	 * Right-to-erasure attribution: extracts the authoring userId from an
@@ -7903,15 +7918,17 @@ export function getDeadLetter(): DeadLetterStore | null;
  * nothing. Reach records behind them by passing their `ids`
  * (read them with `getDeadLetter().list({ topic, limit })`) or by raising
  * `limit`. `ids` names records explicitly (at most 1000); `limit` is
- * validated but not applied to an `ids` call. An out-of-range limit, a malformed or oversized id list, or a bad
- * initiator rejects with `INVALID_REQUEST`. Each call emits a
+ * validated but not applied to an `ids` call. An out-of-range limit, a malformed or oversized id list, a bad
+ * initiator, a `dryRun` that is not a boolean, a `topic` that is not a string,
+ * an unknown option or an argument that is no plain object rejects with
+ * `INVALID_REQUEST` and sends nothing. Each call emits a
  * `webhook.dead-letter.replayed` operational event carrying `initiator`
  * (default `'api'`) and its counts. When admission refuses a replay, the
  * event includes the `admissionDenied` count.
  */
 export function replayDeadLetter(opts?: {
 	topic?: string;
-	/** Records to replay by id, at most 1000. */
+	/** Records to replay by id, at most 1000. An empty list replays nothing. */
 	ids?: string[];
 	dryRun?: boolean;
 	/** Records to handle in this call, 1 to 1000. Default 100. Not applied when `ids` is given. */

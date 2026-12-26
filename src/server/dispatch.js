@@ -23,7 +23,7 @@ import { _IS_DEV } from './env.js';
 import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './validate.js';
 import { state, registry, guards, cronRegistry, _pendingSubscribeHooks, _closedWs, _topicWsCounts } from './state.js';
 import { _getBus } from './bus.js';
-import { _ensureWrap, _armWireSubscribe, _prepareDynamicDerivedSources } from './reactive.js';
+import { _ensureWrap, _relayUnwrapped, _armWireSubscribe, _prepareDynamicDerivedSources } from './reactive.js';
 import { reserveDerivedSources } from './watcher-sources.js';
 import { _endStreamAdmissions } from './stream-admission.js';
 import { _contextFailure, _getCtxHelpers, _buildCtx, _startCall, _endCall } from './ctx.js';
@@ -48,7 +48,7 @@ import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authori
 import { RPC_ROUTE, _RPC_DISCONNECTED, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc, _QUEUE_FULL, _CONNECTION_QUEUE_FULL, _CLOSED_WAITING } from './rpc-admission.js';
 import { _roughSize } from './early-events.js';
 import { _lazyGeneration } from './lazy.js';
-import { _checkOptionNames } from './option-names.js';
+import { _checkOptionNames, _limitOption } from './option-names.js';
 
 const textDecoder = new TextDecoder();
 
@@ -1019,6 +1019,15 @@ function _refusePlainCall(fn, path, ctx) {
 }
 
 /**
+ * Refuse a depth that every comparison is false with, such as 'deep'. What
+ * limits goes on to work, and NaN or 0 goes on to mean the default.
+ * @param {string} option @param {any} depth
+ */
+function _checkDepth(option, depth) {
+	if (typeof depth !== 'number' && depth && Number.isNaN(Number(depth))) _limitOption(option, depth, 'a number of levels above 0, such as 64,');
+}
+
+/**
  * Check whether a raw WebSocket message is an RPC request and handle it.
  *
  * @param {any} ws
@@ -1028,11 +1037,13 @@ function _refusePlainCall(fn, path, ctx) {
  * @returns {boolean} true if the message was an RPC request
  */
 export function handleRpc(ws, data, platform, options) {
+	if (options) _checkDepth('handleRpc: maxEnvelopeDepth', options.maxEnvelopeDepth);
 	// An app's own message hook may route frames here without realtime's
 	// `init`, `open` or `message` hook; arm wire-subscribe authorization until
 	// the platform or socket has a confirmed answer, and close with 1011 when
 	// strict mode cannot be confirmed.
 	if (!_armWireSubscribe(platform, ws, true)) return false;
+	_relayUnwrapped(platform);
 	return _handleRpc(ws, data, _projectBusWrapper(platform), options);
 }
 
@@ -3522,7 +3533,8 @@ export function createMessage(options) {
 	if (!options) return message;
 
 	const { platform: transformPlatform, beforeExecute, onError, onJsonMessage, onUnhandled } = options;
-	const maxJsonDepth = (options && /** @type {any} */ (options).maxJsonDepth) || _DEFAULT_MAX_ENVELOPE_DEPTH;
+	_checkDepth('createMessage: maxJsonDepth', options.maxJsonDepth);
+	const maxJsonDepth = options.maxJsonDepth || _DEFAULT_MAX_ENVELOPE_DEPTH;
 
 	/** @type {any} */
 	const rpcOpts = {};

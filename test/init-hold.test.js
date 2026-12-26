@@ -126,6 +126,7 @@ it.each([
 	['const { init: start } = realtime();\nexport { start as init };', 'const { init: start } = $holdForInit((realtime()));'],
 	['function boot() {}\nexport { boot as init };', '\nboot = $holdForInit(boot);\n'],
 	["export { open, init, close } from './boot.js';", "import { init as $init } from \"./boot.js\"; export { open,   close } from './boot.js';\nconst $heldInit = $holdForInit($init);\nexport { $heldInit as init };"],
+	["export { open, init /* first */, close } from './boot.js';", "export { open,  /* first */  close } from './boot.js';"],
 	["export { boot as init } from './boot.js';", 'import { boot as $init } from "./boot.js"; export {  } from'],
 	["export { default as init } from './boot.js';", 'import { default as $init } from "./boot.js"; export {  } from'],
 	["import { boot } from './boot.js';\nexport { boot as init, other };\nconst other = 1;", 'export {   other };\nconst other = 1;\nconst $heldInit = $holdForInit(boot);\nexport { $heldInit as init };'],

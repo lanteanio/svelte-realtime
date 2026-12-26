@@ -36,7 +36,7 @@ import { _derivedScope, _matchesDerivedScope } from './derived-topic.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { hasPlatformCapability, NOTIFY_COALESCED } from './platform-contract.js';
 import { _report } from './reporter.js';
-import { _relayingPublish } from './worker-sequence.js';
+import { _multiWorker, _relayingPublish } from './worker-sequence.js';
 
 // Seam: the cron leader gate lives in server.js (configureCron). The webhook
 // fan-out in fireWatchers consults it through this getter, injected at init.
@@ -632,6 +632,26 @@ export function _ensureWrap(platform, ws, failClosed = false) {
 	if (target !== platform) _activatedPlatforms.add(platform);
 	_wrapPlatformPublish(target);
 	return true;
+}
+
+/** Platforms whose publish methods `_relayUnwrapped` replaced. */
+const _relaying = new WeakSet();
+
+/**
+ * With several workers, let a platform that only `handleRpc` sees publish
+ * without a number. The full wrap comes from `init`, `message` or
+ * `setCronPlatform` and may still be installed on top.
+ * @param {any} platform
+ */
+export function _relayUnwrapped(platform) {
+	if (!_multiWorker || !platform || _activatedPlatforms.has(platform) || !hasPlatformCapability(platform, 'publish')) return;
+	const target = _resolveWrapTarget(platform);
+	if (_activatedPlatforms.has(target) || _relaying.has(target)) return;
+	_relaying.add(target);
+	target.publish = _relayingPublish(target.publish.bind(target));
+	for (const name of ['publishBatched', 'batch']) {
+		if (hasPlatformCapability(target, name)) target[name] = _relayingPublish(target[name].bind(target), true);
+	}
 }
 
 /**
@@ -1509,14 +1529,17 @@ function _wrapPlatformPublish(platform) {
 		return result;
 	}
 
+	/** @param {Function} deliver @param {string} topic @param {any} event @param {any} row @param {any} opts */
+	function deliverRow(deliver, topic, event, row, opts) {
+		const data = _projectEvent(topic, event, row);
+		return data !== REDACT_DROP && deliver(topic, event, data, opts);
+	}
+
 	// The bus reads deliverReceived from the platform at each delivery, so
 	// replacing it here holds whichever of bus activation and this wrap ran first.
 	if (originalDeliverReceived) {
 		/** @type {any} */ (platform).deliverReceived = function derivedDeliverReceived(topic, event, data, opts) {
-			if (heldPublishes !== null && data instanceof HeldRow) return _wait(topic, data.row, row => {
-				const wire = _projectEvent(topic, event, row);
-				return wire !== REDACT_DROP && derivedDeliverReceived(topic, event, wire, opts);
-			});
+			if (heldPublishes !== null && data instanceof HeldRow) return _wait(topic, deliverRow, [derivedDeliverReceived, topic, event, data.row, opts], 3);
 			if (event === SOURCE_GAP_EVENT && mayBeWatched(topic)) opts = captureGap(topic, data, opts);
 			_noteTopicPublish(topic);
 			_noteDelivered();

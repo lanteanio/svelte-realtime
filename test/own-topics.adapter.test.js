@@ -58,11 +58,15 @@ it('refuses it by default, also when the subscribe hook allows it', async () => 
 
 it('works with the hook that the guide prints, and nobody else gets a personal topic', async () => {
 	const body = printed.replace(/^import .*$/m, '').replace(/export const (\{[^}]*\}) = realtime\(/, 'return realtime(');
-	await start(new Function('realtime', body)(realtime));
+	const hooks = new Function('realtime', body)(realtime);
+	await start(hooks);
 	const page = await visit('ann');
 	expect(await page.subscribe('lobby')).toBe('subscribed');
 	expect(await page.subscribe('admin-feed')).toBe('FORBIDDEN');
 	expect(await page.subscribe('orders:bob')).toBe('FORBIDDEN');
+	// The hook allows documents, which only the server can join.
+	expect(await page.subscribe('__crdt:paper')).toBe('INVALID_TOPIC');
+	expect(await hooks.subscribe({ getUserData: () => ({ id: 'ann' }) }, '__crdt:paper', { platform: server.platform })).toBe(true);
 	expect(await page.read('shop/news')).toBe('ok');
 	expect(await page.read('shop/orders')).toBe('ok');
 });

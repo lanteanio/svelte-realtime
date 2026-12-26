@@ -43,6 +43,9 @@ function _preparePages(store) {
 	return pending;
 }
 
+/** What the replay command takes in its body. The topic is in the address. */
+const _REPLAY_BODY = ['dryRun', 'ids', 'limit'];
+
 /** @param {any} body @param {number} status */
 function _json(body, status) {
 	return new Response(JSON.stringify(body), { status, headers: _JSON_HEADERS });
@@ -162,6 +165,13 @@ export function _createAdminHandler(adminConfig) {
 		if ((m = pathname.match(/\/dlq\/([^/]+)\/replay$/))) {
 			if (method !== 'POST') return _json({ error: 'method not allowed' }, 405);
 			const topic = _decodeSegment(m[1]);
+			// The list next to this command reads its options from the address.
+			// Here one of them would go unseen, and everything would be sent.
+			for (const name of url.searchParams.keys()) {
+				if (['dryrun', 'ids', 'id', 'limit'].includes(name.toLowerCase().replace(/\[.*|[^a-z0-9]/g, ''))) {
+					return _json({ error: 'bad request', message: name + ' belongs in the JSON body, not in the address' }, 400);
+				}
+			}
 			let body = {};
 			try {
 				const text = await request.text();
@@ -169,14 +179,20 @@ export function _createAdminHandler(adminConfig) {
 			} catch {
 				return _json({ error: 'bad request' }, 400);
 			}
-			if (body == null || typeof body !== 'object') body = {};
+			if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+				return _json({ error: 'bad request', message: 'the body must be a JSON object such as {"dryRun":true}' }, 400);
+			}
+			const unknown = Object.keys(body).find((name) => !_REPLAY_BODY.includes(name));
+			if (unknown !== undefined) {
+				return _json({ error: 'bad request', message: 'unknown option ' + JSON.stringify(unknown) + ', use ' + _REPLAY_BODY.join(', ') }, 400);
+			}
 			const b = /** @type {any} */ (body);
 			let out;
 			try {
 				out = await replayDeadLetter({
 					topic,
 					ids: b.ids === null ? undefined : b.ids,
-					dryRun: b.dryRun === true,
+					dryRun: b.dryRun === null ? undefined : b.dryRun,
 					limit: b.limit === null ? undefined : b.limit,
 					initiator: 'admin'
 				});
