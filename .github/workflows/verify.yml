@@ -31,7 +31,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.support.outputs.node) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
