@@ -62,7 +62,9 @@ async function measure(code, offlineLeftOut = false, svelte5 = false, withAdapte
 			.filter((id) => id !== ENTRY)
 			.map((id) => relative(root, id).split(sep).join('/'))
 			.sort();
-		const adapterExports = withAdapter ? entry.modules[fileURLToPath(import.meta.resolve('svelte-adapter-uws/client'))]?.renderedExports : undefined;
+		// The adapter's client is one file or several, depending on its version.
+		const adapter = dirname(fileURLToPath(import.meta.resolve('svelte-adapter-uws/client'))) + sep;
+		const adapterExports = Object.entries(entry.modules).flatMap(([id, module]) => id.startsWith(adapter + 'client') ? module.renderedExports : []);
 		return { modules, adapterExports, brotli, lazyChunks: chunks.length - 1, hasReplay: chunks.some((chunk) => chunk.code.includes('beforeReplay')), code: entry.code };
 	} finally {
 		await bundle.close();
