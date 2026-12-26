@@ -1725,7 +1725,7 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Message patterns: <code>This replay buffer does not tell pages about an event it could not store. After an outage of the store, a page that was offline can keep old rows. Update svelte-adapter-uws-extensions together with svelte-realtime.</code>
 - Cause: The app has a `replay` stream, a flag or a room, and its shared replay store does not say `tellsLostEvents: true`. The Redis and PostgreSQL stores do after `svelte-adapter-uws-extensions` 0.6.0-next.66.
 - Consequence: An event that the store refuses still goes out live. A page that is offline at that moment is told on its return that it missed nothing, and keeps old rows until the next change. After a write whose reply was lost, open pages can miss the event as well.
-- Automatic recovery: None. Reported once per process at startup.
+- Automatic recovery: None. Reported once at startup, with `CLUSTER_WORKERS` once by each worker.
 - Next action: Update `svelte-adapter-uws-extensions` together with `svelte-realtime`. In a buffer of your own, call `sourceGap(platform, topic, { source: 'replay' })` and refuse older cursors after a lost event, then set `tellsLostEvents: true` on it.
 - Owning sources: [src/server/replay-routing.js](../src/server/replay-routing.js)
 
