@@ -24,8 +24,9 @@ const PART_OF = new Map(Object.entries(PARTS).flatMap(([part, names]) => names.m
 const NAMES = new RegExp('(?<![\\w$])(?:' + [...PART_OF.keys()].join('|') + ')(?![\\w$])', 'g');
 
 // These define the names or use them for something else, and never call them
-// on a stream of the app: the framework, the adapter and this package.
-const RUNTIME = /[\\/]node_modules[\\/](?:svelte|@sveltejs[\\/]kit|svelte-adapter-uws)[\\/]/;
+// on a stream of the app: the framework, the parser it reads page data with
+// (`devalue` has a function `hydrate`), the adapter and this package.
+const RUNTIME = /[\\/]node_modules[\\/](?:svelte|@sveltejs[\\/]kit|devalue|svelte-adapter-uws)[\\/]/;
 const OWN = fileURLToPath(new URL('..', import.meta.url)).replaceAll('\\', '/');
 
 /** Whether a file is one of this package. @param {string} id */

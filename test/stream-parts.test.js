@@ -67,6 +67,15 @@ describe('the helper in a browser build', () => {
 		expect(await plugin.transform.call(server, code, '/app/src/a.js')).toBeNull();
 	});
 
+	it('does not take the parser of page data for code that calls hydrate()', async () => {
+		const { plugin } = started();
+		const code = 'export function parse(text) { return hydrate(0); }\nfunction hydrate(index) {}';
+		for (const id of ['/app/node_modules/devalue/src/parse.js', '/app/node_modules/.pnpm/devalue@5.1.1/node_modules/devalue/src/parse.js', 'C:\\app\\node_modules\\devalue\\src\\parse.js']) {
+			expect(await plugin.transform.call(browser, code, id)).toBeNull();
+		}
+		expect((await plugin.transform.call(browser, code, '/app/node_modules/devalue-helper/index.js')).code).toContain('stream-hydrate');
+	});
+
 	it('registers a part straight from its own file, next to the client the app resolves', async () => {
 		const { plugin } = started();
 		const id = plugin.resolveId('virtual:svelte-realtime/stream-edits');
