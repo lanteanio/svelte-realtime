@@ -90,25 +90,25 @@ const answers = [
 	['a promise of true', async () => true, 'joined'],
 	['false', () => false, 'FORBIDDEN'],
 	['a reason', () => 'PLAN_REQUIRED', 'PLAN_REQUIRED'],
-	['403', () => 403, 'INTERNAL_ERROR', 'number'],
-	['0', () => 0, 'INTERNAL_ERROR', 'number'],
-	['an empty object', () => ({}), 'INTERNAL_ERROR', 'object'],
-	['{ allowed: false }', async () => ({ allowed: false }), 'INTERNAL_ERROR', 'object'],
-	['an array', () => [], 'INTERNAL_ERROR', 'array'],
-	['an Error', () => new Error('no entry'), 'INTERNAL_ERROR', 'object'],
-	['a Response', () => new Response(null, { status: 403 }), 'INTERNAL_ERROR', 'object']
+	['403', () => 403, 'UNAVAILABLE', 'number'],
+	['0', () => 0, 'UNAVAILABLE', 'number'],
+	['an empty object', () => ({}), 'UNAVAILABLE', 'object'],
+	['{ allowed: false }', async () => ({ allowed: false }), 'UNAVAILABLE', 'object'],
+	['an array', () => [], 'UNAVAILABLE', 'array'],
+	['an Error', () => new Error('no entry'), 'UNAVAILABLE', 'object'],
+	['a Response', () => new Response(null, { status: 403 }), 'UNAVAILABLE', 'object']
 ];
 const wholeBatches = [
 	['nothing', () => {}, 'joined'],
 	['null', () => null, 'joined'],
 	['an empty object', () => ({}), 'joined'],
 	['an object without a prototype', () => Object.create(null), 'joined'],
-	['false', () => false, 'INTERNAL_ERROR', 'boolean'],
-	['true', () => true, 'INTERNAL_ERROR', 'boolean'],
-	['a reason', () => 'FORBIDDEN', 'INTERNAL_ERROR', 'string'],
-	['an array', () => ['board'], 'INTERNAL_ERROR', 'array'],
-	['a Map', () => new Map([['board', false]]), 'INTERNAL_ERROR', 'object'],
-	['an object with inherited entries', () => Object.create({ board: false }), 'INTERNAL_ERROR', 'object']
+	['false', () => false, 'UNAVAILABLE', 'boolean'],
+	['true', () => true, 'UNAVAILABLE', 'boolean'],
+	['a reason', () => 'FORBIDDEN', 'UNAVAILABLE', 'string'],
+	['an array', () => ['board'], 'UNAVAILABLE', 'array'],
+	['a Map', () => new Map([['board', false]]), 'UNAVAILABLE', 'object'],
+	['an object with inherited entries', () => Object.create({ board: false }), 'UNAVAILABLE', 'object']
 ];
 
 describe.each(Object.keys(surfaces))('a subscribe gate on %s', surface => {
@@ -129,7 +129,7 @@ describe.each(Object.keys(surfaces))('a subscribe gate on %s', surface => {
 		it.each(answers)('reads %s for one topic of subscribeBatch', (label, answer, expected, type) =>
 			// The batch map holds the answer itself, so a promise in it is a forgotten await.
 			label === 'a promise of true' || type === 'object' && label !== 'an empty object'
-				? check({ subscribeBatch: () => ({ board: answer() }) }, 'INTERNAL_ERROR', 'object')
+				? check({ subscribeBatch: () => ({ board: answer() }) }, 'UNAVAILABLE', 'object')
 				: check({ subscribeBatch: () => ({ board: answer() }) }, expected, type));
 		it.each(wholeBatches)('reads %s as the whole answer of subscribeBatch', (_label, answer, expected, type) =>
 			check({ subscribeBatch: () => answer() }, expected, type));

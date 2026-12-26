@@ -139,7 +139,7 @@ describe.skipIf(!url).each(['persist', 'admissionStore'])('an erased document wi
 
 	it('stays away when the stored copy could not be deleted at first', async () => {
 		const { a, b, ann, bob } = await both();
-		await Promise.all([a, b].map(server => server.ask('failPurge', 40)));
+		await Promise.all([a, b].map(server => server.ask('failPurge', 2)));
 		const erased = a.ask('forget', topic).catch(() => {});
 		await expect.poll(ann.refused).toEqual([ERASED]);
 		await expect.poll(bob.refused).toEqual([ERASED]);

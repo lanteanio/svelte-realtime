@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest';
 function run(workerData) {
 	return new Promise((resolve, reject) => {
 		const worker = new Worker(new URL('./helpers/room-owner-worker.mjs', import.meta.url), { workerData });
-		worker.once('message', resolve);
+		worker.once('message', (result) => { worker.terminate(); resolve(result); });
 		worker.once('error', reject);
 	});
 }
@@ -43,8 +43,11 @@ describe('a room host on a server with several I/O workers', () => {
 		expect(result.faults[0].message).toContain('REALTIME-ERR-DEPLOYMENT-CAPABILITY');
 	});
 
+	it.skipIf(!process.env.REDIS_URL)('keeps the host with a shared store and reports nothing', async () => {
+		expect(await run({ ioWorkers: 2, totalWorkers: 2, store: process.env.REDIS_URL })).toMatchObject(hosted);
+	});
+
 	it.each([
-		['a shared store', { ioWorkers: 2, totalWorkers: 2, store: true }],
 		['one worker', { ioWorkers: 1, totalWorkers: 1 }],
 		['one I/O worker next to compute workers', { ioWorkers: 1, totalWorkers: 3 }],
 		['no worker data', null]

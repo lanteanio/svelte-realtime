@@ -1,28 +1,12 @@
 // Runs in a worker thread whose workerData says how many I/O workers the
 // server has. Two members join a room with a host, each tries the owner-only
 // action, and the parent reads who was host and what the server reported.
+import { randomUUID } from 'node:crypto';
 import { parentPort, workerData } from 'node:worker_threads';
+import Redis from 'ioredis';
 import { live } from '../../src/server.js';
 import { _ownerGet } from '../../src/server/room-owner.js';
 import { setOperationalEventSink } from '../../src/shared/diagnostic.js';
-
-/** The hash commands of a store that all workers share; no scripting, so the plain commands run. */
-function sharedStore() {
-	const hashes = new Map();
-	const hash = (key) => hashes.get(key) ?? hashes.set(key, new Map()).get(key);
-	return {
-		async hget(key, field) { return hashes.get(key)?.get(field) ?? null; },
-		async hset(key, field, value) { hash(key).set(field, String(value)); return 1; },
-		async hgetall(key) { return Object.fromEntries(hashes.get(key) ?? []); },
-		async hincrby(key, field, by) {
-			const next = parseInt(hash(key).get(field) ?? '0', 10) + by;
-			hash(key).set(field, String(next));
-			return next;
-		},
-		async hdel(key, ...fields) { return fields.filter((field) => hashes.get(key)?.delete(field)).length; },
-		async expire() { return 1; }
-	};
-}
 
 const records = [];
 setOperationalEventSink((record) => { records.push(record); });
@@ -41,7 +25,8 @@ const game = live.room({
 	onOwnerChange: (change) => { changes.push(change.reason); }
 });
 
-const platform = workerData?.store ? { redis: sharedStore() } : {};
+const redis = workerData?.store ? new Redis(workerData.store, { keyPrefix: randomUUID() + ':' }) : null;
+const platform = redis ? { redis } : {};
 const member = (id) => ({ user: { id }, platform, publish() {}, _publishWire() {} });
 const answer = (call) => call.then((value) => value, (error) => error.code);
 
