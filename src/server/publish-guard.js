@@ -156,13 +156,34 @@ export function _publishRefusal(err, topic, event, data) {
  * @param {unknown} topic
  * @param {unknown} error
  * @param {number} [failed] events of the same step that failed
+ * @param {boolean} [others] whether other events of the step were sent
  */
-export function _reportDeferredPublish(lane, topic, error, failed = 1) {
+export function _reportDeferredPublish(lane, topic, error, failed = 1, others = true) {
 	emitRuntimeFailure({
 		component: 'server.publish', event: 'publish.deferred.failed', severity: 'error',
-		message: 'A publish failed after its call had returned. The other events were still sent.',
+		message: others ? 'A publish failed after its call had returned. The other events were still sent.' : 'A publish failed after its call had returned.',
 		attributes: { lane, failed }
 	}, { topic, error });
+}
+
+/** Whether the batch on its way to the platform is one the ctx.publish queue sends. */
+let _queued = false;
+
+/**
+ * Send a batch of the ctx.publish queue. The calls that queued it have
+ * returned, so whoever sends its events one by one reports a failure.
+ * @param {(entries: any[]) => void} send @param {any[]} batch
+ */
+export function _sendQueued(send, batch) {
+	_queued = true;
+	try { send(batch); } finally { _queued = false; }
+}
+
+/** Read and clear the mark of `_sendQueued`, so that it holds for one batch. */
+export function _takeQueued() {
+	const queued = _queued;
+	_queued = false;
+	return queued;
 }
 
 /**
