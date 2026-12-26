@@ -73,6 +73,12 @@ process.on('message', async (msg) => {
 		});
 		return;
 	}
+	if (msg.type === 'shutdown') {
+		// A planned stop: the pages are closed first, then the process ends.
+		await server.close();
+		await new Promise(done => setTimeout(done, 100));
+		process.exit(0);
+	}
 	if (msg.type === 'forget') {
 		const result = await live.forget(msg.user).catch(({ code, message }) => ({ code, message }));
 		process.send({ type: 'forgotten', id: msg.id, result });

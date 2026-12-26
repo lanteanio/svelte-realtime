@@ -631,26 +631,16 @@ export function _purgeSmoothUser(tenantId, identity) {
 			count++;
 			if (rec.drainHolds.size === 0) rec.drainHolds = null;
 		}
-		const before = count;
 		const cluster = rec.platform?.smooth;
 		const handover = rec.handovers?.get(targetKey);
 		const existingEntity = rec.authority?.get(targetKey);
 		const orphan = existingEntity?.ws?.__smoothHandover || _isSmoothSurrogate(existingEntity?.ws);
-		if (handover && (handover.localEdge || !orphan)) {
-			_smoothFinishHandover(rec, targetKey, handover);
-			count++;
-		} else if (orphan) {
-			_smoothCancelHandover(rec, targetKey);
-			_smoothRemoveEntity(rec, targetKey, existingEntity.ws);
-			_smoothClearStandby(rec, targetKey, true);
-			// A former owner's copy is stale. The current owner announces the removal.
-			if (!cluster || _smoothOwnerValid(rec)) {
-				try { _smoothRelayRemove(rec, targetKey); } catch { /* publish failure */ }
-			}
-			count++;
-		} else if (rec.standby?.has(targetKey)) {
-			_smoothClearStandby(rec, targetKey, true);
-			count++;
+		if (handover || orphan || rec.standby?.has(targetKey)) count++;
+		_smoothCancelHandover(rec, targetKey);
+		if (orphan) _smoothRemoveEntity(rec, targetKey, existingEntity.ws);
+		_smoothClearStandby(rec, targetKey, true);
+		if (orphan) {
+			try { _smoothRelayRemove(rec, targetKey); } catch { /* publish failure */ }
 		}
 		rec.displaced?.delete(targetKey);
 		if (rec.displaced?.size === 0) rec.displaced = null;
@@ -661,12 +651,13 @@ export function _purgeSmoothUser(tenantId, identity) {
 		if (ws !== undefined) {
 			_smoothUnregisterSocket(rec, targetKey);
 			count++;
-			// A tab that is still joining sends the leave when it closes.
-			if (cluster && !_smoothOwnerValid(rec) && !_smoothJoinPending(rec, targetKey) && typeof cluster.relayLeave === 'function') {
-				try { cluster.relayLeave(rec.wireTopic, targetKey, cluster.instanceId); } catch { /* coordinator failure */ }
-			}
 		} else if (hadSyncRate && !rec.authority?.get(targetKey)) {
 			count++;
+		}
+		// A tab that is still joining sends the leave when it closes.
+		if (cluster && (ws !== undefined || handover?.localEdge) && !_smoothOwnerValid(rec)
+			&& !_smoothJoinPending(rec, targetKey) && typeof cluster.relayLeave === 'function') {
+			try { cluster.relayLeave(rec.wireTopic, targetKey, cluster.instanceId, true); } catch { /* coordinator failure */ }
 		}
 		for (const key of rec.surrogates.keys()) {
 			if (key.endsWith(surrogateSuffix)) {
@@ -717,11 +708,10 @@ export function _purgeSmoothUser(tenantId, identity) {
 			const recovered = rec.pendingSnapshot?.delete(targetKey) === true;
 			if (recovered) count++;
 			if ((recovered || (existingEntity !== undefined && rec.authority.get(targetKey) === undefined))
-				&& (rec.ownerLoading || _smoothOwnerValid(rec))) _smoothWriteSnapshot(rec, cluster);
+				&& _smoothOwnerValid(rec)) _smoothWriteSnapshot(rec, cluster);
 		}
-		// Whoever still has the room open keeps it until they leave.
-		if (count > before && rec.authority && !rec.ticking && (handover || !rec.closeMembers?.size)
-			&& _smoothTopics.get(name) === rec && _smoothCanForget(rec, cluster)) _smoothForget(rec);
+		// Without a handover the next tick or the closing page drops an empty room.
+		if (handover && _smoothTopics.get(name) === rec && _smoothCanForget(rec, cluster)) _smoothForget(rec);
 	}
 	return count;
 }
@@ -1405,10 +1395,12 @@ function _smoothSnapshotPayload(rec) {
 	return out;
 }
 
-/** Persist the room under its current tenure. The coordinator refuses a replaced owner. */
-function _smoothWriteSnapshot(rec, cluster) {
+/** Persist the room under its current tenure, without `erased`. The coordinator refuses a replaced owner. */
+function _smoothWriteSnapshot(rec, cluster, erased = undefined) {
 	if (typeof cluster.writeSnapshot !== 'function') return;
-	try { cluster.writeSnapshot(rec.wireTopic, _smoothSnapshotPayload(rec), rec.ownerEpoch)?.catch(() => {}); } catch { /* coordinator failure */ }
+	let states = _smoothSnapshotPayload(rec);
+	if (erased !== undefined) states = states.filter(entry => entry.key !== erased);
+	try { cluster.writeSnapshot(rec.wireTopic, states, rec.ownerEpoch)?.catch(() => {}); } catch { /* coordinator failure */ }
 }
 
 // --- The wire view (config `wire`) -----------------------------------------
@@ -5869,8 +5861,9 @@ function _ensureSmoothCluster(smooth) {
 		},
 		// Owner: a remote client left. Drop its surrogate entity and broadcast
 		// the removal so every instance forgets it, unless another open
-		// connection of the same identity is waiting to take over.
-		onLeave: (wireTopic, identity, originInstance) => {
+		// connection of the same identity is waiting to take over. An ordinary
+		// leave keeps the saved state: the server of the players may be stopping.
+		onLeave: (wireTopic, identity, originInstance, erased) => {
 			const rec = _smoothRecByWire(wireTopic);
 			if (!rec || rec.platform?.smooth !== smooth) return;
 			const key = originInstance + '\u0000' + identity;
@@ -5878,6 +5871,7 @@ function _ensureSmoothCluster(smooth) {
 			if (!_smoothOwnerValid(rec)) return;
 			const surrogate = rec.surrogates.get(key);
 			if (surrogate === undefined) return;
+			if (erased === true && rec.cfg.snapshot) _smoothWriteSnapshot(rec, smooth, identity);
 			rec.surrogates.delete(key);
 			if (_smoothRemoveStandby(rec, identity, surrogate)) {
 				const pendingHandover = rec.handovers?.get(identity);
@@ -5899,11 +5893,7 @@ function _ensureSmoothCluster(smooth) {
 				if (rec.lcState) _smoothDepartLc(rec, removed[i]);
 				_smoothRelayRemove(rec, removed[i]);
 			}
-			if (!_smoothCanForget(rec)) return;
-			// This server goes on running, so nobody takes the room over. A leave
-			// can come from an erasure, and the saved state would outlast it.
-			if (rec.cfg.snapshot && removed.length > 0) _smoothWriteSnapshot(rec, smooth);
-			_smoothForget(rec);
+			if (_smoothCanForget(rec)) _smoothForget(rec);
 		},
 		// Owner: a non-owner forwarded a client's shot. Resolve it against the ring
 		// using the EDGE-measured durations (reach width + rewind age) applied to the

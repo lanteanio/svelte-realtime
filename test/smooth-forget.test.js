@@ -19,10 +19,10 @@ let link, servers = [], seq = 0;
 function createLink() {
 	const members = [];
 	const queue = [];
-	const shared = { holder: null, epoch: 0, snapshots: new Map(), reads: null };
+	const shared = { holder: null, epoch: 0, snapshots: new Map(), reads: null, queue, held: false, marksErasure: true, refused: 0 };
 	const send = (from, method, args) => { queue.push({ from, method, args: structuredClone(args) }); };
 	shared.pump = () => {
-		while (queue.length) {
+		while (queue.length && !shared.held) {
 			const { from, method, args } = queue.shift();
 			for (const member of members) if (member.id !== from) member.handlers?.[method](...args);
 		}
@@ -40,14 +40,14 @@ function createLink() {
 			},
 			async renewOwner(_topic, epoch) { return holds(epoch) ? lease() : null; },
 			async releaseOwner(_topic, epoch) { if (holds(epoch)) shared.holder = null; return true; },
-			async writeSnapshot(topic, payload, epoch) { if (holds(epoch)) shared.snapshots.set(topic, JSON.stringify(payload)); },
+			async writeSnapshot(topic, payload, epoch) { if (holds(epoch)) shared.snapshots.set(topic, JSON.stringify(payload)); else shared.refused++; },
 			async readSnapshot(topic) { await shared.reads; return JSON.parse(shared.snapshots.get(topic) ?? 'null'); },
 			requestSync: (...args) => send(id, 'onSync', args),
 			sendSyncReply: (topic, corr, _origin, payload, epoch) => send(id, 'onSyncReply', [topic, corr, payload, epoch]),
 			relayBroadcast: (topic, event, data, exclude, order, epoch) => send(id, 'onBroadcast', [topic, event, data, exclude, order, id, epoch]),
 			relayCommand: (...args) => send(id, 'onCommand', args),
 			relayAck: (topic, key, _origin, payload, epoch) => send(id, 'onAck', [topic, key, payload, epoch]),
-			relayLeave: (...args) => send(id, 'onLeave', args)
+			relayLeave: (topic, key, origin, erased) => send(id, 'onLeave', [topic, key, origin, ...(shared.marksErasure ? [erased] : [])])
 		};
 	};
 	return shared;
@@ -160,13 +160,14 @@ describe.each(Object.entries(MODES))('erasing a visitor of another server (%s)',
 		b.close(bob.ws);
 		await settle();
 		of[first].purge('eve');
-		link.pump();
+		await settle(30);
 		expect(a.room()).toBeUndefined();
 		of[second].purge('eve');
 		b.close(eve.ws);
 		await settle();
 		expect(b.room()).toBeUndefined();
 		expect(link.holder).toBeNull();
+		if (!extra.snapshot) expect(link.snapshots.size).toBe(0);
 		for (const text of link.snapshots.values()) expect(text).not.toContain('eve');
 	});
 
@@ -174,6 +175,7 @@ describe.each(Object.entries(MODES))('erasing a visitor of another server (%s)',
 		const { a, b, ann } = await room();
 		a.purge('ann');
 		b.purge('ann');
+		expect(link.queue).toEqual([]);
 		await settle();
 		expect(a.room().authority.get('ann')).toBeDefined();
 		expect(removals(b, 'ann')).toBe(0);
@@ -182,6 +184,63 @@ describe.each(Object.entries(MODES))('erasing a visitor of another server (%s)',
 		expect(a.room().authority.get('ann')).toBeUndefined();
 		expect(removals(b, 'ann')).toBe(1);
 	});
+});
+
+it('keeps the page of an erased person alive until it closes', async () => {
+	link = createLink();
+	const a = await startServer('A');
+	const b = await startServer('B');
+	const ann = await a.join('ann');
+	const eve = await b.join('eve');
+	a.purge('eve');
+	b.purge('eve');
+	await settle();
+	b.platform.published.length = 0;
+	await a.move(ann.ws, 1);
+	await settle();
+	expect(b.platform.published.some(message => message.event === 'update' && message.data.key === 'ann')).toBe(true);
+	b.close(eve.ws);
+	expect(b.room()).toBeUndefined();
+});
+
+it('keeps a tab that joins while the older one is erased', async () => {
+	link = createLink();
+	const a = await startServer('A');
+	const b = await startServer('B');
+	await a.join('ann');
+	const first = await b.join('eve');
+	a.purge('eve');
+	link.held = true;
+	const joining = b.join('eve');
+	await vi.waitFor(() => expect(link.queue.some(message => message.method === 'onSync')).toBe(true), { interval: 1 });
+	b.purge('eve');
+	link.held = false;
+	const second = await joining;
+	b.close(first.ws);
+	await settle();
+	expect(a.room().authority.get('eve')).toBeDefined();
+	b.close(second.ws);
+	await settle();
+	expect(a.room().authority.get('eve')).toBeUndefined();
+});
+
+it('erases the last person from inside a tick', async () => {
+	link = createLink();
+	let empties = 0, erase = false, a;
+	a = await startServer('A', {
+		snapshot: true, snapshotDebounceMs: 20, onEmpty() { empties++; },
+		onTick() { if (erase) a.purge('eve'); return true; }
+	});
+	const b = await startServer('B');
+	const ann = await a.join('ann');
+	await b.join('eve');
+	a.close(ann.ws);
+	await settle();
+	erase = true;
+	await settle();
+	expect(a.room()).toBeUndefined();
+	expect(empties).toBe(1);
+	expect(link.snapshots.get('__smooth:board:r1')).toBe('[]');
 });
 
 it('keeps entities of the app and the same id in another tenant', async () => {
@@ -207,6 +266,78 @@ describe('a saved room', () => {
 		link.snapshots.set('__smooth:board:r1', JSON.stringify(saved));
 		return await startServer('A', { snapshot: true, snapshotDebounceMs: 20 });
 	}
+
+	it('is there for the players of a server that stops', async () => {
+		link = createLink();
+		const extra = { snapshot: true, snapshotDebounceMs: 20 };
+		const a = await startServer('A', extra);
+		const b = await startServer('B', extra);
+		const ann = await a.join('ann');
+		const players = [await b.join('bob'), await b.join('eve')];
+		for (const { ws } of players) await b.move(ws, 1);
+		await settle();
+		a.close(ann.ws);
+		await settle();
+		for (const { ws } of players) b.close(ws);
+		await settle();
+		expect(a.room()).toBeUndefined();
+		for (const user of ['bob', 'eve']) expect((await a.join(user)).states.find(entry => entry.key === user).state.x).toBe(1);
+	});
+
+	it.each([['A', 'B'], ['B', 'A']])('loses a person whose tab on the first server just closed (%s erases before %s)', async (first, second) => {
+		link = createLink();
+		const extra = { snapshot: true, snapshotDebounceMs: 20 };
+		const of = { A: await startServer('A', extra), B: await startServer('B', extra) };
+		const ann = await of.A.join('ann');
+		await of.B.join('eve');
+		const newer = await of.A.join('eve');
+		of.A.close(ann.ws);
+		await settle();
+		of.A.close(newer.ws);
+		expect(of.A.room().handovers.has('eve')).toBe(true);
+		of[first].purge('eve');
+		await settle(20);
+		expect(of.A.room()).toBeUndefined();
+		of[second].purge('eve');
+		await settle(20);
+		expect(link.snapshots.get('__smooth:board:r1')).toBe('[]');
+	});
+
+	it('is left to the new server by one that no longer runs the room', async () => {
+		link = createLink();
+		const extra = { snapshot: true, snapshotDebounceMs: 20 };
+		const a = await startServer('A', extra);
+		const b = await startServer('B', extra);
+		await a.join('ann');
+		await b.join('eve');
+		await settle();
+		link.holder = null;
+		await b.join('bob');
+		await settle();
+		expect(a.room().owned).toBe(false);
+		expect(a.room().authority.get('eve')).toBeDefined();
+		link.refused = 0;
+		a.purge('eve');
+		expect(a.room().authority.get('eve')).toBeUndefined();
+		expect(link.refused).toBe(0);
+	});
+
+	it('expires by itself when the coordinator does not say that a leave is an erasure', async () => {
+		link = createLink();
+		link.marksErasure = false;
+		const extra = { snapshot: true, snapshotDebounceMs: 20 };
+		const a = await startServer('A', extra);
+		const b = await startServer('B', extra);
+		const ann = await a.join('ann');
+		await b.join('eve');
+		a.close(ann.ws);
+		await settle();
+		b.purge('eve');
+		await settle();
+		a.purge('eve');
+		expect(a.room()).toBeUndefined();
+		expect(link.snapshots.get('__smooth:board:r1')).toContain('eve');
+	});
 
 	it('loses the erased person right after another server took the room over', async () => {
 		const a = await takeover();

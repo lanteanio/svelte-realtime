@@ -34,7 +34,7 @@ describe.skipIf(!url)('live.forget and a live.smooth room on two servers', () =>
 			});
 			child.send({ id, ...message });
 		});
-		return { url: ready.url, ask };
+		return { url: ready.url, ask, send: message => child.send(message) };
 	}
 
 	async function open(server, user) {
@@ -51,7 +51,7 @@ describe.skipIf(!url)('live.forget and a live.smooth room on two servers', () =>
 		expect(joined.ok).toBe(true);
 		let steps = 0;
 		return {
-			frames, states: joined.data.states.map(entry => entry.key).sort(),
+			frames, catalog: joined.data.states, states: joined.data.states.map(entry => entry.key).sort(),
 			move: () => rpc('command', [[{ id: ++steps, cmd: { dx: 1 } }]]),
 			async close() { const closed = once(ws, 'close'); ws.close(); await closed; }
 		};
@@ -106,9 +106,35 @@ describe.skipIf(!url)('live.forget and a live.smooth room on two servers', () =>
 		await until(async () => !(await state(owner)).hasTopic && !(await state(edge)).hasTopic);
 	}, 30_000);
 
-	it.each(['owner', 'edge'])('leaves no saved state behind when the erased person was the last one (erased from the %s)', async (from) => {
+	it('players resume when their server stops and another one runs the room', async () => {
+		const name = 'smforget' + randomUUID().replaceAll('-', '');
+		const options = { redisUrl: url, keyPrefix: name + ':', topicPrefix: name, mode: 'plain', snapshot: true };
+		const owner = await launch('a', options);
+		const edge = await launch('b', options);
+		const ann = await open(owner, 'ann');
+		const players = ['bob', 'cat', 'dan'];
+		for (const user of players) await (await open(edge, user)).move();
+		await ann.close();
+		await sleep(300);
+		const stopped = once(servers.pop(), 'exit');
+		edge.send({ type: 'shutdown' });
+		await stopped;
+		await until(async () => !(await owner.ask({ type: 'inspect', topic: name + ':r1' })).hasTopic);
+		for (const user of players) {
+			expect((await open(owner, user)).catalog.find(entry => entry.key === user).state).toEqual({ x: 1, y: 0 });
+		}
+	}, 30_000);
+
+	it.for(['owner', 'edge'])('leaves no saved state behind when the erased person was the last one (erased from the %s)', async (from, { skip }) => {
 		const { createRedisClient } = await import('svelte-adapter-uws-extensions/redis');
-		const { redis } = createRedisClient({ url, autoShutdown: false });
+		const { createSmoothCluster } = await import('svelte-adapter-uws-extensions/redis/smooth');
+		const client = createRedisClient({ url, autoShutdown: false });
+		const { redis } = client;
+		// Older coordinators do not say that a leave is an erasure. The state then expires by itself.
+		if (createSmoothCluster(client).relayLeave.length < 4) {
+			await redis.quit();
+			skip();
+		}
 		const name = 'smforget' + randomUUID().replaceAll('-', '');
 		const options = { redisUrl: url, keyPrefix: name + ':', topicPrefix: name, mode: 'plain', forget: name, snapshot: true };
 		const saved = async () => {
