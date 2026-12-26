@@ -272,7 +272,7 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		event: 'doc.persist.failed',
 		messagePrefix: '[svelte-realtime] document persistence failed:',
 		cause: 'A document persistence hook threw or rejected. The `op` attribute identifies `load` or `store`. The topic and error use private references scoped to this worker.',
-		consequence: 'A failed store leaves the document dirty in memory: it is not durable until a store succeeds, and the replica is not unloaded meanwhile. A failed load opens nothing: the replica forgets the topic, and every waiting sync receives INTERNAL_ERROR with the generic message `Internal server error`. Backend details stay in server-side error observers.',
+		consequence: 'A failed store leaves the document dirty in memory: it is not durable until a store succeeds, and the replica is not unloaded meanwhile, unless documents that nobody has open take too much memory. The error then says that the edits were dropped. A failed load opens nothing: the replica forgets the topic, and every waiting sync receives INTERNAL_ERROR with the generic message `Internal server error`. Backend details stay in server-side error observers.',
 		automaticRecovery: 'A failed store is retried on the `debounceMaxWait` cadence, emitting an event on every failed attempt. A failed load is retried by the next sync call for that topic.',
 		nextAction: 'Check the storage backend and the failing hook. Use the document `onError` callback to inspect the original failure privately.',
 		sources: Object.freeze(['src/server/crdt.js']),
