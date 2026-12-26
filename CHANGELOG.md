@@ -591,6 +591,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - The [pnpm steps](docs/compatibility.md) say that `uWebSockets.js` belongs into the `package.json` of the app, not the one of the workspace root. `pnpm deploy` copies only what the app declares, and the copied server did not start.
 - [Outbound webhooks](docs/outbound-webhooks.md#cluster-delivery-and-retries) no longer promise at-least-once delivery. With a leader, webhooks for events published while no server leads are not sent, for 20 to 40 seconds after a crash of the leader with the default lease. The server that takes over now logs `webhook.leader.taken-over`.
 - [Smoothed entities](docs/smoothed-entities.md#draw-dice-and-loot-on-the-server) say that a page knows the numbers of `ctx.rng` before it sends a command, and that a changed page can pick them. If your `apply` draws dice, loot or damage with it, move the draw to the server as shown there.
+- [Graceful shutdown](docs/graceful-shutdown.md) says to start the server with `node build` instead of `npm start`, and how long `docker stop` and PM2 have to wait. Otherwise the shutdown is cut off.
 
 ## [0.6.0-next.93] - 2026-12-11
 
