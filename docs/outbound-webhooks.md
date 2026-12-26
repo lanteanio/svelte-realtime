@@ -200,7 +200,7 @@ If a record contains a BigInt or a cycle that prevents serialization, the respon
 
 ### Replay a topic
 
-Send a JSON body shaped like `{ dryRun?: boolean, ids?: string[], limit?: number }`. Without a body the call sends the first 100 events. HTTP 400, with nothing sent, is the answer to a wrong value such as `"dryRun": "true"`, to any other name, to a body that is no JSON object, and to one of the three names in the address. `null` counts as not set.
+Send a JSON body shaped like `{ dryRun?: boolean, ids?: string[], limit?: number }`. Without a body the call sends the first 100 events. HTTP 400, with nothing sent, is the answer to a wrong value such as `"dryRun": "true"`, to any other name, to a body that is no JSON object, and to one of the three names in the address, also when it is spelled `dry-run` or `id`. `null` counts as not set.
 
 - Set `dryRun: true` to preview which records would replay without sending them.
 - By default a call takes the first `limit` records in store list order, newest first in memory. The default is 100 and the maximum is 1000.
