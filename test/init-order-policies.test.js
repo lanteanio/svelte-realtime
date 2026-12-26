@@ -23,12 +23,13 @@ const ORDERS = {
 	'setCronPlatform first': `setCronPlatform(ctx.platform); ${RUN} ${PUB}`,
 	'in hooks.server': `await hooks.init(ctx); ${PUB}`
 };
+const SLOW = `await hooks.init(ctx); ${RUN.replace('800', '34_000')} ${PUB}`;
 const INIT = `import { realtime, setCronPlatform } from 'svelte-realtime/server';
 const hooks = realtime();
 export const { message, close, unsubscribe, shutdown } = hooks;
 // A connection that hears the topic without a stream.
 export async function open(ws, ctx) { await hooks.open(ws, ctx); await ctx.platform.subscribe(ws, 'members'); }
-const ORDERS = { ${Object.entries(ORDERS).map(([name, body]) => `${JSON.stringify(name)}: async (ctx) => { ${body} }`).join(',\n')} };
+const ORDERS = { ${Object.entries({ ...ORDERS, slow: SLOW }).map(([name, body]) => `${JSON.stringify(name)}: async (ctx) => { ${body} }`).join(',\n')} };
 export async function init(ctx) { await ORDERS[process.env.ORDER](ctx); }
 `;
 const APP = {
@@ -168,7 +169,21 @@ function check(root, orders) {
 }
 
 describe('own setup', () => {
-	withApp({ 'src/hooks.ws.js': INIT }, (root) => check(root, Object.keys(ORDERS)));
+	withApp({ 'src/hooks.ws.js': INIT }, (root) => {
+		check(root, Object.keys(ORDERS));
+
+		it('longer than calls wait: they are refused, and the server lives on', async () => {
+			await withServer(root(), 'slow', 'build', async (app) => {
+				await app.connect();
+				expect(await app.publish(3)).toBe(200);
+				await new Promise((done) => setTimeout(done, 31_000));
+				expect([await app.call('other/ping'), await app.call('members/list', true)]).toEqual(['OVERLOADED', 'OVERLOADED']);
+				expect(app.log()).not.toContain('INIT DONE');
+				await expect.poll(() => app.created().filter((id) => id === 2 || id === 3), { timeout: 15_000 }).toEqual([3, 2]);
+				await works(app);
+			});
+		}, 90_000);
+	});
 });
 
 describe('the hooks file that the guide for rooms prints', () => {

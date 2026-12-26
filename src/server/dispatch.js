@@ -45,7 +45,7 @@ import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _h
 import { _isShuttingDown, _enterInFlight, _exitInFlight, _isRetiredLifecyclePlatform, _observeLifecyclePlatform, _linkLifecyclePlatform } from './lifecycle.js';
 import { protocolMismatchMessage, protocolMismatchReason } from './protocol-policy.js';
 import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authorization.js';
-import { RPC_ROUTE, _RPC_DISCONNECTED, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc, _QUEUE_FULL, _CONNECTION_QUEUE_FULL, _CLOSED_WAITING } from './rpc-admission.js';
+import { RPC_ROUTE, _RPC_DISCONNECTED, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc, _QUEUE_FULL, _CONNECTION_QUEUE_FULL, _STARTING, _CLOSED_WAITING } from './rpc-admission.js';
 import { _roughSize } from './early-events.js';
 import { _lazyGeneration } from './lazy.js';
 import { _checkOptionNames } from './option-names.js';
@@ -234,7 +234,7 @@ export function _resolveWhenLoaded(ws, entry, path, requestId, frame, payloadByt
 
 /** What the wait for all modules answers when the call may go on. @type {{ reason?: undefined, scope?: undefined }} */
 const _LOADED = Object.freeze({});
-const _loadAll = () => _resolveAllLazy().then(() => _LOADED);
+const _loadAll = () => _resolveAllLazy().then(isStarting => isStarting ? _STARTING : _LOADED);
 let _allKey = {};
 let _allGeneration = -1;
 
@@ -2767,6 +2767,7 @@ function _overloaded(path, rejection, metricsStart, ws) {
 	const { reason, scope } = rejection;
 	_recordRpcMetrics(path, 'OVERLOADED', metricsStart, ws);
 	_recordRpcOverload(path, reason, scope);
+	if (rejection === _STARTING) return { ok: false, code: 'OVERLOADED', error: 'The server is still starting; retry', reason, scope };
 	if (rejection.expired) return { ok: false, code: 'OVERLOADED', error: 'The call waited past its deadline', reason, scope };
 	if (reason === 'queue_full') return { ok: false, code: 'OVERLOADED', error: 'The call queue is full', reason, scope };
 	return { ok: false, code: 'OVERLOADED', error: 'Too many concurrent calls', reason, scope };
@@ -3304,7 +3305,7 @@ async function _runDirectCall(path, args, platform, options, execution) {
 		throw new LiveError('UNAVAILABLE', 'Server is shutting down');
 	}
 	if (!_isLazyResolved()) {
-		await _resolveAllLazy();
+		if (await _resolveAllLazy()) throw new LiveError('UNAVAILABLE', 'The server is still starting; retry');
 		if (_isHmrReloading && _isHmrReloading()) {
 			throw new LiveError('UNAVAILABLE', 'Live handlers are reloading; retry');
 		}

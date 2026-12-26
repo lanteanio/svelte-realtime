@@ -3,7 +3,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
 import { createTestServer } from 'svelte-adapter-uws/testing';
-import { __register, _prepareHmr, configureRpc, live, LiveError, realtime } from '../src/server.js';
+import { __holdForInit, __register, __registerStreamPolicy, _prepareHmr, configureRpc, live, LiveError, realtime } from '../src/server.js';
+import { _resetLazy } from '../src/server/lazy.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** @type {(() => any)[]} */
@@ -76,6 +77,39 @@ describe('more streams than the server admits at once', () => {
 		expect(applied).toEqual([1, 2, 3, 4, 5]);
 		await expect.poll(() => views.filter((v) => v.value() === 200).length, { timeout: 15000 }).toBe(8);
 	}, 40000);
+});
+
+describe('a server whose init takes long', () => {
+	it('loads an open page and takes its offline writes once init has ended', async () => {
+		await start();
+		client.configure({ offline: { queue: true } });
+		let generation = 0, isReady = false, finish;
+		const applied = [], drops = [];
+		client.configure({ offline: { queue: true, onReplayError: (call, error) => drops.push(error.code) } });
+		__register('starting/write', live.public(live(async (ctx, n) => { applied.push(n); return n; })));
+		const page = open('starting/list', () => generation);
+		await expect.poll(page.value).toBe(0);
+		client.simulateOffline();
+		const write = client.__rpc('starting/write'), writes = [1, 2, 3].map((n) => write(n));
+		// The server that the page finds again has been in its init for 31 seconds.
+		generation = 1;
+		const load = vi.fn(async () => { if (!isReady) throw new Error('No client'); });
+		vi.useFakeTimers();
+		__registerStreamPolicy(load, true, 'src/live/members.js');
+		const running = __holdForInit(async () => { await new Promise((done) => { finish = done; }); isReady = true; })();
+		undo.push(() => { finish(); _resetLazy(); });
+		await vi.advanceTimersByTimeAsync(31_000);
+		vi.useRealTimers();
+		client.resumeOnline();
+		await sleep(1500);
+		expect([load.mock.calls.length, applied, page.value()]).toEqual([0, [], 0]);
+		finish();
+		await running;
+		await expect(Promise.all(writes)).resolves.toEqual([1, 2, 3]);
+		expect(applied).toEqual([1, 2, 3]);
+		await expect.poll(page.value, { timeout: 10000 }).toBe(1);
+		expect([load.mock.calls.length, page.errors, drops]).toEqual([1, [], []]);
+	}, 30000);
 });
 
 describe('a refusal that lasts', () => {

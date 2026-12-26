@@ -1,6 +1,6 @@
 // @ts-check
 import { _aggregateBySource, _derivedBySource, _effectBySource, state } from './state.js';
-import { _isHmrReloading, _isLazyResolved, _lazyGeneration, _resolveAllLazy } from './lazy.js';
+import { _afterInit, _isHmrReloading, _isLazyResolved, _lazyGeneration, _resolveAllLazy } from './lazy.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 
 // One reference per source per active bus, independent of socket references.
@@ -101,7 +101,7 @@ export function refreshWatcherSources() {
 		try {
 			while (!_isLazyResolved()) {
 				if (active.get(owner.bus) !== owner || _isHmrReloading() || generation !== _lazyGeneration) return;
-				await _resolveAllLazy();
+				await _afterInit(_resolveAllLazy);
 			}
 		} finally {
 			if (owner.scheduled === generation) owner.scheduled = -1;

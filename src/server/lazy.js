@@ -47,8 +47,8 @@ const _FIRST_REQUEST_MS = 5_000;
 let _initNotice = null;
 /**
  * Pending while the app's init hook has not ended. `steps` is what
- * realtime().init leaves until then. When it is late, calls go on, and at the
- * limit all other work does.
+ * realtime().init leaves until then. When it is late, calls no longer wait, and
+ * at the limit everything goes on.
  * @typedef {{ calls: PromiseWithResolvers<void>, others: PromiseWithResolvers<void>, timer: any, isRunning: boolean, isLate: boolean, isPastLimit: boolean, wasOvertaken: boolean, steps: Array<() => unknown>, finishing: Promise<void> | null }} InitHold
  */
 /** @type {InitHold | null} */
@@ -65,8 +65,8 @@ function _beginHold() {
 	const hold = _initHold = { calls: Promise.withResolvers(), others: Promise.withResolvers(), timer: null, isRunning: false, isLate: false, isPastLimit: false, wasOvertaken: false, steps: [], finishing: null };
 	hold.timer = setTimer(() => {
 		if (!hold.isRunning) return _endHold(hold);
-		// init may still prepare what the policy files use, so nothing but a call
-		// loads them before its end. One that fails now fails until the restart.
+		// init may still prepare what the policy files use, and one that fails now
+		// fails until the restart. So calls are refused until its end.
 		hold.isLate = true;
 		hold.timer = setTimer(() => {
 			hold.isPastLimit = true;
@@ -256,6 +256,14 @@ function _initPending() {
 		_serverInit.timer?.unref?.();
 	}
 	return _serverInit.ended;
+}
+
+/**
+ * Whether a visitor has to try again later: init takes long, and a policy file
+ * that loads before its end could fail for good.
+ */
+function _isStarting() {
+	return _initHold !== null && _initHold.isLate && !_initHold.isPastLimit && _initHold.finishing === null && _policiesPending && _insideInit.getStore() === undefined;
 }
 
 function _reportInitWait() {
@@ -523,7 +531,7 @@ export function _resetPolicies() {
 /** Why a file did not load, and what to do. @param {PolicyModule} module @param {unknown} error */
 function _policyFailure({ name }, error) {
 	return new Error(`[svelte-realtime] ${name ?? 'A live module'} did not load: ${diagnosticErrorMessage(error)}\n` +
-		(_initHold?.wasOvertaken ? '  A call loaded it 30 seconds after the start, while init in src/hooks.ws was still running. Move what takes that long to init of src/hooks.server. A built server listens once that one has ended.\n' : '') +
+		(_initHold?.wasOvertaken ? '  It loaded 5 minutes after the start, while init in src/hooks.ws was still running. Move what takes that long to init of src/hooks.server. A built server listens once that one has ended.\n' : '') +
 		'  It has or may have a stream with transform, piiRedact or replay, so it loads when init in src/hooks.ws has ended. ' +
 		'If it uses something outside of its functions that your own setup prepares, prepare that in init of src/hooks.server or src/hooks.ws. ' +
 		"The server cannot wait for an init that src/hooks.ws passes on with export * from: write export { init } from.", { cause: error });
@@ -650,6 +658,8 @@ export function _policiesSettled() {
 	if (_initHold !== null && _insideInit.getStore() === true) return null;
 	const init = _initPending();
 	if (init !== null) return init.then(() => _policiesSettled() ?? undefined);
+	// What the caller publishes waits.
+	if (_isStarting()) return null;
 	const loading = _loadPolicies();
 	return loading && Promise.race([loading.catch(() => {}), /** @type {Promise<void>} */ (_policyLate)]);
 }
@@ -657,6 +667,7 @@ export function _policiesSettled() {
 /**
  * Resolve all deferred (lazy) cron/derived/effect/aggregate/room-action registrations.
  * Concurrent callers await one drain. A later registration starts a new drain.
+ * @returns {Promise<true | undefined>} true when nothing was loaded, because the server is still starting
  */
 export async function _resolveAllLazy() {
 	if (_hmrReload !== null) {
@@ -675,6 +686,7 @@ export async function _resolveAllLazy() {
 		await init;
 		return _resolveAllLazy();
 	}
+	if (_isStarting()) return true;
 	// A module that fails or hangs keeps publishes refused, and other calls still run.
 	const policies = _policiesSettled();
 	if (policies !== null) {
