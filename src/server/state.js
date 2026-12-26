@@ -213,7 +213,7 @@ export const _ctxHelpersCache = new WeakMap();
 /** @type {Map<string, RateLimitBucket>} */
 export const _rateLimits = new Map();
 
-/** @type {Map<string, { schedule: any[], fn: Function, topic: string, lastSlot: number, recentWallKeys?: Map<string, number> }>} */
+/** @type {Map<string, { schedule: any[], fn: Function, topic: string, lastSlot: number, missedSlot: number, recentWallKeys?: Map<string, number> }>} */
 export const cronRegistry = new Map();
 
 /** @type {Map<string, { id: string, sources: string[], fn: Function, topic: string, debounce: number, timer: ReturnType<typeof setTimeout> | null }>} */
