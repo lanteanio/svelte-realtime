@@ -152,6 +152,8 @@ export function validateSupport(input) {
 	requiredCommand(workflow.jobs.kit, 'npm run test:kit');
 	const { onboarding } = workflow.jobs;
 	assert.ok(onboarding && !Object.hasOwn(onboarding, 'if') && !Object.hasOwn(onboarding, 'continue-on-error'), 'Redis tests must run unconditionally');
+	// One of the Redis tests builds an application from the fixture.
+	requiredCommand(onboarding, 'npm ci --prefix test/fixture');
 	const redis = requiredCommand(onboarding, 'npm run test:redis');
 	assert.ok(onboarding.services?.redis?.ports?.includes('6379:6379'), 'Redis service must expose port 6379');
 	assert.equal(redis.env?.[redisUrlKey], 'redis://127.0.0.1:6379', 'Redis tests must use the onboarding service');

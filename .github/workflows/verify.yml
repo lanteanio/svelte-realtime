@@ -163,6 +163,7 @@ jobs:
           node-version: ${{ fromJSON(needs.support.outputs.node).include[0].node }}
           cache: npm
       - run: npm ci
+      - run: npm ci --prefix test/fixture
       - name: Run PostgreSQL idempotency tests
         run: npx vitest run test/idempotency.postgres.test.js
         env:
