@@ -75,4 +75,4 @@ Code that calls `.get()` often is therefore right again about 10 seconds after R
 const on = await maintenance.getLatest();
 ```
 
-This needs a buffer that all replicas share, such as `redis/replay` or `postgres/replay` from `svelte-adapter-uws-extensions`. The in-memory replay plugin knows only the values that were set in its own process, so `.get()` does not read it. The same goes for a flag with `{ replay: false }`. A `set` that the shared buffer did not store is not kept: `.get()` returns to the stored value, like a page that loads again.
+This needs a buffer that all replicas share, such as `redis/replay` or `postgres/replay` from `svelte-adapter-uws-extensions`. The in-memory replay plugin knows only the values that were set in its own process, so `.get()` does not read it. The same goes for a flag with `{ replay: false }`. A `set` that the shared buffer did not store is not kept: `.get()` returns to the stored value, and so do the pages, which load again once the buffer accepts writes. Call `set` again then. The refused write is reported as [`replay.publish.incomplete`](errors.md#diagnostic-replay.publish.incomplete).

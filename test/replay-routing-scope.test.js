@@ -77,128 +77,53 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 		}
 	);
 
-	describe('the pages of a topic whose event the buffer did not send', () => {
-		const rejected = { outcome: 'storage-rejected', persisted: false, broadcasted: false };
-		const GAP = '__realtime.gap';
-		let platform, restore, records;
-		function stream() {
-			const topic = 'rscope-unsent-' + ++n;
-			__register(topic, live.stream(topic, async () => [], { replay: true }));
-			return topic;
-		}
-		const sent = () => platform.published.map(({ topic, event, data, options }) => event === GAP ? [topic, 'load again', options] : [topic, data, options]);
+	describe('an event that the buffer refused', () => {
+		let platform, restore, records, topic;
 		beforeEach(() => {
-			vi.useFakeTimers();
-			setRuntimeEnv({ clock: { monotonic: () => Date.now() } });
 			({ platform } = replayPlatform());
 			state.cronPlatform = platform;
 			records = [];
 			restore = setOperationalEventSink(record => records.push(record));
+			topic = 'rscope-unsent-' + ++n;
+			__register(topic, live.stream(topic, async () => [], { replay: true }));
 		});
-		afterEach(() => { restore(); resetRuntimeEnv(); vi.useRealTimers(); });
+		afterEach(() => restore());
+		const settled = () => new Promise(resolve => setImmediate(resolve));
 
-		it('get a burst of refused events live and load again once afterwards', async () => {
-			const topics = [stream(), stream()];
-			platform.replay.publish = vi.fn(async () => rejected);
-			for (let i = 0; i < 6; i++) {
-				expect(publish(topics[i % 2], 'created', i)).toBe(true);
-				await vi.advanceTimersByTimeAsync(500);
+		it('goes out live when it is larger than the buffer allows, and the report names the refusal', async () => {
+			const refusal = Object.assign(new Error('private data'), { code: 'REPLAY_SERIALIZATION_FAILED' });
+			for (const answer of [async () => { throw refusal; }, () => { throw refusal; }]) {
+				platform.published.length = records.length = 0;
+				platform.replay.publish = vi.fn(answer);
+				expect(publish(topic, 'created', { id: 1 })).toBe(true);
+				await settled();
+				expect(platform.published).toEqual([expect.objectContaining({ topic, event: 'created', data: { id: 1 }, options: { seq: false } })]);
+				expect(records.map(({ attributes }) => attributes)).toEqual([{ outcome: 'storage-rejected', reason: 'REPLAY_SERIALIZATION_FAILED' }]);
+				expect(JSON.stringify(records)).not.toContain('private');
 			}
-			expect(sent()).toEqual([0, 1, 2, 3, 4, 5].map(i => [topics[i % 2], i, { seq: false }]));
-			await vi.advanceTimersByTimeAsync(3000);
-			const again = { seq: false, jitterMs: 5000 };
-			expect(sent().slice(6)).toEqual([[topics[0], 'load again', again], [topics[1], 'load again', again]]);
-			await vi.advanceTimersByTimeAsync(60_000);
-			expect(platform.published).toHaveLength(8);
-			expect(records).toHaveLength(6);
 		});
 
-		it('load again only once the buffer answers, which is asked one question at a time', async () => {
-			let away = true;
-			platform.replay.publish = vi.fn(async () => rejected);
-			platform.replay.seq = vi.fn(async () => { if (away) throw new Error('store away'); return 0; });
-			const topics = [stream(), stream(), stream()], gaps = () => platform.published.filter(({ event }) => event === GAP).map(({ topic }) => topic);
-			for (const topic of topics) publish(topic, 'created', 1);
-			await vi.advanceTimersByTimeAsync(120_000);
-			expect(gaps()).toEqual([]);
-			// After 2, 6 and 14 seconds, then every 10.
-			expect(platform.replay.seq).toHaveBeenCalledTimes(13);
-			expect(new Set(platform.replay.seq.mock.calls.map(([topic]) => topic))).toEqual(new Set(topics));
-			away = false;
-			await vi.advanceTimersByTimeAsync(10_000);
-			expect(gaps().sort()).toEqual([...topics].sort());
-			await vi.advanceTimersByTimeAsync(60_000);
-			expect(gaps()).toHaveLength(3);
-			expect(platform.replay.seq).toHaveBeenCalledTimes(14);
+		it('is reported when it has no JSON form and cannot go out live either', async () => {
+			platform.replay.publish = vi.fn(async () => { throw Object.assign(new Error('x'), { code: 'REPLAY_SERIALIZATION_FAILED' }); });
+			platform.publish = () => { throw new TypeError('no JSON'); };
+			publish(topic, 'created', 1n);
+			await settled();
+			expect(records.map(({ attributes }) => attributes)).toEqual([{ outcome: 'indeterminate', reason: 'REPLAY_SERIALIZATION_FAILED' }]);
 		});
 
-		it('are not told by a server that was reset while it waited', async () => {
-			let answer;
-			platform.replay.publish = vi.fn(async () => rejected);
-			platform.replay.seq = vi.fn(() => new Promise(resolve => { answer = resolve; }));
-			publish(stream(), 'created', 1);
-			await vi.advanceTimersByTimeAsync(2000);
-			_resetReplayRouting();
-			answer(0);
-			await vi.advanceTimersByTimeAsync(60_000);
-			expect(platform.published.filter(({ event }) => event === GAP)).toEqual([]);
-		});
-
-		it('load again at most every half minute, also with a pause between two refused publishes', async () => {
-			const topic = stream();
-			platform.replay.publish = vi.fn(async () => rejected);
-			for (let i = 0; i < 40; i++) { publish(topic, 'created', i); await vi.advanceTimersByTimeAsync(3000); }
-			expect(platform.published.filter(({ event }) => event === GAP).length).toBeLessThanOrEqual(5);
-		});
-
-		it.each([['is refused', () => Promise.reject(new Error('away'))], ['is never answered', () => new Promise(() => {})]])('load again although the question about another topic %s', async (_, answer) => {
-			const [bad, good] = [stream(), stream()];
-			platform.replay.publish = vi.fn(async () => rejected);
-			platform.replay.seq = vi.fn(topic => topic === bad ? answer() : Promise.resolve(0));
-			publish(bad, 'created', 1);
-			publish(good, 'created', 1);
-			// Requests have a platform of their own each.
-			for (let i = 0; i < 80; i++) {
-				state.cronPlatform = Object.create(platform);
-				publish(bad, 'created', i);
-				await vi.advanceTimersByTimeAsync(1000);
-			}
-			expect(platform.published.filter(({ event }) => event === GAP).map(({ topic }) => topic)).toContain(good);
-		});
-
-		it('load again every half minute while the store refuses to write but answers', async () => {
-			const topic = stream();
-			platform.replay.publish = vi.fn(async () => rejected);
-			for (let i = 0; i < 65; i++) {
-				publish(topic, 'created', i);
-				await vi.advanceTimersByTimeAsync(1000);
-			}
-			await vi.advanceTimersByTimeAsync(5000);
-			expect(platform.published.filter(({ event }) => event === GAP)).toHaveLength(2);
-		});
-
+		const reply = message => Object.assign(new Error(message), { name: 'ReplyError' });
 		it.each([
-			['a lost reply', async () => ({ outcome: 'indeterminate', persisted: null, broadcasted: null })],
-			['a partial delivery', async () => ({ outcome: 'fanout-failed', persisted: true, broadcasted: null, seq: 1 })],
-			['a buffer that rejects', async () => { throw new Error('store away'); }]
-		])('load again after %s, without a second delivery', async (_, answer) => {
-			const topic = stream();
-			platform.replay.publish = vi.fn(answer);
+			['the code of the driver', Object.assign(new Error('to 10.0.0.1'), { code: 'ECONNREFUSED' }), 'ECONNREFUSED'],
+			['the code behind the wrapper of the store', Object.assign(new Error('x'), { code: 'REPLAY_STORAGE_FAILED', cause: Object.assign(new Error('y'), { code: '25006' }) }), '25006'],
+			['the word of a Redis reply', reply("OOM command not allowed when used memory > 'maxmemory'."), 'OOM'],
+			['nothing for a text without a code', new Error('SECRET token of a user'), undefined],
+			['nothing for a code that is a text', { code: 'a user name' }, undefined],
+			['nothing for an error that cannot be read', { get code() { throw new Error('x'); } }, undefined]
+		])('is reported with %s', async (_, error, reason) => {
+			platform.replay.publish = vi.fn(async () => ({ outcome: 'storage-rejected', persisted: false, broadcasted: false, error }));
 			publish(topic, 'created', 1);
-			await vi.advanceTimersByTimeAsync(3000);
-			expect(sent()).toEqual([[topic, 'load again', { seq: false, jitterMs: 5000 }]]);
-		});
-
-		it.each([
-			['a stored event', { outcome: 'committed', persisted: true, broadcasted: false, seq: 1 }],
-			['a fallback of the buffer', { outcome: 'degraded', persisted: false, broadcasted: false }],
-			['a failed trim', { outcome: 'retention-failed', persisted: true, broadcasted: false, seq: 1 }],
-			['the boolean of an older buffer', false]
-		])('are left alone after %s', async (_, receipt) => {
-			platform.replay.publish = vi.fn(async () => receipt);
-			publish(stream(), 'created', 1);
-			await vi.advanceTimersByTimeAsync(60_000);
-			expect(platform.published).toEqual([]);
+			await settled();
+			expect(records.map(({ attributes }) => attributes)).toEqual([reason === undefined ? { outcome: 'storage-rejected' } : { outcome: 'storage-rejected', reason }]);
 		});
 	});
 

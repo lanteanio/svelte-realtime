@@ -2337,6 +2337,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	const transform = /** @type {any} */ (fn).__streamTransform;
 	const clientVersion = msg.version;
 	const sharedFlag = /** @type {any} */ (fn).__isFlag;
+	// A value that also lives elsewhere is only taken from the buffer if it is still the one there.
+	const seedCurrent = /** @type {any} */ (fn).__seedCurrent;
 	// Where numbers get lost between workers a store can still hold the value
 	// of a flag, but a cursor into it would skip events.
 	const counts = !replayOpts || !platform.replay || _countsEvents(platform);
@@ -2435,7 +2437,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 				if (_hasReplayHead(read)) {
 					if (counts) head = { seq: read.seq, epoch: read.epoch };
 					const newest = Array.isArray(read.events) ? read.events.at(-1) : null;
-					if (newest?.event === 'set' && newest.seq === read.seq) {
+					if (newest?.event === 'set' && newest.seq === read.seq && (!seedCurrent || await seedCurrent(platform, topic, newest.data))) {
 						return replayReply(seeds ? [newest] : newest.data, head, seeds);
 					}
 				}
@@ -2452,7 +2454,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 				const events = await replay.since(topic, 0);
 				_assertRegistrationRevision(registrationRevision);
 				const newest = events?.at(-1);
-				if (newest?.event === 'set' && newest.seq === seq) {
+				if (newest?.event === 'set' && newest.seq === seq && (!seedCurrent || await seedCurrent(platform, topic, newest.data))) {
 					return replayReply(seeds ? [newest] : newest.data, head, seeds);
 				}
 			}

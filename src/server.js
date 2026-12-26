@@ -703,6 +703,7 @@ function _copyStreamMeta(target, source) {
 	if (source.__isChannel) target.__isChannel = source.__isChannel;
 	if (source.__isFlag) {
 		target.__isFlag = source.__isFlag;
+		if (source.__seedCurrent) target.__seedCurrent = source.__seedCurrent;
 		if (typeof source.get === 'function') target.get = source.get;
 		if (typeof source.set === 'function') target.set = source.set;
 		if (typeof source.getLatest === 'function') target.getLatest = source.getLatest;
