@@ -188,10 +188,6 @@ app. If you keep the page open, take these steps in the browser.
    server answers. You can supply the new user's rows with `hydrate()`
    between the close and the new connection.
 
-If the app uses the adapter directly before Realtime first subscribes, reload
-the page on account changes. A stream hydrated without a connection listener
-cannot observe an earlier change of account.
-
 A dropped connection keeps its rows during retries. If the server names a
 different topic, a channel discards the old rows and a stream needs a full
 snapshot. A refused subscription or a shared topic cannot identify a change

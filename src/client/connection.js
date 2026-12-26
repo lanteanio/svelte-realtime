@@ -359,6 +359,8 @@ export function ensureDisconnectListener() {
 		send: () => false, sendQueued: () => false
 	} : openConnection();
 	disconnectListenerAttached = true;
+	clientState.countSessions?.();
+	clientState.countSessions = false;
 	let restartingServer = false;
 	_following.failure.subscribe((failure) => {
 		if (__devtools) _devtoolsConnectionFailure(failure);
