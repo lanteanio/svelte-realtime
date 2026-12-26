@@ -6496,7 +6496,7 @@ describe('live.webhook()', () => {
 		expect(result.status).toBe(400);
 	});
 
-	it.each([false, null, undefined, ''])('handle() returns 400 when verify returns %j, with and without a body', async verdict => {
+	it.each([false, null, undefined, '', 0, NaN])('handle() returns 400 when verify returns %j, with and without a body', async verdict => {
 		const platform = mockPlatform();
 		const transform = vi.fn(() => ({ event: 'created', data: 1 }));
 		const report = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -6511,7 +6511,7 @@ describe('live.webhook()', () => {
 		report.mockRestore();
 	});
 
-	it.each([[true], [0], [{ id: 1 }]])('handle() hands %j from verify to transform', async event => {
+	it.each([[true], [{ id: 1 }], [[]]])('handle() hands %j from verify to transform', async event => {
 		const platform = mockPlatform();
 		const wh = live.webhook('events', { verify: () => event, transform: data => ({ event: 'created', data }) });
 		expect(await wh.handle({ body: '', headers: {}, platform })).toEqual({ status: 200, body: 'OK' });
