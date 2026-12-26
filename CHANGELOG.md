@@ -594,6 +594,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - [Graceful shutdown](docs/graceful-shutdown.md) says to start the server with `node build` instead of `npm start`, and how long `docker stop` and PM2 have to wait. Otherwise the shutdown is cut off.
 - [Postgres NOTIFY](docs/postgres-notify.md#after-a-lost-connection) says which streams load again after a lost connection, when to pass `gapTopics`, and that a start waits for a database that does not answer yet.
 - [Delta sync](docs/delta-sync.md#more-topics-than-the-buffer-holds) names the 100 topics that a replay buffer holds by default, what happens beyond that, and how to raise `maxTopics`.
+- [Multiplayer selections](docs/multiplayer.md#selections) say how a caret and a range given backwards behave with `selections: 'crdt'`. With `svelte-adapter-uws` later than 0.6.0-next.99 a caret no longer turns into a selection of the text that others type there.
 
 ## [0.6.0-next.93] - 2026-12-11
 

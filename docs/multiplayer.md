@@ -247,6 +247,10 @@ In `'crdt'` mode, `setSelection` encodes the range as a document anchor. As the 
 - An edit at either edge stays outside the selection.
 - An edit strictly inside extends the selection.
 - Deleting the selected text collapses the range to a caret.
+- A caret, with `start` equal to `end`, stays a caret in front of text that others type at the same place. While its owner types, the others see it in front of the new text until your next `setSelection`.
+- `start` and `end` may come in either order, as the anchor and focus of a browser selection do.
+
+The last two need `svelte-adapter-uws` later than `0.6.0-next.99`. Up to that version a caret turned into a selection of the text that others typed there.
 
 The server treats anchors as opaque values. The client skips any anchor it cannot resolve. Sending a CRDT selection without `bindDoc` drops the selection and warns in development.
 
