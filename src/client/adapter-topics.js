@@ -1,19 +1,24 @@
 // @ts-check
 // The topics of the shared connection, for streams, signals and the raw events.
 import { derived } from 'svelte/store';
-import { connect } from 'svelte-adapter-uws/client';
+import * as _adapterClient from 'svelte-adapter-uws/client';
+import { openConnection } from './adapter-link.js';
 import { _withCurrent } from './current.js';
 import { _conn, _followBinding, _topicsAdded } from './connection.js';
 
 /**
  * A connection can be open without topics. The adapter adds them to it as soon
- * as this module is loaded, because `connect` brings them.
+ * as this module is loaded, because `on` brings them. `connect` would too, but
+ * with the code for its options. It also opens a connection the app closed.
  * @param {any} connection
  */
 function withTopics(connection) {
-	const full = connection.on ? connection : connect();
+	if (!connection.on) {
+		_adapterClient.on('__rpc');
+		connection = openConnection();
+	}
 	_topicsAdded();
-	return full;
+	return connection;
 }
 
 /**
