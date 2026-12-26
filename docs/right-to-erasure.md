@@ -39,7 +39,7 @@ The entity of a person ends with their connection. On one server, and for somebo
 
 A page that stays open can join again as a new participant, so [revoke access first](revoke.md). Entities that your application made with `world.ensure` stay until it removes them.
 
-With `snapshot: true` the person also leaves the saved state in Redis. It can still hold them for up to 30 seconds by default (`snapshotTtlMs` of the coordinator) in three cases: the room was already empty before the erasure, they were the last one in it and closed their page on the server that runs the room, or `svelte-adapter-uws-extensions` is `0.6.0-next.66` or older. If the server that runs the room dies during the erasure, it can take a minute.
+With `snapshot: true` the person also leaves the saved state in Redis. It can still hold them for up to 30 seconds by default (`snapshotTtlMs` of the coordinator) in three cases: the room was already empty before the erasure, they were the last one in it and closed their page on the server that runs the room, or `svelte-adapter-uws-extensions` is `0.6.0-next.66` or older. If the server that runs the room dies during the erasure, it can take up to 70 seconds with the default values.
 
 ## Confirm completion and retry failures
 
