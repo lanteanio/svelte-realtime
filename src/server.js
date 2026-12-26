@@ -6744,7 +6744,7 @@ function _drainConnectionState(ws, ctx, forTest) {
 	} finally {
 		// Release the document replica references this socket held: emptied
 		// documents run their final persist-on-empty store and unload.
-		_drainCrdtOnClose(ws);
+		_drainCrdtOnClose(ws, ctx.code);
 	}
 }
 
