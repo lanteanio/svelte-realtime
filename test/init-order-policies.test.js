@@ -29,7 +29,7 @@ const hooks = realtime();
 export const { message, close, unsubscribe, shutdown } = hooks;
 // A connection that hears the topic without a stream.
 export async function open(ws, ctx) { await hooks.open(ws, ctx); await ctx.platform.subscribe(ws, 'members'); }
-const ORDERS = { ${Object.entries({ ...ORDERS, slow: SLOW }).map(([name, body]) => `${JSON.stringify(name)}: async (ctx) => { ${body} }`).join(',\n')} };
+const ORDERS = { ${Object.entries({ ...ORDERS, slow: SLOW, 'slow without rows': SLOW.replace(PUB, "console.log('INIT DONE');") }).map(([name, body]) => `${JSON.stringify(name)}: async (ctx) => { ${body} }`).join(',\n')} };
 export async function init(ctx) { await ORDERS[process.env.ORDER](ctx); }
 `;
 const APP = {
@@ -181,6 +181,30 @@ describe('own setup', () => {
 				expect(app.log()).not.toContain('INIT DONE');
 				await expect.poll(() => app.created().filter((id) => id === 2 || id === 3), { timeout: 15_000 }).toEqual([3, 2]);
 				await works(app);
+			});
+		}, 90_000);
+	});
+});
+
+describe('own setup that takes long, with middleware and no stream policy', () => {
+	withApp({
+		'src/hooks.ws.js': INIT,
+		// A helper around the function could hide a stream policy.
+		'src/live/other.js': "import { live } from 'svelte-realtime/server';\nexport const ping = live.public(async () => 'pong');\n",
+		'src/live/members.js': `import { live } from 'svelte-realtime/server';
+const rows = globalThis.db.rows;
+live.middleware(async (ctx, next) => { rows(); return next(); });
+export const list = live.stream('members', async () => rows().map(({ id }) => ({ id })), { public: true });
+`
+	}, (root) => {
+		it('refuses calls until init has ended, and answers them then', async () => {
+			await withServer(root(), 'slow without rows', 'build', async (app) => {
+				await app.connect();
+				await new Promise((done) => setTimeout(done, 31_000));
+				expect([await app.call('other/ping'), await app.call('members/list', true)]).toEqual(['OVERLOADED', 'OVERLOADED']);
+				expect(app.log()).not.toContain('INIT DONE');
+				await expect.poll(app.log, { timeout: 15_000 }).toContain('INIT DONE');
+				expect([await app.call('other/ping'), await app.call('members/list', true)]).toEqual(['pong', [{ id: 1 }]]);
 			});
 		}, 90_000);
 	});

@@ -65,7 +65,7 @@ function _beginHold() {
 	const hold = _initHold = { calls: Promise.withResolvers(), others: Promise.withResolvers(), timer: null, isRunning: false, isLate: false, isPastLimit: false, wasOvertaken: false, steps: [], finishing: null };
 	hold.timer = setTimer(() => {
 		if (!hold.isRunning) return _endHold(hold);
-		// init may still prepare what the policy files use, and one that fails now
+		// init may still prepare what these files use, and one that fails now
 		// fails until the restart. So calls are refused until its end.
 		hold.isLate = true;
 		hold.timer = setTimer(() => {
@@ -258,12 +258,15 @@ function _initPending() {
 	return _serverInit.ended;
 }
 
+/** Whether a file has yet to load that may use at its top what init prepares: one with a policy, or with a check or limit for every call. */
+const _isInitNeeded = () => _policiesPending || _lazyQueue.some(item => item.type === 'setup');
+
 /**
- * Whether a visitor has to try again later: init takes long, and a policy file
- * that loads before its end could fail for good.
+ * Whether a visitor has to try again later: init takes long, and such a file
+ * could fail for good if it loads before its end.
  */
 function _isStarting() {
-	return _initHold !== null && _initHold.isLate && !_initHold.isPastLimit && _initHold.finishing === null && _policiesPending && _insideInit.getStore() === undefined;
+	return _initHold !== null && _initHold.isLate && !_initHold.isPastLimit && _initHold.finishing === null && _insideInit.getStore() === undefined && _isInitNeeded();
 }
 
 function _reportInitWait() {
@@ -677,7 +680,7 @@ export async function _resolveAllLazy() {
 	if (_isLazyResolved()) return;
 	// What a visitor asks for waits for the end of init, before the modules with
 	// policies are asked for: their import would run too early as well.
-	const init = _policiesPending || _lazyQueue.some(item => item.type === 'setup') ? _initPending() : null;
+	const init = _isInitNeeded() ? _initPending() : null;
 	if (init !== null) {
 		if (_initNotice === null && _initHold !== null) {
 			_initNotice = setTimer(_reportInitWait, _INIT_NOTICE_MS);
