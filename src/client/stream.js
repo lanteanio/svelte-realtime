@@ -808,6 +808,10 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 
 	/** @type {any} Last known version for delta sync */
 	let _lastVersion = undefined;
+	// Events of the server so far, and how many of them `_lastVersion` covers. A
+	// version that comes back to an earlier value cannot tell the difference.
+	let _received = 0;
+	let _versionCovers = 0;
 
 	/** @type {string | null} Server-assigned participant key on shared room streams */
 	let _self = null;
@@ -1528,6 +1532,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 				return;
 			}
 			_lastSourceGap = null;
+			_received++;
 			if (_hiddenAt !== null) _hiddenAt = now();
 			if (_hydration !== null) _hydration.remember(envelope);
 			if (!at.loaded) bufferBeforeAnswer(envelope);
@@ -1935,6 +1940,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 			}
 			if (_lastVersion !== undefined) request.version = _lastVersion;
 		}
+		const receivedBefore = _received;
 		const resumeTopic = topic;
 		if (_schemaVersion !== undefined) request.schemaVersion = _schemaVersion;
 		/** @type {import('./subscribe-release.js').SubscribeTicket} */
@@ -2022,8 +2028,10 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 					return;
 				}
 				// The rows on the page are of another topic, and so is what this
-				// answer continues.
-				if (resumeTopic !== null && response.topic !== resumeTopic && (response.replay || response.unchanged || response.delta)) {
+				// answer continues. Or they moved on since their version was read
+				// and the version did not, or it moved back.
+				if ((resumeTopic !== null && response.topic !== resumeTopic && (response.replay || response.unchanged || response.delta))
+					|| (response.unchanged && receivedBefore !== _versionCovers)) {
 					retryFullSubscribe();
 					return;
 				}
@@ -2065,6 +2073,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 				// baseline too. Do not retain an older version when none is returned.
 				if (response.version !== undefined || snapshotFromLive || schemaChanged) {
 					_lastVersion = response.version;
+					_versionCovers = receivedBefore;
 				}
 
 				// Install server-provided options BEFORE applying diffs/replay,

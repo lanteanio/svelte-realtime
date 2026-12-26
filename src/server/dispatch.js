@@ -2239,9 +2239,10 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// checked. Read the replay head before loading, even on a full snapshot.
 	const versionedPipe = clientVersion !== undefined && !!(/** @type {any} */ (fn).__isPiped);
 	let snapshot = olderSchema || versionedPipe;
+	let currentVersion;
 	if (!olderSchema && clientVersion !== undefined && deltaOpts?.version && (versionedPipe || (!needsReplayCheck && deltaOpts.diff))) {
 		try {
-			const currentVersion = await deltaOpts.version(ctx, ...streamArgs);
+			currentVersion = await deltaOpts.version(ctx, ...streamArgs);
 			_assertRegistrationRevision(registrationRevision);
 			if (currentVersion === clientVersion) {
 				snapshot = false;
@@ -2371,10 +2372,17 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 					...(roomSelf !== undefined && { self: roomSelf })
 				};
 				if (respSeq !== undefined) deltaResp.seq = respSeq;
+				if (currentVersion !== undefined) deltaResp.version = currentVersion;
 				armReloads();
 				return deltaResp;
 			}
 		} catch {}
+	}
+
+	// Read before the loader: a write that lands while it runs then makes the
+	// next version differ, so the client asks for that write again.
+	if (deltaOpts?.version && currentVersion === undefined) {
+		try { currentVersion = await deltaOpts.version(ctx, ...streamArgs); } catch {}
 	}
 
 	let result;
@@ -2453,9 +2461,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			response.applicationSeq = !replay || !!head;
 			if (!head) response.seq = null;
 		}
-		if (deltaOpts && deltaOpts.version) {
-			try { response.version = await deltaOpts.version(ctx, ...streamArgs); } catch {}
-		}
+		response.version = currentVersion;
 	}
 	if (serverVersion !== undefined) response.schemaVersion = serverVersion;
 	if (roomSelf !== undefined) /** @type {any} */ (response).self = roomSelf;

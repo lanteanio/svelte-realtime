@@ -1132,12 +1132,20 @@ export interface StreamOptions<
 	 * one parameter on such a stream warns in dev.
 	 */
 	delta?: {
-		/** Return the current version/hash of this topic's data. Must be fast. */
+		/**
+		 * Return the current version of this topic's data. Must be fast. It has to
+		 * change with every write, deletes included, and never return to an earlier
+		 * value, like the number of the last entry in a change log. With a hash,
+		 * `diff` has to return `null`.
+		 */
 		version?(ctx: LiveContext, ...args: any[]): any | Promise<any>;
 		/**
-		 * Return original changed rows, including `_deleted: true` for removals.
-		 * Keep projected keys and row order intact in a custom redactor.
-		 * Return null to try sequence recovery or reload. Piped streams reload on a version change.
+		 * Return the original rows changed since that version, and each deleted one as
+		 * its key with `_deleted: true`, which needs `merge: 'crud'`. A row that is left
+		 * out stays on the page. Return null when the changes are not all known any more,
+		 * or after a deletion with another merge: the client then tries sequence recovery
+		 * or loads everything. Keep projected keys and row order intact in a custom
+		 * redactor. Piped streams reload on a version change.
 		 */
 		diff?(sinceVersion: any, ctx: LiveContext, ...args: any[]): any[] | Promise<any[] | null> | null;
 		/**
