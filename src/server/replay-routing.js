@@ -552,10 +552,17 @@ function _observeReplayOutcome(result) {
 const RELOAD_QUIET_MS = 2_000;
 const RELOAD_MAX_MS = 30_000;
 const RELOAD_JITTER_MS = 5_000;
+const RELOAD_ASK_MAX_MS = 10_000;
 /** @type {{ topics: Map<string, any>, since: number, at: number } | null} */
 let _owedReloads = null;
 
-/** Have every page of the topic load its stream again. @param {any} platform @param {string} topic */
+/**
+ * Have every page of the topic load its stream again, once the buffer answers.
+ * Loaders usually read the same store, and one that is still away would leave
+ * the pages with an error after which nothing asks again. One question stands
+ * for all topics, with a growing pause between two of them.
+ * @param {any} platform @param {string} topic
+ */
 function _oweReload(platform, topic) {
 	const at = monotonicNow();
 	if (_owedReloads !== null) {
@@ -563,11 +570,21 @@ function _oweReload(platform, topic) {
 		_owedReloads.topics.set(topic, platform);
 		return;
 	}
+	let pause = RELOAD_QUIET_MS;
 	const owed = _owedReloads = { topics: new Map([[topic, platform]]), since: at, at };
 	const send = () => {
 		if (_owedReloads !== owed) return;
 		const due = Math.min(owed.at + RELOAD_QUIET_MS, owed.since + RELOAD_MAX_MS) - monotonicNow();
 		if (due > 0) { arm(due); return; }
+		const [[name, target]] = owed.topics;
+		if (typeof target.replay?.seq !== 'function') { deliver(); return; }
+		new Promise(resolve => { resolve(target.replay.seq(name)); }).then(deliver, () => {
+			pause = Math.min(pause * 2, RELOAD_ASK_MAX_MS);
+			arm(pause);
+		});
+	};
+	const deliver = () => {
+		if (_owedReloads !== owed) return;
 		_owedReloads = null;
 		for (const [name, target] of owed.topics) {
 			try { sourceGap(target, name, { source: 'replay', reason: 'publish-incomplete', jitterMs: RELOAD_JITTER_MS }); }

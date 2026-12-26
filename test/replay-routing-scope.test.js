@@ -113,7 +113,37 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 			expect(records).toHaveLength(6);
 		});
 
-		it('load again every half minute while the store stays away', async () => {
+		it('load again only once the buffer answers, which is asked one question at a time', async () => {
+			let away = true;
+			platform.replay.publish = vi.fn(async () => rejected);
+			platform.replay.seq = vi.fn(async () => { if (away) throw new Error('store away'); return 0; });
+			const topics = [stream(), stream(), stream()], gaps = () => platform.published.filter(({ event }) => event === GAP).map(({ topic }) => topic);
+			for (const topic of topics) publish(topic, 'created', 1);
+			await vi.advanceTimersByTimeAsync(120_000);
+			expect(gaps()).toEqual([]);
+			// After 2, 6 and 14 seconds, then every 10.
+			expect(platform.replay.seq).toHaveBeenCalledTimes(13);
+			away = false;
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(gaps()).toEqual(topics);
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(gaps()).toHaveLength(3);
+			expect(platform.replay.seq).toHaveBeenCalledTimes(14);
+		});
+
+		it('are not told by a server that was reset while it waited', async () => {
+			let answer;
+			platform.replay.publish = vi.fn(async () => rejected);
+			platform.replay.seq = vi.fn(() => new Promise(resolve => { answer = resolve; }));
+			publish(stream(), 'created', 1);
+			await vi.advanceTimersByTimeAsync(2000);
+			_resetReplayRouting();
+			answer(0);
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(platform.published.filter(({ event }) => event === GAP)).toEqual([]);
+		});
+
+		it('load again every half minute while the store refuses to write but answers', async () => {
 			const topic = stream();
 			platform.replay.publish = vi.fn(async () => rejected);
 			for (let i = 0; i < 65; i++) {

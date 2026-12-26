@@ -275,7 +275,11 @@ What the pages see when the buffer fails depends on what it could confirm:
 | `indeterminate`, `fanout-failed`, or the buffer rejects | Does not send the event a second time, only has the pages load again |
 | `degraded`, `retention-failed` | Nothing, the buffer has sent the event |
 
-The pages load again through a [gap notice](#external-change-source-gaps) for the topic. It goes out once no publish has failed for two seconds, at the latest after 30 seconds, and spreads the loads over five seconds. A page that is offline at that moment does not get the notice: when it returns within `resumeMaxCursorAgeMs` (60 seconds), the buffer cannot tell it about an event that was never stored.
+The pages load again through a [gap notice](#external-change-source-gaps) for the topic, which spreads the loads over five seconds. It goes out once no publish has failed for two seconds, or after 30 seconds while publishes keep failing, but not before the buffer answers again. Until then Realtime asks it with `replay.seq(topic)`, after two seconds and then with growing pauses of up to ten. One question stands for all topics. A buffer without `seq` is not asked.
+
+A loader that reads another database than the buffer can still meet one that is away. The page then keeps its rows, but `store.status` is `error` and it gets no more events until it reconnects or is loaded again. Throw `new LiveError('UNAVAILABLE')` from the loader when its database does not answer: the page then [asks again by itself](reconnection.md#when-the-server-refuses-a-subscription).
+
+A page that is offline when the notice goes out does not get it: when it returns within `resumeMaxCursorAgeMs` (60 seconds), the buffer cannot tell it about an event that was never stored.
 
 A boolean from an older buffer cannot confirm storage, so Realtime reports an indeterminate outcome. It never automatically retries an event that might have reached a subscriber.
 
