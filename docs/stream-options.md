@@ -9,7 +9,7 @@ Pass these options as the third argument of `live.stream(topic, loader, options)
 | `rowVersion` | - | `crud` only: a monotonic row field; a write not newer than the held row is dropped (see [crud](merge-strategies.md#crud-default)) |
 | `prepend` | `false` | Prepend new items instead of appending (`crud` mode) |
 | `max` | `50` / `0` | Max items to keep. Defaults to 50 for `latest`, 0 (unlimited) for `crud`. Oldest items are dropped when exceeded |
-| `replay` | `false` | Resume from checked replay when the client has a verified cursor |
+| `replay` | `false` | Resume from checked replay when the client has a verified cursor. No effect together with `coalesceBy` |
 | `args` | - | Standard Schema (Zod / ArkType / Valibot) for stream arguments. Validated before topic resolution - prevents topic injection via malformed dynamic-topic args |
 | `transform` | - | A synchronous `(data) => projection` applies to initial data, `delta.diff` rows, `delta.fromSeq` payloads and every publish, also on `platform` itself (per item for arrays; `null` and `undefined` pass through unchanged) before redaction, replay and relay. Register the declaration on every publisher. Static names and inferable factories work without a local subscriber. |
 | `transformTopic` | - | Pure synchronous `(logicalTopic) => boolean` for a transformed factory. Match every name it owns, without the tenant prefix. Required for [cross-worker projection with opaque factories](0.6-upgrade.md#stream-projections). Without it, these factories can project only with an active local subscription. |
@@ -41,3 +41,5 @@ With `relayCoalesced` on the platform (for example a multi-worker cluster or Red
 A publish can run a factory again to check that it returns the matched topic. Keep factories free of side effects. Context-dependent topics need a local subscription to resolve metadata.
 
 Without `relayCoalesced`, relays use ordinary platform fan-out, even with a local subscriber.
+
+Coalesced values are not stored for replay. A page that comes back runs the loader and gets the current values, so `replay` has no effect together with `coalesceBy`; in development a warning says so. `delta` works as on any other stream.

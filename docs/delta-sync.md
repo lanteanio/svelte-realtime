@@ -261,7 +261,7 @@ With the replay plugin installed, `replay: true` routes sequenced events from al
 - Top-level `publish()` and inbound `live.webhook()` events
 - Calls to `ctx.publish` inside cron handlers and automatic cron results from `live.cron('* * * * * *', topic, async (ctx) => result)` when `result !== undefined`
 
-Avoid `ctx.publishThrottled` and `ctx.publishDebounced` for a `replay: true` stream. They publish with `{ seq: false }` and bypass the replay buffer.
+Avoid `ctx.publishThrottled` and `ctx.publishDebounced` for a `replay: true` stream. They publish with `{ seq: false }` and bypass the replay buffer, so a page that is offline at that moment never gets the event. The same holds for [`jitterMs`](broadcast-jitter.md).
 
 Realtime calls the replay buffer once. A synchronous return from `ctx.publish()` confirms routing only. The buffer decides whether local delivery can proceed after a storage failure.
 

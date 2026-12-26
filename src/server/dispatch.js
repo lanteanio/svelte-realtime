@@ -2221,7 +2221,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// Where numbers get lost between workers a store can still hold the value
 	// of a flag, but a cursor into it would skip events.
 	const counts = !replayOpts || !platform.replay || _countsEvents(platform);
-	const replay = replayOpts && (counts || sharedFlag) ? platform.replay : undefined;
+	// The buffer never sees a coalesced value, so it cannot tell what a page missed.
+	const replay = replayOpts && !(/** @type {any} */ (fn).__coalesceBy) && (counts || sharedFlag) ? platform.replay : undefined;
 	const hasLog = typeof deltaOpts?.fromSeq === 'function';
 	const applicationReplay = !!replayOpts && hasLog;
 	const logCursor = hasLog && !olderSchema && clientEpoch === undefined && Number.isSafeInteger(clientSeq) && clientSeq >= 0;

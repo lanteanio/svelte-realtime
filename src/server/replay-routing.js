@@ -364,6 +364,19 @@ export function _wouldReplayPublish(platform, topic, logical) {
 	return _isReplayName(resolved);
 }
 
+const _unstoredWarned = new Set();
+
+/** Development only: say once per topic that an event goes past the replay buffer. */
+export function _warnUnstored(topic, way) {
+	if (_unstoredWarned.has(topic) || _unstoredWarned.size >= 256) return;
+	_unstoredWarned.add(topic);
+	console.warn(
+		"[svelte-realtime] '" + topic + "' belongs to a replay: true stream, but an event was published with " + way + ', which is not stored for replay. ' +
+		'A page that is offline at that moment never gets it, and is told that it missed nothing. ' +
+		'Use ctx.publish without jitterMs, or leave replay: true off the stream. Warned once per topic.'
+	);
+}
+
 /** @internal Number of retained replay topic entries. */
 export function _registeredReplayTopicCount() {
 	return _replayEligibleTopics.size + _replayWireTopics.size;

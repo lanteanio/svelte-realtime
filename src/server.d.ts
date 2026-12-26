@@ -1022,7 +1022,8 @@ export interface StreamOptions<
 	 * checked read covers every missed event in the same generation. Live frames
 	 * without generation proof still update the view and require a snapshot on
 	 * the next resume. If the buffer was reset, trimmed, or lacks checked reads, the loader
-	 * supplies a fresh snapshot.
+	 * supplies a fresh snapshot. No effect together with `coalesceBy`, whose values
+	 * are not stored: there the loader answers every resume.
 	 * @default false
 	 */
 	replay?: boolean | { size?: number };
