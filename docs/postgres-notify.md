@@ -1,8 +1,8 @@
 # Postgres NOTIFY
 
-Use `live.stream` with a PostgreSQL trigger. The trigger calls `pg_notify()` and the bridge delivers the update to subscribers. Initialize Realtime first, then await `notify.activate(platform)` so a connection or LISTEN failure stops the server before it accepts traffic.
+Use `live.stream` with a PostgreSQL trigger. The trigger calls `pg_notify()` and the bridge delivers the update to subscribers. Initialize Realtime first, then await `notify.activate(platform)`. A wrong password or a missing database stops the start. A database that does not answer yet does so only with extensions through `0.6.0-next.66`; later versions wait for it, and the readiness check says `503` meanwhile.
 
-Use a direct or session-pooled DSN. Budget one dedicated session per bridge per replica, including advisory followers. Notifications missed during a disconnect cannot be replayed.
+Use a direct or session-pooled DSN. Budget one dedicated session per bridge per replica, including advisory followers. PostgreSQL does not keep notifications for a session that is away, so the pages [load their streams again](#after-a-lost-connection) once the bridge is back.
 
 ```js
 // src/hooks.ws.js
@@ -153,7 +153,30 @@ Each active bridge reserves one standalone database session outside `pool.max`. 
 
 In advisory mode, route each row through Redis once. With `realtime({ bus })`, await `realtimeInit(ctx)`, then `notify.activate(ctx.platform)`. With a separate bus that Realtime does not manage, first await `bus.activate(platform)`, then `notify.activate(bus.wrap(platform))`. Wrapping a platform that already routes through the same bus can send each row twice.
 
-Activation resolves for a healthy advisory follower as well as the listener. Connection and setup failures reject. Concurrent activation calls share startup work. Notifications sent before LISTEN is established or during a disconnection are not durable and cannot be replayed by the bridge. Applications needing durable recovery must keep their own durable event source or refresh their current database snapshot.
+Activation resolves for a healthy advisory follower as well as the listener. Setup failures reject. Concurrent activation calls share startup work.
+
+## After a lost connection
+
+When the bridge listens again, it sends a [gap notice](delta-sync.md#external-change-source-gaps), and each open stream that gets one runs its loader. A row that changed meanwhile then appears, without code of yours. The notice carries no rows, so a plain `on(topic)` reader has to load its data itself, and effects and webhooks do not run for the missed changes.
+
+| `multiListener` | Streams that load again |
+| --- | --- |
+| `'all'`, the default | Every stream open on the worker that lost its connection, whatever the bridge feeds. Through `0.6.0-next.66` of the extensions only topics that had a notification since the start of the process, so a user whose first order fell into the gap did not see it. |
+| `'advisory'` | Only the topics that you list in `gapTopics`, on all workers, after each change of the listening worker too. The bridge sees only its own connections and cannot find them itself. |
+
+If your app has many streams that the bridge never feeds, limit the notice to the ones it does. This needs extensions later than `0.6.0-next.66`:
+
+<!-- doc-code: ambient names="pg" -->
+```js
+import { createNotifyBridge } from 'svelte-adapter-uws-extensions/postgres/notify';
+
+const notify = createNotifyBridge(pg, {
+  channel: 'table_changes',
+  gapTopics: (topics) => topics.filter((topic) => topic.startsWith('orders:'))
+});
+```
+
+Rounds of one bridge are at least ten seconds apart, and the pages spread their loads over one to two seconds. The [bridge's guide](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/docs/extensions/notify.md#recovery-after-a-lost-connection) has the details.
 
 ## Shut down the bridge
 

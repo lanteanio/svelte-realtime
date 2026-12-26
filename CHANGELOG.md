@@ -592,6 +592,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - [Outbound webhooks](docs/outbound-webhooks.md#cluster-delivery-and-retries) no longer promise at-least-once delivery. With a leader, webhooks for events published while no server leads are not sent, for 20 to 40 seconds after a crash of the leader with the default lease. The server that takes over now logs `webhook.leader.taken-over`.
 - [Smoothed entities](docs/smoothed-entities.md#draw-dice-and-loot-on-the-server) say that a page knows the numbers of `ctx.rng` before it sends a command, and that a changed page can pick them. If your `apply` draws dice, loot or damage with it, move the draw to the server as shown there.
 - [Graceful shutdown](docs/graceful-shutdown.md) says to start the server with `node build` instead of `npm start`, and how long `docker stop` and PM2 have to wait. Otherwise the shutdown is cut off.
+- [Postgres NOTIFY](docs/postgres-notify.md#after-a-lost-connection) says which streams load again after a lost connection, when to pass `gapTopics`, and that a start waits for a database that does not answer yet.
 
 ## [0.6.0-next.93] - 2026-12-11
 

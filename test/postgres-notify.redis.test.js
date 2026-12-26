@@ -1,5 +1,6 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
@@ -10,6 +11,7 @@ import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
 import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pubsub';
 import { live, realtime, __register, __registerEffect } from '../src/server.js';
+import { openTab, start, stopAll } from './helpers/example-app.js';
 
 const project = Symbol.for('svelte-realtime.project-notify.v1');
 const connectionString = process.env.POSTGRES_URL;
@@ -79,6 +81,46 @@ it.skipIf(!connectionString).each(['all', 'advisory'])('does not reload a stream
 		await server.close();
 	}
 }, 30000);
+
+// Through 0.6.0-next.66 the bridge named only topics that it had forwarded before.
+const namesOpenTopics = existsSync(new URL('../node_modules/svelte-adapter-uws-extensions/src/shared/gap-topics.js', import.meta.url));
+it.skipIf(!connectionString || !namesOpenTopics)('shows the first order of a user whose LISTEN connection was away', async () => {
+	const channel = 'away_' + randomUUID().replaceAll('-', '');
+	const orders = { ann: [], bob: [] };
+	const loads = { ann: 0, bob: 0 };
+	__register('away/orders', live.stream((ctx) => channel + ':' + ctx.user.id, async ({ user }) => { loads[user.id]++; return [...orders[user.id]]; }, { access: live.access.owner() }));
+	const pg = createPgClient({ connectionString, autoShutdown: false });
+	const bridge = createNotifyBridge(pg, { channel, platformContract: TEST_PLATFORM_CONTRACT, reconnectInterval: 200 });
+	const order = async (user, id) => {
+		orders[user].push({ id });
+		await pg.query('SELECT pg_notify($1, $2)', [channel, JSON.stringify({ topic: channel + ':' + user, event: 'created', data: { id } })]);
+	};
+	const listeners = async () => (await pg.query(`SELECT pid FROM pg_stat_activity WHERE query ILIKE 'LISTEN%${channel}%'`)).rows;
+	const server = await start();
+	try {
+		await bridge.activate(server.platform);
+		const shown = {};
+		for (const user of ['ann', 'bob']) {
+			const tab = await openTab(server, user);
+			shown[user] = tab.watch(tab.__stream('away/orders', { merge: 'crud', key: 'id' }));
+			await expect.poll(() => shown[user].value).toEqual([]);
+		}
+		// Bob has had no order since the server started.
+		await order('ann', 1);
+		await expect.poll(() => shown.ann.value).toEqual([{ id: 1 }]);
+		const [{ pid }] = await listeners();
+		await pg.query('SELECT pg_terminate_backend($1)', [pid]);
+		await order('ann', 2);
+		await order('bob', 3);
+		await expect.poll(() => shown.bob.value, { timeout: 10_000 }).toEqual([{ id: 3 }]);
+		await expect.poll(() => shown.ann.value, { timeout: 10_000 }).toEqual([{ id: 1 }, { id: 2 }]);
+		expect(loads).toEqual({ ann: 2, bob: 2 });
+	} finally {
+		await bridge.deactivate();
+		await pg.end();
+		await stopAll();
+	}
+}, 30_000);
 
 for (const mode of ['all', 'advisory', 'pubsub', 'sharded', 'standalone']) {
 	const relay = mode === 'pubsub' || mode === 'sharded';
