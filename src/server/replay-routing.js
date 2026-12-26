@@ -2,7 +2,7 @@
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { monotonicNow } from '../shared/runtime.js';
 import { _IS_DEV } from './env.js';
-import { UNSEQUENCED, _isBusWrapper, _noteTopicPublish, _platformPublish, _replayTarget, _resolveRedactor, _resolveTransform } from './publish-helpers.js';
+import { UNSEQUENCED, _isBusWrapper, _noteTopicPublish, _platformPublish, _replayTarget, _resolveCoalesce, _resolveRedactor, _resolveTransform } from './publish-helpers.js';
 import { _multiWorker, _reportUnrelayedSequence } from './worker-sequence.js';
 import { _getBus } from './bus.js';
 import { _declaredStreamTopic, registry } from './state.js';
@@ -366,9 +366,9 @@ export function _wouldReplayPublish(platform, topic, logical) {
 
 const _unstoredWarned = new Set();
 
-/** Development only: say once per topic that an event goes past the replay buffer. */
+/** Development only: say once per topic that an event goes past the replay buffer. A coalesced topic never resumes from it. */
 export function _warnUnstored(topic, way) {
-	if (_unstoredWarned.has(topic) || _unstoredWarned.size >= 256) return;
+	if (_unstoredWarned.has(topic) || _unstoredWarned.size >= 256 || _resolveCoalesce(topic)) return;
 	_unstoredWarned.add(topic);
 	console.warn(
 		"[svelte-realtime] '" + topic + "' belongs to a replay: true stream, but an event was published with " + way + ', which is not stored for replay. ' +

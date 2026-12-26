@@ -81,6 +81,15 @@ it('shows the current values after an outage while another visitor was connected
 	expect(said('coalesced')).toBe(1);
 });
 
+it('shows them on a stream with replay alone when another one coalesces the topic', async () => {
+	const page = prices('both', { replay: true });
+	__register('both/coalesced', live.public(live.stream('both', () => [], { merge: 'crud', key: 'id', coalesceBy: (d) => d.id })));
+	await other('both/coalesced');
+	await poll(page.shown).toEqual({ gold: 1, silver: 1 });
+	await offline(() => page.set('gold', 5));
+	await poll(page.shown).toEqual({ gold: 5, silver: 1 });
+});
+
 it('leaves a stream with one of the two options as it was', async () => {
 	const stored = prices('stored', { replay: true });
 	const plain = prices('plain', { coalesceBy: (d) => d.id });
@@ -102,8 +111,9 @@ describe('an event past the replay buffer', () => {
 		['ctx.publishDebounced', (ctx, topic) => ctx.publishDebounced(topic, 'updated', { id: 1 }, 5)]
 	])('is reported once per topic for %s, and only on a stream with replay', async (way, publish) => {
 		const name = 'past-' + Math.random().toString(36).slice(2);
-		for (const topic of [name, name + '-plain']) {
-			__register(topic + '/list', live.public(live.stream(topic, () => [], { merge: 'crud', key: 'id', ...(topic === name && { replay: true }) })));
+		const options = { [name]: { replay: true }, [name + '-plain']: {}, [name + '-coalesced']: { replay: true, coalesceBy: (d) => d.id } };
+		for (const topic in options) {
+			__register(topic + '/list', live.public(live.stream(topic, () => [], { merge: 'crud', key: 'id', ...options[topic] })));
 			__register(topic + '/go', live.public(live((ctx) => { publish(ctx, topic); })));
 			for (let i = 0; i < 2; i++) await client.__rpc(topic + '/go').fresh();
 		}

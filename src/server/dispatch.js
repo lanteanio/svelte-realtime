@@ -34,7 +34,7 @@ import { _getIdentityKey, _getSurfaceIdentityKey, _getAuthenticatedId } from './
 import { _bindAlarmCtx } from './alarm.js';
 import { topicFamily, beginTopicAdmission, endTopicAdmission } from './topic-reservations.js';
 import { _countsEvents, _reserveReplayTopic, _sharedReplayRefusal } from './replay-routing.js';
-import { _checkProjectionOwner, _reserveRedactTopic, _resolveRedactor, _transformRow, _projectBusWrapper, _projectWrapper } from './publish-helpers.js';
+import { _checkProjectionOwner, _reserveRedactTopic, _resolveCoalesce, _resolveRedactor, _transformRow, _projectBusWrapper, _projectWrapper } from './publish-helpers.js';
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
 import { _stripAnyTenantTopic, _resolveSurfaceTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
@@ -2233,7 +2233,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// of a flag, but a cursor into it would skip events.
 	const counts = !replayOpts || !platform.replay || _countsEvents(platform);
 	// The buffer never sees a coalesced value, so it cannot tell what a page missed.
-	const replay = replayOpts && !(/** @type {any} */ (fn).__coalesceBy) && (counts || sharedFlag) ? platform.replay : undefined;
+	// Another stream on the same topic can be the one that coalesces.
+	const replay = replayOpts && !(/** @type {any} */ (fn).__coalesceBy || _resolveCoalesce(topic)) && (counts || sharedFlag) ? platform.replay : undefined;
 	const hasLog = typeof deltaOpts?.fromSeq === 'function';
 	const applicationReplay = !!replayOpts && hasLog;
 	const logCursor = hasLog && !olderSchema && clientEpoch === undefined && Number.isSafeInteger(clientSeq) && clientSeq >= 0;

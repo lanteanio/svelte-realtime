@@ -64,13 +64,15 @@ A version has to change with every write to the rows, deletes included, and must
 | A row count | One row added and one deleted look like no change. |
 | A hash of the rows | `diff` cannot tell from a hash what changed, so it has to return `null`. |
 
-If the server answers that nothing changed although live events reached the page since that version, the client loads the rows in full to be safe. A stream whose live events do not raise the version, such as progress that is not stored, therefore loads in full on the first reconnect after such an event.
+If the server answers that nothing changed although live events reached the page since that version, the client loads the rows in full to be safe. A stream whose live events do not raise the version, such as progress that is not stored, therefore loads in full on the first reconnect after such an event. A reload by [`staleAfterMs`](stream-options.md) counts as such an event too.
 
-The version is read before the loader runs. A write in between is sent once more on the next reconnect: `crud` replaces the row, `latest` shows it twice.
+The version is read before the loader runs. A write in between is sent once more on the next reconnect, and `crud` replaces the row.
 
 ### Report deleted rows
 
-A row that `diff` leaves out stays on the page. Return a deleted row as its key with `_deleted: true`. Only `merge: 'crud'` removes it. With any other merge, return `null` from `diff` when something was deleted.
+Return rows from `diff` only with `merge: 'crud'`. With any other merge, return `null` so that the page loads in full: `latest` would show rows twice that also arrived live, `presence` and `cursor` ignore them.
+
+A row that `diff` leaves out stays on the page. Return a deleted row as its key with `_deleted: true`.
 
 An empty array tells the client to keep its rows and take the new version.
 

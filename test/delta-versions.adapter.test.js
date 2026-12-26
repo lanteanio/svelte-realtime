@@ -155,6 +155,22 @@ describe('a version that equals the one of the page', () => {
 	});
 });
 
+it.each(['latest', 'presence', 'cursor'])('loads merge %s in full when diff returns null, as the guide says', async (merge) => {
+	const db = { v: 1 };
+	const rows = () => merge === 'latest' ? Array.from({ length: db.v }, (_, id) => ({ id })) : [{ key: 'k', v: db.v }];
+	__register('other/' + merge, live.public(live.stream('other-' + merge, rows, { merge, delta: { version: () => db.v, diff: () => null } })));
+	const store = client.__stream('other/' + merge, { merge });
+	stops.push(store.subscribe(() => {}));
+	await poll(() => store.current).toEqual(rows());
+	db.v = 2;
+	server.platform.publish('other-' + merge, { latest: 'created', presence: 'join', cursor: 'update' }[merge], rows().at(-1));
+	await poll(() => store.current).toEqual(rows());
+	const seen = answers();
+	await offline(() => { db.v = 3; });
+	await poll(() => store.current).toEqual(rows());
+	expect(seen).toEqual(['full']);
+});
+
 describe('the example of the delta sync guide', () => {
 	it.each([false, true])('removes rows that were deleted while the page was away, and loads in full when the log is too short (projected: %s)', async (projected) => {
 		const guide = readFileSync(new URL('../docs/delta-sync.md', import.meta.url), 'utf8');

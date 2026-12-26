@@ -1144,11 +1144,12 @@ export interface StreamOptions<
 		version?(ctx: LiveContext, ...args: any[]): any | Promise<any>;
 		/**
 		 * Return the original rows changed since that version, and each deleted one as
-		 * its key with `_deleted: true`, which needs `merge: 'crud'`. A row that is left
-		 * out stays on the page. Return null when the changes are not all known any more,
-		 * or after a deletion with another merge: the client then tries sequence recovery
-		 * or loads everything. Keep projected keys and row order intact in a custom
-		 * redactor. Piped streams reload on a version change.
+		 * its key with `_deleted: true`. A row that is left out stays on the page.
+		 * Return null when the changes are not all known any more, and always with a
+		 * merge other than `crud`, which would show rows twice or leave them out: the
+		 * client then tries sequence recovery or loads everything. Keep projected keys
+		 * and row order intact in a custom redactor. Piped streams reload on a version
+		 * change.
 		 */
 		diff?(sinceVersion: any, ctx: LiveContext, ...args: any[]): any[] | Promise<any[] | null> | null;
 		/**

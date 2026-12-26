@@ -42,4 +42,4 @@ A publish can run a factory again to check that it returns the matched topic. Ke
 
 Without `relayCoalesced`, relays use ordinary platform fan-out, even with a local subscriber.
 
-Coalesced values are not stored for replay. A page that comes back runs the loader and gets the current values, so `replay` has no effect together with `coalesceBy`; in development a warning says so. `delta` works as on any other stream.
+Coalesced values are not stored for replay. A page that comes back runs the loader and gets the current values, so `replay` has no effect together with `coalesceBy`, also when another stream on the same topic declares it; in development a warning names a stream with both. `delta` works as on any other stream.
