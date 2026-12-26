@@ -15,6 +15,7 @@ import { _devtoolsStream, _devtoolsStreamEvent, _devtoolsStreamError } from './d
 import { formatTimeout } from './rpc-error.js';
 import { clientState, RpcError, _isConnectionLoss, _IS_DEV, _useRAF, _nextId, PendingEntry, pending } from './internal-state.js';
 import { _addInFlight, _removeInFlight } from './quiescence.js';
+import { _onTopic } from './adapter-topics.js';
 import { _conn, _closedForGoodNow, _explicitlyClosed, ensureListener, ensureDisconnectListener, ensureDenialsListener, _getTimeout, _getResumeGraceMs, _getResumeMaxCursorAgeMs, _registerTopicErrorSetter, _unregisterTopicErrorSetter } from './connection.js';
 import { _maybeHintPublishRate } from './rpc.js';
 
@@ -1596,7 +1597,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		if (!topic) return;
 		_gapTopic = topic;
 		let initial = true;
-		_gapUnsub = _conn().on('__replay:' + topic).subscribe((envelope) => {
+		_gapUnsub = _onTopic('__replay:' + topic).subscribe((envelope) => {
 			// The store hands a new subscriber the last event it saw, which may
 			// be a marker an earlier listener already acted on.
 			if (initial || !envelope) return;

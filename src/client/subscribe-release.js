@@ -1,7 +1,8 @@
 // @ts-check
 import * as _adapterClient from 'svelte-adapter-uws/client';
 import { monotonicNow, setTimer, clearTimer, microtask } from '../client-runtime.js';
-import { _conn, _getTimeout } from './connection.js';
+import { _getTimeout } from './connection.js';
+import { _onTopic } from './adapter-topics.js';
 import { clientState, PendingEntry, pending } from './internal-state.js';
 
 // The adapter sends the wire unsubscribe when its final local subscription
@@ -38,7 +39,7 @@ export function _managedRefAcquire(t) {
 	const held = _managedTopicRefs.get(t);
 	if (held) { held.count++; return; }
 	_adapterClient.setTopicManaged(t);
-	const release = _conn().on(t).subscribe(() => {});
+	const release = _onTopic(t).subscribe(() => {});
 	_managedTopicRefs.set(t, { count: 1, listeners: 0, release });
 }
 
@@ -51,7 +52,7 @@ export function _managedRefAcquire(t) {
  */
 export function _listenToTopic(topic, fn) {
 	const held = _managedTopicRefs.get(topic);
-	const stop = _conn().on(topic).subscribe(fn);
+	const stop = _onTopic(topic).subscribe(fn);
 	// The store can synchronously replay its last value during subscribe.
 	if (!held || _managedTopicRefs.get(topic) !== held) return stop;
 	held.listeners++;
@@ -65,7 +66,7 @@ export function _listenToTopic(topic, fn) {
 		if (!active) return;
 		active = false;
 		if (--held.listeners === 0 && _managedTopicRefs.get(topic) === held) {
-			held.release = _conn().on(topic).subscribe(() => {});
+			held.release = _onTopic(topic).subscribe(() => {});
 		}
 		stop();
 	};

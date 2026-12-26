@@ -1,6 +1,7 @@
 // @ts-check
 import { _withCurrent, _peekCurrent, _canPeek, _currentVersion, _sampleCurrent } from './current.js';
-import { connect as _connect } from 'svelte-adapter-uws/client';
+import { connectWith } from './adapter-link.js';
+import { _onTopic } from './adapter-topics.js';
 import { now, setTimer, clearTimer } from '../client-runtime.js';
 import { clientState, RpcError, _offlineQueue, _IS_DEV, _isConnectionLoss } from './internal-state.js';
 import { _sendRpc } from './rpc.js';
@@ -230,7 +231,7 @@ export function configure(config) {
 			const connectArgs = {};
 			if (config.url !== undefined) connectArgs.url = config.url;
 			if (config.auth !== undefined) connectArgs.auth = config.auth;
-			_connect(connectArgs);
+			connectWith(connectArgs);
 		}
 	}
 
@@ -1084,7 +1085,7 @@ export function onSignal(userId, callback) {
 		userId = '';
 	}
 	const topic = userId || /** @type {any} */ (userId) === 0 ? ('__signal:' + userId) : '__signal';
-	const store = _conn().on(topic);
+	const store = _onTopic(topic);
 	let initial = true;
 	const unsub = store.subscribe((envelope) => {
 		// The adapter's topic store synchronously emits its last dispatched

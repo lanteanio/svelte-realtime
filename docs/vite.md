@@ -49,6 +49,7 @@ A production build gives each page the parts of the stream client it uses. Nothi
 - The code of a page includes its components, the modules they import and dependencies. A module loaded later brings its parts with it.
 - Write the options of a stream as an object in the call, with `merge` as a string. For options from a variable, a spread or a function the build cannot tell the kind, and the page loads all of them.
 - Write a method by its name. A name put together at runtime (`stream['mu' + 'tate']`) works in development, but in a build the call throws an error that says so.
+- A page that only calls functions opens the connection without the topics of the adapter's client. The first page with a stream adds them to the same connection. This needs an adapter with [`getCoreConnection()`](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/client.md#rpc-only-clients); with another one the page loads the topics too.
 - Development, Vitest, a library build (`build.lib`) and a direct import from `svelte-realtime/client` have all parts.
 
 ## Which exports count

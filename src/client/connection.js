@@ -1,8 +1,8 @@
 // @ts-check
-import { derived, readable } from 'svelte/store';
+import { readable } from 'svelte/store';
 import { _withCurrent, _localValue, _notifyCurrent } from './current.js';
 import { __devtools, _devtoolsConnectionStatus, _devtoolsConnectionFailure } from './devtools-instrument.js';
-import { connect as _connect, status as _adapterStatus, failure as _adapterFailure, revoked as _adapterRevoked } from 'svelte-adapter-uws/client';
+import { openConnection, onReserved, adapterStatus as _adapterStatus, adapterFailure as _adapterFailure, adapterRevoked as _adapterRevoked } from './adapter-link.js';
 import { now, clearTimer } from '../client-runtime.js';
 import { clientState, RpcError, pending, pendingUploads, _IS_DEV, _connectionLost } from './internal-state.js';
 import { _closeOfflineQueue } from './offline.js';
@@ -34,7 +34,7 @@ export function _conn() {
 const _followers = new Set();
 
 /** Subscribe to one bound connection, then move only on explicit replacement. */
-function _followBinding(subscribe) {
+export function _followBinding(subscribe) {
 	return (fn) => {
 		let active = true;
 		let generation = 0;
@@ -84,34 +84,28 @@ const _following = {
 		return () => {};
 	}) },
 	denials: { subscribe: _followBinding((connection, fn) => connection.denials.subscribe(fn)) },
-	events: { subscribe: _followBinding((connection, fn) => {
-		if (connection.events) return connection.events.subscribe(fn);
-		fn(null);
-		return () => {};
-	}) },
-	liveEvents: { subscribe: (fn) => {
-		let initialized = false;
-		return _followBinding((connection, emit) => {
-			if (!initialized) {
-				initialized = true;
-				emit(null);
-			}
-			if (!connection.events) return () => {};
-			let live = false;
-			const unsub = connection.events.subscribe((ev) => {
-				if (live) emit(ev);
-			});
-			live = true;
-			return unsub;
-		})(fn);
-	} },
-	on: (topic) => ({ subscribe: _followBinding((connection, fn) => connection.on(topic).subscribe(fn)) }),
 	onRequest: (handler) => _followBinding((connection) => connection.onRequest(handler))(() => {}),
 	_onLeaseDegraded: _followBinding((connection, fn) => {
 		fn(false);
-		return typeof connection._onLeaseDegraded === 'function' ? connection._onLeaseDegraded(fn) : () => {};
+		let stop = () => {};
+		const start = () => {
+			if (typeof connection._onLeaseDegraded !== 'function') return false;
+			_awaitingTopics.delete(start);
+			stop = connection._onLeaseDegraded(fn);
+			return true;
+		};
+		if (!start()) _awaitingTopics.add(start);
+		return () => { _awaitingTopics.delete(start); stop(); };
 	})
 };
+
+/** What a connection without topics cannot do yet. @type {Set<() => boolean>} */
+const _awaitingTopics = new Set();
+
+/** The connection has topics now, see adapter-topics.js. */
+export function _topicsAdded() {
+	for (const start of _awaitingTopics) start();
+}
 
 /** @type {boolean} */
 let listenerAttached = false;
@@ -256,9 +250,9 @@ export function _getResumeMaxCursorAgeMs() {
  */
 export function ensureListener() {
 	if (listenerAttached) return;
-	const store = _conn().on('__rpc');
+	_conn();
 	listenerAttached = true;
-	store.subscribe((envelope) => {
+	onReserved(_followBinding, '__rpc', (envelope) => {
 		if (!envelope) return;
 		const { event: correlationId, data } = envelope;
 		// The first response on a connection may announce the upload frame cap.
@@ -364,7 +358,7 @@ export function ensureDisconnectListener() {
 		get revoked() { return _adapterRevoked; },
 		on: () => readable(null), onRequest: () => () => {},
 		send: () => false, sendQueued: () => false
-	} : _connect();
+	} : openConnection();
 	disconnectListenerAttached = true;
 	let restartingServer = false;
 	_following.failure.subscribe((failure) => {
@@ -381,7 +375,7 @@ export function ensureDisconnectListener() {
 	_applyStatus = (s) => {
 		// Only a live module status can authorize looking up a replacement.
 		// The bound status also catches close/connect in a queued store update.
-		const candidate = s !== 'failed' && _closedForGoodNow() ? _connect() : _bound;
+		const candidate = s !== 'failed' && _closedForGoodNow() ? openConnection() : _bound;
 		const replaced = candidate !== _bound;
 		if (replaced) {
 			if (!clientState.terminated) {
@@ -571,19 +565,6 @@ export const status = /* @__PURE__ */ _withCurrent({
 });
 
 /**
- * Raw inbound topic-event stream of the bound connection, used by generated
- * smooth views to receive cell-scoped discrete events without adding an adapter
- * import to the smooth rune module.
- * @type {import('svelte/store').Readable<import('svelte-adapter-uws/client').WSEvent | null>}
- * @internal
- */
-export const __events = {
-	subscribe(fn) {
-		return _conn().liveEvents.subscribe(fn);
-	}
-};
-
-/**
  * Take the bound connection offline as a dropped network would: the socket
  * closes, `status` reads 'disconnected', calls queue (with the offline queue
  * enabled) and streams wait to resubscribe. Nothing reconnects until
@@ -644,24 +625,3 @@ export const revoked = /* @__PURE__ */ _withCurrent({
 		return _conn().revoked.subscribe(fn);
 	}
 }, () => _bound?.revoked ? _localValue(_bound.revoked) : null);
-
-/**
- * The adapter's `onDerived`, with its topic stores on the bound connection
- * (see `status`).
- * @template T
- * @param {(value: T) => string} topicFn
- * @param {import('svelte/store').Readable<T>} store
- * @returns {import('svelte/store').Readable<any>}
- */
-export function onDerived(topicFn, store) {
-	let current = null;
-	const out = derived(store, ($value, set) => {
-		const publish = value => { current = value; set(value); };
-		if ($value == null) {
-			publish(null);
-			return;
-		}
-		return _conn().on(topicFn($value)).subscribe(publish);
-	}, null);
-	return _withCurrent(out, () => current);
-}

@@ -1,4 +1,5 @@
 // @ts-check
+import { readFileSync } from 'node:fs';
 import { parse } from '@babel/parser';
 import { fileURLToPath } from 'node:url';
 
@@ -24,8 +25,28 @@ const NAMES = new RegExp('(?<![\\w$])(?:' + [...PART_OF.keys()].join('|') + ')(?
 
 // These define the names or use them for something else, and never call them
 // on a stream of the app: the framework, the adapter and this package.
-const RUNTIME = /[\\/]node_modules[\\/](?:svelte|@sveltejs[\\/]kit|svelte-adapter-uws|svelte-realtime)[\\/]/;
+const RUNTIME = /[\\/]node_modules[\\/](?:svelte|@sveltejs[\\/]kit|svelte-adapter-uws)[\\/]/;
 const OWN = fileURLToPath(new URL('..', import.meta.url)).replaceAll('\\', '/');
+
+/** Whether a file is one of this package. @param {string} id */
+const _isOwn = (id) => {
+	const file = id.replaceAll('\\', '/');
+	return file.startsWith(OWN) || file.includes('/node_modules/svelte-realtime/');
+};
+
+/**
+ * Whether the installed adapter can open its connection without topics and
+ * hand over the answers of the server. Older ones cannot, so ask the file.
+ * @param {any} context @param {string} importer
+ */
+async function opensWithoutTopics(context, importer) {
+	const core = await context.resolve('svelte-adapter-uws/client/core', importer);
+	if (!core || core.external) return false;
+	try {
+		const code = readFileSync(core.id.split('?')[0], 'utf8');
+		return ['connectCore', 'getCoreConnection', 'onReservedEvent'].every((name) => new RegExp('\\bexport\\b[^;]*\\b' + name + '\\b').test(code));
+	} catch { return false; }
+}
 
 /**
  * The parts a browser module can need, judged by the names in its code. A name
@@ -101,11 +122,14 @@ export function _streamPartsHelper() {
 				if (browser(this, { ssr: state.ssr })) running.add(this.environment ?? state);
 			},
 			/** @this {any} @param {string} code @param {string} id @param {{ ssr?: boolean }} [options] */
-			transform(code, id, options) {
+			async transform(code, id, options) {
 				if (!state.active(this) || !browser(this, options) || id.startsWith('\0' + PUBLIC_PREFIX)) return null;
 				if (/\.(?:css|s[ac]ss|less|styl(?:us)?|json)(?:\?|$)/.test(id)) return null;
 				const file = id.replaceAll('\\', '/');
-				if (RUNTIME.test(file) || file.startsWith(OWN)) return null;
+				if (_isOwn(file)) {
+					return file.endsWith('/client/adapter-link.js') && await opensWithoutTopics(this, id) ? { code: "export * from './adapter-link-core.js';", map: null } : null;
+				}
+				if (RUNTIME.test(file)) return null;
 				const parts = _namedStreamParts(code);
 				// Added at the end, so every line keeps its place in the source map.
 				return parts.length > 0 ? { code: withParts(code, parts), map: null } : null;

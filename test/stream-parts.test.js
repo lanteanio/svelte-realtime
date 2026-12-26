@@ -45,26 +45,26 @@ describe('the helper in a browser build', () => {
 		return helper;
 	};
 
-	it('adds an import to the module that names a method and to no other', () => {
+	it('adds an import to the module that names a method and to no other', async () => {
 		const { plugin } = started();
 		const named = 'export const add = (todos) => todos.mutate(call, change); // last line';
-		expect(plugin.transform.call(browser, named, '/app/src/add.js')).toEqual({ code: named + '\nimport "virtual:svelte-realtime/stream-edits";', map: null });
-		expect(plugin.transform.call(browser, 'export const add = (todos) => todos.current;', '/app/src/read.js')).toBeNull();
-		expect(plugin.transform.call(browser, named, '/app/node_modules/helper/index.js')).not.toBeNull();
+		expect(await plugin.transform.call(browser, named, '/app/src/add.js')).toEqual({ code: named + '\nimport "virtual:svelte-realtime/stream-edits";', map: null });
+		expect(await plugin.transform.call(browser, 'export const add = (todos) => todos.current;', '/app/src/read.js')).toBeNull();
+		expect(await plugin.transform.call(browser, named, '/app/node_modules/helper/index.js')).not.toBeNull();
 	});
 
-	it('requires the part in a CommonJS module', () => {
+	it('requires the part in a CommonJS module', async () => {
 		const code = 'exports.add = function (todos) { return todos.mutate(call, change); };';
-		expect(started().plugin.transform.call(browser, code, '/app/node_modules/old/index.js').code).toBe(code + '\n;require("virtual:svelte-realtime/stream-edits");');
+		expect((await started().plugin.transform.call(browser, code, '/app/node_modules/old/index.js')).code).toBe(code + '\n;require("virtual:svelte-realtime/stream-edits");');
 	});
 
-	it('leaves Svelte, SvelteKit, this package, styles and the server build alone', () => {
+	it('leaves Svelte, SvelteKit, this package, styles and the server build alone', async () => {
 		const { plugin } = started();
 		const code = 'export function mutate() {}';
 		for (const id of ['/app/node_modules/svelte/src/internal/client/runtime.js', 'C:\\app\\node_modules\\@sveltejs\\kit\\src\\runtime\\client.js', '/app/node_modules/svelte-realtime/src/client/rpc.js', '/app/src/a.css']) {
-			expect(plugin.transform.call(browser, code, id)).toBeNull();
+			expect(await plugin.transform.call(browser, code, id)).toBeNull();
 		}
-		expect(plugin.transform.call(server, code, '/app/src/a.js')).toBeNull();
+		expect(await plugin.transform.call(server, code, '/app/src/a.js')).toBeNull();
 	});
 
 	it('registers a part straight from its own file, next to the client the app resolves', async () => {
@@ -77,12 +77,35 @@ describe('the helper in a browser build', () => {
 		expect(plugin.resolveId('./stream-edits.js')).toBeNull();
 	});
 
-	it('leaves a library alone, whose streams are used by code outside its build', () => {
+	it('leaves a library alone, whose streams are used by code outside its build', async () => {
 		const helper = started();
 		expect(helper.active(browser)).toBe(true);
 		helper.library = true;
 		expect(helper.active(browser)).toBe(false);
-		expect(helper.plugin.transform.call(browser, 'todos.mutate();', '/app/src/add.js')).toBeNull();
+		expect(await helper.plugin.transform.call(browser, 'todos.mutate();', '/app/src/add.js')).toBeNull();
+	});
+
+	it('opens a connection without topics with an adapter that has one', async () => {
+		const folder = mkdtempSync(join(tmpdir(), 'realtime-adapter-core-'));
+		try {
+			const link = '/app/node_modules/svelte-realtime/src/client/adapter-link.js';
+			const file = join(folder, 'client-core.js');
+			const transformed = async (code, id = link, helper = started(), resolved = { id: file }) => {
+				writeFileSync(file, code);
+				return helper.plugin.transform.call({ ...browser, resolve: async () => resolved }, 'export const openConnection = 1;', id);
+			};
+			const core = "export { connectCore } from './options.js';\nexport function getCoreConnection() {}\nexport function onReservedEvent() {}";
+			expect(await transformed(core)).toEqual({ code: "export * from './adapter-link-core.js';", map: null });
+			// An adapter from before, a file of the app, and a build without the helper.
+			expect(await transformed('export function connectCore() {}')).toBeNull();
+			expect(await transformed(core, '/app/src/client/adapter-link.js')).toBeNull();
+			expect(await transformed(core, link, _streamPartsHelper())).toBeNull();
+			for (const missing of [null, { id: 'svelte-adapter-uws/client/core', external: true }, { id: join(folder, 'gone.js') }]) {
+				expect(await transformed(core, link, started(), missing)).toBeNull();
+			}
+		} finally {
+			rmSync(folder, { recursive: true, force: true });
+		}
 	});
 
 	it('counts as present only in the build it was started in', () => {

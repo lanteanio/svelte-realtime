@@ -48,7 +48,8 @@ export { __addWhen } from './client/stream-when.js';
  * its `status` view so a collaborative surface can react to connectivity
  * without a separate adapter import.
  */
-export { onDerived, failure, revoked, status, __events, simulateOffline, resumeOnline } from './client/connection.js';
+export { onDerived, __events } from './client/adapter-topics.js';
+export { failure, revoked, status, simulateOffline, resumeOnline } from './client/connection.js';
 
 /**
  * Re-export `createSharedRandom` from the adapter's smooth plugin. The deterministic

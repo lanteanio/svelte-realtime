@@ -2,7 +2,8 @@
 import { now, setTimer, clearTimer, microtask } from '../client-runtime.js';
 import { formatTimeout } from './rpc-error.js';
 import { clientState, RpcError, _textEncoder, _IS_DEV, pendingUploads } from './internal-state.js';
-import { _conn, ensureDisconnectListener } from './connection.js';
+import { _conn, _followBinding, ensureDisconnectListener } from './connection.js';
+import { onReserved } from './adapter-link.js';
 
 // - Streaming uploads (live.upload) -----------------------------------------
 //
@@ -379,9 +380,9 @@ function _createStreamUploadReader(stream) {
  */
 function ensureUploadListener() {
 	if (uploadListenerAttached) return;
-	const store = _conn().on('__upload');
+	_conn();
 	uploadListenerAttached = true;
-	store.subscribe((envelope) => {
+	onReserved(_followBinding, '__upload', (envelope) => {
 		if (!envelope) return;
 		// Always update the auto-discovered cap, even for envelopes that
 		// don't match a pending handle (late responses after cancel still
