@@ -595,6 +595,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - [Postgres NOTIFY](docs/postgres-notify.md#after-a-lost-connection) says which streams load again after a lost connection, when to pass `gapTopics`, and that a start waits for a database that does not answer yet.
 - [Delta sync](docs/delta-sync.md#more-topics-than-the-buffer-holds) names the 100 topics that a replay buffer holds by default, what happens beyond that, and how to raise `maxTopics`.
 - [Multiplayer selections](docs/multiplayer.md#selections) say how a caret and a range given backwards behave with `selections: 'crdt'`. With `svelte-adapter-uws` later than 0.6.0-next.99 a caret no longer turns into a selection of the text that others type there.
+- [Failure modes](docs/failure-modes.md#send-buffer-overflow) say what happens to a page that reads too slowly. With `svelte-adapter-uws` later than 0.6.0-next.99 its streams load again. Before, it kept old rows.
 
 ## [0.6.0-next.93] - 2026-12-11
 

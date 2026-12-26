@@ -30,6 +30,15 @@ The adapter's `maxBackpressure` limits each WebSocket send buffer to 1 MB
 by default. A full buffer can silently drop messages. In development,
 `handleRpc` logs a warning if sending a response returns `0` or throws.
 
+The connection stays open. As soon as the page reads again, it gets a
+[gap notice](delta-sync.md#external-change-source-gaps) for each topic it
+follows, and its streams run their loaders again. This needs
+`svelte-adapter-uws` later than `0.6.0-next.99`. With older versions the page
+keeps old rows until they change again or it is loaded again. A page that goes
+on losing events gets the next notices after 10 seconds, then after 20, 40 and
+so on, up to 5 minutes. `svelte-adapter-bunserve`
+[cannot see every skipped event](https://github.com/lanteanio/svelte-adapter-bunserve/blob/main/docs/platform.md#slow-clients-lose-events).
+
 For high-frequency streams, wrap the source in `live.breaker()` or limit
 the publish rate with `ctx.publishThrottled()` or `ctx.publishDebounced()`.
 See [buffer sizing](production-limits.md#maxbackpressure-default-1mb) and

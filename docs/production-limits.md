@@ -10,7 +10,7 @@ Maximum size of a single WebSocket message. If an RPC request exceeds this, the 
 
 Per-connection send buffer, set with `websocket.maxBackpressure` in the adapter. When exceeded, messages are silently dropped. `handleRpc` checks the return value of `platform.send()` and warns in dev mode when a response is not delivered.
 
-Make it large enough for your largest initial or reconnect snapshot plus the updates that arrive while that snapshot drains. In sustained [`live.smooth()`](smoothed-entities.md) rooms, also limit what each viewer receives with `broadcastHz` and the `interest` options.
+Make it large enough for your largest initial or reconnect snapshot plus the updates that arrive while that snapshot drains. A page that lost events to a full buffer [loads its streams again](failure-modes.md#send-buffer-overflow). In sustained [`live.smooth()`](smoothed-entities.md) rooms, also limit what each viewer receives with `broadcastHz` and the `interest` options.
 
 `interest.budget` reads each viewer's outbound queue on every tick. The full budget applies up to 64 KB queued, then shrinks linearly to one entity at 1 MB. These two points are fixed and do not follow `maxBackpressure`.
 
