@@ -123,9 +123,10 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 			expect(gaps()).toEqual([]);
 			// After 2, 6 and 14 seconds, then every 10.
 			expect(platform.replay.seq).toHaveBeenCalledTimes(13);
+			expect(new Set(platform.replay.seq.mock.calls.map(([topic]) => topic))).toEqual(new Set(topics));
 			away = false;
 			await vi.advanceTimersByTimeAsync(10_000);
-			expect(gaps()).toEqual(topics);
+			expect(gaps().sort()).toEqual([...topics].sort());
 			await vi.advanceTimersByTimeAsync(60_000);
 			expect(gaps()).toHaveLength(3);
 			expect(platform.replay.seq).toHaveBeenCalledTimes(14);
@@ -143,6 +144,28 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 			expect(platform.published.filter(({ event }) => event === GAP)).toEqual([]);
 		});
 
+		it('load again at most every half minute, also with a pause between two refused publishes', async () => {
+			const topic = stream();
+			platform.replay.publish = vi.fn(async () => rejected);
+			for (let i = 0; i < 40; i++) { publish(topic, 'created', i); await vi.advanceTimersByTimeAsync(3000); }
+			expect(platform.published.filter(({ event }) => event === GAP).length).toBeLessThanOrEqual(5);
+		});
+
+		it.each([['is refused', () => Promise.reject(new Error('away'))], ['is never answered', () => new Promise(() => {})]])('load again although the question about another topic %s', async (_, answer) => {
+			const [bad, good] = [stream(), stream()];
+			platform.replay.publish = vi.fn(async () => rejected);
+			platform.replay.seq = vi.fn(topic => topic === bad ? answer() : Promise.resolve(0));
+			publish(bad, 'created', 1);
+			publish(good, 'created', 1);
+			// Requests have a platform of their own each.
+			for (let i = 0; i < 80; i++) {
+				state.cronPlatform = Object.create(platform);
+				publish(bad, 'created', i);
+				await vi.advanceTimersByTimeAsync(1000);
+			}
+			expect(platform.published.filter(({ event }) => event === GAP).map(({ topic }) => topic)).toContain(good);
+		});
+
 		it('load again every half minute while the store refuses to write but answers', async () => {
 			const topic = stream();
 			platform.replay.publish = vi.fn(async () => rejected);
@@ -151,7 +174,7 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 				await vi.advanceTimersByTimeAsync(1000);
 			}
 			await vi.advanceTimersByTimeAsync(5000);
-			expect(platform.published.filter(({ event }) => event === GAP)).toHaveLength(3);
+			expect(platform.published.filter(({ event }) => event === GAP)).toHaveLength(2);
 		});
 
 		it.each([

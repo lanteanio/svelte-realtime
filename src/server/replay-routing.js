@@ -553,14 +553,18 @@ const RELOAD_QUIET_MS = 2_000;
 const RELOAD_MAX_MS = 30_000;
 const RELOAD_JITTER_MS = 5_000;
 const RELOAD_ASK_MAX_MS = 10_000;
+const RELOAD_ANSWER_MS = 30_000;
 /** @type {{ topics: Map<string, any>, since: number, at: number } | null} */
 let _owedReloads = null;
+/** When pages were last told, on the monotonic clock. A store that answers but refuses writes would otherwise have them load all the time. */
+let _lastReload = -Infinity;
 
 /**
  * Have every page of the topic load its stream again, once the buffer answers.
  * Loaders usually read the same store, and one that is still away would leave
  * the pages with an error after which nothing asks again. One question stands
- * for all topics, with a growing pause between two of them.
+ * for all topics, with a growing pause between two of them. Two rounds of
+ * notices are at least RELOAD_MAX_MS apart.
  * @param {any} platform @param {string} topic
  */
 function _oweReload(platform, topic) {
@@ -574,11 +578,18 @@ function _oweReload(platform, topic) {
 	const owed = _owedReloads = { topics: new Map([[topic, platform]]), since: at, at };
 	const send = () => {
 		if (_owedReloads !== owed) return;
-		const due = Math.min(owed.at + RELOAD_QUIET_MS, owed.since + RELOAD_MAX_MS) - monotonicNow();
+		const due = Math.max(Math.min(owed.at + RELOAD_QUIET_MS, owed.since + RELOAD_MAX_MS), _lastReload + RELOAD_MAX_MS) - monotonicNow();
 		if (due > 0) { arm(due); return; }
 		const [[name, target]] = owed.topics;
 		if (typeof target.replay?.seq !== 'function') { deliver(); return; }
-		new Promise(resolve => { resolve(target.replay.seq(name)); }).then(deliver, () => {
+		new Promise((resolve, reject) => {
+			setTimer(reject, RELOAD_ANSWER_MS)?.unref?.();
+			Promise.resolve(target.replay.seq(name)).then(resolve, reject);
+		}).then(deliver, () => {
+			// The next question goes to another topic, whose part of the store may be there.
+			const latest = owed.topics.get(name);
+			owed.topics.delete(name);
+			owed.topics.set(name, latest);
 			pause = Math.min(pause * 2, RELOAD_ASK_MAX_MS);
 			arm(pause);
 		});
@@ -586,6 +597,7 @@ function _oweReload(platform, topic) {
 	const deliver = () => {
 		if (_owedReloads !== owed) return;
 		_owedReloads = null;
+		_lastReload = monotonicNow();
 		for (const [name, target] of owed.topics) {
 			try { sourceGap(target, name, { source: 'replay', reason: 'publish-incomplete', jitterMs: RELOAD_JITTER_MS }); }
 			catch { /* The failed write itself was reported. */ }
@@ -767,6 +779,7 @@ export function _resetReplayRouting() {
 	_replayEligibleTopics.clear();
 	refusals = new WeakMap();
 	_owedReloads = null;
+	_lastReload = -Infinity;
 	_replayWireTopics.clear();
 	_replayReservations.clear();
 	_replayUnbufferedTopics.clear();
