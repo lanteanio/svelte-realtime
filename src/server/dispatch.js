@@ -5,7 +5,7 @@
 // (subscription bookkeeping, registry/guard/lazy resolvers, middleware, shared
 // validators) lives in server.js and is injected once at init via installDispatch.
 import { MAX_RPC_BATCH_CALLS } from '../shared/rpc-limits.js';
-import { _answerSize } from './answer-size.js';
+import { _answerSize, _dataSize } from './answer-size.js';
 import { _refuseLater } from './refused-answers.js';
 import { isPage } from '../shared/merge.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
@@ -1670,6 +1670,12 @@ async function _executeBatch(ws, msg, platform, options) {
 		scheduled = false;
 		try { flush(); } catch (err) { _dispatchFailed(err); } finally { _exitInFlight(); }
 	};
+	// Members that end a few microtasks apart need no turn of the event loop.
+	const flushSoon = async () => {
+		for (let i = 0; i < 4 && left > 0; i++) await _settled;
+		if (left > 0) setImmediateTimer(flushScheduled);
+		else flushScheduled();
+	};
 	/** @param {number} i @param {any} result */
 	const done = (i, result) => {
 		results[i] = result;
@@ -1680,7 +1686,7 @@ async function _executeBatch(ws, msg, platform, options) {
 			scheduled = true;
 			// A shutdown waits for answers that are on their way.
 			_enterInFlight();
-			setImmediateTimer(flushScheduled);
+			flushSoon();
 		}
 	};
 
@@ -1701,13 +1707,15 @@ async function _executeBatch(ws, msg, platform, options) {
 			if (track.pending) await track.pending;
 		}
 	} else {
-		await Promise.all(batch.map((call, i) => {
+		batch.forEach((call, i) => {
 			const invalid = _invalidBatchEntry(call, _batchMetricsStart);
 			if (invalid) return done(i, invalid);
 			const track = (call.stream === true || options?.onError) ? { stream: call.stream === true } : undefined;
 			if (track) (streamTracks ||= [])[i] = track;
-			return _executeSingleRpc(ws, call, platform, options, track, undefined, false, msg).then(result => done(i, result));
-		}));
+			_executeSingleRpc(ws, call, platform, options, track, undefined, false, msg).then(result => {
+				try { done(i, result); } catch { _dispatchFailed(); }
+			}, _dispatchFailed);
+		});
 	}
 }
 
@@ -1734,9 +1742,11 @@ function _answerEntries(ws, platform, options, batch, results, tracks, indexes) 
 	/** @type {number[] | null} The entries of the shared frame, null while it is all of them */
 	let shared = null;
 	let size = 0;
+	// Without middleware the envelope of a call has a few short fields next to its data.
+	const plain = !_hasMiddleware();
 	for (let at = 0; at < indexes.length; at++) {
 		const i = indexes[at];
-		const own = _answerSize(results[i]);
+		const own = plain && results[i].ok === true && batch[i].stream !== true ? _dataSize(results[i].data) : _answerSize(results[i]);
 		if (size + own <= _SHARED_ANSWER_MAX) {
 			size += own;
 			shared?.push(i);
@@ -2570,28 +2580,40 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
  * waits for it to settle. Counting happens before the first `await` so there is
  * no gap between the gate check and the in-flight increment.
  */
-async function _executeSingleRpc(ws, msg, platform, options, track, accepts, isVolatile = false, frame = msg) {
-	const requestId = isVolatile ? msg.id : _operationRequestId(msg.id);
-	const protocolRejection = _protocolRejection(ws, platform);
-	if (protocolRejection) {
-		_recordRejectedRpc(msg.rpc, protocolRejection.code, ws);
-		return { id: msg.id, ...protocolRejection, requestId };
-	}
-	if (_isShuttingDown(platform)) {
-		_recordRejectedRpc(msg.rpc, 'UNAVAILABLE', ws);
-		return { id: msg.id, ok: false, code: 'UNAVAILABLE', error: 'Server is shutting down', requestId };
+function _executeSingleRpc(ws, msg, platform, options, track, accepts, isVolatile = false, frame = msg) {
+	let requestId, traced;
+	try {
+		requestId = isVolatile ? msg.id : _operationRequestId(msg.id);
+		const protocolRejection = _protocolRejection(ws, platform);
+		if (protocolRejection) {
+			_recordRejectedRpc(msg.rpc, protocolRejection.code, ws);
+			return Promise.resolve({ id: msg.id, ...protocolRejection, requestId });
+		}
+		if (_isShuttingDown(platform)) {
+			_recordRejectedRpc(msg.rpc, 'UNAVAILABLE', ws);
+			return Promise.resolve({ id: msg.id, ok: false, code: 'UNAVAILABLE', error: 'Server is shutting down', requestId });
+		}
+		traced = platform?.trace?.enabled;
+	} catch (err) {
+		return Promise.reject(err);
 	}
 	_enterInFlight();
+	if (traced) return _executeTracedRpc(ws, msg, platform, options, requestId, track, accepts, isVolatile, frame);
+	// Handlers on the promise instead of an async function around the call: it
+	// settles on the same turn and costs less, which a batch pays per member.
+	return _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts, isVolatile, frame).then(
+		result => { _exitInFlight(); return _withFailureRequestId(result, requestId); },
+		err => { _exitInFlight(); throw err; }
+	);
+}
+
+async function _executeTracedRpc(ws, msg, platform, options, requestId, track, accepts, isVolatile, frame) {
 	try {
-		const trace = platform?.trace;
-		const result = trace?.enabled
-			? await trace.run('realtime.rpc', {
-				kind: 'server',
-				parent: platform.traceContext,
-				attributes: { 'rpc.system': 'svelte-realtime' }
-			}, () => _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts, isVolatile, frame))
-			: await _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts, isVolatile, frame);
-		return _withFailureRequestId(result, requestId);
+		return _withFailureRequestId(await platform.trace.run('realtime.rpc', {
+			kind: 'server',
+			parent: platform.traceContext,
+			attributes: { 'rpc.system': 'svelte-realtime' }
+		}, () => _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts, isVolatile, frame)), requestId);
 	} finally {
 		_exitInFlight();
 	}

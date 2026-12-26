@@ -6,6 +6,7 @@ import { createTestServer } from 'svelte-adapter-uws/testing';
 import { __register, _prepareHmr, live, LiveError, realtime } from '../src/server.js';
 import { inFlightCount } from '../src/server/lifecycle.js';
 import { _refuseLater } from '../src/server/refused-answers.js';
+import { getRuntimeEnv, setRuntimeEnv } from '../src/shared/runtime.js';
 import { fillSocket, heldLine } from './helpers/held-line.js';
 
 const poll = (fn, timeout = 5000) => expect.poll(fn, { interval: 5, timeout });
@@ -117,16 +118,39 @@ describe('members of a batch', () => {
 		expect(codes).toEqual(['FORBIDDEN', 'TIMEOUT', 'TIMEOUT']);
 	});
 
-	it('shares a frame among small answers and sends a large one alone', async () => {
+	it('shares a frame among small answers, whatever class their values have, and sends a large one alone', async () => {
 		await start();
 		class Row { constructor() { this.name = 'row'; } }
-		const values = [42, 'text', { at: new Date(0) }, { toJSON() { return 'own'; } }, new Row(), 'x'.repeat(17000)];
+		let asked = 0;
+		class Decimal { toJSON() { return '12.50'; } }
+		class Doc { toJSON() { asked++; return { title: 'doc' }; } }
+		const values = [42, 'text', [{ at: new Date(0), price: new Decimal() }], new Doc(), new Row(), 'x'.repeat(17000)];
 		__register('answers/kinds', live.public(live((_ctx, i) => values[i])));
 		const seen = frames();
 		const rpc = client.__rpc('answers/kinds');
 		expect(await client.batch(() => values.map((_, i) => rpc(i))))
-			.toEqual([42, 'text', { at: '1970-01-01T00:00:00.000Z' }, 'own', { name: 'row' }, values[5]]);
-		expect(seen.map((m) => m.data.batch.length).sort()).toEqual([1, 1, 1, 3]);
+			.toEqual([42, 'text', [{ at: '1970-01-01T00:00:00.000Z', price: '12.50' }], { title: 'doc' }, { name: 'row' }, values[5]]);
+		expect(asked).toBe(1);
+		expect(seen.map((m) => m.data.batch.length).sort()).toEqual([1, 1, 4]);
+	});
+
+	it('needs no turn of the event loop for answers that are ready together', async () => {
+		await start();
+		const gate = Promise.withResolvers();
+		__register('answers/soon', live.public(live(async (_ctx, i) => { if (i < 0) await gate.promise; return i; })));
+		const rpc = client.__rpc('answers/soon');
+		const seen = frames();
+		const env = getRuntimeEnv();
+		let turns = 0;
+		setRuntimeEnv({ timers: { setImmediate(fn, ...args) { turns++; return env.timers.setImmediate(fn, ...args); } } });
+		undo.push(() => setRuntimeEnv(env));
+		await client.batch(() => Array.from({ length: 10 }, (_, i) => rpc(i)));
+		expect([turns, seen.length]).toEqual([0, 1]);
+		const waiting = client.batch(() => [rpc(-1), rpc(20), rpc(21)]);
+		await poll(() => seen.length).toBe(2);
+		gate.resolve();
+		expect(await waiting).toEqual([-1, 20, 21]);
+		expect([turns, seen.length]).toEqual([1, 3]);
 	});
 
 	it('closes a shared frame far below the limit of the browser client', async () => {
