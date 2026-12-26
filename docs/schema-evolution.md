@@ -30,7 +30,7 @@ A tab that reconnects sends the version of its last answer. If the server is ahe
 The functions lead forward. The code in an open tab still reads `done` and does not know `completed`, so after a rename it shows every todo as open until somebody reloads the page. A new field with a default is no problem. For any other change do one of these:
 
 - Send both fields for one release, in the rows and in every event you publish. Then `migrate` has to keep `done` as well.
-- Raise `protocolVersion` in [`configure()` and `realtime()`](connection-hooks.md), and ask for a reload when `health` becomes `'outdated'`.
+- Raise a plain number in `configure({ protocolVersion })` and `realtime({ protocolVersion })`, and ask for a reload when [`health`](connection-state.md) becomes `'outdated'`. With a [range policy](connection-hooks.md#coordinated-protocol-rollout-and-rollback) raise `minimum` as well and look for `'incompatible'`: a policy never gives `'outdated'`.
 
 ## Try a migration
 
