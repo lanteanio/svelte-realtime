@@ -847,7 +847,7 @@ function follows(known, bytes) {
  * merged in small groups.
  * @param {Uint8Array[]} updates
  */
-function mergeUpdates(updates) {
+export function mergeUpdates(updates) {
 	while (updates.length > 1) {
 		const merged = [];
 		for (let i = 0; i < updates.length; i += MERGE_FAN_IN) {

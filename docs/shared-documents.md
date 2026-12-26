@@ -269,6 +269,21 @@ export const labels = live.map({
 });
 ```
 
+### Large documents and other visitors
+
+Opening or syncing a large document, or editing one that tens of thousands of people have written to, takes the server some milliseconds, and nobody else on that worker is served meanwhile. The server therefore does such work in turns:
+
+- After 20 ms of document work it serves everybody else first and then goes on.
+- A connection whose documents have kept the server busy for 200 ms shares a quarter of the time with others like it. Its edits arrive in order and none is lost, but other people can see them later, and edits that wait are applied as one update. It gets the 200 ms back at 1 % of the time.
+- Up to 2 MiB of edits wait for one connection and 64 MiB for a worker. Further ones are answered with `OVERLOADED`, stay in the editor and arrive with its next sync.
+- `guard` is asked again after a sync has waited.
+
+There is nothing to configure, and small edits never wait on a server with room. One piece of work is not interrupted: loading a document of 1 MiB from storage took about 0.15 s in our measurement. A lower `maxDocumentBytes` keeps that short.
+
+`svelte-adapter-uws` releases after `0.6.0-next.99` also close a connection with `4429` when it [keeps everybody else waiting](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/errors.md#adapter-err-loop-held) with more than 8 MiB of messages. That is for floods of messages, and turns are for few messages with much work. A large paste reaches neither limit: the client sends it in parts and waits for an answer to each.
+
+With `validate` or `admissionStore`, edits have [a queue of their own](#validate-an-edit) that lets others through as well, and only opening and syncing follow the rules above.
+
 ## Validate an edit
 
 Validation runs synchronously on an isolated Yjs document. Returning `false` refuses the edit with `VALIDATION`. Return `true` or no value to accept. Throw a `LiveError` for an application refusal.
