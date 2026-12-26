@@ -1,6 +1,6 @@
 // @ts-check
-import { empty } from './client/internal-state.js';
-import { _createStreamAtSchemaVersion } from './client/stream.js';
+import { empty } from './client/empty.js';
+import { _createStreamAtSchemaVersion } from './client/stream-whole.js';
 
 /**
  * Test/demo affordance: subscribe to a stream at a chosen client-side

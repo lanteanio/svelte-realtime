@@ -4,14 +4,28 @@ export { colorForKey, hueForKey } from './shared/color.js';
 export { __devtools } from './client/devtools-instrument.js';
 export { quiescent, _resetQuiescence } from './client/quiescence.js';
 export { health, degradation, _resetHealth, _setSmoothDegraded, _setCrdtDegraded } from './client/health.js';
-export { RpcError, empty, MAX_OPTIMISTIC_QUEUE_DEPTH, _setCapsForTest, _resetCapsForTest, _resetDedupCoalesceWarned } from './client/internal-state.js';
+export { empty } from './client/empty.js';
+export { RpcError, MAX_OPTIMISTIC_QUEUE_DEPTH, _setCapsForTest, _resetCapsForTest, _resetDedupCoalesceWarned } from './client/internal-state.js';
 export { __upload, _resetUploadAutoDiscovery } from './client/upload.js';
 export { __rpc, __binaryRpc, __mpFields, batch, _resetClientPublishRateWarning } from './client/rpc.js';
 export { bindMultiplayerRpc as __bindCursorRpc } from './client/multiplayer-rpc.js';
 export { configure, combine, onSignal, onPush, _resetPushHandlers } from './client/misc.js';
 export { pendingMutations, uploading, offlineCheckpoint, offlinePersistence, clearOffline, _resetOffline } from './client/offline.js';
 export { createIndexedDbStore, createMemoryStore } from './client/offline-store.js';
-export { __stream, _createStreamAtSchemaVersion, createReactiveStream } from './client/stream.js';
+export { __stream, _createStreamAtSchemaVersion } from './client/stream-whole.js';
+export { __pageStream, createReactiveStream } from './client/stream.js';
+export { __allMerges } from './client/stream-merges.js';
+export { __mergeCrud } from './client/stream-merge-crud.js';
+export { __mergeCursor } from './client/stream-merge-cursor.js';
+export { __mergeLatest } from './client/stream-merge-latest.js';
+export { __mergePresence } from './client/stream-merge-presence.js';
+export { __mergeSet } from './client/stream-merge-set.js';
+export { __replay } from './client/stream-replay.js';
+export { __addEdits } from './client/stream-edits.js';
+export { __addPaging } from './client/stream-paging.js';
+export { __addUndo } from './client/stream-undo.js';
+export { __addHydrate } from './client/stream-hydrate.js';
+export { __addWhen } from './client/stream-when.js';
 
 /**
  * The adapter client's `onDerived`, `failure` and `status`, read from the
@@ -35,7 +49,9 @@ export { __stream, _createStreamAtSchemaVersion, createReactiveStream } from './
  * its `status` view so a collaborative surface can react to connectivity
  * without a separate adapter import.
  */
-export { onDerived, failure, revoked, status, __events, simulateOffline, resumeOnline } from './client/connection.js';
+export { onDerived, __events } from './client/adapter-topics.js';
+export { failure, revoked, status } from './client/connection-stores.js';
+export { simulateOffline, resumeOnline } from './client/connection.js';
 
 /**
  * Re-export `createSharedRandom` from the adapter's smooth plugin. The deterministic

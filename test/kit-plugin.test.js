@@ -440,6 +440,44 @@ it('refuses', async () => { expect([await create({}, 0), await create({}, 3), aw
 `
 	}, 1), 130_000);
 
+	it('builds a page that only calls functions without the streams that another page shows', async () => {
+		root = mkdtempSync(join(tests, '__pages-'));
+		writeApp({
+			'src/live/orders.js': `// realtime-allow-public
+import { live } from 'svelte-realtime/server';
+export const create = live(async () => 1);
+export const orders = live.stream('orders', async () => []);
+export const photo = live.upload(async () => 1);
+export const board = live.room({ topic: (ctx, id) => 'board:' + id, init: async () => [], actions: { move: async () => {} } });
+`,
+			'src/form.js': "import { create } from '$live/orders';\ncreate();\n",
+			'src/list.js': "import { create, orders } from '$live/orders';\ncreate();\norders.subscribe(() => {});\n",
+			'src/all.js': "import * as all from '$live/orders';\nconsole.log(Object.keys(all).sort().join());\n"
+		});
+		const vite5 = await installedVite5();
+		for (const [label, run] of [['installed Vite', build], ...(vite5 ? [['Vite 5', vite5.build]] : [])]) {
+			const { output } = await run({
+				root, configFile: false, logLevel: 'silent', plugins: [realtime({ typedImports: false, devtools: false })],
+				build: { write: false, rollupOptions: { input: ['form', 'list', 'all'].map(name => join(root, 'src', name + '.js')) } }
+			});
+			/** The text of everything that a page loads at its start. */
+			const page = (name) => {
+				const files = new Set([output.find(chunk => chunk.isEntry && chunk.name === name).fileName]);
+				for (const file of files) for (const next of output.find(chunk => chunk.fileName === file).imports) files.add(next);
+				return output.filter(chunk => files.has(chunk.fileName)).map(chunk => chunk.code).join('\n');
+			};
+			const everything = output.map(chunk => chunk.code ?? '').join('\n');
+			expect(page('form'), label).toContain('orders/create');
+			expect(page('form'), label).not.toMatch(/loadMore|orders\/orders/);
+			expect(page('list'), label).toMatch(/loadMore/);
+			for (const path of ['orders/create', 'orders/orders', 'orders/photo', 'orders/board/__action/move']) {
+				expect(page('all'), label).toContain(path);
+				// One store and one function for the whole app.
+				expect(everything.split(new RegExp('["\'`]' + path + '["\'`]')), label + ' ' + path).toHaveLength(2);
+			}
+		}
+	});
+
 	it('passes on what a test puts in the place of a live file by its path', () => {
 		const use = `import { expect, it, vi } from 'vitest';
 import * as orders from './src/live/orders.js';

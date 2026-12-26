@@ -12,7 +12,8 @@ import { _findInCode } from './scanner.js';
 import { _hasServerInit, _holdInit } from './hooks-exports.js';
 import { _moduleExports, _liveSource } from './extract-options.js';
 import { _generateServerCalls, _serverVariant, KIT_SERVER, SERVER_VARIANTS } from './codegen-server-calls.js';
-import { _generateClientStubs } from './codegen-client.js';
+import { _generateClientStubs, _separateCalls } from './codegen-client.js';
+import { _streamPartsHelper } from './stream-parts.js';
 import { _reportUnreadExports } from './unread-exports.js';
 import { _noticeOwnTopics } from './own-topics.js';
 import { _guardStoreCalls } from './store-calls.js';
@@ -46,6 +47,13 @@ function _mirrorServerAlias(aliases) {
 	const alias = aliases.find(({ find }) => typeof find === 'string' ? find === entry : new RegExp(find).test(entry));
 	if (alias) aliases.push({ ...alias, find: /^svelte-realtime$/, replacement: entry.replace(alias.find, alias.replacement) });
 }
+
+/**
+ * Whether an alias of the app takes the place of a module.
+ * @param {string | RegExp} find
+ * @param {string} id
+ */
+const _matchesAlias = (find, id) => typeof find === 'string' ? id === find || id.startsWith(find + '/') : new RegExp(find.source, find.flags.replace(/[gy]/g, '')).test(id);
 
 /**
  * Test seam for simulating Vite resolution failures during configResolved.
@@ -99,6 +107,7 @@ export default function svelteRealtime(options) {
 	let missingDirReported = false;
 	/** @type {boolean} */
 	let isDev = false;
+	let isBuild = false;
 	/** @type {{ major: number, minor: number, version: string } | null} */
 	let svelteVersion = null;
 	let registryStarting = false;
@@ -106,6 +115,7 @@ export default function svelteRealtime(options) {
 	let topics;
 	let watchingTopics = false;
 	const enqueueRegistry = _createRegistryQueue();
+	const streamParts = _streamPartsHelper();
 	// How long the first requests of a dev server wait for the live handlers.
 	const STARTUP_HOLD_MS = 10000;
 	/**
@@ -363,7 +373,14 @@ export default function svelteRealtime(options) {
 			}
 			liveDir = resolve(root, dir);
 			isSsr = !!config.build?.ssr;
+			streamParts.ssr = isSsr;
+			// Who uses the streams a library exports is not part of its build. An
+			// alias can put a `live` with other defaults behind our entry, or a
+			// client that has only the exports of the whole one.
+			streamParts.whole = !!config.build?.lib || [config.resolve?.alias, config.environments?.client?.resolve?.alias, config.environments?.ssr?.resolve?.alias]
+				.some(aliases => Array.isArray(aliases) && aliases.some(({ find }) => ['svelte-realtime', 'svelte-realtime/server', 'svelte-realtime/client'].some(entry => _matchesAlias(find, entry))));
 			isDev = config.command === 'serve';
+			isBuild = config.command === 'build';
 			testing = _isVitest(config.plugins);
 			if (isDev) {
 				for (const aliases of new Set([config.resolve?.alias, config.environments?.client?.resolve?.alias])) {
@@ -583,12 +600,18 @@ export default function svelteRealtime(options) {
 				}
 				modulePath = relative(liveDir, filePath).split(sep).join('/').replace(/\.(?:[jt]s|mjs)$/, '');
 
+				/** @param {string | null} code */
+				const separate = (code) => {
+					const parts = code !== null && isBuild ? _separateCalls(code, modulePath) : null;
+					return parts ? { code: from === 'calls' ? parts.calls : parts.rest, moduleSideEffects: false } : code;
+				};
 				// Code gen cache: avoid re-parsing when source content hasn't changed
-				const cacheKey = (ssr ? 'ssr:' + from + ':' : 'client:') + filePath;
+				const lean = !ssr && streamParts.active(this);
+				const cacheKey = (ssr ? 'ssr:' + from + ':' : lean ? 'lean:' : 'client:') + filePath;
 				const source = _readCached(filePath);
 				const cached = _codeCache.get(cacheKey);
 				if (cached && cached.content === source && (ssr || cached.reconcileIntervalMs === reconcileIntervalMs)) {
-					return cached.code;
+					return ssr ? cached.code : separate(cached.code);
 				}
 
 				/**
@@ -620,7 +643,7 @@ export default function svelteRealtime(options) {
 				}
 				/** @param {Set<string>} [reported] */
 				const generate = (reported) => {
-					const code = _generateClientStubs(filePath, modulePath, dir, reconcileIntervalMs, reported);
+					const code = _generateClientStubs(filePath, modulePath, dir, reconcileIntervalMs, reported, lean);
 					const runeError = _runeSubpathError(code, modulePath, svelteVersion);
 					if (runeError) {
 						this.error(runeError);
@@ -632,7 +655,7 @@ export default function svelteRealtime(options) {
 				// Only an export this file does not settle needs to ask Vite where
 				// its imports lead; every other module is generated right here.
 				const reporting = _reportUnreadExports(source, dir + '/' + modulePath, sourceOf);
-				return reporting ? reporting.then(generate) : generate();
+				return reporting ? reporting.then(generate).then(separate) : separate(generate());
 			}
 
 			return null;
@@ -750,14 +773,19 @@ export default function svelteRealtime(options) {
 					// creating a separate module instance with its own registry Map.
 					if (!alternate) _externalizeRealtime(config.build.rollupOptions);
 				}
+				// The bundler's own plugins run after Svelte has compiled the components.
+				const named = 'rolldownOptions' in (config.build ?? {}) || (this?.meta?.rolldownVersion && !config.build?.rollupOptions) ? 'rolldownOptions' : 'rollupOptions';
+				const build = command === 'build' ? { build: { [named]: { plugins: [streamParts.plugin] } } } : undefined;
 				if (alternate) {
 					// Let Vite resolve both browser and server imports. Externalizing
 					// Realtime would leave Node to resolve the default provider.
 					return {
+						...build,
 						resolve: { alias: [{ find: /^svelte-adapter-uws(?=\/|$)/, replacement: alternate }] },
 						ssr: { noExternal: ['svelte-realtime'], optimizeDeps: { exclude: ['svelte-realtime'] } }
 					};
 				}
+				return build;
 			};
 			return plugins.some(p => p?.then) ? flattenPlugins(plugins).then(configure) : configure(plugins);
 		},

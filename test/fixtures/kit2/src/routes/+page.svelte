@@ -1,5 +1,6 @@
 <script>
 	import { onMount } from 'svelte';
+	import '../lib/keys.js';
 	import { counter, echo, increment } from '$live/counter';
 	onMount(() => {
 		window.compat = { echo, increment };

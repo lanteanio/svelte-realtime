@@ -1,5 +1,6 @@
 // @ts-check
-import { _conn } from './connection.js';
+import { _conn, _followBinding } from './connection.js';
+import { onReserved } from './adapter-link.js';
 import { _IS_DEV } from './internal-state.js';
 import { createJitterDispatch } from './jitter-dispatch.js';
 
@@ -76,7 +77,7 @@ export function _ensureProtocolNotices() {
 	if (_stopNotices) return;
 	const jitter = createJitterDispatch(_applySystemNotice);
 	const conn = _conn();
-	const offTopic = conn.on('__realtime').subscribe((/** @type {any} */ envelope) => { if (envelope) jitter.dispatch(envelope); });
+	const offTopic = onReserved(_followBinding, '__realtime', (/** @type {any} */ envelope) => { if (envelope) jitter.dispatch(envelope); });
 	const offFlow = conn._onLeaseDegraded((/** @type {boolean} */ degraded) => {
 		_flowDegraded = !!degraded;
 		_onHealthChange?.();

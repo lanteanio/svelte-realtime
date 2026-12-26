@@ -32,6 +32,49 @@ With `typedImports`, RPC and stream types come from the server module. Generated
 - Enable TypeScript's `allowJs` for JSDoc inference. JavaScript without `allowJs` or a matching declaration falls back to `any`.
 - If a type depends on its own generated client, add an explicit return type to the server handler.
 
+## What a page loads
+
+A production build gives each page the parts of the stream client it uses. Nothing has to be configured.
+
+| Part | Who loads it |
+|---|---|
+| Merge kind (`crud`, `set`, `latest`, `presence`, `cursor`) | Pages with a stream, for each kind declared in the live file it comes from |
+| Numbered events | The same, when a stream of the live file has `replay` or `delta`, or the file has a flag or a room with an owner |
+| [Optimistic edits](optimistic-updates.md) | Pages whose code names `mutate`, `optimistic` or `createOptimistic` |
+| [Further pages](pagination.md) | Pages whose code names `loadMore` |
+| [Undo](undo-redo.md) | Pages whose code names `enableHistory`, `undo`, `redo`, `pauseHistory` or `resumeHistory` |
+| [Page data](ssr-hydration.md) | Pages whose code names `hydrate` |
+| `when()` | Pages whose code names `when` |
+
+- The code of a page includes its components, the modules they import and dependencies. A module loaded later brings its parts with it.
+- Write the options of a stream as an object in the call, with `merge` as a string. For options from a variable, a spread or a function the build cannot tell the kind, and the page loads all of them. It also does when the live file takes `live` or `pipe` from anywhere but `svelte-realtime/server`, changes `live` or hands it to a function.
+- If the server uses a merge kind or numbered events that a page was built without, the stream shows no rows. Its `error` and the console say what is missing.
+- Write a method by its name. A name put together at runtime (`stream['mu' + 'tate']`) works in development, but in a build the call throws an error that says so. So does a method that is named only in another bundle, for a stream one bundle of a page hands to the other.
+- A page that only calls functions opens the connection without the topics of the adapter's client. The first page with a stream adds them to the same connection. This needs an adapter with [`getCoreConnection()`](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/client.md#rpc-only-clients); with another one the page loads the topics too.
+- Development, Vitest, a library build (`build.lib`) and a direct import from `svelte-realtime/client` have all parts.
+
+What Realtime and the adapter add to a page of a SvelteKit 3 app, minified and compressed with Brotli. The adapter is the one released with this version. In an app with one kind of page:
+
+| Page | `0.5.12` | `0.6.0-next.93` | Now, at the start | Now, all files |
+|---|---|---|---|---|
+| Calls a function | 5.9 KB | 18.6 KB | 11.9 KB | 11.9 KB |
+| Shows rows | 10.6 KB | 32.0 KB | 30.3 KB | 30.3 KB |
+| Shows rows and changes them with `mutate()` | 10.6 KB | 32.0 KB | 36.4 KB | 36.4 KB |
+| Imports such a list after the start | - | - | 1.4 KB | 36.8 KB |
+
+A bundler shares code between pages by whole files, so a page starts with more when other pages of the app use other parts. The seven kinds here are calls, calls next to a stream, rows, rows with page data, rows with `mutate()`, a room and a smooth view. The app for `0.5.12` has the first five:
+
+| Page, in an app with seven kinds of pages | `0.5.12` | `0.6.0-next.93` | Now, at the start |
+|---|---|---|---|
+| Calls a function | 12.5 KB | 35.4 KB | 18.3 KB |
+| Shows rows | 12.7 KB | 35.6 KB | 37.9 KB |
+| Shows rows and changes them with `mutate()` | 12.7 KB | 35.6 KB | 44.9 KB |
+| Shows a `live.smooth()` view | - | 46.6 KB | 48.8 KB |
+
+### Load a list after the start
+
+To show the page before the client is there, put the list into a component of its own and import that in `onMount()`: `({ default: List } = await import('./List.svelte'))`, with `let List = $state.raw()`. In an app with only that page it then starts with 1.4 KB, but the rows arrive one download later and are not in the HTML from the server. If the import fails, for example without a network, it rejects: catch that, show a button, and import again when it is pressed, which loads the list in Chromium.
+
 ## Which exports count
 
 The plugin reads the text of each live module. It finds a declaration that is exported by a name made of letters, digits and underscores, in any of these forms:

@@ -410,7 +410,7 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 | [`SERVICE_UNAVAILABLE`](#live-error-service-unavailable) | <code>Service is temporarily unavailable, try again shortly</code> |
 | [`SOURCE_ERROR`](#live-error-source-error) | computed |
 | [`STALE`](#live-error-stale) | <code>Offline mutation dropped by beforeReplay filter</code>; <code>Offline mutation dropped by the replay function</code>; <code>Offline mutation dropped: beforeReplay returned a promise</code>; <code>Offline mutation dropped: beforeReplay threw</code>; <code>Offline mutation dropped: its stored args cannot be sent</code>; <code>Offline mutation dropped: the replay function gave it args that cannot be sent</code>; <code>Offline mutation expired</code>; <code>Offline mutation expired: the server asked to retry it after its retention ends</code> |
-| [`STREAM_ERROR`](#live-error-stream-error) | <code>Stream '&lt;path&gt;' failed to attach</code>; <code>Stream failed</code> |
+| [`STREAM_ERROR`](#live-error-stream-error) | <code>Stream '&lt;path&gt;' failed to attach</code>; <code>Stream '&lt;path&gt;' needs &lt;missing&gt;, which this page was built without. Reload the page if the server is newer. Otherwise write merge, replay and delta in the call itself, with live from svelte-realtime/server.</code>; <code>Stream failed</code> |
 | [`TENANT_GUARD_REQUIRED`](#live-error-tenant-guard-required) | <code>Smooth cell subscribe requires tenant hooks</code>; <code>Subscribe refused: the server does not route subscribes through its tenant hooks</code> |
 | [`TIMEOUT`](#live-error-timeout) | <code>Batch timed out after &lt;value&gt;</code>; <code>Binary RPC '&lt;path&gt;' timed out after &lt;value&gt;</code>; <code>RPC '&lt;path&gt;' timed out after &lt;value&gt;</code>; <code>RPC '&lt;rpc&gt;' timed out after &lt;value&gt;</code>; <code>Stream '&lt;path&gt;' timed out after &lt;value&gt;</code>; <code>The call passed its deadline</code>; <code>Upload '&lt;path&gt;' timed out after &lt;value&gt;</code>; <code>Upload stalled while waiting for the next chunk. Increase chunkTimeoutMs in live.upload to allow longer pauses.</code>; <code>live.derived() recomputation exceeded timeoutMs &lt;timeoutMs&gt;</code>; <code>live.effect '&lt;id&gt;' calls did not settle within timeoutMs &lt;timeoutMs&gt;; their slots were released.</code>; <code>loadMore '&lt;path&gt;' timed out after &lt;value&gt;</code>; <code>upload timed out</code> |
 | [`TOO_MANY_UPLOADS`](#live-error-too-many-uploads) | <code>too many concurrent uploads</code>; <code>too many concurrent uploads for this tenant</code>; <code>too many concurrent uploads for this user</code>; <code>too many concurrent uploads on this session</code>; <code>too many uploads awaiting authorization on this session</code> |
@@ -449,7 +449,7 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 - Automatic recovery: None. Nothing reconnects after the connection closes for good, and `configure({ url, auth })` is ignored from then on.
 - Next action: Show the user that the connection is offline. Find out why it closed (auth, close code, retry budget), fix that, then call the adapter `connect()` explicitly to open a new connection.
 - Message patterns: <code>Connection permanently closed</code>; <code>The connection closed</code>; <code>WebSocket closed</code>; <code>WebSocket closed during document sync</code>; <code>WebSocket closed during smooth sync</code>
-- Owning sources: [src/client-multiplayer.svelte.js](../src/client-multiplayer.svelte.js), [src/client/connection.js](../src/client/connection.js), [src/client/internal-state.js](../src/client/internal-state.js), [src/client/rpc.js](../src/client/rpc.js), [src/client/stream.js](../src/client/stream.js), [src/client/upload.js](../src/client/upload.js), [src/server/crdt.js](../src/server/crdt.js), [src/server/dispatch.js](../src/server/dispatch.js), [src/server/rate-limit.js](../src/server/rate-limit.js), [src/server/rpc-admission.js](../src/server/rpc-admission.js), [src/server/smooth.js](../src/server/smooth.js)
+- Owning sources: [src/client-multiplayer.svelte.js](../src/client-multiplayer.svelte.js), [src/client/connection.js](../src/client/connection.js), [src/client/internal-state.js](../src/client/internal-state.js), [src/client/rpc.js](../src/client/rpc.js), [src/client/stream-paging.js](../src/client/stream-paging.js), [src/client/stream.js](../src/client/stream.js), [src/client/upload.js](../src/client/upload.js), [src/server/crdt.js](../src/server/crdt.js), [src/server/dispatch.js](../src/server/dispatch.js), [src/server/rate-limit.js](../src/server/rate-limit.js), [src/server/rpc-admission.js](../src/server/rpc-admission.js), [src/server/smooth.js](../src/server/smooth.js)
 
 <a id="live-error-disconnected"></a>
 ### `DISCONNECTED`
@@ -459,7 +459,7 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 - Automatic recovery: The adapter reconnects, streams subscribe again with backoff, and unsent calls keep waiting. Offline-queue replays stay queued. Other RPCs and uploads are not retried.
 - Next action: Retry calls that are safe to repeat, ideally with an idempotency key, or enable the offline queue. Start uploads again from the beginning. Check the network or proxy if this happens often.
 - Message patterns: <code>Connection interrupted (device sleep)</code>; <code>Test environment cleaned up</code>; <code>WebSocket connection lost</code>; <code>WebSocket connection replaced</code>; <code>connection closed</code>
-- Owning sources: [src/client/connection.js](../src/client/connection.js), [src/client/internal-state.js](../src/client/internal-state.js), [src/client/rpc.js](../src/client/rpc.js), [src/client/stream.js](../src/client/stream.js), [src/client/upload.js](../src/client/upload.js), [src/server/upload.js](../src/server/upload.js), [src/testing.js](../src/testing.js)
+- Owning sources: [src/client/connection.js](../src/client/connection.js), [src/client/internal-state.js](../src/client/internal-state.js), [src/client/rpc.js](../src/client/rpc.js), [src/client/stream-paging.js](../src/client/stream-paging.js), [src/client/stream.js](../src/client/stream.js), [src/client/upload.js](../src/client/upload.js), [src/server/upload.js](../src/server/upload.js), [src/testing.js](../src/testing.js)
 
 <a id="live-error-document-too-large"></a>
 ### `DOCUMENT_TOO_LARGE`
@@ -662,7 +662,7 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 - Automatic recovery: None. The failed page is not requested again automatically.
 - Next action: Catch the rejection and call `loadMore()` again when the user retries. If it keeps happening, check the server-side pagination handler.
 - Message patterns: <code>Load more failed</code>
-- Owning sources: [src/client/stream.js](../src/client/stream.js)
+- Owning sources: [src/client/stream-paging.js](../src/client/stream-paging.js)
 
 <a id="live-error-lock-cleared"></a>
 ### `LOCK_CLEARED`
@@ -772,7 +772,7 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 - Automatic recovery: None for refused calls or uploads; a refused call is not retried, except by the offline queue. A refused stream asks again while its view is open, at most every 15 to 30 seconds, but not at the exact-topic limit. There, failed reservations release capacity. Admitted names stay until worker restart or transfer to a matching topic family. An effect or webhook takes new publishes again as soon as its queue has room.
 - Next action: For a refused call, retry after a short backoff only if the call is safe to repeat, and read `svelte_realtime_rpc_inflight`, `svelte_realtime_rpc_queued` and `svelte_realtime_rpc_overloaded_total` to find the route that holds the permits; fix its slow dependency or bound it with `perRouteConcurrent` before raising a limit. Investigate the pressure source (`platform.pressure.reason`) or upload volume, and check the admission class rules. If the resolved stream topic limit is reached, use a literal topic namespace and single-segment arguments so replay and redaction can route by the declaration pattern, declare a shared namespace in `topicMetadata.families` on every publisher, or size the allowances in `realtime({ topicMetadata })`. Backoff cannot reclaim already admitted exact names. For an effect or webhook, find why its calls are slow, then raise `maxConcurrent` or `maxQueued` only if the work can keep up.
 - Message patterns: <code>Document admission queue is full</code>; <code>Resolved stream topic limit reached</code>; <code>Stream '&lt;path&gt;' changed repeatedly during loadMore</code>; <code>Stream '&lt;path&gt;' could not keep up during subscribe</code>; <code>Stream class '&lt;classOfService&gt;' shed under pressure</code>; <code>The call queue is full</code>; <code>The call waited past its deadline</code>; <code>Too many calls awaiting a response</code>; <code>Too many concurrent calls</code>; <code>Too many document snapshots in flight on this connection</code>; <code>Too many document snapshots in flight on this server</code>; <code>live.effect '&lt;id&gt;' is at its limit (maxConcurrent &lt;maxConcurrent&gt;, maxQueued &lt;maxQueued&gt;); calls for new publishes are skipped until its queue has room.</code>; <code>outbound webhook '&lt;id&gt;' is at its limit (maxConcurrent &lt;maxConcurrent&gt;, maxQueued &lt;maxQueued&gt;); the event was not delivered.</code>; <code>pending-upload aggregate buffer cap exceeded</code>; <code>pending-upload aggregate buffer cap exceeded; retry shortly</code>; <code>too many calls wait for a module to load; retry shortly</code>; <code>unread upload bytes exceed the buffer quota; retry shortly</code>
-- Owning sources: [src/client/internal-state.js](../src/client/internal-state.js), [src/client/stream.js](../src/client/stream.js), [src/server/crdt.js](../src/server/crdt.js), [src/server/dispatch.js](../src/server/dispatch.js), [src/server/doc-admission.js](../src/server/doc-admission.js), [src/server/reactive.js](../src/server/reactive.js), [src/server/upload.js](../src/server/upload.js), [src/server/webhook-out.js](../src/server/webhook-out.js)
+- Owning sources: [src/client/internal-state.js](../src/client/internal-state.js), [src/client/stream-paging.js](../src/client/stream-paging.js), [src/client/stream.js](../src/client/stream.js), [src/server/crdt.js](../src/server/crdt.js), [src/server/dispatch.js](../src/server/dispatch.js), [src/server/doc-admission.js](../src/server/doc-admission.js), [src/server/reactive.js](../src/server/reactive.js), [src/server/upload.js](../src/server/upload.js), [src/server/webhook-out.js](../src/server/webhook-out.js)
 
 <a id="live-error-payload-too-large"></a>
 ### `PAYLOAD_TOO_LARGE`
@@ -862,7 +862,7 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 - Consequence: The stream store enters its error state with a STREAM_ERROR RpcError. Any pending `attach()` rejects with it and later `attach()` calls reject immediately.
 - Automatic recovery: The stream subscribes again after the next reconnect while it still has subscribers. Otherwise nothing retries.
 - Next action: Inspect the error message and server logs for the subscribe. Fix the cause, then `detach()` and `attach()` or resubscribe.
-- Message patterns: <code>Stream '&lt;path&gt;' failed to attach</code>; <code>Stream failed</code>
+- Message patterns: <code>Stream '&lt;path&gt;' failed to attach</code>; <code>Stream '&lt;path&gt;' needs &lt;missing&gt;, which this page was built without. Reload the page if the server is newer. Otherwise write merge, replay and delta in the call itself, with live from svelte-realtime/server.</code>; <code>Stream failed</code>
 - Owning sources: [src/client/stream.js](../src/client/stream.js)
 
 <a id="live-error-tenant-guard-required"></a>
@@ -883,7 +883,7 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 - Automatic recovery: None for RPCs, uploads or pushes. A timed-out stream subscribes again after the next reconnect. An offline replay that times out is dropped and reported. An effect starts its next waiting call in the released slot.
 - Next action: Check server handler latency and connection health, and raise the timeout if the work is legitimately slow. Make non-idempotent calls safe to retry with an idempotency key. For an effect, find the call that never settles (an awaited promise without a timeout of its own) or raise `timeoutMs` for work that is legitimately slow.
 - Message patterns: <code>Batch timed out after &lt;value&gt;</code>; <code>Binary RPC '&lt;path&gt;' timed out after &lt;value&gt;</code>; <code>RPC '&lt;path&gt;' timed out after &lt;value&gt;</code>; <code>RPC '&lt;rpc&gt;' timed out after &lt;value&gt;</code>; <code>Stream '&lt;path&gt;' timed out after &lt;value&gt;</code>; <code>The call passed its deadline</code>; <code>Upload '&lt;path&gt;' timed out after &lt;value&gt;</code>; <code>Upload stalled while waiting for the next chunk. Increase chunkTimeoutMs in live.upload to allow longer pauses.</code>; <code>live.derived() recomputation exceeded timeoutMs &lt;timeoutMs&gt;</code>; <code>live.effect '&lt;id&gt;' calls did not settle within timeoutMs &lt;timeoutMs&gt;; their slots were released.</code>; <code>loadMore '&lt;path&gt;' timed out after &lt;value&gt;</code>; <code>upload timed out</code>
-- Owning sources: [src/client/rpc.js](../src/client/rpc.js), [src/client/stream.js](../src/client/stream.js), [src/client/upload.js](../src/client/upload.js), [src/server/breaker.js](../src/server/breaker.js), [src/server/push.js](../src/server/push.js), [src/server/reactive.js](../src/server/reactive.js), [src/server/rpc-admission.js](../src/server/rpc-admission.js), [src/server/upload.js](../src/server/upload.js)
+- Owning sources: [src/client/rpc.js](../src/client/rpc.js), [src/client/stream-paging.js](../src/client/stream-paging.js), [src/client/stream.js](../src/client/stream.js), [src/client/upload.js](../src/client/upload.js), [src/server/breaker.js](../src/server/breaker.js), [src/server/push.js](../src/server/push.js), [src/server/reactive.js](../src/server/reactive.js), [src/server/rpc-admission.js](../src/server/rpc-admission.js), [src/server/upload.js](../src/server/upload.js)
 
 <a id="live-error-too-many-uploads"></a>
 ### `TOO_MANY_UPLOADS`
@@ -2658,6 +2658,7 @@ Some development logs include the original error from an application hook, store
 ### <code>console-720962af6d311278</code>
 
 - Message pattern: <code>[svelte-realtime] &lt;message&gt;</code>
+- [src/client/stream.js](../src/client/stream.js) (`console.error`)
 - [src/server/option-names.js](../src/server/option-names.js) (`console.warn`)
 
 <a id="diagnostic-console-7addfdc117d45bc3"></a>
@@ -3105,8 +3106,8 @@ When a message varies at runtime, search for the code or event first. The table 
 | [src/client/connection.js](../src/client/connection.js) | `ensureListener()` | new RpcError | 4 |
 | [src/client/offline.js](../src/client/offline.js) | `_sendReply()` | new RpcError | 1 |
 | [src/client/offline.js](../src/client/offline.js) | `_settlePeer()` | new RpcError | 1 |
+| [src/client/stream-paging.js](../src/client/stream-paging.js) | `request()` | new RpcError | 1 |
 | [src/client/stream.js](../src/client/stream.js) | `fetchAndSubscribe()` | new RpcError | 1 |
-| [src/client/stream.js](../src/client/stream.js) | `request()` | new RpcError | 1 |
 | [src/client/upload.js](../src/client/upload.js) | `_onServerResponse()` | new RpcError | 1 |
 | [src/client/upload.js](../src/client/upload.js) | `_start()` | new RpcError | 1 |
 | [src/client/upload.js](../src/client/upload.js) | `cancel()` | new RpcError | 1 |
