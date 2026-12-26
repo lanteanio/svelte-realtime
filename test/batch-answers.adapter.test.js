@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { __register, _prepareHmr, handleRpc, live, LiveError, realtime } from '../src/server.js';
 import { inFlightCount } from '../src/server/lifecycle.js';
-import { _refuseLater } from '../src/server/refused-answers.js';
+import { _keepAnswer, _refuseLater } from '../src/server/refused-answers.js';
+import { _closedWs } from '../src/server/state.js';
 import { getRuntimeEnv, setRuntimeEnv } from '../src/shared/runtime.js';
 import { fillSocket, heldLine } from './helpers/held-line.js';
 
@@ -242,19 +243,206 @@ describe('a connection that takes no more', () => {
 		expect(store.error.current).toBe(null);
 	});
 
-	it('asks for room with one small answer a turn, however many wait', async () => {
+	it('asks for room with one empty frame a turn, however many wait', async () => {
 		let room = false;
 		const frames = [];
 		const platform = { send(_ws, _topic, _event, data) { frames.push(data.batch.map((a) => a.id)); return room ? 1 : 2; } };
 		const full = {};
 		for (let id = 0; id < 200; id++) _refuseLater(full, platform, { id, ok: false, code: 'OVERLOADED' });
 		await poll(() => frames.length).toBeGreaterThan(3);
-		expect(new Set(frames.map(String))).toEqual(new Set(['0']));
+		expect(new Set(frames.map(String))).toEqual(new Set(['']));
 		room = true;
 		const before = frames.length;
 		await poll(() => frames.length).toBe(before + 2);
-		expect(frames.slice(before)).toEqual([[0], Array.from({ length: 199 }, (_, i) => i + 1)]);
+		expect(frames.slice(before)).toEqual([[], Array.from({ length: 200 }, (_, i) => i)]);
 		await sleep(120);
 		expect(frames).toHaveLength(before + 2);
+	});
+});
+
+describe('calls that ran while the connection takes no more', () => {
+	const KB = 1024;
+	const slow = async (target) => { const held = line = await heldLine(target); undo.push(() => held.close()); return held.url; };
+	let line, ran;
+
+	/** A call that returns `kb` KB, after `wait` when it is given. */
+	const big = async (options, extra) => {
+		await start(options, slow);
+		ran = [];
+		__register('kept/big', live.public(live(async (_ctx, i, kb, wait) => { if (wait) await sleep(wait); ran.push(i); return { i, text: 'x'.repeat(kb * KB) }; })));
+		extra?.();
+		return client.__rpc('kept/big');
+	};
+	const outcome = async (calls) => (await Promise.allSettled(calls)).map((r) => r.status === 'fulfilled' ? r.value.i ?? r.value : r.reason.code);
+	const until = (n) => poll(() => ran.length).toBe(n);
+	const range = (n, from = 0) => Array.from({ length: n }, (_, i) => from + i);
+
+	it('answers every call of two batches with the default settings', async () => {
+		const call = await big();
+		line.hold();
+		// What the kernel takes for the line does not count.
+		const pad = 'x'.repeat(16 * KB);
+		for (let k = 0; k < 6; k++) { while (server.platform.bufferedAmount(socket) === 0) server.platform.send(socket, 'pad', 'x', pad); await sleep(20); }
+		const calls = [];
+		for (const from of [0, 10]) client.batch(() => range(10, from).map((i) => { const p = call(i, 95); calls.push(p); return p; })).catch(() => {});
+		const done = outcome(calls);
+		await until(20);
+		await sleep(80);
+		line.release();
+		expect(await done).toEqual(range(20));
+		expect(ran).toHaveLength(20);
+	});
+
+	it('answers calls that end one by one, single calls and binary calls, in the order they ended', async () => {
+		const call = await big({ maxBackpressure: 256 * KB }, () => {
+			__register('kept/binary', live.public(live.binary((_ctx, data) => { ran.push('binary'); return 'binary ' + data.byteLength; })));
+		});
+		const binary = client.__binaryRpc('kept/binary');
+		line.hold();
+		fill();
+		const order = [];
+		const note = (p) => p.then((v) => { order.push(v.i ?? v); return v; });
+		const calls = [];
+		client.batch(() => [30, 5, 60, 15].map((wait, i) => { const p = note(call(i, 40, wait)); calls.push(p); return p; })).catch(() => {});
+		await until(4);
+		calls.push(note(call(4, 300)));
+		await until(5);
+		calls.push(note(binary(new Uint8Array(7))));
+		await until(6);
+		calls.push(note(call(5, 0)));
+		await until(7);
+		expect(order).toEqual([]);
+		line.release();
+		await Promise.all(calls);
+		expect(order).toEqual([1, 3, 0, 2, 4, 'binary 7', 5]);
+		expect(inFlightCount()).toBe(0);
+	});
+
+	it('sends what a call returned at that time, and errors whole', async () => {
+		const shared = { i: 'first' };
+		const issues = [{ path: ['name'], message: 'Too short' }];
+		const call = await big({ maxBackpressure: 256 * KB }, () => {
+			__register('kept/shared', live.public(live(() => shared)));
+			__register('kept/refuses', live.public(live(() => { throw Object.assign(new LiveError('VALIDATION', 'Not valid'), { issues }); })));
+			__register('kept/broken', live.public(live(() => ({ n: 1n }))));
+		});
+		await call(0, 0);
+		line.hold();
+		fill();
+		const calls = client.batch(() => ['kept/shared', 'kept/refuses', 'kept/broken'].map((path) => client.__rpc(path)())).catch(() => {});
+		const settled = [client.__rpc('kept/shared')(), client.__rpc('kept/refuses')(), client.__rpc('kept/broken')()];
+		const results = Promise.allSettled(settled);
+		await sleep(80);
+		shared.i = 'later';
+		line.release();
+		const [value, refused, broken] = await results;
+		expect(value.value).toEqual({ i: 'first' });
+		expect(refused.reason).toMatchObject({ code: 'VALIDATION', message: 'Not valid', issues });
+		expect(broken.reason.code).toBe('INTERNAL_ERROR');
+		await calls;
+	});
+
+	it('tells the caller at once when there is no room to keep an answer', async () => {
+		const call = await big({ maxBackpressure: 256 * KB });
+		client.configure({ timeout: 20000 });
+		line.hold();
+		fill();
+		const calls = range(8).map((i) => call(i, 900));
+		await until(8);
+		await sleep(50);
+		const started = performance.now();
+		line.release();
+		const results = await Promise.allSettled(calls);
+		expect(performance.now() - started).toBeLessThan(5000);
+		expect(results.map((r) => r.status === 'fulfilled' ? r.value.i : r.reason.code)).toEqual([0, 1, 2, 3, 'TIMEOUT', 'TIMEOUT', 'TIMEOUT', 'TIMEOUT']);
+		expect(results[7].reason.message).toBe('The call ran, but the connection had no room for its answer');
+		expect(inFlightCount()).toBe(0);
+	});
+
+	it('refuses streams between kept answers, and shows them complete afterwards', async () => {
+		const call = await big({ maxBackpressure: 256 * KB });
+		const rows = [{ id: 0 }];
+		line.hold();
+		fill();
+		const calls = [call(0, 100)];
+		await until(1);
+		const store = open('between', () => [...rows]);
+		calls.push(call(1, 100));
+		await until(2);
+		rows.push({ id: 1 });
+		server.platform.publish('between', 'created', { id: 1 });
+		line.release();
+		expect(await outcome(calls)).toEqual([0, 1]);
+		await poll(() => store.current?.map((row) => row.id)).toEqual([0, 1]);
+	});
+
+	it('refuses the state of a shared object at once instead of keeping it', async () => {
+		await big({ maxBackpressure: 256 * KB }, () => {
+			__register('kept/page/__doc/sync', live.public(live(() => ({ state: 1 }))));
+			__register('kept/room/__smooth/sync', live.public(live(() => ({ state: 1 }))));
+			__register('kept/full/__doc/sync', live.public(live(() => { throw Object.assign(new LiveError('DOCUMENT_TOO_LARGE', 'Too large'), { params: { limit: 5 } }); })));
+		});
+		line.hold();
+		fill();
+		const calls = outcome([client.__rpc('kept/page/__doc/sync')(), client.__rpc('kept/room/__smooth/sync')()]);
+		const refused = expect(client.__rpc('kept/full/__doc/sync')()).rejects.toMatchObject({ code: 'DOCUMENT_TOO_LARGE', params: { limit: 5 } });
+		await sleep(80);
+		expect(inFlightCount()).toBe(0);
+		line.release();
+		expect(await calls).toEqual(['OVERLOADED', 'OVERLOADED']);
+		await refused;
+	});
+
+	it('lets a shutdown wait for kept answers, and drops them with the connection', async () => {
+		const call = await big({ maxBackpressure: 256 * KB });
+		line.hold();
+		fill();
+		const lost = outcome([call(0, 100), call(1, 100)]);
+		await until(2);
+		await sleep(20);
+		expect(inFlightCount()).toBe(1);
+		line.close();
+		expect(await lost).toEqual(['DISCONNECTED', 'DISCONNECTED']);
+		await poll(() => inFlightCount()).toBe(0);
+	});
+
+	/** A connection without a server, that takes frames while `room` is true. */
+	const fake = () => {
+		const seen = [];
+		const platform = { room: false, send(_ws, _topic, _event, data) { if (!platform.room) return 2; seen.push(...data.batch); return 1; } };
+		const ws = {};
+		return { ws, platform, seen, keep: (id, size) => _keepAnswer(ws, platform, JSON.stringify({ id, ok: true, data: 'x'.repeat(size) }), { id, ok: false, code: 'TIMEOUT' }) };
+	};
+
+	it('forgets an answer after 30 seconds and keeps only the notice', async () => {
+		const env = getRuntimeEnv();
+		let ahead = 0;
+		setRuntimeEnv({ clock: { ...env.clock, monotonic: () => env.clock.monotonic() + ahead } });
+		undo.push(() => setRuntimeEnv(env));
+		const page = fake();
+		expect([page.keep('old', 1000), inFlightCount()]).toEqual([true, 1]);
+		ahead = 31000;
+		await sleep(120);
+		page.keep('new', 10);
+		page.platform.room = true;
+		await poll(() => page.seen.length).toBe(2);
+		expect(page.seen).toEqual([{ id: 'old', ok: false, code: 'TIMEOUT' }, { id: 'new', ok: true, data: 'x'.repeat(10) }]);
+		expect(inFlightCount()).toBe(0);
+	});
+
+	it('bounds what all connections keep together, and gives the room back', async () => {
+		const MB = 1024 * KB;
+		const pages = Array.from({ length: 20 }, fake);
+		expect(pages.map((page) => page.keep('a', 4 * MB - KB)).filter(Boolean)).toHaveLength(16);
+		for (const page of pages.slice(0, 16)) _closedWs.add(page.ws);
+		await poll(() => inFlightCount()).toBe(0);
+		for (const page of pages) page.platform.room = true;
+		await poll(() => pages[19].seen.length).toBe(1);
+		expect(pages.slice(16).map((page) => page.seen)).toEqual(Array(4).fill([{ id: 'a', ok: false, code: 'TIMEOUT' }]));
+		expect(pages[0].seen).toEqual([]);
+		const late = Array.from({ length: 17 }, fake);
+		expect(late.map((page) => page.keep('b', 4 * MB - KB)).filter(Boolean)).toHaveLength(16);
+		for (const page of late) _closedWs.add(page.ws);
+		await poll(() => inFlightCount()).toBe(0);
 	});
 });

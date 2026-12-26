@@ -6,7 +6,7 @@
 // validators) lives in server.js and is injected once at init via installDispatch.
 import { MAX_RPC_BATCH_CALLS } from '../shared/rpc-limits.js';
 import { _answerSize, _dataSize } from './answer-size.js';
-import { _refuseLater } from './refused-answers.js';
+import { _keepAnswer, _refuseLater, _sendAnswer } from './refused-answers.js';
 import { isPage } from '../shared/merge.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
 import { printDevStack } from './runtime-failure.js';
@@ -43,7 +43,7 @@ import { _derivedScope } from './derived-topic.js';
 import { _beginRoomClaims, _finishRoomClaims, _claimGateBegin, _claimGateEnd } from './room-owner.js';
 import { _DEGRADED_SNAPSHOT } from './room-instances.js';
 import { _runTracked, _trackFallback } from './breaker.js';
-import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _handleUploadControlFrame, _rejectUploadForProtocol, _takeUploadCapAnnouncement } from './upload.js';
+import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _handleUploadControlFrame, _rejectUploadForProtocol, _forgetUploadCapAnnouncement, _takeUploadCapAnnouncement } from './upload.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight, _isRetiredLifecyclePlatform, _observeLifecyclePlatform, _linkLifecyclePlatform } from './lifecycle.js';
 import { protocolMismatchMessage, protocolMismatchReason } from './protocol-policy.js';
 import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authorization.js';
@@ -3189,21 +3189,62 @@ function _safeFallbackId(payload, correlationId) {
 	}
 }
 
+/** Longer texts of a failure do not fit into a notice about it. */
+const _NOTICE_TEXT_MAX = 500;
+
 /**
- * Tell the client about streams whose answer the connection had no room for.
- * The answer of a plain call cannot be asked for again without running it twice.
- * @param {any} ws @param {any} platform @param {string} id @param {any} answer @param {RpcTrack | undefined} track
+ * Streams, and calls whose answer is the present state of a shared object,
+ * are asked for again: what they returned is outdated when it waits.
+ * @param {RpcTrack | undefined} track @param {any} path
  */
-function _refuseUnsentStream(ws, platform, id, answer, track) {
-	if (!track?.stream) return;
-	_rollbackOpened(ws, track);
-	const failed = answer?.ok === false;
-	_refuseLater(ws, platform, {
-		id, ok: false,
-		code: failed ? answer.code : 'OVERLOADED',
-		error: failed ? answer.error : 'The connection has no room for more data',
-		requestId: answer?.requestId ?? track.requestId ?? _operationRequestId(id)
-	});
+function _asksAgain(track, path) {
+	return track?.stream === true || (typeof path === 'string' && (path.endsWith('/__doc/sync') || path.endsWith('/__smooth/sync')));
+}
+
+/**
+ * Take care of the answers in a frame that the connection had no room for.
+ * What the page asks for again is refused, and the rest is kept until there is
+ * room. Returns false when an answer did not stay whole.
+ * @param {any} ws @param {any} platform @param {string} correlationId @param {any} payload @param {boolean} isBatch
+ * @param {any} calls The calls of a batch, or the path of a single call
+ * @param {any} tracks The tracks of a batch, or the track of a single call
+ */
+function _keepRefused(ws, platform, correlationId, payload, isBatch, calls, tracks) {
+	// The caller deals with a refused attach frame, and a rejected batch closes the connection.
+	if (!isBatch && (payload?.attach === true || payload?.batchRejected === true)) return false;
+	const answers = isBatch ? payload.batch : [payload];
+	const texts = new Array(answers.length);
+	// All of them first: a value without a JSON form throws before any is put away.
+	for (let i = 0; i < answers.length; i++) {
+		if (_asksAgain(isBatch ? tracks?.[i] : tracks, isBatch ? calls?.[i]?.rpc : calls)) continue;
+		texts[i] = JSON.stringify(isBatch ? answers[i] : { ...answers[i], id: correlationId });
+		if (typeof texts[i] !== 'string') throw new TypeError('Value has no JSON representation');
+	}
+	let whole = true;
+	for (let i = 0; i < answers.length; i++) {
+		const answer = answers[i];
+		const track = isBatch ? tracks?.[i] : tracks;
+		const id = isBatch ? answer?.id : correlationId;
+		const failed = answer?.ok === false;
+		const requestId = answer?.requestId ?? track?.requestId ?? _operationRequestId(id);
+		if (texts[i] === undefined) {
+			_rollbackOpened(ws, track);
+			_refuseLater(ws, platform, failed ? { ...answer, id, requestId }
+				: { id, ok: false, code: 'OVERLOADED', error: 'The connection has no room for more data', requestId });
+			whole = false;
+		} else if (!_keepAnswer(ws, platform, texts[i], failed ? { id, ok: false, code: answer.code, error: String(answer.error).slice(0, _NOTICE_TEXT_MAX), requestId }
+			: { id, ok: false, code: 'TIMEOUT', error: 'The call ran, but the connection had no room for its answer', requestId })) whole = false;
+	}
+	return whole;
+}
+
+/**
+ * Whether a send that returned 2 was refused by an open connection, which has
+ * too much in its send buffer. A closed one returns 2 as well.
+ * @param {any} ws @param {any} platform @param {any} closedBefore
+ */
+function _isFull(ws, platform, closedBefore) {
+	return !_closedWs.has(ws) && !_rpcClosedSockets.has(ws) && !(closedBefore !== undefined && platform.closedWsAborts > closedBefore);
 }
 
 /** Returns true when the open connection refused the frame, because too much waits in its send buffer. */
@@ -3249,7 +3290,7 @@ function _respond(ws, platform, correlationId, payload, requestId, paths, isBatc
 	let memberOutcomes;
 	try {
 		payload = _fenceResponse(source, payload, requestId ?? correlationId, isBatch);
-		const result = platform.send(ws, '__rpc', correlationId, payload);
+		const result = _sendAnswer(ws, platform, correlationId, payload);
 		if (trackDelivery) {
 			// Native sends return 1 on success, 0 for buffered backpressure,
 			// and 2 when dropped. The adapter counts closed-socket aborts.
@@ -3257,12 +3298,12 @@ function _respond(ws, platform, correlationId, payload, requestId, paths, isBatc
 				: result === 0 || result === 2 ? 'backpressure' : 'delivered';
 		}
 		// 0 is accepted and waits in the buffer. 2 is refused, also by a closed socket.
-		if (result === 2 && !_closedWs.has(ws) && !_rpcClosedSockets.has(ws) && !(trackDelivery && platform.closedWsAborts > closedBefore)) {
+		if (result === 2 && _isFull(ws, platform, closedBefore)) {
 			refused = true;
-			if (isBatch) {
-				for (let i = 0; i < payload.batch.length; i++) _refuseUnsentStream(ws, platform, payload.batch[i]?.id, payload.batch[i], trackOrTracks?.[i]);
-			} else _refuseUnsentStream(ws, platform, correlationId, payload, trackOrTracks);
-			if (_IS_DEV) {
+			const whole = _keepRefused(ws, platform, correlationId, payload, isBatch, isBatch ? ctxOrBatch : paths, trackOrTracks);
+			// No answer that got through named the cap.
+			if (cap > 0) _forgetUploadCapAnnouncement(ws);
+			if (_IS_DEV && !whole) {
 				console.warn(formatDiagnostic({
 					source: 'svelte-realtime',
 					component: 'server.rpc',
@@ -3323,7 +3364,13 @@ function _respond(ws, platform, correlationId, payload, requestId, paths, isBatc
 				let retryResult;
 				let retryThrew = false;
 				try {
-					retryResult = platform.send(ws, '__rpc', correlationId, retryPayload);
+					retryResult = _sendAnswer(ws, platform, correlationId, retryPayload);
+					if (retryResult === 2 && _isFull(ws, platform, closedBefore)) {
+						_keepRefused(ws, platform, correlationId, retryPayload, true, batchCalls, tracks);
+						if (cap > 0) _forgetUploadCapAnnouncement(ws);
+						// It waits like a frame in the buffer.
+						retryResult = 0;
+					}
 				} catch {
 					retryThrew = true;
 				}
@@ -3361,7 +3408,12 @@ function _respond(ws, platform, correlationId, payload, requestId, paths, isBatc
 				let fallbackResult;
 				let fallbackThrew = false;
 				try {
-					fallbackResult = platform.send(ws, '__rpc', correlationId, fallback);
+					fallbackResult = _sendAnswer(ws, platform, correlationId, fallback);
+					if (fallbackResult === 2 && _isFull(ws, platform, closedBefore)) {
+						_keepRefused(ws, platform, correlationId, fallback, false, paths, trackOrTracks);
+						if (cap > 0) _forgetUploadCapAnnouncement(ws);
+						fallbackResult = 0;
+					}
 				} catch {
 					fallbackThrew = true;
 				}

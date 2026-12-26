@@ -276,7 +276,7 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Export `subscribe` and `subscribeBatch` from the `realtime()` result in src/hooks.ws.js. Pass your own gate as `realtime({ subscribe, subscribeBatch })`; it then receives the logical topic and `ctx.tenantId`.'
 	}),
 	TIMEOUT: Object.freeze({
-		cause: 'No reply arrives within the timeout for an RPC, batch, binary RPC, stream subscribe, `loadMore` or upload (default 30s via `configure({ timeout })`), also when the connection read too slowly and had no room for the reply (`maxBackpressure`). On the server, a `live.push` recipient does not answer within `timeoutMs`, `live.effect` calls stay pending past the `timeoutMs` of the effect (default 30000), or an RPC handler runs past its deadline (the route `timeout`, else `realtime({ rpc: { timeout } })`, default 30000), which fires `ctx.abortSignal` with this code as its reason.',
+		cause: 'No reply arrives within the timeout for an RPC, batch, binary RPC, stream subscribe, `loadMore` or upload (default 30s via `configure({ timeout })`), or the connection reads so slowly (`maxBackpressure`) that the server can no longer keep the reply for it. On the server, a `live.push` recipient does not answer within `timeoutMs`, `live.effect` calls stay pending past the `timeoutMs` of the effect (default 30000), or an RPC handler runs past its deadline (the route `timeout`, else `realtime({ rpc: { timeout } })`, default 30000), which fires `ctx.abortSignal` with this code as its reason.',
 		consequence: 'The call rejects with an RpcError, or a LiveError for `live.push`. A timed-out upload sends a cancel frame. The server may still have run the request. A timed-out effect call gives its slot back and its late result is ignored, though a late rejection is still reported; the handler itself keeps running.',
 		automaticRecovery: 'None for RPCs, uploads or pushes. A timed-out stream subscribes again after the next reconnect. An offline replay that times out is dropped and reported. An effect starts its next waiting call in the released slot.',
 		nextAction: 'Check server handler latency and connection health, and raise the timeout if the work is legitimately slow. Load large results in pages, so that a slow connection has room for the reply. Make non-idempotent calls safe to retry with an idempotency key. For an effect, find the call that never settles (an awaited promise without a timeout of its own) or raise `timeoutMs` for work that is legitimately slow.'
@@ -842,9 +842,9 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'Paginate, stream, or trim the response. If it is legitimately large, raise the adapter `maxPayloadLength` on purpose.'
 	}),
 	'rpc.response.undelivered': Object.freeze({
-		cause: 'The connection has no room for an RPC response, because too much waits in its send buffer (`maxBackpressure`), or the transport throws because the socket closed mid-call or refused the correlation id. Emitted only in development; responses that cannot be serialized as JSON emit `rpc.response.unserializable` instead.',
-		consequence: 'The client does not get the response, and its call rejects on disconnect or timeout. Delivery metrics record the outcome.',
-		automaticRecovery: 'A stream is refused with OVERLOADED once the connection has room, and asks again. None for the response of a call.',
+		cause: 'The connection has no room for the rows of a stream, because too much waits in its send buffer (`maxBackpressure`), or more responses of calls wait for it than the server keeps, or the transport throws because the socket closed mid-call or refused the correlation id. Emitted only in development; responses that cannot be serialized as JSON emit `rpc.response.unserializable` instead.',
+		consequence: 'The client does not get the response. Without room for it, the client is told once the connection takes data again: a stream with OVERLOADED, a call that ran with TIMEOUT. Otherwise the call rejects on disconnect or timeout. Delivery metrics record the outcome.',
+		automaticRecovery: 'A stream asks again. None for the response of a call.',
 		nextAction: 'Usually a normal disconnect during a call. If it is frequent, check for slow consumers, oversized responses, and the backpressure and delivery metrics.'
 	}),
 	'rpc.response.unserializable': Object.freeze({

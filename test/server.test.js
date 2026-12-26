@@ -2274,12 +2274,16 @@ describe('payload size warning', () => {
 // - platform.send() return value ---------------------------------------------
 
 describe('platform.send() return value', () => {
-	it.each([[2, true], [0, false]])('warns when send returns %i, which means refused and not buffered: %s', async (result, warns) => {
+	it.each([
+		['warns about a refused answer that is too large to keep', 2, 5_000_000, true],
+		['is silent about a refused answer that is kept', 2, 2, false],
+		['is silent about an answer that waits in the buffer', 0, 2, false]
+	])('%s', async (_title, result, length, warns) => {
 		const ws = mockWs();
 		const platform = mockPlatform();
 		platform.send = () => result;
 
-		const handler = live(async () => 'ok');
+		const handler = live(async () => 'x'.repeat(length));
 		__register('bp/test', handler);
 
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});

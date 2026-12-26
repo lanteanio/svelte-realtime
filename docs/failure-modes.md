@@ -29,7 +29,8 @@ On reconnect the client sends its retained sequence and version when available. 
 The adapter's `maxBackpressure` limits each WebSocket send buffer to 1 MB
 by default. Events for a client whose buffer is full are skipped. A stream
 whose rows do not fit [asks again](batching.md#receiving-answers), and the
-answer of a call is lost. Development builds warn when an answer is refused.
+answer of a call waits until there is room. Development builds warn when a
+stream is refused or an answer is lost.
 
 The connection stays open. As soon as the page reads again, it gets a
 [gap notice](delta-sync.md#external-change-source-gaps) for each topic it

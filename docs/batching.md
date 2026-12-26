@@ -50,7 +50,9 @@ Complex arguments travel separately so sizing never invokes application serializ
 
 The server answers each member of a batch when it is ready. The same holds for the streams a page opens in one turn, which the client also sends in one frame. Small answers that are ready at the same moment share a frame. An answer of about 16 KiB or more gets a frame of its own, so several large lists together do not reach the 1 MiB at which the browser client drops a message. One answer above that size is still dropped: load such a list [in pages](pagination.md).
 
-A connection that reads too slowly can have no room for an answer, see [`maxBackpressure`](production-limits.md#maxbackpressure-default-1mb). A stream is then refused with `OVERLOADED` as soon as there is room again, and [asks again by itself](reconnection.md#when-the-server-refuses-a-subscription). The answer of a call is lost, and the call ends in `TIMEOUT`, because asking again would run it twice.
+A connection that reads too slowly can have no room for an answer, see [`maxBackpressure`](production-limits.md#maxbackpressure-default-1mb). A stream is then refused with `OVERLOADED` as soon as there is room again, and [asks again by itself](reconnection.md#when-the-server-refuses-a-subscription). The answer of a call waits on the server and is sent, in order, once there is room.
+
+The server keeps answers for up to 30 seconds, about 4 million characters of JSON for each connection and 64 million for each process. A call whose answer does not fit any more ends in `TIMEOUT` as soon as the connection has room, and its message says that the call ran. Treat it like any other `TIMEOUT`: repeat a write only with an [idempotency key](idempotency.md).
 
 ## Server-side batching
 

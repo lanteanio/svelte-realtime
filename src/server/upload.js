@@ -375,6 +375,11 @@ export function _takeUploadCapAnnouncement(ws, platform) {
 	return _uploadMaxFrameSize;
 }
 
+/** Announce the cap again, because the connection refused the frame that named it. @param {any} ws */
+export function _forgetUploadCapAnnouncement(ws) {
+	_informedAboutUploadCap.delete(ws);
+}
+
 /**
  * Send an upload response envelope. Returns false when the payload could not
  * be serialized as JSON and was replaced with an INTERNAL_ERROR reply.
