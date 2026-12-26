@@ -298,6 +298,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- `live.forget` on several servers no longer leaves the person in a [`live.smooth()` room](docs/right-to-erasure.md#entities-in-livesmooth-rooms) that another server runs. Their figure stayed on every screen, with the user id as its key, until that server restarted. With `snapshot: true` the saved state in Redis loses them as well. It is also cleared when the last visitor leaves from another server, so a return within 30 seconds starts from `initial`, as the docs say.
 - The [cluster erasure](docs/erasure-jobs.md#cluster-erasure) example passes the ioredis client to `createRedisForgetClusterStore`. With the client of the extensions, as printed before, the server did not start.
 - [Batching](docs/batching.md) and the types of the publish helpers now say when a publish reads its data. `ctx.publish` does not copy the object: with one worker it is read when the publishes of the turn are sent, so a field that a handler adds after the call, for example a token meant only for the caller, reaches every subscriber. Check handlers that go on changing an object they published, and publish a copy there.
 - A page that was open while the server went from one worker thread to several no longer shows events of a `delta.fromSeq` stream twice after each reconnect. It loads the stream again once an event without a number has arrived. This also covers events that an application sends to such a stream with `{ seq: false }`.

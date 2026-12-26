@@ -27,11 +27,19 @@ const res = await live.forget(targetUserId, {
 | Push | Remove the user and every session across their sockets. |
 | Presence | Clear grace timers, remove locally known cluster memberships and release room ownership. |
 | Rate limits and idempotency | Clear buckets and use the per-user index to drop cached results. |
-| Smoothed entities | Remove subscriber and RTT state, cross-instance surrogates, interest data including the reported location, and the movement history when the entity key is the identity. |
+| Smoothed entities | Remove subscriber and RTT state, cross-instance surrogates, interest data including the reported location, the movement history when the entity key is the identity, and [the person's own entity](#entities-in-livesmooth-rooms). |
 | Webhook dead letters | Purge events identified by the configured user extractor. |
 | Aggregates with `forget: 'reset'` | Reset the entire reducer, windows, buckets, contributors and held output for all users. |
 
 Your application must also delete its own stored and previously delivered data. Browsers, telemetry, backups and unregistered stores need separate cleanup. Follow the [deployment privacy checklist](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/privacy/v1/ropa-dpa-transfer-checklist.md).
+
+## Entities in `live.smooth` rooms
+
+The entity of a person ends with their connection. On one server, and for somebody connected to the server that runs the room, `live.forget` leaves it in the room until their page closes. For somebody connected to another server it removes the entity at once, for all viewers.
+
+A page that stays open can join again as a new participant, so [revoke access first](revoke.md). Entities that your application made with `world.ensure` stay until it removes them.
+
+With `snapshot: true` the person also leaves the saved state in Redis. If the room was already empty before the erasure, its last saved state expires by itself, after 30 seconds by default (`snapshotTtlMs` of the coordinator).
 
 ## Confirm completion and retry failures
 
