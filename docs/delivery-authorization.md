@@ -132,11 +132,15 @@ in a batch response.
 
 When several streams on one connection resolve to the same topic, the first
 admission names it (`rpc` and `args`) until the connection leaves the topic.
-After an unsubscribe, a frame still held for that topic keeps its
-attribution; the connection remembers its last 64 retired topics (and that
-retired attribution persists until replaced by a later stream subscribe on the
-same topic, evicted past 64 retired topics, or cleared when the connection
-closes, even if a non-stream subscription joins that topic in between).
+
+`svelte-adapter-uws` releases after `0.6.0-next.99` drop a frame still held for
+a topic once the connection has left it, without asking the policy. Binary
+Smooth frames still go out, because later ones build on them, and older releases
+send every held frame. A frame sent after an unsubscribe keeps its attribution;
+the connection remembers its last 64 retired topics (and that retired
+attribution persists until replaced by a later stream subscribe on the same
+topic, evicted past 64 retired topics, or cleared when the connection closes,
+even if a non-stream subscription joins that topic in between).
 
 ## Answers and closes
 

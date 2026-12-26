@@ -730,7 +730,7 @@ export function createTestEnv(options) {
 		if (!pending) pending = carrier[WS_PENDING_SUBSCRIBES] = new Map();
 		let entry = pending.get(topic);
 		if (!entry) {
-			entry = { epoch: 0, inflight: 0, granted: held === true };
+			entry = { epoch: 0, inflight: 0, granted: held === true, unwind: false };
 			pending.set(topic, entry);
 		}
 		entry.inflight++;
@@ -747,10 +747,15 @@ export function createTestEnv(options) {
 		const survived = cur.epoch === token;
 		const full = !heldAfter && subs.size >= MAX_TEST_SUBSCRIPTIONS_PER_CONNECTION;
 		if (denial === null && survived && !full) cur.granted = true;
+		// The hook may have joined a plugin before its answer was dropped.
+		else if (!survived || denial === null) cur.unwind = true;
 		const last = --cur.inflight <= 0;
 		if (last) carrier[WS_PENDING_SUBSCRIBES].delete(topic);
 		carrier[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (carrier[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
-		if (heldAfter && !cur.granted && last) unwindTrackedMembership(ws, topic, subs);
+		if (last && !cur.granted) {
+			if (heldAfter) unwindTrackedMembership(ws, topic, subs);
+			else if (cur.unwind) runUnsubscribeCleanup(ws, topic);
+		}
 		if (denial !== null) return denial;
 		if (heldAfter) return cur.granted ? null : 'FORBIDDEN';
 		if (!survived) return 'FORBIDDEN';

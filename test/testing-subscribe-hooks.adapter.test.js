@@ -361,18 +361,24 @@ describe('createTestEnv({ hooks }) parity with svelte-adapter-uws createTestServ
 			subscribers: 0,
 			unsubscribeCalls: 1
 		});
-		expect(adapterOut.afterPending).toEqual({
-			pendingRevoke: true,
-			inFlightRes: { ok: false, code: 'FORBIDDEN' },
-			subscribers: 0,
-			unsubscribeCalls: 0
+		// A newer adapter also runs the unsubscribe hook once the subscribe hook has
+		// answered, because that hook may have joined a plugin meanwhile. The harness
+		// does so with every adapter.
+		const pendingOutcome = (lateCalls) => ({
+			afterPending: {
+				pendingRevoke: true,
+				inFlightRes: { ok: false, code: 'FORBIDDEN' },
+				subscribers: 0,
+				unsubscribeCalls: lateCalls
+			},
+			afterTracked: {
+				trackedRevoke: true,
+				trackedRes: { ok: false, code: 'FORBIDDEN' },
+				subscribers: 0,
+				unsubscribeCalls: 1 + lateCalls
+			}
 		});
-		expect(adapterOut.afterTracked).toEqual({
-			trackedRevoke: true,
-			trackedRes: { ok: false, code: 'FORBIDDEN' },
-			subscribers: 0,
-			unsubscribeCalls: 1
-		});
-		expect(testEnvOut).toEqual(adapterOut);
+		expect(adapterOut).toMatchObject(pendingOutcome(adapterNewerThan('0.6.0-next.99') ? 1 : 0));
+		expect(testEnvOut).toEqual({ afterHeld: adapterOut.afterHeld, ...pendingOutcome(1) });
 	});
 });

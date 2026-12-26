@@ -288,14 +288,16 @@ it('handles platform.unsubscribe on live, in-flight, throwing-getUserData, and s
 	expect(env.platform.unsubscribe(seenWs, wire)).toBe(false);
 	expect(release).toHaveBeenCalledTimes(1);
 
-	// Revoking an in-flight subscribe returns true, cancels admission, and does not invoke hooks.unsubscribe.
+	// Revoking an in-flight subscribe returns true and cancels admission. hooks.unsubscribe runs
+	// once the subscribe hook has answered, because that hook may have joined a plugin meanwhile.
 	holdGate = true;
 	const second = subscribe();
 	await vi.waitFor(() => expect(pendingResolve).toBeTypeOf('function'));
 	expect(env.platform.unsubscribe(seenWs, wire)).toBe(true);
+	expect(release).toHaveBeenCalledTimes(1);
 	pendingResolve(true);
 	await vi.waitFor(() => expect(second.error?.code).toBe('FORBIDDEN'));
-	expect(release).toHaveBeenCalledTimes(1);
+	expect(release).toHaveBeenCalledTimes(2);
 
 	// Live socket whose getUserData throws still unsubscribes via its per-socket carrier.
 	holdGate = false;
@@ -325,8 +327,10 @@ it('handles platform.unsubscribe on live, in-flight, throwing-getUserData, and s
 it('validates wire topics and enforces pending and landed per-socket subscription caps', async () => {
 	let seenWs = null;
 	const resolvers = [];
+	const release = vi.fn();
 	env = createTestEnv({
 		hooks: {
+			unsubscribe: (_ws, topic) => release(topic),
 			subscribe: (ws, topic) => {
 				seenWs = ws;
 				if (topic.startsWith('pending:')) return new Promise((resolve) => resolvers.push(resolve));
@@ -360,6 +364,8 @@ it('validates wire topics and enforces pending and landed per-socket subscriptio
 	resolvers.at(-1)(true);
 	expect(await waiting).toBe('RATE_LIMITED');
 	expect(seenWs.isSubscribed('pending:landing')).toBe(false);
+	// Only the topic the hook allowed can have left something behind, not the refused ones.
+	expect(release.mock.calls).toEqual([['pending:landing']]);
 	expect(await env.platform.subscribe(seenWs, 'over-landed-cap')).toBe('RATE_LIMITED');
 	expect(await env.platform.subscribe(seenWs, 'seed')).toBeNull();
 	subs.delete('fill:65535');

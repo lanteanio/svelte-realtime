@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
+import { adapterNewerThan } from './helpers/adapter-features.js';
 
 const REFUSED = 1013;
 let api, server, publisher;
@@ -344,7 +345,7 @@ describe('delivery authorization on the adapter policy (requires platform.author
 		expect(has(victim, 'no-init-after')).toBe(false);
 	});
 
-	it('keeps a frame held across an unsubscribe attributed to its stream', async () => {
+	it('drops what is held across an unsubscribe on a newer adapter, and names its stream on an older one', async () => {
 		let release;
 		const gate = new Promise((resolve) => { release = resolve; });
 		let held = false;
@@ -363,11 +364,21 @@ describe('delivery authorization on the adapter policy (requires platform.author
 		server.platform.publish('scans:e6', 'created', { id: 'unsub-queued' });
 		victim.ws.send(JSON.stringify({ type: 'unsubscribe', topic: 'scans:e6' }));
 		await vi.waitFor(() => expect(sockets.get('victim').isSubscribed('scans:e6')).toBe(false));
+		// Addressed to the connection, so it arrives behind whatever was held.
+		const marker = server.platform.request(sockets.get('victim'), 'confirm', { step: 'after-unsub' }, { timeoutMs: 200 }).catch(() => {});
 		release();
-		await vi.waitFor(() => expect(has(victim, 'unsub-queued')).toBe(true));
-		await new Promise((resolve) => setTimeout(resolve, 100));
+		await vi.waitFor(() => expect(victim.frames.some((frame) => frame.type === 'request' && frame.data?.step === 'after-unsub')).toBe(true));
+		await marker;
 		expect(victim.closeCode).toBeNull();
-		expect(seen.find((d) => d.data?.id === 'unsub-queued')).toMatchObject({ rpc: 'scan/log', args: ['e6'] });
+		const decided = seen.find((d) => d.data?.id === 'unsub-queued');
+		if (adapterNewerThan('0.6.0-next.99')) {
+			expect(has(victim, 'unsub-held')).toBe(false);
+			expect(has(victim, 'unsub-queued')).toBe(false);
+			expect(decided).toBeUndefined();
+		} else {
+			expect(has(victim, 'unsub-queued')).toBe(true);
+			expect(decided).toMatchObject({ rpc: 'scan/log', args: ['e6'] });
+		}
 	});
 
 	it('lets a later realtime() call replace the running policy, as a dev reload does', async () => {

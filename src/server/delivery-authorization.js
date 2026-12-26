@@ -60,7 +60,8 @@ const reportedStale = new WeakSet();
  * Admissions kept per socket after their stream left. The adapter decides a
  * held frame when it reaches the head of the socket's queue, which can be
  * after the unsubscribe that retired its stream; the frame keeps its
- * attribution. Oldest retirements go first.
+ * attribution. Adapters after 0.6.0-next.99 drop most of these undecided, but
+ * still ask for frames of a codec with state. Oldest retirements go first.
  */
 const RETIRED_PER_SOCKET = 64;
 
