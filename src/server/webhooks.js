@@ -3,7 +3,8 @@ import { checkUrl } from 'svelte-adapter-uws/safe-url';
 import { createRetryBudget, createWebhookAdmission, createWebhookBreaker } from 'svelte-adapter-uws/plugins/webhooks';
 import { _redactUrl, _replayWebhookOut } from './webhook-out.js';
 import { state, _webhookOutById } from './state.js';
-import { createDeadLetterStore } from './dead-letter.js';
+import { createDeadLetterStore, _isMemoryDeadLetterStore } from './dead-letter.js';
+import { reportUnsharedState } from './deployment-error.js';
 import { _policiesSettled } from './lazy.js';
 import { UNSEQUENCED } from './publish-helpers.js';
 import { _publishTransformedAndRedacted } from './ctx.js';
@@ -246,6 +247,11 @@ export function configureWebhooks(config = {}) {
 			state.webhookDeadLetter = config.deadLetter;
 		} else {
 			state.webhookDeadLetter = null;
+		}
+		if (_isMemoryDeadLetterStore(state.webhookDeadLetter)) {
+			reportUnsharedState('dead-letters',
+				'Each worker keeps its own list of undelivered webhooks, so getDeadLetter() and replayDeadLetter() find only those of the worker that answers. ' +
+				'Pass deadLetter: createDeadLetter(redis) from svelte-adapter-uws-extensions/redis/dead-letter or /postgres/dead-letter, or run one worker.');
 		}
 		_bgDeadLetterChanged();
 	}

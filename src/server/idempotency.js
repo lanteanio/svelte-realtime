@@ -736,9 +736,8 @@ export const workerIdempotencyStore = Object.freeze({
 // is refused instead of running its handler a second time.
 function _idempotencyFault() {
 	reportDeploymentFault('idempotency-workers', new LiveError('UNAVAILABLE',
-		'live.idempotent() needs its store option when the server runs several I/O workers (CLUSTER_WORKERS), because the default store knows only the calls of one worker and a retry can reach another one. ' +
-		'Pass store: createIdempotencyStore(redis) from svelte-adapter-uws-extensions/redis/idempotency to share the results between all workers and servers, or ' +
-		'store: workerIdempotencyStore from svelte-realtime/server to keep them in each worker on purpose. Until then calls with a key are refused.'));
+		'live.idempotent() without a store option refuses calls with a key when the server runs several I/O workers (CLUSTER_WORKERS). ' +
+		'Pass store: createIdempotencyStore(redis) from svelte-adapter-uws-extensions/redis/idempotency, or store: workerIdempotencyStore to keep one store in each worker on purpose.'));
 	return new LiveError('UNAVAILABLE', 'No idempotency store is configured for several workers; the server log names the options');
 }
 
@@ -892,9 +891,8 @@ let _defaultLock = null;
 // so a call that needs the lock is refused instead of running without it.
 function _lockFault() {
 	reportDeploymentFault('lock-workers', new LiveError('UNAVAILABLE',
-		'live.lock() needs its lock option when the server runs several workers (CLUSTER_WORKERS), because the default lock holds a key inside one worker only. ' +
-		'Pass lock: createDistributedLock(redis) from svelte-adapter-uws-extensions/redis/lock to hold it for all workers and servers, or ' +
-		'lock: createLock() from svelte-adapter-uws/plugins/lock to keep one lock in each worker on purpose. Until then these calls are refused.'));
+		'live.lock() without a lock option refuses calls with a key when the server runs several workers (CLUSTER_WORKERS). ' +
+		'Pass lock: createDistributedLock(redis) from svelte-adapter-uws-extensions/redis/lock, or lock: createLock() from svelte-adapter-uws/plugins/lock to keep one lock in each worker on purpose.'));
 	return new LiveError('UNAVAILABLE', 'No lock is configured for several workers; the server log names the options');
 }
 

@@ -25,7 +25,7 @@ Each worker thread has its own memory. Wherever these pages speak of several ins
 
 Which worker a visitor reaches is chance, and a visitor who reconnects can reach another one. With one worker, as in development, everything below works without its option.
 
-**Refused until the state is shared.** Going on would run something twice or lose data. Refused calls answer `UNAVAILABLE` unless the table says otherwise, and each worker logs [`deployment.capability.missing`](errors.md#diagnostic-deployment.capability.missing) once:
+**Refused until the state is shared.** Going on would run something twice or lose data. Refused calls answer `UNAVAILABLE` unless the table says otherwise. For the first four, each worker logs [`deployment.capability.missing`](errors.md#diagnostic-deployment.capability.missing) once:
 
 | Feature | Without a shared store | What shares it |
 |---|---|---|
@@ -33,16 +33,19 @@ Which worker a visitor reaches is chance, and a visitor who reconnects can reach
 | [`live.idempotent`](idempotency.md#several-workers-or-servers), also for calls from the [offline queue](offline-queue.md) | Calls with a key are refused | `store: createIdempotencyStore(redis)` |
 | [`live.doc`, `live.map`, `live.array`](shared-documents.md#running-across-a-cluster) | No document opens | `platform.crdt = createCrdtCluster(redis)` |
 | [Room hosts](rooms.md#room-ownership-owner-true) (`owner: true`) | No room has a host, and `ownerOnly` actions answer `FORBIDDEN` | `platform.redis` |
+| [`live.aggregate`](aggregate-generations.md) with `forget: 'reset'` | The aggregate does not load, and the page gets `INTERNAL_ERROR`. The log names the option | `realtime({ aggregateGenerationStore })` |
+| [`live.forget`](erasure-jobs.md#cluster-erasure) | Rejects with `FORGET_INCOMPLETE` and erases nothing | `startForgetCluster` in every worker |
 
-**Goes on with what one worker knows.** Each worker logs [`deployment.workers.unshared`](errors.md#diagnostic-deployment.workers.unshared) once for each of these when it is first used:
+**Goes on with what one worker knows.** Each worker logs [`deployment.workers.unshared`](errors.md#diagnostic-deployment.workers.unshared) once for each of these when it is first used, and for webhooks when it starts:
 
 | Feature | Without a shared store | What shares it |
 |---|---|---|
-| [`live.push` and `live.notify`](push.md#cluster-routing) to a user or a session | Reach only connections of the same worker. For anybody else a push answers `NOT_FOUND` and a notify is dropped | `live.configurePush({ remoteRegistry })` |
+| [`live.push` and `live.notify`](push.md#cluster-routing) to a user or a session | Reach only connections of the same worker. For anybody else a push answers `NOT_FOUND` and a notify is dropped | `live.configurePush({ remoteRegistry })`, and `open` and `close` of the [registry's hooks](push.md#cluster-routing) in yours |
 | `live.push` and `live.notify` to a topic | Reach only subscribers on the same worker | `platform.topicBroadcast = createTopicBroadcast(redis)` |
-| Members and lobby of a [room](rooms.md) | A page sees the people and counts of its own worker | [`platform.redis`](redis.md#share-room-lists-between-instances) |
+| Members and lobby of a [room](rooms.md) | A page starts with the people and counts of its own worker. Somebody who reloads or closes one of two tabs can disappear from the lists of all pages while still in the room, and an open room from the lobby | [`platform.redis`](redis.md#share-room-lists-between-instances) |
 | [`live.smooth`](smoothed-entities.md#coordinate-workers) | Each worker runs its own copy of the room, with its own ticks, bots and scores | `platform.smooth = createSmoothCluster(redis)` |
-| [`ctx.setAlarm`](room-alarms.md#keep-alarms-across-restarts) | Another worker can neither move nor cancel the alarm | `configureAlarm({ store })` |
+| [`ctx.setAlarm`](room-alarms.md#keep-alarms-across-restarts) | Another worker can neither move nor cancel the alarm. If a room sets its alarm on two workers, `onAlarm` runs twice, once at the older time | `configureAlarm({ store })` |
+| [Undelivered webhooks](outbound-webhooks.md#dead-letter-queue) with `deadLetter: true` | Every worker lists and replays only its own | `deadLetter: createDeadLetter(redis)` |
 
 **Counts or runs per worker, without a message:**
 
@@ -55,7 +58,7 @@ Which worker a visitor reaches is chance, and a visitor who reconnects can reach
 | [`introspect()`](introspection.md), [`live.metrics`](metrics.md) | Show the worker that answers. The adapter adds up its own metrics over all workers |
 | [`shortCodes`](rooms.md#unguessable-join--share-codes-shortcodes) without `secret` | A code of one worker means nothing to another one. Set `secret` |
 
-These lines come only with more than one I/O worker. With one I/O worker next to compute workers, all visitors share its memory. Only `live.lock` counts the compute workers too, because a cron job there can take the key of a call, and a push from a compute worker needs its option, because no visitor is connected there.
+These lines come only with more than one I/O worker. With one I/O worker next to compute workers, all visitors share its memory. Only `live.lock` counts the compute workers too, because a cron job there can take the key of a call, and a push from a compute worker needs its option, because no visitor is connected there. A compute worker also has its own list of undelivered webhooks.
 
 ### Publishing
 

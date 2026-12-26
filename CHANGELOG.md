@@ -97,7 +97,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Added
 
-- With several worker threads (`CLUSTER_WORKERS`), each worker says once which option is missing when `live.push`, `live.notify`, a room list, `ctx.setAlarm` or `live.smooth` is used without the one that shares its state: people on another worker get no push, are missing in the list or play in another copy of the room. The clustering guide lists [what each worker keeps for itself](docs/clustering.md#what-each-worker-keeps-for-itself).
+- With several worker threads (`CLUSTER_WORKERS`), each worker says once which option is missing when `live.push`, `live.notify`, a room list, `ctx.setAlarm`, `live.smooth` or `deadLetter: true` is used without the one that shares its state: people on another worker get no push, disappear from the list while they are still there or play in another copy of the room, an alarm set on two workers runs twice, and undelivered webhooks are listed only on the worker that sent them. The clustering guide lists [what each worker keeps for itself](docs/clustering.md#what-each-worker-keeps-for-itself).
 - The client `failure` store exposes the adapter's [wire revision mismatch](docs/reconnection.md) on retry and exhaustion. Subscribers that arrive after the final attempt can still read its cause.
 - [Upload endpoints](docs/uploads.md#wrapping-an-upload) support `live.public`, `live.deprecate`, `live.validated`, `live.rateLimit`, `live.scoped`, `live.breaker`, `live.lock` and `live.idempotent` in any order, except that `live.scoped` goes outside `live.breaker`. Generated clients keep the upload handle and timeout. Wrapper keys and predicates receive `UploadContext` even if the handler takes no arguments.
 

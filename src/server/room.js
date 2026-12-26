@@ -44,7 +44,7 @@ import { topicSuffix } from './topic-input.js';
 import { _checkOptionNames } from './option-names.js';
 
 const _reportLocalLists = () => reportUnsharedState('room-lists',
-	'Each worker keeps its own list of room members and open rooms, so a page sees only the people and the counts of its own worker. ' +
+	'Each worker keeps its own list of room members and open rooms. A page starts with the list of its own worker, and somebody who reloads or closes one of two tabs can disappear from the lists of all pages while still in the room. ' +
 	'Set platform.redis = createRedisClient(...) from svelte-adapter-uws-extensions/redis, or run one I/O worker.');
 
 // A room publishes its own streams on its topic plus one of these endings. A

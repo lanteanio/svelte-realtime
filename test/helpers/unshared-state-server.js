@@ -10,7 +10,7 @@ import { onTestFinished } from 'vitest';
 
 /**
  * @param {Record<string, unknown>} counts what the adapter tells each worker about the server
- * @param {{ threads?: number, redis?: string, escape?: boolean, roles?: string[] }} [options]
+ * @param {{ threads?: number, redis?: string, escape?: boolean, deadLetter?: boolean, registryHooks?: boolean, roles?: string[] }} [options]
  */
 export async function startWorkers(counts, { threads = 2, roles, ...options } = {}) {
 	const directory = mkdtempSync(join(tmpdir(), 'unshared-state-'));

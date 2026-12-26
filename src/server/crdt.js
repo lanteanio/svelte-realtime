@@ -438,7 +438,7 @@ function _assertClusterMount(cfg, platform, name) {
 		// Each worker would load and save a copy of its own, and the last save
 		// would drop what the pages of the other workers wrote.
 		reportDeploymentFault('crdt-workers', new LiveError('UNAVAILABLE',
-			'live.doc(), live.map() and live.array() need platform.crdt when the server runs several I/O workers (CLUSTER_WORKERS), because each worker would keep and save a copy of its own. ' +
+			'live.doc(), live.map() and live.array() need platform.crdt when the server runs several I/O workers (CLUSTER_WORKERS), or each would save a copy of its own. ' +
 			'Set platform.crdt = createCrdtCluster(redis) from svelte-adapter-uws-extensions/redis/crdt, or run one I/O worker. Until then no document opens.'));
 		error = new LiveError('UNAVAILABLE', cfg.label + ': No document coordinator is configured for several workers; the server log names the options');
 	} else {

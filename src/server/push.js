@@ -1,5 +1,5 @@
 // @ts-check
-import { _registerRevocationConnection, _deregisterRevocationConnection, _purgeRevocationUser, _resetRevocationSockets, _latestPushUser, _latestPushSession } from './revoke.js';
+import { _registerRevocationConnection, _deregisterRevocationConnection, _purgeRevocationUser, _resetRevocationSockets, _latestPushUser, _latestPushSession, _revocationByUserId } from './revoke.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault, reportUnsharedState } from './deployment-error.js';
 import { _openRpcConnection } from './rpc-admission.js';
@@ -17,14 +17,23 @@ import { _ensureTopicBroadcastWired, _tryTopicBroadcast } from './topic-broadcas
 import { close } from '../server.js';
 
 const _reportLocalUserPush = () => reportUnsharedState('push-user',
-	'live.push() and live.notify() to a user see only the connections of their own worker, so a user on another worker gets nothing: push answers NOT_FOUND and notify is dropped. ' +
-	'Call live.configurePush({ remoteRegistry }) with createConnectionRegistry(redis, { identify }) from svelte-adapter-uws-extensions/redis/registry, or run one I/O worker.');
+	'live.push() and live.notify() to a user reach only connections of their own worker. For anybody else push answers NOT_FOUND and notify is dropped. ' +
+	'Call live.configurePush({ remoteRegistry }) with createConnectionRegistry(redis, { identify }) from svelte-adapter-uws-extensions/redis/registry, with its hooks.open and hooks.close in yours, or run one I/O worker.');
 const _reportLocalSessionPush = () => reportUnsharedState('push-session',
-	'live.push() and live.notify() to a session see only the connections of their own worker, so a session on another worker gets nothing: push answers NOT_FOUND and notify is dropped. ' +
-	'Call live.configurePush({ remoteRegistry }) with createConnectionRegistry(redis, { identify, sessionIdentify }) from svelte-adapter-uws-extensions/redis/registry, or run one I/O worker.');
+	'live.push() and live.notify() to a session reach only connections of their own worker. For any other push answers NOT_FOUND and notify is dropped. ' +
+	'Call live.configurePush({ remoteRegistry }) with createConnectionRegistry(redis, { identify, sessionIdentify }) from svelte-adapter-uws-extensions/redis/registry, with its hooks.open and hooks.close in yours, or run one I/O worker.');
 const _reportLocalTopicPush = () => reportUnsharedState('push-topic',
 	'live.push() and live.notify() to a topic reach only its subscribers on their own worker. ' +
 	'Set platform.topicBroadcast = createTopicBroadcast(redis) from svelte-adapter-uws-extensions/redis/topic-broadcast, or run one I/O worker.');
+
+/** A target is offline for the registry. Without its hooks it knows nobody,
+ * although users are connected here, and no other worker reaches them. */
+function _reportEmptyRegistry() {
+	if (_revocationByUserId.size === 0 || typeof _remoteRegistry?.size !== 'function' || _remoteRegistry.size() !== 0) return;
+	reportUnsharedState('push-hooks',
+		'The registry of live.configurePush({ remoteRegistry }) knows no user of this worker although users are connected here, so live.push() and live.notify() from another worker do not reach them. ' +
+		'Call hooks.open and hooks.close of the registry in the open and close hooks of hooks.ws.js, and let its identify return the id of the user.');
+}
 
 /** One-shot flag for cross-tenant push route collision warning. Reset by `_resetPushRegistry`. */
 let _pushCrossTenantWarnFired = false;
@@ -527,6 +536,7 @@ const _livePush = async function push(target, event, data, options) {
 				return await _remoteRegistry.requestSession(sessionId, event, data, options || undefined);
 			} catch (err) {
 				if (!_isRegistryOfflineError(err)) throw _translatePushError(err);
+				_reportEmptyRegistry();
 				// Re-read the local route after the remote call rejects so a
 				// connection that closed in the meantime is not targeted.
 				const localFallback = _latestPushSession(sessionId);
@@ -569,6 +579,7 @@ const _livePush = async function push(target, event, data, options) {
 			return await _remoteRegistry.request(userId, event, data, options || undefined);
 		} catch (err) {
 			if (!_isRegistryOfflineError(err)) throw _translatePushError(err);
+			_reportEmptyRegistry();
 			// Re-read the local route after the remote call rejects so a
 			// connection that closed in the meantime is not targeted.
 			const localFallback = _latestPushUser(userId);
@@ -828,6 +839,7 @@ const _liveNotify = function notify(target, event, data) {
 				const p = _remoteRegistry.requestSession(sessionId, event, data, { timeoutMs: _NOTIFY_INTERNAL_TIMEOUT_MS });
 				p.catch((err) => {
 					if (_isRegistryOfflineError(err)) {
+						_reportEmptyRegistry();
 						const fallback = _latestPushSession(sessionId);
 						if (fallback) _deliverLocalNotify(fallback);
 					}
@@ -890,6 +902,7 @@ const _liveNotify = function notify(target, event, data) {
 			const p = _remoteRegistry.request(userId, event, data, { timeoutMs: _NOTIFY_INTERNAL_TIMEOUT_MS });
 			p.catch((err) => {
 				if (_isRegistryOfflineError(err)) {
+					_reportEmptyRegistry();
 					const fallback = _latestPushUser(userId);
 					if (fallback) _deliverLocalNotify(fallback);
 				}

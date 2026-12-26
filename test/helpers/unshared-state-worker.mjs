@@ -1,7 +1,8 @@
 // One worker thread of a server with a real adapter in it. The parent starts
 // several, each with the worker counts of the server in workerData, and tells
 // each connection of a user what to call. With `redis` every feature has the
-// option that shares its state.
+// option that shares its state. `registryHooks: false` leaves out the hooks of
+// the connection registry.
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { parentPort, workerData } from 'node:worker_threads';
@@ -9,7 +10,7 @@ import { createTestServer } from 'svelte-adapter-uws/testing';
 import * as Y from 'yjs';
 import { __register, configureAlarm, live, realtime, setOperationalEventSink, workerIdempotencyStore } from '../../src/server.js';
 
-const { redis: url, keyPrefix, saved, escape } = workerData;
+const { redis: url, keyPrefix, saved, escape, deadLetter, registryHooks = true } = workerData;
 const reports = [];
 setOperationalEventSink((record) => {
 	if (record.event !== 'deployment.capability.missing' && record.event !== 'deployment.workers.unshared') return;
@@ -67,14 +68,14 @@ __register('ask/notify', live((_ctx, target) => { live.notify(target, 'question'
 const alarms = live.stream('alarms', async (ctx) => { await ctx.setAlarm(Date.now() + 60_000); return []; }, { alarm: { onAlarm: () => {} } });
 __register('alarms/list', alarms, 'alarms');
 
-const hooks = realtime();
+const hooks = realtime(deadLetter ? { webhooks: { deadLetter: true } } : undefined);
 const server = await createTestServer({
 	handler: {
 		...hooks,
 		upgrade: (request) => ({ user_id: new URL(request.url, 'http://test').searchParams.get('user'), session_id: 's-' + new URL(request.url, 'http://test').searchParams.get('user') }),
 		init(ctx) { Object.assign(ctx.platform, shared?.platform); return hooks.init(ctx); },
-		async open(ws, ctx) { hooks.open(ws, ctx); await shared?.registry.hooks.open(ws, ctx); },
-		async close(ws, ctx) { await shared?.registry.hooks.close(ws, ctx); return hooks.close(ws, ctx); }
+		async open(ws, ctx) { hooks.open(ws, ctx); if (registryHooks) await shared?.registry.hooks.open(ws, ctx); },
+		async close(ws, ctx) { if (registryHooks) await shared?.registry.hooks.close(ws, ctx); return hooks.close(ws, ctx); }
 	}
 });
 

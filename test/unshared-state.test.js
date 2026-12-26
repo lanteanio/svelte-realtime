@@ -39,6 +39,8 @@ describe('a server with several I/O workers and nothing shared', () => {
 			expect(reports).toHaveLength(1);
 			expect(reports[0]).toMatchObject({ event: 'deployment.capability.missing', severity: 'error' });
 			for (const part of ['createIdempotencyStore(redis)', 'workerIdempotencyStore']) expect(reports[0].message).toContain(part);
+			// The sink gets the line as the log prints it, cut at 512 characters.
+			expect(reports[0].message).toMatch(/#realtime-err-deployment-capability$/);
 		}
 	});
 
@@ -60,6 +62,7 @@ describe('a server with several I/O workers and nothing shared', () => {
 			expect(reports).toHaveLength(1);
 			expect(reports[0]).toMatchObject({ event: 'deployment.capability.missing', severity: 'error', reason: 'crdt-workers' });
 			expect(reports[0].message).toContain('platform.crdt = createCrdtCluster(redis)');
+			expect(reports[0].message).toMatch(/#realtime-err-deployment-capability$/);
 		}
 	});
 
@@ -74,8 +77,20 @@ describe('a server with several I/O workers and nothing shared', () => {
 		for (const { event, severity, reason, message } of reports) {
 			expect({ event, severity }).toEqual({ event: 'deployment.workers.unshared', severity: 'warn' });
 			expect(message).toContain(OPTIONS[reason]);
-			expect(message).toContain('docs/clustering.md#what-each-worker-keeps-for-itself');
+			expect(message).toMatch(/docs\/clustering\.md#what-each-worker-keeps-for-itself$/);
 		}
+		const said = Object.fromEntries(reports.map(({ reason, message }) => [reason, message]));
+		for (const reason of ['push-user', 'push-session']) expect(said[reason]).toContain('with its hooks.open and hooks.close in yours');
+		expect(said['room-lists']).toContain('disappear from the lists of all pages while still in the room');
+		expect(said.alarms).toContain('runs onAlarm twice');
+	});
+
+	it('says at the start that undelivered webhooks stay on the worker that sent them', async () => {
+		const [a] = await startWorkers({ ioWorkers: 2, totalWorkers: 2 }, { threads: 1, escape: true, deadLetter: true });
+		const { reports } = await a.reports();
+		expect(reports).toHaveLength(1);
+		expect(reports[0]).toMatchObject({ event: 'deployment.workers.unshared', severity: 'warn', reason: 'dead-letters' });
+		expect(reports[0].message).toContain('deadLetter: createDeadLetter(redis)');
 	});
 
 	it('counts all workers of an adapter that does not tell the I/O workers apart', async () => {
@@ -91,7 +106,7 @@ describe('a server whose visitors all share one worker', () => {
 		['one I/O worker next to compute workers', { ioWorkers: 1, totalWorkers: 3 }],
 		['no counts from the adapter', {}]
 	])('runs everything and reports nothing with %s', async (_name, counts) => {
-		const [only] = await startWorkers(counts, { threads: 1, roles: ['io'] });
+		const [only] = await startWorkers(counts, { threads: 1, roles: ['io'], deadLetter: true });
 		for (let i = 0; i < 2; i++) expect(await only.call('ann', 'shop/order', ['order-1'])).toMatchObject({ ok: true, data: 1 });
 		expect(await only.type('ann', 'from ann')).toEqual({ ann: 'from ann' });
 		expect(await only.type('bob', 'from bob')).toEqual({ ann: 'from ann', bob: 'from bob' });
