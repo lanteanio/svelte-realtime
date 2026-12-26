@@ -387,6 +387,8 @@ describe('several servers', () => {
 			}
 			await pass(TICK);
 			relay(50, true, { asleep: 1 });
+			await pass(1);
+			expect(seen('far').slice(-2), 'without another tick of delay').toEqual([50, 50]);
 			await pass(5000);
 			expect(seen()).toEqual([]);
 			expect(seen('far')).toEqual([10, 20, 30, 40, 50, 50]);

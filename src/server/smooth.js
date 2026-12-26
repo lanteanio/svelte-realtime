@@ -1715,7 +1715,7 @@ function _scheduleSmoothTick(rec) {
 	rec.timer = setTimer(rec.onTimer, Math.max(0, Math.round(rec.tickDue - monotonicNow())));
 }
 
-function _armSmoothTick(rec) {
+function _armSmoothTick(rec, delayMs = rec.tickMs) {
 	if (rec.ticking) {
 		// During a callback reserve the next deadline once. The burst schedules
 		// one physical timer when it yields back to I/O.
@@ -1730,7 +1730,7 @@ function _armSmoothTick(rec) {
 		rec.tickHealth.windowTicks = 0;
 		rec.tickHealth.achievedHz = null;
 	}
-	rec.tickDue = now + rec.tickMs;
+	rec.tickDue = now + delayMs;
 	_scheduleSmoothTick(rec);
 }
 
@@ -5920,7 +5920,8 @@ function _ensureSmoothCluster(smooth) {
 					rec.shadow.set(data.key, data.data);
 					rec.pendingRelay.set(data.key, { state: data.data, exclude: excludeIdentity });
 					rec.shadowDirty = true;
-					_armSmoothTick(rec);
+					// The owner has waited already, so a quiet room passes a repeat on at once.
+					_armSmoothTick(rec, known === undefined ? rec.tickMs : 0);
 					return;
 				}
 				if (event === 'remove' && data) {
