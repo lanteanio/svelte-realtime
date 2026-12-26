@@ -314,7 +314,10 @@ Set `realtime({ crdt: { reconcileIntervalMs: 10000 } })` in `vite.config.js` to 
 - Invalid values keep the adapter default.
 - Finite intervals are capped at `2147483647` ms before reaching the adapter.
 
-One process needs no extra coordination. Behind a load balancer, two people can edit the same document on different instances. Connect the CRDT coordinator from the extensions package so replicas converge. Without it, instances can overwrite each other's persisted snapshots.
+One worker needs no extra coordination. Several servers, and several worker threads of one server (`CLUSTER_WORKERS` above 1), each keep a copy of the document, and two people can edit it on different ones. Connect the CRDT coordinator from the extensions package so the copies converge.
+
+- **Several workers without it:** no document opens. The first sync answers `UNAVAILABLE`, and each worker reports [`REALTIME-ERR-DEPLOYMENT-CAPABILITY`](errors.md#realtime-err-deployment-capability) once with the reason `crdt-workers`. Each worker would otherwise save its own copy over what the others wrote.
+- **Several servers without it** are not recognized. They can overwrite each other's persisted snapshots.
 
 ```js
 // hooks.server.js (or wherever you wire the Redis bus)

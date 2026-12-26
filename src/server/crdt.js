@@ -11,6 +11,7 @@ import { erasureDone, isBeforeErasure, isErasing, lastErasure, learnDocErasure, 
 import { CALL_ONE_WAY, ON_CALL_REFUSED } from './registration.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
+import { _severalIoWorkers } from './worker-sequence.js';
 import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic, _subscribeAnswer, _denialCode } from './subscribe-gate.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
@@ -430,8 +431,19 @@ function _localAdmissionOnly(cfg) {
 
 /** @param {any} cfg @param {any} platform @param {string} name */
 function _assertClusterMount(cfg, platform, name) {
-	if (!platform?.crdt || !_localAdmissionOnly(cfg)) return;
-	const error = reportDeploymentFault('crdt-admission-store', new LiveError('UNAVAILABLE', cfg.label + ': Clustered document validation requires admissionStore'));
+	let error;
+	if (!platform?.crdt) {
+		if (!_severalIoWorkers) return;
+		// Each worker would load and save a copy of its own, and the last save
+		// would drop what the pages of the other workers wrote.
+		reportDeploymentFault('crdt-workers', new LiveError('UNAVAILABLE',
+			'live.doc(), live.map() and live.array() need platform.crdt when the server runs several I/O workers (CLUSTER_WORKERS), because each worker would keep and save a copy of its own. ' +
+			'Set platform.crdt = createCrdtCluster(redis) from svelte-adapter-uws-extensions/redis/crdt, or run one I/O worker. Until then no document opens.'));
+		error = new LiveError('UNAVAILABLE', cfg.label + ': No document coordinator is configured for several workers; the server log names the options');
+	} else {
+		if (!_localAdmissionOnly(cfg)) return;
+		error = reportDeploymentFault('crdt-admission-store', new LiveError('UNAVAILABLE', cfg.label + ': Clustered document validation requires admissionStore'));
+	}
 	if (!cfg.reported) {
 		cfg.reported = true;
 		_report(cfg, 'onError', error, { topic: name, op: 'load' });

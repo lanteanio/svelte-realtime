@@ -49,6 +49,18 @@ describe('a server with several I/O workers and nothing shared', () => {
 		}
 	});
 
+	it('opens no document, so no worker saves over the copy of another', async () => {
+		const [a, b] = await startWorkers({ ioWorkers: 2, totalWorkers: 2 }, { escape: true });
+		expect(await a.type('ann', 'from ann')).toBe('UNAVAILABLE');
+		expect(await b.type('bob', 'from bob')).toBe('UNAVAILABLE');
+		for (const worker of [a, b]) {
+			const { reports } = await worker.reports();
+			expect(reports).toHaveLength(1);
+			expect(reports[0]).toMatchObject({ event: 'deployment.capability.missing', severity: 'error', reason: 'crdt-workers' });
+			expect(reports[0].message).toContain('platform.crdt = createCrdtCluster(redis)');
+		}
+	});
+
 	it('goes on with everything else and names the option once for each', async () => {
 		const [a, b] = await startWorkers({ ioWorkers: 2, totalWorkers: 2 }, { escape: true });
 		expect(await b.call('bob', 'lobby/__data', [], { stream: true })).toMatchObject({ ok: true });
@@ -67,6 +79,7 @@ describe('a server with several I/O workers and nothing shared', () => {
 	it('counts all workers of an adapter that does not tell the I/O workers apart', async () => {
 		const [a] = await startWorkers({ totalWorkers: 3 }, { threads: 1 });
 		expect(await a.call('ann', 'shop/order', ['order-1'])).toMatchObject({ code: 'UNAVAILABLE' });
+		expect(await a.type('ann', 'line')).toBe('UNAVAILABLE');
 	});
 });
 
@@ -78,6 +91,8 @@ describe('a server whose visitors all share one worker', () => {
 	])('runs everything and reports nothing with %s', async (_name, counts) => {
 		const [only] = await startWorkers(counts, { threads: 1, roles: ['io'] });
 		for (let i = 0; i < 2; i++) expect(await only.call('ann', 'shop/order', ['order-1'])).toMatchObject({ ok: true, data: 1 });
+		expect(await only.type('ann', 'from ann')).toEqual({ ann: 'from ann' });
+		expect(await only.type('bob', 'from bob')).toEqual({ ann: 'from ann', bob: 'from bob' });
 		await useAll(only, 'ann');
 		expect(await only.reports()).toEqual({ atLoad: [], reports: [] });
 	});

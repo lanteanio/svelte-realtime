@@ -4,12 +4,18 @@
 import { expect, it } from 'vitest';
 import { startWorkers } from './helpers/unshared-state-server.js';
 
-it.skipIf(!process.env.REDIS_URL)('shares calls, lists and connections between two workers', async () => {
+it.skipIf(!process.env.REDIS_URL)('shares calls, documents, lists and connections between two workers', async () => {
 	const [a, b] = await startWorkers({ ioWorkers: 2, totalWorkers: 2 }, { redis: process.env.REDIS_URL });
 
 	expect(await a.call('ann', 'shop/order', ['order-1'])).toMatchObject({ ok: true, data: 1 });
 	expect(await b.call('bob', 'shop/order', ['order-1'])).toMatchObject({ ok: true, data: 1 });
 	expect([await a.orders(), await b.orders()]).toEqual([1, 0]);
+
+	expect(await a.type('ann', 'from ann')).toEqual({ ann: 'from ann' });
+	await b.type('bob', 'from bob');
+	for (const [worker, user] of [[a, 'ann'], [b, 'bob']]) {
+		await expect.poll(() => worker.type(user), { timeout: 5000 }).toEqual({ ann: 'from ann', bob: 'from bob' });
+	}
 
 	await a.call('ann', 'lobby/__data', [], { stream: true });
 	await b.call('bob', 'lobby/__data', [], { stream: true });

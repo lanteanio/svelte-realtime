@@ -2,6 +2,9 @@
 import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { onTestFinished } from 'vitest';
 
@@ -10,12 +13,14 @@ import { onTestFinished } from 'vitest';
  * @param {{ threads?: number, redis?: string, escape?: boolean, roles?: string[] }} [options]
  */
 export async function startWorkers(counts, { threads = 2, roles, ...options } = {}) {
-	const shared = { ...counts, ...options, keyPrefix: randomUUID() + ':' };
+	const directory = mkdtempSync(join(tmpdir(), 'unshared-state-'));
+	const shared = { ...counts, ...options, keyPrefix: randomUUID() + ':', saved: join(directory, 'page') };
 	const server = fork(fileURLToPath(new URL('./unshared-state-primary.mjs', import.meta.url)), { serialization: 'advanced' });
 	const exited = once(server, 'exit');
 	onTestFinished(async () => {
 		server.kill('SIGKILL');
 		await exited;
+		rmSync(directory, { recursive: true, force: true });
 	});
 	const waiting = new Map();
 	exited.then(([code, signal]) => { for (const { reject } of waiting.values()) reject(new Error('The server ended: ' + (code ?? signal))); });
@@ -37,6 +42,7 @@ export async function startWorkers(counts, { threads = 2, roles, ...options } = 
 		};
 		return {
 			call: (user, rpc, args, extra) => ask('call', { user, rpc, args, ...extra }),
+			type: (user, line) => ask('type', { user, line }),
 			orders: () => ask('orders'),
 			reports: () => ask('reports')
 		};

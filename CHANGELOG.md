@@ -26,6 +26,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** `createIdempotencyStore` comes from the extensions, `workerIdempotencyStore` from `svelte-realtime/server`.
   - **Compatibility:** Without the option these calls answer `UNAVAILABLE`. Nothing changes with one I/O worker, with a `store` or for calls without a key.
   - **Detail:** [Several workers](docs/idempotency.md#several-workers-or-servers).
+- **Breaking: shared documents on several worker threads.** With `CLUSTER_WORKERS` above 1, `live.doc`, `live.map` and `live.array` open only with `platform.crdt`, because each worker kept a copy of its own and the last one saved replaced what the others had written.
+  - **Affects:** Applications on a 0.6 prerelease with `CLUSTER_WORKERS` above 1 and shared documents.
+  - **Action:** Set `platform.crdt = createCrdtCluster(redis)`, or run one I/O worker.
+  - **Requires:** `createCrdtCluster` comes from the extensions.
+  - **Compatibility:** Without it the documents answer `UNAVAILABLE`. Nothing changes with one I/O worker or with `platform.crdt`.
+  - **Detail:** [Running across a cluster](docs/shared-documents.md#running-across-a-cluster).
 - **Breaking: room hosts on several worker threads.** With `CLUSTER_WORKERS` above 1, a room with `owner: true` has a host only with `platform.redis`, because each worker named a host of its own.
   - **Affects:** Applications with `CLUSTER_WORKERS` above 1 and rooms with `owner: true`.
   - **Action:** Set `platform.redis`, or run one I/O worker.
@@ -519,6 +525,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Kit 2 builds that select their SSR inputs late now include the live registry so a cold WebSocket RPC finds its handler.
 - Busy streams compact compatible updates while waiting for a subscribe answer. If recovery exhausts three retries, the stream reports `OVERLOADED` and retains its last accepted state.
 - With several worker threads (`CLUSTER_WORKERS`), every publish reaches the pages of all workers without an option, as in 0.5. In earlier prereleases a plain `ctx.publish` was refused after the handler had saved its data, or it ended the worker. Without a bus the workers cannot carry sequence numbers: a page that was offline then loads its `replay` or `delta.fromSeq` stream again, and each worker logs `publish.sequence.unrelayed` once. `{ seq: false }` is no longer needed. If two workers change the same value at the same moment, a page can keep the older one unless the stream has `rowVersion`; each worker logs `publish.order.unrelayed` once when it has such a stream. See [publishing with several workers](docs/clustering.md#publishing).
+- With several worker threads (`CLUSTER_WORKERS`), `live.doc`, `live.map` and `live.array` no longer lose edits: without `platform.crdt` no document opens, and the server log names the option. Each worker kept a copy of its own, so people on different workers saw different documents, and the last copy saved replaced the others. See [running across a cluster](docs/shared-documents.md#running-across-a-cluster).
 - Guard-based circuit breakers keep caller refusals and peer timeouts neutral. Unexpected throws, service and internal failures, execution timeouts and the RPC deadline still count.
 - Room presence, ownership and directory keys honor the extensions Redis client prefix when you pass that client as `platform.redis`. Raw clients keep their existing key behavior.
 - Local observers and room enumeration filters receive the original publish data when a cluster bus provides `resolvePublishData`. The adapter keeps the same serialization behavior.

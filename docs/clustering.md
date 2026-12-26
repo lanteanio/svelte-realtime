@@ -31,6 +31,7 @@ Which worker a visitor reaches is chance, and a visitor who reconnects can reach
 |---|---|---|
 | [`live.lock`](concurrency.md#several-workers-or-servers) | Calls with a key are refused | `lock: createDistributedLock(redis)` |
 | [`live.idempotent`](idempotency.md#several-workers-or-servers), also for calls from the [offline queue](offline-queue.md) | Calls with a key are refused | `store: createIdempotencyStore(redis)` |
+| [`live.doc`, `live.map`, `live.array`](shared-documents.md#running-across-a-cluster) | No document opens | `platform.crdt = createCrdtCluster(redis)` |
 | [Room hosts](rooms.md#room-ownership-owner-true) (`owner: true`) | No room has a host, and `ownerOnly` actions answer `FORBIDDEN` | `platform.redis` |
 
 **Goes on with what one worker knows.** Each worker logs [`deployment.workers.unshared`](errors.md#diagnostic-deployment.workers.unshared) once for each of these when it is first used:

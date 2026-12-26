@@ -3,11 +3,13 @@
 // each connection of a user what to call. With `redis` every feature has the
 // option that shares its state.
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { parentPort, workerData } from 'node:worker_threads';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import * as Y from 'yjs';
 import { __register, configureAlarm, live, realtime, setOperationalEventSink, workerIdempotencyStore } from '../../src/server.js';
 
-const { redis: url, keyPrefix, escape } = workerData;
+const { redis: url, keyPrefix, saved, escape } = workerData;
 const reports = [];
 setOperationalEventSink((record) => {
 	if (record.event !== 'deployment.capability.missing' && record.event !== 'deployment.workers.unshared') return;
@@ -18,6 +20,7 @@ const shared = url && await connectRedis();
 async function connectRedis() {
 	const { createRedisClient } = await import('svelte-adapter-uws-extensions/redis');
 	const { createAlarmStore } = await import('svelte-adapter-uws-extensions/redis/alarm-store');
+	const { createCrdtCluster } = await import('svelte-adapter-uws-extensions/redis/crdt');
 	const { createIdempotencyStore } = await import('svelte-adapter-uws-extensions/redis/idempotency');
 	const { createConnectionRegistry } = await import('svelte-adapter-uws-extensions/redis/registry');
 	const { createTopicBroadcast } = await import('svelte-adapter-uws-extensions/redis/topic-broadcast');
@@ -27,7 +30,7 @@ async function connectRedis() {
 	configureAlarm({ store: createAlarmStore(redis) });
 	return {
 		registry, store: createIdempotencyStore(redis),
-		platform: { redis, topicBroadcast: createTopicBroadcast(redis) }
+		platform: { redis, crdt: createCrdtCluster(redis), topicBroadcast: createTopicBroadcast(redis) }
 	};
 }
 
@@ -35,6 +38,17 @@ let orders = 0;
 const store = shared ? shared.store : escape ? workerIdempotencyStore : undefined;
 __register('shop/order', live.idempotent({ keyFrom: (_ctx, id) => id, ...(store ? { store } : {}) }, async () => ++orders), 'shop');
 const atLoad = reports.map((report) => report.reason);
+
+const page = live.doc({
+	topic: 'page', guard: () => true, debounceWait: 60_000, debounceMaxWait: 60_000,
+	persist: {
+		load: async () => existsSync(saved) ? new Uint8Array(readFileSync(saved)) : null,
+		store: async (_topic, bytes) => writeFileSync(saved, bytes)
+	}
+});
+__register('page/page/__doc/sync', page.__docSync, 'page');
+__register('page/page/__doc/update', page.__docUpdate, 'page');
+__register('page/page/__doc/close', page.__docClose, 'page');
 
 const lobby = live.room({ topic: () => 'lobby', init: async () => [], presence: (ctx) => ({ name: ctx.user.user_id }) });
 __register('lobby/__data', lobby.__dataStream, 'lobby');
@@ -84,6 +98,19 @@ const commands = {
 		ws.send(JSON.stringify({ rpc, id, args, ...extra }));
 		const { ok, data, code } = /** @type {any} */ (await reply);
 		return { ok, data, code };
+	},
+	/** Open the document, type a line under a key of the user and return what the page has. */
+	async type({ user, line }) {
+		const doc = new Y.Doc();
+		const opened = await commands.call({ user, rpc: 'page/page/__doc/sync', args: [Array.from(Y.encodeStateVector(doc)), 1] });
+		if (!opened.ok) return opened.code;
+		Y.applyUpdate(doc, new Uint8Array(Buffer.from(opened.data.diff, 'base64')));
+		if (line) {
+			const before = Y.encodeStateVector(doc);
+			doc.getMap('lines').set(user, line);
+			await commands.call({ user, rpc: 'page/page/__doc/update', args: [Array.from(Y.encodeStateAsUpdate(doc, before)), 1] });
+		}
+		return doc.getMap('lines').toJSON();
 	},
 	async orders() { return orders; },
 	async reports() { return { atLoad, reports }; }
