@@ -20,7 +20,10 @@ export function readCompatibility(directory = root) {
 	const native = [ADAPTER + '/node_modules/' + NATIVE, NATIVE]
 		.find((name) => existsSync(resolve(directory, 'node_modules', name, 'package.json')));
 	const { packages } = read('package-lock.json');
-	const guides = ['README.md', 'MIGRATION.md', ...readdirSync(resolve(directory, 'docs')).filter((file) => file.endsWith('.md')).map((file) => 'docs/' + file)];
+	// The fixture apps install the adapter from their own lockfiles, with the same
+	// archive. A test that is running keeps its peer-compat- folders beside them.
+	const pinning = ['README.md', 'MIGRATION.md', ...readdirSync(resolve(directory, 'docs')).filter((file) => file.endsWith('.md')).map((file) => 'docs/' + file),
+		...readdirSync(resolve(directory, 'test/fixtures')).filter((name) => !name.startsWith('peer-compat-')).map((name) => 'test/fixtures/' + name + '/package.json').filter((file) => existsSync(resolve(directory, file)))];
 	return {
 		pkg: read('package.json'),
 		lockedAdapter: packages['node_modules/' + ADAPTER],
@@ -31,8 +34,8 @@ export function readCompatibility(directory = root) {
 		installedNative: native && installed(native).version,
 		protocol: read('node_modules/' + ADAPTER + '/protocol.schema.json'),
 		framework: { [KIT]: installed(KIT).version, svelte: installed('svelte').version },
-		// Every upstream archive or tag that a guide tells somebody to install.
-		guideArchives: guides.flatMap((file) => [...readFileSync(resolve(directory, file), 'utf8').matchAll(ARCHIVE)]
+		// Every upstream archive or tag that a guide or a fixture app installs.
+		pinnedArchives: pinning.flatMap((file) => [...readFileSync(resolve(directory, file), 'utf8').matchAll(ARCHIVE)]
 			.map((match) => ({ file, version: match[1] })))
 	};
 }
@@ -47,7 +50,7 @@ function nativeVersion(adapter) {
 }
 
 export function checkCompatibility(facts = readCompatibility(), specs = cli) {
-	const { pkg, lockedAdapter, lockedExtensions, lockedNative, adapter, extensions, installedNative, protocol, framework, guideArchives } = facts;
+	const { pkg, lockedAdapter, lockedExtensions, lockedNative, adapter, extensions, installedNative, protocol, framework, pinnedArchives } = facts;
 	const errors = [];
 	function accepts(label, version, range) {
 		if (!range || !semver.satisfies(version, range)) errors.push(label + ' ' + range + ' does not admit ' + version);
@@ -100,7 +103,7 @@ export function checkCompatibility(facts = readCompatibility(), specs = cli) {
 	for (const [key, spec] of Object.entries(expected)) {
 		if (specs[key] !== spec) errors.push('CLI ' + key + ' must install ' + spec + ', found ' + specs[key]);
 	}
-	for (const { file, version } of guideArchives) {
+	for (const { file, version } of pinnedArchives) {
 		if (version !== native) errors.push(file + ' installs uWebSockets.js ' + version + ', the locked adapter needs ' + native);
 	}
 	if (errors.length) throw new Error(errors.join('\n'));
@@ -109,7 +112,7 @@ export function checkCompatibility(facts = readCompatibility(), specs = cli) {
 if (isScriptEntry(import.meta.url)) {
 	try {
 		checkCompatibility();
-		console.log('check-compatibility: installed packages and the installs of the CLI and the guides verified');
+		console.log('check-compatibility: installed packages and the installs of the CLI, the guides and the fixtures verified');
 	} catch (error) {
 		console.error(error.message);
 		process.exitCode = 1;
