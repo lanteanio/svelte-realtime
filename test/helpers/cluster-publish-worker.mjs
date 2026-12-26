@@ -66,6 +66,18 @@ const forms = {
 	exported: await sent('exported', () => { publish('count', 'set', 1); })
 };
 const plainFrames = frames[0];
+// A message hook that only calls handleRpc: nothing has activated the platform.
+const bare = strictPlatform();
+const connection = Object.create(bare);
+const unwrapped = {
+	first: await sent('bareFirst', ctx => ctx.publish('count', 'set', 1), connection),
+	list: await sent('bareList', ctx => ctx.batch([{ topic: 'count', event: 'set', data: 1 }]), connection),
+	batched: await sent('bareBatched', ctx => ctx.publishBatched([{ topic: 'count', event: 'set', data: 1 }]), connection),
+	platform: await sent('barePlatform', ctx => ctx.platform.publish('count', 'set', 1), connection),
+	nextConnection: await sent('bareNext', ctx => ctx.publish('count', 'set', 1), Object.create(bare))
+};
+_activateDerived(bare);
+unwrapped.activatedLater = await sent('bareLater', ctx => ctx.publish('count', 'set', 1), connection);
 const reportsOfPlain = reports.slice();
 const explicit = [];
 const reportsOfCounter = [];
@@ -127,4 +139,4 @@ setBus({ wrap: inner => Object.create(inner, {
 const busNumbers = { frames: (await sent('bus', ctx => ctx.publish('count', 'set', 1))).frames, toBus: toBus.slice() };
 const withBus = await withStore();
 
-parentPort.postMessage({ forms, plainFrames, explicit, oversized, reportsOfPlain, reportsOfCounter, reports, alone, withBus, busNumbers, ordering });
+parentPort.postMessage({ forms, unwrapped, plainFrames, explicit, oversized, reportsOfPlain, reportsOfCounter, reports, alone, withBus, busNumbers, ordering });

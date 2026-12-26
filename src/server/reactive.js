@@ -35,7 +35,7 @@ import { _derivedScope, _matchesDerivedScope } from './derived-topic.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { hasPlatformCapability, NOTIFY_COALESCED } from './platform-contract.js';
 import { _report } from './reporter.js';
-import { _relayingPublish } from './worker-sequence.js';
+import { _multiWorker, _relayingPublish } from './worker-sequence.js';
 
 // Seam: the cron leader gate lives in server.js (configureCron). The webhook
 // fan-out in fireWatchers consults it through this getter, injected at init.
@@ -631,6 +631,26 @@ export function _ensureWrap(platform, ws, failClosed = false) {
 	if (target !== platform) _activatedPlatforms.add(platform);
 	_wrapPlatformPublish(target);
 	return true;
+}
+
+/** Platforms whose publish methods `_relayUnwrapped` replaced. */
+const _relaying = new WeakSet();
+
+/**
+ * With several workers, let a platform that only `handleRpc` sees publish
+ * without a number. The full wrap comes from `init`, `message` or
+ * `setCronPlatform` and may still be installed on top.
+ * @param {any} platform
+ */
+export function _relayUnwrapped(platform) {
+	if (!_multiWorker || !platform || _activatedPlatforms.has(platform) || !hasPlatformCapability(platform, 'publish')) return;
+	const target = _resolveWrapTarget(platform);
+	if (_activatedPlatforms.has(target) || _relaying.has(target)) return;
+	_relaying.add(target);
+	target.publish = _relayingPublish(target.publish.bind(target));
+	for (const name of ['publishBatched', 'batch']) {
+		if (hasPlatformCapability(target, name)) target[name] = _relayingPublish(target[name].bind(target), true);
+	}
 }
 
 /**

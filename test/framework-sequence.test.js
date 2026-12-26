@@ -50,6 +50,9 @@ describe('framework frames on a multi-worker adapter', () => {
 				const values = form === 'plain' ? [1, 2] : [form === 'transformed' ? 2 : 1];
 				expect(frames, form).toEqual(values.map(value => [value, options]));
 			}
+			for (const [form, { ok, frames }] of Object.entries(workers.unwrapped)) {
+				expect([ok, frames], 'without init: ' + form).toEqual([true, [[1, options]]]);
+			}
 			// Two events of one turn share a frame.
 			expect(workers.plainFrames).toBe(2);
 			expect(workers.reportsOfPlain).toEqual([]);
