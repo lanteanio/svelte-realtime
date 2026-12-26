@@ -17,7 +17,6 @@ import { _validateScope, _sharedTopic, _assertLogicalSharedTopic, _SHARED_TOPIC_
 import { LiveError } from './live-error.js';
 import { _assertPlainOption } from './plain-value.js';
 import { _checkOptionNames } from './option-names.js';
-import { ORDERED } from './worker-sequence.js';
 
 // Seam: the flag cell/watcher, window-spec validator, and scoped-loader
 // helpers stay in server.js (shared with live.stream and live.room); the
@@ -139,7 +138,7 @@ export const _flagRegister = function flag(topic, initialValue, options) {
 	// to opt out (single-process apps lose nothing - the cached value is
 	// authoritative in one process).
 	/** @type {any} */
-	const streamOpts = isShared ? { merge: 'set', scope: 'shared', [ORDERED]: true } : { merge: 'set', [ORDERED]: true };
+	const streamOpts = isShared ? { merge: 'set', scope: 'shared' } : { merge: 'set' };
 	let implicitReplay = false;
 	if (options && options.replay === false) {
 		// opt out: leave replay unset

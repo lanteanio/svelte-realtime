@@ -7,7 +7,7 @@ import {
 	_prepareHmr, _restoreHmr, live, publish, realtime, setCronPlatform
 } from '../src/server.js';
 import { _getCtxHelpers, _publishTransformedAndRedacted } from '../src/server/ctx.js';
-import { _isLazyResolved, _resetLazy, _resolveAllLazy } from '../src/server/lazy.js';
+import { _afterInit, _isLazyResolved, _resetLazy, _resolveAllLazy } from '../src/server/lazy.js';
 import { _debouncePublish, _throttlePublish } from '../src/server/publish-helpers.js';
 import { MOCK_PLATFORM_CONTRACT, mockPlatform } from './helpers/mock-platform.js';
 
@@ -50,6 +50,18 @@ it.each(Object.entries(WAYS))('sends what init publishes by %s once the file is 
 	await expect.poll(() => sent(platform)).toEqual([{ id: 1 }, { id: 2 }]);
 	platform.publish(topic, 'created', row(3));
 	expect(sent(platform).at(-1)).toEqual({ id: 3 });
+});
+
+it('keeps an event without a value in its place', async () => {
+	const platform = mockPlatform();
+	__registerStreamPolicy(members('members-order'), true);
+	await __holdForInit(async () => {
+		_activateDerived(platform);
+		for (const data of ['busy', null, 'open', undefined]) platform.publish('status', 'set', data);
+		platform.batch([{ topic: 'status', event: 'set', data: null }]);
+		platform.topic('status').set(null);
+	})();
+	expect(platform.published.map(({ data }) => data)).toEqual(['busy', null, 'open', undefined, null, null]);
 });
 
 it('keeps the rows as they were published', async () => {
@@ -99,6 +111,47 @@ it('starts the bus after the files, and sends what waited through it', async () 
 	expect(sent(platform)).toEqual([{ id: 1 }]);
 });
 
+it('loads the files after an init that takes long, whatever else waits for them', async () => {
+	vi.useFakeTimers();
+	const platform = mockPlatform(), load = members('members-slow');
+	let isReady = false, finish;
+	__registerStreamPolicy(async () => { if (!isReady) throw new Error('No client'); await load(); }, true, 'src/live/members.js');
+	const running = __holdForInit(async () => {
+		setCronPlatform(platform);
+		platform.publish('members-slow', 'created', row(1));
+		await new Promise((done) => { finish = done; });
+		isReady = true;
+	})();
+	// A cron job or a poll of the server itself.
+	const work = _afterInit(_resolveAllLazy);
+	await vi.advanceTimersByTimeAsync(120_000);
+	platform.publish('members-slow', 'created', row(2));
+	expect(sent(platform)).toEqual([]);
+	finish();
+	await running;
+	await work;
+	expect(load).toHaveBeenCalledOnce();
+	expect(sent(platform)).toEqual([{ id: 1 }, { id: 2 }]);
+});
+
+it.each([['a call after 30 seconds', 31_000, true], ['nobody after 5 minutes', 301_000, false]])('serves with an init that never ends: %s', async (_, ms, hasCall) => {
+	vi.useFakeTimers();
+	const order = [], platform = mockPlatform(), topic = 'members-never-' + ms;
+	const hooks = realtime({ platformContract: MOCK_PLATFORM_CONTRACT, bus: { wrap: (inner) => inner, activate: async () => { order.push('bus'); }, deactivate: async () => {} } });
+	__registerStreamPolicy(members(topic), true, 'src/live/members.js');
+	__holdForInit(async (ctx) => { await hooks.init(ctx); await new Promise(() => {}); })({ platform }).catch((failure) => order.push(failure.message));
+	platform.publish(topic, 'created', row(1));
+	await vi.advanceTimersByTimeAsync(ms);
+	if (hasCall) {
+		expect(sent(platform)).toEqual([]);
+		await _resolveAllLazy();
+	}
+	for (let i = 0; i < 20 && sent(platform).length === 0; i++) await vi.advanceTimersByTimeAsync(0);
+	expect(order).toEqual(['bus']);
+	expect(sent(platform)).toEqual([{ id: 1 }]);
+	expect(_isLazyResolved()).toBe(hasCall);
+});
+
 it('goes on after 30 seconds, and an init that ends later still fails with the file', async () => {
 	vi.useFakeTimers();
 	const platform = mockPlatform();
@@ -109,7 +162,7 @@ it('goes on after 30 seconds, and an init that ends later still fails with the f
 	await vi.advanceTimersByTimeAsync(30_000);
 	await call;
 	finish();
-	await expect(running).rejects.toThrow('src/live/members.js did not load');
+	await expect(running).rejects.toThrow(/src\/live\/members\.js did not load: No client\n.*A call loaded it 30 seconds after the start/);
 });
 
 it('lets init call a live function without loading the files', async () => {

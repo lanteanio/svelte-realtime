@@ -24,7 +24,7 @@ export function _reportUnrelayedSequence() {
 	emitOperationalEvent({
 		source: 'svelte-realtime', component: 'server.publish', event: 'publish.sequence.unrelayed',
 		severity: 'warn', dataClass: 'operational',
-		message: 'The relay between worker threads cannot carry the number of an event. Every page gets the event without it, and loads its stream again after a reconnect. Set realtime({ bus }) and give each event a number of your own, or use a replay store that all workers share.'
+		message: 'The relay between worker threads cannot carry the number of an event. Every page gets the event without it, and loads its stream again after a reconnect. Numbers need realtime({ bus }), and with it either a number of your own for each event or a replay store that all workers share.'
 	});
 }
 
@@ -45,7 +45,7 @@ export function _reportUnorderedStream(merge, options) {
 	emitOperationalEvent({
 		source: 'svelte-realtime', component: 'server.publish', event: 'publish.order.unrelayed',
 		severity: 'warn', dataClass: 'operational',
-		message: 'If two workers change the same value at the same moment, a page can keep the older one until it loads the stream again. This server has a stream with merge set, or with merge crud and no rowVersion, where that can happen.',
+		message: 'If two workers change the same value at the same moment, a page can keep the older one until it loads the stream again. This server has a stream with merge set, such as a live.flag, or with merge crud and no rowVersion, where that can happen.',
 		attributes: { merge }
 	});
 }

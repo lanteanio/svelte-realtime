@@ -340,6 +340,11 @@ Authorize the base topic and both logical cell topics in the subscription hook, 
 - Sync and explicit camera placement wait for all grants. A refusal rolls back new subscriptions.
 - While following a moving entity, the server drops distant cells immediately. It keeps granted cells within the hysteresis margin and retries missing grants on subsequent movement.
 
+A cell topic carries changes only:
+
+- A viewer who comes near does not see an entity that stands still until it changes again. Set `sleepKey`, with a key for everything that rests: the server then sends the resting entities of a cell the viewer enters. `perViewer: true` sends them too.
+- An entity in a cell the viewer has left stays at its last place on the page. Draw only what is inside the camera or the radius of `interest`.
+
 ## Spectators
 
 For a pure spectator, set `interest.observer: (identity, topic) => roomRoles.get(topic)?.get(identity) === 'spectator'` alongside `cells: true`. Use the normalized identity and resolved wire topic (including `@t/<tenant>/` when scoped). Use the same synchronous lookup on every worker. A throw or non-boolean result rejects sync with `UNAVAILABLE`.

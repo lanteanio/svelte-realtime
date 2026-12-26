@@ -25,9 +25,9 @@ async function _handleInboundWebhook(req, config, topic) {
 	} catch {
 		return { status: 400, body: 'Verification failed' };
 	}
-	// A failed check in the form of a value. '' is one as well:
-	// headers['x-signature'] && check(...) answers with the empty header.
-	if (event === false || event === null || event === undefined || event === '') {
+	// A failed check in the form of a value. An empty header makes a chain such as
+	// headers['x-signature'] && check(...) answer '', and with ?.length 0.
+	if (!event) {
 		if (event === undefined && !_reportedSilentVerify.has(config)) {
 			_reportedSilentVerify.add(config);
 			emitOperationalEvent({
@@ -308,6 +308,8 @@ const _REPLAY_DEFAULT_LIMIT = 100;
 const _REPLAY_MAX_LIMIT = 1000;
 const _REPLAY_MAX_INITIATOR = 128;
 
+const _REPLAY_OPTIONS = ['topic', 'ids', 'dryRun', 'limit', 'initiator'];
+
 /** @param {string} message @returns {never} */
 function _invalidReplay(message) {
 	throw new LiveError('INVALID_REQUEST', 'replayDeadLetter: ' + message);
@@ -323,13 +325,24 @@ function _invalidReplay(message) {
  * store's list order. Replayed records leave the queue, so calling again
  * continues with the records that remain; records that failed or whose webhook
  * is gone stay at the front of that order. `ids` names records explicitly (at
- * most 1000). Each call emits a `webhook.dead-letter.replayed` operational
+ * most 1000), and an empty list names none. An argument, name or value that is
+ * not one of these is refused, because the call would send more than was meant.
+ * Each call emits a `webhook.dead-letter.replayed` operational
  * event with its `initiator` (default 'api') and counts.
  *
  * @param {{ topic?: string, ids?: string[], dryRun?: boolean, limit?: number, initiator?: string }} [opts]
  * @returns {Promise<{ dryRun: boolean, total: number, replayed: number, removed: number, results: Array<{ id: string, ok: boolean, status: string, error?: string }> }>}
  */
 export async function replayDeadLetter(opts = {}) {
+	const proto = opts !== null && typeof opts === 'object' ? Object.getPrototypeOf(opts) : undefined;
+	if (proto === undefined || (proto !== null && Object.getPrototypeOf(proto) !== null)) {
+		_invalidReplay('pass an object such as { topic, ids, dryRun: true }');
+	}
+	for (const name of Object.keys(opts)) {
+		if (!_REPLAY_OPTIONS.includes(name)) _invalidReplay('unknown option ' + JSON.stringify(name) + ', use ' + _REPLAY_OPTIONS.join(', '));
+	}
+	if (opts.dryRun !== undefined && typeof opts.dryRun !== 'boolean') _invalidReplay('dryRun must be true or false');
+	if (opts.topic !== undefined && typeof opts.topic !== 'string') _invalidReplay('topic must be a string');
 	const dryRun = opts.dryRun === true;
 	const limit = opts.limit === undefined ? _REPLAY_DEFAULT_LIMIT : opts.limit;
 	if (!Number.isInteger(limit) || limit < 1 || limit > _REPLAY_MAX_LIMIT) {
@@ -341,7 +354,7 @@ export async function replayDeadLetter(opts = {}) {
 			_invalidReplay('ids must be an array of non-empty strings');
 		}
 		if (opts.ids.length > _REPLAY_MAX_LIMIT) _invalidReplay('ids may name at most ' + _REPLAY_MAX_LIMIT + ' records per call');
-		if (opts.ids.length) ids = opts.ids;
+		ids = opts.ids;
 	}
 	const initiator = opts.initiator === undefined ? 'api' : opts.initiator;
 	if (typeof initiator !== 'string' || initiator.length === 0 || initiator.length > _REPLAY_MAX_INITIATOR) {

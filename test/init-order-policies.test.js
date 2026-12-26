@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { execFileSync, removeFixture } from './process-fixtures.js';
@@ -169,6 +169,24 @@ function check(root, orders) {
 
 describe('own setup', () => {
 	withApp({ 'src/hooks.ws.js': INIT }, (root) => check(root, Object.keys(ORDERS)));
+});
+
+describe('the hooks file that the guide for rooms prints', () => {
+	const guide = readFileSync('docs/rooms.md', 'utf8').replaceAll('\r\n', '\n');
+	const printed = guide.split('```js\n').map((block) => block.split('```')[0]).find((block) => block.includes('} = board.hooks;'));
+	withApp({
+		'src/hooks.ws.js': printed,
+		'src/live/collab.js': "import { live } from 'svelte-realtime/server';\nexport const board = live.room({ topic: (ctx, id) => 'board:' + id, init: async () => [{ id: 1 }] });\n",
+		'src/live/members.js': APP['src/live/members.js'].replace('const rows = globalThis.db.rows;', 'const rows = () => [{ id: 1, email: 1 }];')
+	}, (root) => {
+		it.each(['build', 'dev'])('%s', async (mode) => {
+			await withServer(root(), 'none', mode, async (app) => {
+				await app.connect();
+				if (mode === 'dev') await app.page();
+				expect(await app.call('members/list', true)).toEqual([{ id: 1 }]);
+			});
+		}, 60_000);
+	});
 });
 
 describe('own setup in another file that hooks.ws passes on', () => {
