@@ -52,6 +52,18 @@ it.each(Object.entries(WAYS))('sends what init publishes by %s once the file is 
 	expect(sent(platform).at(-1)).toEqual({ id: 3 });
 });
 
+it('keeps an event without a value in its place', async () => {
+	const platform = mockPlatform();
+	__registerStreamPolicy(members('members-order'), true);
+	await __holdForInit(async () => {
+		_activateDerived(platform);
+		for (const data of ['busy', null, 'open', undefined]) platform.publish('status', 'set', data);
+		platform.batch([{ topic: 'status', event: 'set', data: null }]);
+		platform.topic('status').set(null);
+	})();
+	expect(platform.published.map(({ data }) => data)).toEqual(['busy', null, 'open', undefined, null, null]);
+});
+
 it('keeps the rows as they were published', async () => {
 	const platform = mockPlatform();
 	__registerStreamPolicy(members('members-copy'), true);

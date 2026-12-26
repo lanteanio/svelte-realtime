@@ -450,7 +450,11 @@ export function _projectEvent(topic, event, data, deferred = true, ownedOutput =
 
 /** Whether a publish of the application carries a row a stream may project. */
 const _carriesRow = (/** @type {any} */ topic, /** @type {any} */ event, /** @type {any} */ data) =>
-	data != null && typeof topic === 'string' && !topic.startsWith('__') && !(typeof event === 'string' && event.startsWith('__'));
+	data != null && _isOwnEvent(topic, event);
+
+/** Whether the application publishes it, not the framework. One without a value still has its place in the order. */
+const _isOwnEvent = (/** @type {any} */ topic, /** @type {any} */ event) =>
+	typeof topic === 'string' && !topic.startsWith('__') && !(typeof event === 'string' && event.startsWith('__'));
 
 /**
  * What an application hands to `platform.publish` itself, after the stream's
@@ -554,7 +558,7 @@ export function _projectBusWrapper(platform) {
 const _projectingTopic = (scope) => _withEntry((/** @type {string} */ name) => {
 	const target = scope(name), scoped = Object.create(target);
 	const send = (/** @type {string} */ event, /** @type {any} */ data, /** @type {(wire: any) => any} */ pass) => {
-		if (heldPublishes !== null && _carriesRow(name, event, data)) return _wait(name, data, copy => send(event, copy, pass));
+		if (heldPublishes !== null && _isOwnEvent(name, event)) return _wait(name, data, copy => send(event, copy, pass));
 		const wire = _projectDirect(name, event, data);
 		if (wire === REDACT_DROP) return false;
 		return _handOver([{ topic: name, event, data: wire }], () => pass(wire));
@@ -575,7 +579,7 @@ export function _projecting(send, last = false) {
 	const { name } = send;
 	const publish = { [name]: (/** @type {string} */ topic, /** @type {string} */ event, /** @type {any} */ data, /** @type {any} */ options) => {
 		if (_hasTransforms() || _hasRedactors()) {
-			if (heldPublishes !== null && _carriesRow(topic, event, data)) {
+			if (heldPublishes !== null && _isOwnEvent(topic, event)) {
 				return _wait(topic, data instanceof HeldRow ? data.row : data, copy => publish(topic, event, copy, options));
 			}
 			const wire = _projectDirect(topic, event, data);
@@ -597,7 +601,7 @@ export function _projectingBatch(send, last = false, receives = false) {
 	const { name } = send;
 	const publish = { [name]: (/** @type {any} */ messages, /** @type {any} */ options) => {
 		const received = receives && _isReceivedBatch(messages);
-		if (heldPublishes !== null && !received && _carriesRows(messages)) return _wait(messages[0]?.topic, messages, copy => publish(copy, options));
+		if (heldPublishes !== null && !received && _hasOwnEvents(messages)) return _wait(messages[0]?.topic, messages, copy => publish(copy, options));
 		const list = received ? messages : _projectDirectBatch(messages);
 		return last && _open !== null ? _apart(() => send(list, options)) : send(list, options);
 	} }[name];
@@ -614,7 +618,7 @@ export function _projectingList(send, last = false) {
 		(last && _open !== null ? _apart(() => send(list, options)) : send(list, options));
 	const { name } = send;
 	const publish = { [name]: (/** @type {any} */ messages, /** @type {any} */ options) => {
-		if (heldPublishes !== null && _carriesRows(messages)) {
+		if (heldPublishes !== null && _hasOwnEvents(messages)) {
 			_wait(messages[0]?.topic, messages, copy => publish(copy, options));
 			return messages.map(() => true);
 		}
@@ -749,7 +753,7 @@ export function _holdForPolicies(load, isBroken = false) {
 }
 
 /** @param {any} messages */
-const _carriesRows = (messages) => _isArray(messages) && messages.some((entry) => entry != null && _carriesRow(entry.topic, entry.event, entry.data));
+const _hasOwnEvents = (messages) => _isArray(messages) && messages.some((entry) => entry != null && _isOwnEvent(entry.topic, entry.event));
 
 /** Hold a publish, and load what it waits for if nothing else does. @type {typeof _holdPublish} */
 export function _wait(topic, data, send) {
