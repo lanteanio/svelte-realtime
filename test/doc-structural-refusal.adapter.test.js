@@ -681,15 +681,16 @@ describe('live.doc structural refusals on real server and client', () => {
 		['admissionStore', { admissionStore: { load: async () => ({ revision: 'r1', complete: true, updates: [costly] }), commit: async () => false } }]
 	])('opens a document that takes long to build once its limit is raised (%s)', async (_label, stored) => {
 		const closed = await mountDoc(declare(stored), 'doc', false);
-		await until(() => closed.view.lastRefusal !== null, 'the view to learn why', 20000);
+		// CI measures coverage in one of its runs, which makes this four times as slow.
+		await until(() => closed.view.lastRefusal !== null, 'the view to learn why', 60000);
 		expect(closed.view.lastRefusal).toMatchObject({ code: 'UPDATE_TOO_COMPLEX', message: 'Stored document takes too long to build', params: { limit: 4194304 } });
 		await sleep(1300);
 		expect(closed.synced()).toBe(1);
 
 		const { view } = await mountDoc(declare({ ...stored, maxSamePositionInserts: 512 }), 'doc', false);
-		await until(() => view.synced, 'the document to open', 20000);
+		await until(() => view.synced, 'the document to open', 60000);
 		expect(view.text('a').value).toHaveLength(2061);
-	}, 60000);
+	}, 150000);
 
 	it('refuses a maxSamePositionInserts that is no count, and one that the adapter does not know', async () => {
 		for (const maxSamePositionInserts of [0, -1, 1.5, NaN, '512', null]) {

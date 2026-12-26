@@ -39,7 +39,7 @@ async function loadDocRunes() {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function until(check, what, timeoutMs = 8000) {
+async function until(check, what, timeoutMs = 20000) {
 	const end = Date.now() + timeoutMs;
 	while (!check()) {
 		if (Date.now() >= end) throw new Error('Timed out waiting for ' + what);
@@ -175,7 +175,8 @@ async function openRawSocket() {
 	};
 }
 
-describe('large shared document sync', () => {
+// CI measures coverage in one of its runs, which makes a large document six times as slow.
+describe('large shared document sync', { timeout: 60000 }, () => {
 	it('opens a 900 KiB document in parts with every frame below 1 MiB and frees the snapshot', async () => {
 		const built = buildMapSnapshot(900 * 1024);
 		expect(built.snapshot.byteLength).toBeGreaterThanOrEqual(900 * 1024 - 64);
