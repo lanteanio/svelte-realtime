@@ -1631,15 +1631,17 @@ async function _executeBatch(ws, msg, platform, options) {
 	let streamTracks;
 	/** @type {number[]} Entries that are done and not answered yet */
 	let ready = [];
+	let inOrder = true;
 	let left = batch.length;
 	let scheduled = false;
 
 	// Each entry is answered when it is done, so none waits for a slower one.
 	// What is done in the same turn of the event loop leaves together.
 	const flush = () => {
-		const indexes = ready.sort((a, b) => a - b);
+		if (ready.length === 0) return;
+		const indexes = inOrder ? ready : ready.sort((a, b) => a - b);
 		ready = [];
-		if (indexes.length === 0) return;
+		inOrder = true;
 		if (state.registrationRevision !== registrationRevision) {
 			for (const i of indexes) {
 				const result = results[i];
@@ -1659,6 +1661,7 @@ async function _executeBatch(ws, msg, platform, options) {
 	/** @param {number} i @param {any} result */
 	const done = (i, result) => {
 		results[i] = result;
+		if (ready.length > 0 && ready[ready.length - 1] > i) inOrder = false;
 		ready.push(i);
 		if (--left === 0) flush();
 		else if (!scheduled) {
@@ -1716,16 +1719,26 @@ function _answerEntries(ws, platform, options, batch, results, tracks, indexes) 
 			options, calls, whole ? tracks : tracks && part.map(i => tracks[i]));
 	};
 	if (indexes.length === 1) return send(indexes);
-	/** @type {number[]} */
-	let shared = [];
+	/** @type {number[] | null} The entries of the shared frame, null while it is all of them */
+	let shared = null;
 	let size = 0;
-	for (const i of indexes) {
+	for (let at = 0; at < indexes.length; at++) {
+		const i = indexes[at];
 		const own = _answerSize(results[i]);
-		if (own === Infinity) { send([i]); continue; }
-		if (size + own > _SHARED_ANSWER_MAX) { send(shared); shared = []; size = 0; }
-		shared.push(i);
-		size += own;
+		if (size + own <= _SHARED_ANSWER_MAX) {
+			size += own;
+			shared?.push(i);
+			continue;
+		}
+		shared ??= indexes.slice(0, at);
+		if (own === Infinity) send([i]);
+		else {
+			send(shared);
+			shared = [i];
+			size = own;
+		}
 	}
+	shared ??= indexes;
 	if (shared.length > 0) send(shared);
 }
 
