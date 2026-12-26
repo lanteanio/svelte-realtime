@@ -564,7 +564,7 @@ let _lastReload = -Infinity;
  * Loaders usually read the same store, and one that is still away would leave
  * the pages with an error after which nothing asks again. One question stands
  * for all topics, with a growing pause between two of them. Two rounds of
- * notices are at least RELOAD_MAX_MS apart.
+ * notices of one worker are at least RELOAD_MAX_MS apart.
  * @param {any} platform @param {string} topic
  */
 function _oweReload(platform, topic) {

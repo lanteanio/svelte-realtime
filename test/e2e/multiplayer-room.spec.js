@@ -86,6 +86,30 @@ test('a selection reaches a live member and a member who joins later', async ({ 
 	}
 });
 
+test('an element rectangle reaches the room as a viewport, and a date in a field as text', async ({ browser }, testInfo) => {
+	const baseURL = baseURLFromProject(testInfo);
+	const id = freshBoard();
+	const a = await open(browser, baseURL, 'alice', `/mp/${id}?me=alice`);
+	const b = await open(browser, baseURL, 'bob', `/mp/${id}?me=bob`);
+	const seen = () => b.page.evaluate(() => window.__mp.cursors().find((cursor) => cursor.key === 'alice'));
+	try {
+		await expect(others(a.page)).toHaveText('bob');
+		await expect(others(b.page)).toHaveText('alice');
+		const box = await a.page.evaluate(() => {
+			const rect = document.querySelector('[data-testid="others"]').getBoundingClientRect();
+			window.__mp.viewport(rect);
+			return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+		});
+		expect(box.width).toBeGreaterThan(0);
+		await expect.poll(seen).toMatchObject({ ...box, viewport: true });
+		await a.page.evaluate(() => window.__mp.move({ x: 1, y: 2, at: new Date(0), area: new DOMRect(1, 2, 3, 4) }));
+		await expect.poll(seen).toMatchObject({ x: 1, y: 2, at: '1970-01-01T00:00:00.000Z', area: { x: 1, y: 2, width: 3, height: 4 } });
+	} finally {
+		await a.ctx.close();
+		await b.ctx.close();
+	}
+});
+
 test('navigating away from the page leaves the room', async ({ browser }, testInfo) => {
 	const baseURL = baseURLFromProject(testInfo);
 	const id = freshBoard();

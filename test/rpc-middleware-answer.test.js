@@ -4,7 +4,7 @@
 // that never called next() fails the call with INTERNAL_ERROR; and a chain the
 // middleware did not wait for is still waited for before the answer.
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { live, LiveError, guard, _resetMiddleware, setOperationalEventSink } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 import { handleRpc, __directCall } from '../src/server/dispatch.js';
@@ -342,9 +342,10 @@ describe('RPC answers whatever the global middleware returns', () => {
 		]));
 		const c = conn(env);
 		handleRpc(c.ws, textEncoder.encode(JSON.stringify({ batch: [{ rpc: 'shop/createOrder', id: 'a', args: [] }, { rpc: 'shop/charge', id: 'b', args: [] }], sequential: true })).buffer, env.platform);
-		const batch = await answerFor(c, '__batch', 1000);
-		expect(batch.batch[0]).toMatchObject({ id: 'a', code: 'TIMEOUT' });
-		expect(batch.batch[1]).toMatchObject({ id: 'b', ok: true, data: 2 });
+		const answers = () => c.sent.filter(f => f.event === '__batch').flatMap(f => f.data.batch);
+		await vi.waitFor(() => expect(answers()).toHaveLength(2));
+		expect(answers()[0]).toMatchObject({ id: 'a', code: 'TIMEOUT' });
+		expect(answers()[1]).toMatchObject({ id: 'b', ok: true, data: 2 });
 		expect(log).toEqual(['order:start', 'order:end', 'charge:start']);
 	});
 

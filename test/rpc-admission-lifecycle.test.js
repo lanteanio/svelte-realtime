@@ -278,7 +278,7 @@ describe('per-connection queue', () => {
 		const batch = Array.from({ length: 50 }, (_, i) => ({ rpc: 'conn/batched', id: 'b' + i, args: [] }));
 		api.handleRpc(mockWs({ id: 'u' }), toArrayBuffer({ batch }), platform);
 		await new Promise(resolve => setTimeout(resolve, 150));
-		const reply = platform.sent.find(row => row.event === '__batch')?.data.batch;
+		const reply = platform.sent.filter(row => row.event === '__batch').flatMap(row => row.data.batch);
 		expect(reply).toHaveLength(50);
 		expect(reply.every(r => r.ok === true)).toBe(true);
 		expect(peak).toBe(32);
