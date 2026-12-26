@@ -150,7 +150,11 @@ and the worker cannot take over, the sync fails with `UNAVAILABLE` and the new
 subscription is rolled back. Call `view.resync()` to try again.
 
 Commands, sync requests, leaves, and shots are requests to the current owner.
-They retain their existing argument order. The owner checks its local lease
+They retain their existing argument order. `relayLeave(topic, identity, origin,
+erased)` has an optional last argument: `true` when `live.forget` sends the leave.
+Pass it on as the last argument of `onLeave`. The owner then takes the person out
+of the snapshot at once. A coordinator that does not pass it on works as before,
+and the snapshot of a room that empties this way expires by itself. The owner checks its local lease
 before accepting them, before draining, and again before every local or relayed
 update, acknowledgement, event, removal, and snapshot write. Application callbacks
 and wire packing can consume a lease, so emission checks run after that work too.

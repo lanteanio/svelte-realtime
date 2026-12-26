@@ -4904,7 +4904,8 @@ export interface SmoothClusterHandlers {
 	onSyncReply(topic: string, correlation: string, payload: { ack: number; states: Array<{ key: string; state: any }> }, epoch: SmoothOwnershipEpoch): void;
 	onBroadcast(topic: string, event: string, data: any, excludeIdentity: string | undefined, sequence: number, ownerInstance: string, epoch: SmoothOwnershipEpoch): void;
 	onAck(topic: string, identity: string, payload: { id: number; state: any; t: number }, epoch: SmoothOwnershipEpoch): void;
-	onLeave(topic: string, identity: string, origin: string): void;
+	/** `erased` is true for a leave that `live.forget` sent. */
+	onLeave(topic: string, identity: string, origin: string, erased?: boolean): void;
 	onShoot(topic: string, identity: string, origin: string, payload: any): void;
 }
 
@@ -4927,7 +4928,8 @@ export interface SmoothCluster {
 	sendSyncReply(topic: string, correlation: string, origin: string, payload: { ack: number; states: Array<{ key: string; state: any }> }, epoch: SmoothOwnershipEpoch): void;
 	relayBroadcast(topic: string, event: string, data: any, excludeIdentity: string | undefined, sequence: number, epoch: SmoothOwnershipEpoch): void;
 	relayAck(topic: string, identity: string, origin: string, payload: { id: number; state: any; t: number }, epoch: SmoothOwnershipEpoch): void;
-	relayLeave(topic: string, identity: string, origin: string): void;
+	/** `erased` marks a leave that `live.forget` sends. Pass it on to `onLeave`. */
+	relayLeave(topic: string, identity: string, origin: string, erased?: boolean): void;
 	relayShoot?(topic: string, identity: string, origin: string, payload: any): void;
 	readSnapshot?(topic: string): Promise<Array<{ key: string; state: any }> | null>;
 	writeSnapshot?(topic: string, states: Array<{ key: string; state: any }>, epoch: SmoothOwnershipEpoch): Promise<unknown>;
