@@ -170,15 +170,6 @@ function _sendSubscribeRange(conn, requests, start, end) {
 }
 
 /**
- * Take over the adapter's count when the client starts to follow the
- * connection. It counts a close that it finds there once more itself.
- */
-function _countSessions() {
-	const ended = closedSessions();
-	if (ended) clientState.closedEpoch = ended - Number(_explicitlyClosed());
-}
-
-/**
  * How many sessions ended before this moment. Until the client follows the
  * connection the adapter counts them, so rows hydrated by then are not shown
  * to whoever signs in next.
@@ -483,7 +474,9 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 
 	/** What the stream shows, and for keyed merge strategies where each key is. @type {{ value: any, index: any }} */
 	const view = { value: undefined, index: null };
-	clientState.countSessions ??= _countSessions;
+	// Take over the adapter's count when the client starts to follow the
+	// connection. It counts a close that it finds there once more itself.
+	clientState.countSessions ??= () => { clientState.closedEpoch = Math.max(0, closedSessions() - +_explicitlyClosed()); };
 	let sessionEpoch = clientState.closedEpoch;
 	const store = writable(undefined);
 	let currentVersion = 0;
