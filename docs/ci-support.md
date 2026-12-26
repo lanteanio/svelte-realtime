@@ -39,8 +39,10 @@ apps to Kit 3 would remove the locked coverage of the Kit 2 peer range.
 | `test/fixtures/kit2-vite5` | Kit 2 with the Vite 5 plugin API, Svelte 5 and Vitest 2 |
 | `test/fixtures/svelte4` | Svelte 4 with Kit 2 and its Vite 5 plugin |
 
-Both Vite 5 apps also retain Vite and plugin advisories, and the Svelte 4
-app retains Svelte advisories. Check for fixes within those major versions
+Both Vite 5 apps also retain Vite and plugin advisories, the Svelte 4 app
+retains Svelte advisories, and `kit2-vite5` retains those of Vitest 2 and its
+tinypool, which have no fixed 2.x release. It only runs `vitest run` on local
+files, without the UI or API server. Check for fixes within those major versions
 when updating the locks. Use `test/fixture` for current browser tests.
 
 ## Peer jobs
