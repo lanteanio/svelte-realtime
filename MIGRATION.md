@@ -327,11 +327,18 @@ export const message = createMessage({
 
 // After
 export const message = createMessage({
-  onJsonMessage(ws, msg, platform) {
-    if (msg.type === 'cursor') cursor.hooks.message(ws, { data: msg, platform });
+  async onJsonMessage(ws, msg, platform) {
+    // The page sends this on every new connection, also after a reconnect.
+    if (msg.type === 'cursor-snapshot' && await mayEnter(ws.getUserData(), msg.topic)) {
+      await cursor.attach(ws, msg.topic, platform).catch(() => {}); // sends the snapshot too
+    } else if (msg.type === 'cursor') {
+      cursor.hooks.message(ws, { data: msg, platform });
+    }
   }
 });
 ```
+
+`mayEnter` stands for your own check, the same one that your join call makes. The attach is needed since svelte-adapter-uws-extensions 0.5.12: `cursor.hooks.message` accepts moves only from a connection that `cursor.attach()` has let into the topic, and a new connection starts without it. A join call that runs once, when the page loads, is lost with the first reconnect. If you attach in a live function instead, call that function again each time the adapter's `status` store turns to `open`.
 
 Two-tier lookup: (1) fast path uses the `msg` field forwarded by `svelte-adapter-uws@^0.5.3` (one parse total); (2) fallback parses locally for frames the adapter didn't fast-path (older adapter, > 8 KiB frame, or non-`{"ty` prefix). Frames that aren't JSON, can't parse, parse to a non-object, or exceed the depth cap (`maxJsonDepth`, default 64) fall through to `onUnhandled` with the original raw bytes. The adapter's `maxPayloadLength` (default 1 MB) is the structural size ceiling.
 
