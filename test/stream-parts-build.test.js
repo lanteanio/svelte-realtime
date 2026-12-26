@@ -29,11 +29,10 @@ describe('a script that names a method of a stream', () => {
 		'a module': "globalThis.keys = { z: 'undo' };\nexport {};"
 	};
 	it.each(Object.entries(scripts).flatMap(([name, code]) => [['Rollup', name, code], ['Rolldown', name, code]]))('runs in a bundle of %s: %s', async (bundler, _name, code) => {
-		const root = project({ 'entry.js': "import * as keys from './keys.js';\nglobalThis.keys ??= keys.default ?? keys;", 'keys.js': code });
+		const root = project({ 'entry.js': "import * as keys from './keys.js';\nglobalThis.keys ??= keys.default ?? keys;", 'keys.js': code, 'client.js': 'export const __addUndo = () => { globalThis.added = true; };' });
 		const client = {
 			name: 'client',
-			resolveId: (/** @type {string} */ id) => id === 'svelte-realtime/client' ? join(root, 'client.js') : /stream-undo\.js$/.test(id) ? '\0part' : null,
-			load: (/** @type {string} */ id) => id === '\0part' ? 'export const __addUndo = () => { globalThis.added = true; };' : null
+			resolveId: (/** @type {string} */ id) => id === 'svelte-realtime/client' ? join(root, 'client.js') : null
 		};
 		const bundle = await (bundler === 'Rollup' ? rollup : rolldown)({ input: join(root, 'entry.js'), plugins: [client, _streamPartsHelper().plugin], ...(bundler === 'Rollup' ? { onwarn() {} } : { logLevel: 'silent' }) });
 		const { output } = await bundle.generate({ format: 'iife', name: 'app' });
@@ -41,6 +40,28 @@ describe('a script that names a method of a stream', () => {
 		const page = vm.createContext({});
 		vm.runInContext(output[0].code, page);
 		expect(vm.runInContext('({ added, z: keys.z })', page)).toEqual({ added: true, z: 'undo' });
+	});
+});
+
+describe('a method called while an import cycle loads', () => {
+	it.each([['Rollup', rollup], ['Rolldown', rolldown]])('has its part in %s', async (_name, bundler) => {
+		const root = project({
+			'entry.js': "export { made } from './a.js';",
+			'a.js': "import { rows } from './rows.js';\nimport { made } from './b.js';\nexport function make() { return rows.undo(); }\nexport { made };",
+			'b.js': "import { make } from './a.js';\nexport const made = make();",
+			'rows.js': "import { parts } from './client.js';\nexport const rows = { ['un' + 'do']: () => parts.has };",
+			'client.js': 'export const parts = { has: false };\nexport const __addUndo = () => { parts.has = true; };'
+		});
+		const client = {
+			name: 'client',
+			resolveId: (/** @type {string} */ id) => id === 'svelte-realtime/client' ? join(root, 'client.js') : null
+		};
+		const bundle = await bundler({ input: join(root, 'entry.js'), plugins: [client, _streamPartsHelper().plugin], ...(bundler === rollup ? { onwarn() {} } : { logLevel: 'silent' }) });
+		const { output } = await bundle.generate({ format: 'iife', name: 'app' });
+		await bundle.close();
+		const page = vm.createContext({});
+		vm.runInContext(output[0].code, page);
+		expect(vm.runInContext('app.made', page)).toBe(true);
 	});
 });
 
@@ -63,6 +84,20 @@ describe('a page of a live file whose live has other defaults', () => {
 		['an alias for the entry', "import { live } from 'svelte-realtime/server';", (/** @type {string} */ root) => ({ resolve: { alias: { 'svelte-realtime/server': join(root, 'src/lib/live.js') } } }), ALL]
 	])('loads what it can need: %s', async (_name, head, config, wanted) => {
 		expect(await parts(head, config)).toEqual(wanted);
+	}, 30000);
+
+	it('keeps to the exports of the whole client when an alias puts another file there', async () => {
+		const root = project({
+			'src/live/orders.js': "import { live } from 'svelte-realtime/server';\n" + LIVE,
+			'src/mine/client.js': `export { __stream, __rpc, empty } from ${JSON.stringify(join(process.cwd(), 'src/client.js'))};`,
+			'entry.js': "import { rows } from '$live/orders';\nrows.undo();"
+		});
+		const { output } = /** @type {any} */ (await build({
+			root, configFile: false, logLevel: 'silent', plugins: [realtimePlugin({ typedImports: false, devtools: false })],
+			resolve: { alias: { 'svelte-realtime/client': join(root, 'src/mine/client.js') } },
+			build: { write: false, rollupOptions: { input: join(root, 'entry.js') } }
+		}));
+		expect(output.flatMap((/** @type {any} */ chunk) => Object.keys(chunk.modules ?? {})).some((/** @type {string} */ id) => id.endsWith('stream-whole.js'))).toBe(true);
 	}, 30000);
 });
 

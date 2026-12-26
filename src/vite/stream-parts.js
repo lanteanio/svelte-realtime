@@ -76,20 +76,26 @@ export function _namedStreamParts(code) {
 }
 
 /**
- * Bring the parts into a module. Rollup reads every file as an ES module and
- * keeps a `require` as it is, which no browser has. Rolldown knows scripts and
- * CommonJS, resolves `require` there, and an import statement would turn the
- * file into an ES module with another `this` and strict mode.
+ * Bring the parts into a module, in front of its first import: in an import
+ * cycle another module can call the method before this one has run. No line
+ * moves, so the source map stays right except for the columns of that line.
+ *
+ * Rollup reads every file as an ES module and keeps a `require` as it is, which
+ * no browser has. Rolldown knows scripts and CommonJS, resolves `require`
+ * there, and an import would turn the file into an ES module, with another
+ * `this` and strict mode.
  * @param {string} code
  * @param {string[]} parts
  * @param {boolean} rolldown
  */
 function withParts(code, parts, rolldown) {
-	let script = false;
-	if (rolldown) {
-		try { script = parse(code, { sourceType: 'unambiguous', errorRecovery: true }).program.sourceType === 'script'; } catch { /* the bundler reports it */ }
-	}
-	return code + parts.map((part) => script ? '\n;require("' + PUBLIC_PREFIX + part + '");' : '\nimport "' + PUBLIC_PREFIX + part + '";').join('');
+	/** @type {any} */
+	let program;
+	try { ({ program } = parse(code, { sourceType: 'unambiguous', errorRecovery: true, plugins: ['jsx'] })); } catch { /* the bundler reports it */ }
+	const script = rolldown && program?.sourceType === 'script';
+	const added = parts.map((part) => script ? 'require("' + PUBLIC_PREFIX + part + '");' : 'import "' + PUBLIC_PREFIX + part + '";').join('');
+	const first = script ? program.body[0] : program?.body.find((/** @type {any} */ node) => node.source && /^(?:Import|Export)/.test(node.type));
+	return first ? code.slice(0, first.start) + added + code.slice(first.start) : code + '\n' + added;
 }
 
 /**
@@ -118,7 +124,7 @@ export function _streamPartsHelper() {
 				// Straight from its own file: what a CommonJS module requires is kept
 				// whole, and through the client that would be every part of it.
 				const client = (await this.resolve('svelte-realtime/client', id))?.id ?? '';
-				const file = /[\\/]client\.js$/.test(client) ? client.slice(0, -3) + '/stream-' + part + '.js' : 'svelte-realtime/client';
+				const file = _isOwn(client) && /[\\/]client\.js$/.test(client) ? client.slice(0, -3) + '/stream-' + part + '.js' : 'svelte-realtime/client';
 				return { code: `import { ${add} } from ${JSON.stringify(file)};\n${add}();`, moduleSideEffects: true };
 			},
 			/** @this {any} */
@@ -135,7 +141,6 @@ export function _streamPartsHelper() {
 				}
 				if (RUNTIME.test(file)) return null;
 				const parts = _namedStreamParts(code);
-				// Added at the end, so every line keeps its place in the source map.
 				return parts.length > 0 ? { code: withParts(code, parts, !!this.meta?.rolldownVersion), map: null } : null;
 			}
 		},

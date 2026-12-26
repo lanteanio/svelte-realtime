@@ -256,7 +256,7 @@ const _evictable = /* @__PURE__ */ new Set();
  */
 function _part(part, method) {
 	if (part) return part;
-	throw new Error('[svelte-realtime] .' + method + '() is missing from this build, because no module of the app names it. Write the method name in the code that calls it.');
+	throw new Error('[svelte-realtime] .' + method + '() is missing from this bundle, because none of its modules names it. Write the method name in the code that calls it, or in the bundle the stream comes from.');
 }
 
 /**

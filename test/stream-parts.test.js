@@ -56,11 +56,19 @@ describe('the helper in a browser build', () => {
 	it('requires the part in a script or a CommonJS module, but only where the bundler resolves that', async () => {
 		const { plugin } = started();
 		const rolldown = { ...browser, meta: { rolldownVersion: '1.2.0', rollupVersion: '4.0.0' } }, rollup = { ...browser, meta: { rollupVersion: '4.60.0' } };
-		for (const code of ['exports.add = function (todos) { return todos.mutate(call, change); };', '(function () { this.keys = { z: "mutate" }; }).call(this); // no export']) {
-			expect((await plugin.transform.call(rolldown, code, '/app/node_modules/old/index.js')).code).toBe(code + '\n;require("virtual:svelte-realtime/stream-edits");');
-			expect((await plugin.transform.call(rollup, code, '/app/node_modules/old/index.js')).code).toBe(code + '\nimport "virtual:svelte-realtime/stream-edits";');
+		for (const [head, code] of [['', 'exports.add = function (todos) { return todos.mutate(call, change); };'], ["#!/usr/bin/env node\n'use strict';\n/* keys */ ", '(function () { this.keys = { z: "mutate" }; }).call(this); // no export']]) {
+			expect((await plugin.transform.call(rolldown, head + code, '/app/node_modules/old/index.js')).code).toBe(head + 'require("virtual:svelte-realtime/stream-edits");' + code);
+			expect((await plugin.transform.call(rollup, head + code, '/app/node_modules/old/index.js')).code).toBe(head + code + '\nimport "virtual:svelte-realtime/stream-edits";');
 		}
 		expect((await plugin.transform.call(rolldown, 'export const z = "mutate";', '/app/src/keys.js')).code).toContain('import "virtual:');
+	});
+
+	it.each([
+		["// keys\n'use strict';\n", "import { call } from './call.js';\nexport const add = (todos) => todos.mutate(call);"],
+		['#!/usr/bin/env node\n', "export { call } from './call.js'; export const add = (todos) => todos.mutate();"],
+		['const early = 1; export const add = (todos) => todos.mutate(call); ', "import { call } from './call.js';"]
+	])('puts the part in front of the first import and moves no line', async (head, rest) => {
+		expect((await started().plugin.transform.call(browser, head + rest, '/app/src/add.js')).code).toBe(head + 'import "virtual:svelte-realtime/stream-edits";' + rest);
 	});
 
 	it('leaves Svelte, SvelteKit, this package, styles and the server build alone', async () => {
@@ -87,7 +95,7 @@ describe('the helper in a browser build', () => {
 		const load = (/** @type {any} */ client) => plugin.load.call({ resolve: async () => client }, id);
 		expect(await load({ id: '/app/node_modules/svelte-realtime/src/client.js' })).toEqual({ code: 'import { __addEdits } from "/app/node_modules/svelte-realtime/src/client/stream-edits.js";\n__addEdits();', moduleSideEffects: true });
 		// An app that puts something else in the place of the client gets the part from there.
-		for (const other of [null, { id: '/app/src/my-client.ts' }]) expect((await load(other)).code).toContain('from "svelte-realtime/client"');
+		for (const other of [null, { id: '/app/src/my-client.ts' }, { id: '/app/src/client.js' }]) expect((await load(other)).code).toContain('from "svelte-realtime/client"');
 		expect(plugin.resolveId('./stream-edits.js')).toBeNull();
 	});
 
@@ -253,12 +261,12 @@ describe('a stream without its parts', () => {
 	])('says why %s() cannot work, and has it once the part is there', async (method, add) => {
 		const client = await import('../src/client.js');
 		const rows = client.__pageStream('a/rows', { merge: 'crud', key: 'id' }, false, { crud: client.__mergeCrud });
-		expect(() => rows[method]()).toThrow('[svelte-realtime] .' + method + '() is missing from this build, because no module of the app names it.');
+		expect(() => rows[method]()).toThrow('[svelte-realtime] .' + method + '() is missing from this bundle, because none of its modules names it.');
 		expect([rows.canUndo, rows.canRedo, rows.hasMore, rows.cursor]).toEqual([false, false, false, null]);
 		client[add]();
 		let message = '';
 		try { await rows[method](true); } catch (error) { message = error.message; }
-		expect(message).not.toContain('missing from this build');
+		expect(message).not.toContain('missing from this bundle');
 	});
 
 	it('are all in the stream of a direct import', async () => {

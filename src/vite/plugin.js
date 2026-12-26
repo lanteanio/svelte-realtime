@@ -374,9 +374,10 @@ export default function svelteRealtime(options) {
 			isSsr = !!config.build?.ssr;
 			streamParts.ssr = isSsr;
 			// Who uses the streams a library exports is not part of its build. An
-			// alias can put a `live` with other defaults behind our entry.
+			// alias can put a `live` with other defaults behind our entry, or a
+			// client that has only the exports of the whole one.
 			streamParts.whole = !!config.build?.lib || [config.resolve?.alias, config.environments?.client?.resolve?.alias, config.environments?.ssr?.resolve?.alias]
-				.some(aliases => Array.isArray(aliases) && aliases.some(({ find }) => ['svelte-realtime', 'svelte-realtime/server'].some(entry => _matchesAlias(find, entry))));
+				.some(aliases => Array.isArray(aliases) && aliases.some(({ find }) => ['svelte-realtime', 'svelte-realtime/server', 'svelte-realtime/client'].some(entry => _matchesAlias(find, entry))));
 			isDev = config.command === 'serve';
 			isBuild = config.command === 'build';
 			testing = _isVitest(config.plugins);
