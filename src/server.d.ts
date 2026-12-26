@@ -1906,6 +1906,23 @@ export interface ShortCodes {
 }
 
 /**
+ * The store that `live.idempotent` uses without its `store` option, by name.
+ * It keeps the results in the memory of one worker thread. Pass it as `store`
+ * on a server with several workers when the handler may run once in each.
+ *
+ * @example
+ * ```js
+ * import { live, workerIdempotencyStore } from 'svelte-realtime/server';
+ *
+ * export const warmCache = live.idempotent(
+ *   { keyFrom: (ctx, id) => id, store: workerIdempotencyStore },
+ *   async (ctx, id) => rebuild(id)
+ * );
+ * ```
+ */
+export const workerIdempotencyStore: live.IdempotencyStore;
+
+/**
  * Mint unguessable, sequential-free short codes from a monotonic counter - the
  * companion to room enumeration for join-by-code and share-link rooms. Hand out
  * `encode(id)` as the public code and recover the id with `decode(code)`, so a
@@ -3027,11 +3044,13 @@ export namespace live {
 	 * Pending durable slots are polled for up to five seconds, then return
 	 * retryable `IDEMPOTENCY_IN_PROGRESS`; retry the same key and payload.
 	 * Waiting never cancels the original owner.
-	 * For multi-instance deployments,
-	 * pass `store: createIdempotencyStore(redis)` from
+	 * The default store belongs to one worker thread. For several workers or
+	 * servers, pass `store: createIdempotencyStore(redis)` from
 	 * `svelte-adapter-uws-extensions/redis/idempotency` (or the durable
 	 * Postgres twin from `svelte-adapter-uws-extensions/postgres/idempotency` -
-	 * same three-state `acquire` contract).
+	 * same three-state `acquire` contract). With `CLUSTER_WORKERS` above 1 and no
+	 * `store`, a call with a key rejects with `UNAVAILABLE` and the handler does
+	 * not run. `store: workerIdempotencyStore` keeps one store in each worker.
 	 *
 	 * Wrapping a completed stream, channel, derived, aggregate, flag, room,
 	 * multiplayer, document, or smooth declaration throws `VALIDATION`
@@ -3057,7 +3076,7 @@ export namespace live {
 	 *
 	 * @example
 	 * ```js
-	 * // Client-supplied key, multi-instance store
+	 * // Client-supplied key, one store for all workers and servers
 	 * import { createIdempotencyStore } from 'svelte-adapter-uws-extensions/redis/idempotency';
 	 * const store = createIdempotencyStore(redis);
 	 *
@@ -3088,7 +3107,7 @@ export namespace live {
 			 * results. Without one, a wrapper that your own functions call serves a single route.
 			 */
 			name?: string;
-			/** Idempotency store. Defaults to a bounded in-process map. */
+			/** Idempotency store. Defaults to a bounded map in each worker, which is refused with several workers. */
 			store?: IdempotencyStore;
 			/** Cache TTL in non-negative integer seconds. Defaults to 172800 (48 hours). Use 0 to skip cache writes. */
 			ttlSeconds?: number;
@@ -3107,7 +3126,7 @@ export namespace live {
 			 * results. Without one, a wrapper that your own functions call serves a single route.
 			 */
 			name?: string;
-			/** Idempotency store. Defaults to a bounded in-process map. */
+			/** Idempotency store. Defaults to a bounded map in each worker, which is refused with several workers. */
 			store?: IdempotencyStore;
 			/** Cache TTL in non-negative integer seconds. Defaults to 172800 (48 hours). Use 0 to skip cache writes. */
 			ttlSeconds?: number;

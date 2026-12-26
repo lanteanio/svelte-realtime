@@ -1,0 +1,95 @@
+// One worker thread of a server with a real adapter in it. The parent starts
+// several, each with the worker counts of the server in workerData, and tells
+// each connection of a user what to call. With `redis` every feature has the
+// option that shares its state.
+import { randomUUID } from 'node:crypto';
+import { parentPort, workerData } from 'node:worker_threads';
+import { createTestServer } from 'svelte-adapter-uws/testing';
+import { __register, configureAlarm, live, realtime, setOperationalEventSink, workerIdempotencyStore } from '../../src/server.js';
+
+const { redis: url, keyPrefix, escape } = workerData;
+const reports = [];
+setOperationalEventSink((record) => {
+	if (record.event !== 'deployment.capability.missing' && record.event !== 'deployment.workers.unshared') return;
+	reports.push({ event: record.event, severity: record.severity, reason: record.attributes.reason, message: record.message });
+});
+
+const shared = url && await connectRedis();
+async function connectRedis() {
+	const { createRedisClient } = await import('svelte-adapter-uws-extensions/redis');
+	const { createAlarmStore } = await import('svelte-adapter-uws-extensions/redis/alarm-store');
+	const { createIdempotencyStore } = await import('svelte-adapter-uws-extensions/redis/idempotency');
+	const { createConnectionRegistry } = await import('svelte-adapter-uws-extensions/redis/registry');
+	const { createTopicBroadcast } = await import('svelte-adapter-uws-extensions/redis/topic-broadcast');
+	const redis = createRedisClient({ url, keyPrefix, autoShutdown: false });
+	const registry = createConnectionRegistry(redis, { identify: (ws) => ws.getUserData().user_id, sessionIdentify: (ws) => ws.getUserData().session_id });
+	live.configurePush({ remoteRegistry: registry });
+	configureAlarm({ store: createAlarmStore(redis) });
+	return {
+		registry, store: createIdempotencyStore(redis),
+		platform: { redis, topicBroadcast: createTopicBroadcast(redis) }
+	};
+}
+
+let orders = 0;
+const store = shared ? shared.store : escape ? workerIdempotencyStore : undefined;
+__register('shop/order', live.idempotent({ keyFrom: (_ctx, id) => id, ...(store ? { store } : {}) }, async () => ++orders), 'shop');
+const atLoad = reports.map((report) => report.reason);
+
+const lobby = live.room({ topic: () => 'lobby', init: async () => [], presence: (ctx) => ({ name: ctx.user.user_id }) });
+__register('lobby/__data', lobby.__dataStream, 'lobby');
+__register('lobby/__presence', lobby.__presenceStream, 'lobby');
+const open = live.room({ topic: (_ctx, id) => 'open:' + id, topicArgs: 1, init: async () => [], enumerable: true });
+open.__setEnumId('open/room');
+__register('open/__data', open.__dataStream, 'open');
+
+const answer = (call) => call.then(() => 'delivered', (error) => error.code);
+__register('ask/push', live((_ctx, target) => answer(live.push(target, 'question', 1, { timeoutMs: 2000 }))), 'ask');
+__register('ask/notify', live((_ctx, target) => { live.notify(target, 'question', 1); }), 'ask');
+const alarms = live.stream('alarms', async (ctx) => { await ctx.setAlarm(Date.now() + 60_000); return []; }, { alarm: { onAlarm: () => {} } });
+__register('alarms/list', alarms, 'alarms');
+
+const hooks = realtime();
+const server = await createTestServer({
+	handler: {
+		...hooks,
+		upgrade: (request) => ({ user_id: new URL(request.url, 'http://test').searchParams.get('user'), session_id: 's-' + new URL(request.url, 'http://test').searchParams.get('user') }),
+		init(ctx) { Object.assign(ctx.platform, shared?.platform); return hooks.init(ctx); },
+		async open(ws, ctx) { hooks.open(ws, ctx); await shared?.registry.hooks.open(ws, ctx); },
+		async close(ws, ctx) { await shared?.registry.hooks.close(ws, ctx); return hooks.close(ws, ctx); }
+	}
+});
+
+const sockets = new Map();
+async function socketOf(user) {
+	if (sockets.has(user)) return sockets.get(user);
+	const ws = new WebSocket(server.wsUrl + '?user=' + user);
+	const replies = new Map();
+	const entry = { ws, replies };
+	sockets.set(user, entry);
+	ws.addEventListener('message', ({ data }) => {
+		const frame = JSON.parse(data);
+		if (frame.type === 'request') ws.send(JSON.stringify({ type: 'reply', ref: frame.ref, data: 'yes' }));
+		replies.get(frame.event)?.(frame.data);
+	});
+	await new Promise((resolve) => ws.addEventListener('open', resolve, { once: true }));
+	return entry;
+}
+
+const commands = {
+	async call({ user, rpc, args = [], ...extra }) {
+		const { ws, replies } = await socketOf(user);
+		const id = randomUUID();
+		const reply = new Promise((resolve) => replies.set(id, resolve));
+		ws.send(JSON.stringify({ rpc, id, args, ...extra }));
+		const { ok, data, code } = /** @type {any} */ (await reply);
+		return { ok, data, code };
+	},
+	async orders() { return orders; },
+	async reports() { return { atLoad, reports }; }
+};
+parentPort.on('message', async ({ id, command, input }) => {
+	try { parentPort.postMessage({ id, result: await commands[command](input) }); }
+	catch (error) { parentPort.postMessage({ id, error: String(error?.stack ?? error) }); }
+});
+parentPort.postMessage({ ready: true });

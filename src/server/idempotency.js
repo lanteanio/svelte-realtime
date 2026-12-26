@@ -15,11 +15,8 @@ import { _assertPlainOption, _plainValue } from './plain-value.js';
 import { createHash } from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { workerData } from 'node:worker_threads';
 import { reportDeploymentFault } from './deployment-error.js';
-
-// Compute workers count too: a cron job there can take the key of a call.
-const _multiWorker = Number.isInteger(workerData?.totalWorkers) && workerData.totalWorkers > 1;
+import { _multiWorker, _severalIoWorkers } from './worker-sequence.js';
 
 // Reserved keys for the cached-value envelope that carries the request
 // fingerprint. Every committed entry is wrapped with `_ENV: 1` so user results
@@ -726,6 +723,26 @@ function _getDefaultIdempotencyStore() {
 }
 
 /**
+ * The store that `live.idempotent` uses without its `store` option, by name.
+ * Passing it says that one store in each worker is enough.
+ * @type {{ acquire: (key: string, ttlSec: number, meta?: any) => Promise<any> }}
+ */
+export const workerIdempotencyStore = Object.freeze({
+	acquire: (/** @type {string} */ key, /** @type {number} */ ttlSec, /** @type {any} */ meta) => _getDefaultIdempotencyStore().acquire(key, ttlSec, meta)
+});
+
+// The default store knows only the calls of this thread. With several workers
+// a retry can reach one that has not seen the first call, so a call with a key
+// is refused instead of running its handler a second time.
+function _idempotencyFault() {
+	reportDeploymentFault('idempotency-workers', new LiveError('UNAVAILABLE',
+		'live.idempotent() needs its store option when the server runs several I/O workers (CLUSTER_WORKERS), because the default store knows only the calls of one worker and a retry can reach another one. ' +
+		'Pass store: createIdempotencyStore(redis) from svelte-adapter-uws-extensions/redis/idempotency to share the results between all workers and servers, or ' +
+		'store: workerIdempotencyStore from svelte-realtime/server to keep them in each worker on purpose. Until then calls with a key are refused.'));
+	return new LiveError('UNAVAILABLE', 'No idempotency store is configured for several workers; the server log names the options');
+}
+
+/**
  * Reset the default in-process idempotency store. Tests only.
  * @internal
  */
@@ -1022,8 +1039,10 @@ function _isHeldAround(slot, wrapper, target, store, key) {
  * Pending durable slots are polled for up to five seconds, then return
  * retryable `IDEMPOTENCY_IN_PROGRESS`; retry the same key and payload.
  * Waiting never cancels the original owner.
- * For multi-instance deployments,
- * pass `store: createIdempotencyStore(redis)` from svelte-adapter-uws-extensions.
+ * The default store belongs to one worker thread. For several workers or
+ * servers, pass `store: createIdempotencyStore(redis)` from
+ * svelte-adapter-uws-extensions. With several workers and no `store`, a call
+ * with a key rejects with `UNAVAILABLE` and the handler does not run.
  *
  * @param {{ keyFrom?: (ctx: any, ...args: any[]) => string | null | undefined, store?: { acquire: (key: string, ttlSec: number) => Promise<any> }, ttlSeconds?: number, ttl?: number, name?: string }} config
  * @param {Function} fn Handler function (ctx, ...args)
@@ -1056,7 +1075,11 @@ const _liveIdempotent = function idempotent(config, fn) {
 	}
 	const ttlSec = ttlSeconds ?? ttl ?? 172800;
 	const keyFrom = cfg.keyFrom || null;
-	const customStore = cfg.store || null;
+	// The worker's own store is the default one, with its shares and its erasure.
+	const customStore = cfg.store && cfg.store !== workerIdempotencyStore ? cfg.store : null;
+	const refused = !cfg.store && _severalIoWorkers;
+	// Tell the operator when the file loads, not only when somebody calls.
+	if (refused) _idempotencyFault();
 
 	const bind = (/** @type {Function} */ target, own = _wrapperState(), falls = _canFallBack(target, true), breaker = _onlyFallback(target), inside = _idempotentInside(target)) => async function idempotentWrapper(ctx, ...args) {
 		const userKey = keyFrom ? _plainValue(keyFrom(ctx, ...args), 'live.idempotent: keyFrom') : ctx._idempotencyKey;
@@ -1081,6 +1104,7 @@ const _liveIdempotent = function idempotent(config, fn) {
 				}
 			}
 		}
+		if (refused) throw _idempotencyFault();
 		const uid = _getAuthenticatedId(ctx);
 		const path = name !== undefined ? name + '//' : _resultPath(ctx, idempotentWrapper, /** @type {any} */ (idempotentWrapper).__idempotencyPath, own);
 		let key = _rpcIdempotencyKey(ctx.tenantId, path, uid, !!keyFrom, userKey);
@@ -1324,6 +1348,7 @@ const _liveLock = function lock(keyOrConfig, fn) {
 
 	_assertPlainOption(keyFrom, 'live.lock: key', 'Take the key from the arguments or from ctx.user.');
 
+	// Compute workers count too: a cron job there can take the key of a call.
 	const refused = !customLock && _multiWorker;
 	// Tell the operator when the file loads, not only when somebody calls.
 	if (refused) _lockFault();

@@ -6,6 +6,12 @@ import { LiveError } from './live-error.js';
 /** Whether the adapter runs several worker threads. Fixed for the life of a worker. */
 export const _multiWorker = Number.isInteger(workerData?.totalWorkers) && workerData.totalWorkers > 1;
 
+/**
+ * Whether the connections are spread over several of them. An adapter that
+ * does not report the I/O workers on their own reports all its workers.
+ */
+export const _severalIoWorkers = Number.isInteger(workerData?.ioWorkers) ? workerData.ioWorkers > 1 : _multiWorker;
+
 /** The options of an event without any. */
 const PLAIN_OPTIONS = Object.freeze({ seq: false });
 

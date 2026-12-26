@@ -19,7 +19,41 @@ svelte-realtime also works with the adapter's `CLUSTER_WORKERS` mode, which spaw
 CLUSTER_WORKERS=2 node build
 ```
 
-With more than one worker, `live.lock` needs its [`lock` option](concurrency.md#several-workers-or-servers). Without it, its calls are refused.
+Each worker thread has its own memory. Wherever these pages speak of several instances or servers, a worker thread counts as one.
+
+### What each worker keeps for itself
+
+Which worker a visitor reaches is chance, and a visitor who reconnects can reach another one. With one worker, as in development, everything below works without its option.
+
+**Refused until the state is shared.** Going on would run something twice or lose data. Refused calls answer `UNAVAILABLE` unless the table says otherwise, and each worker logs [`deployment.capability.missing`](errors.md#diagnostic-deployment.capability.missing) once:
+
+| Feature | Without a shared store | What shares it |
+|---|---|---|
+| [`live.lock`](concurrency.md#several-workers-or-servers) | Calls with a key are refused | `lock: createDistributedLock(redis)` |
+| [`live.idempotent`](idempotency.md#several-workers-or-servers), also for calls from the [offline queue](offline-queue.md) | Calls with a key are refused | `store: createIdempotencyStore(redis)` |
+| [Room hosts](rooms.md#room-ownership-owner-true) (`owner: true`) | No room has a host, and `ownerOnly` actions answer `FORBIDDEN` | `platform.redis` |
+
+**Goes on with what one worker knows.** Each worker logs [`deployment.workers.unshared`](errors.md#diagnostic-deployment.workers.unshared) once for each of these when it is first used:
+
+| Feature | Without a shared store | What shares it |
+|---|---|---|
+| [`live.push` and `live.notify`](push.md#cluster-routing) to a user or a session | Reach only connections of the same worker. For anybody else a push answers `NOT_FOUND` and a notify is dropped | `live.configurePush({ remoteRegistry })` |
+| `live.push` and `live.notify` to a topic | Reach only subscribers on the same worker | `platform.topicBroadcast = createTopicBroadcast(redis)` |
+| Members and lobby of a [room](rooms.md) | A page sees the people and counts of its own worker | [`platform.redis`](redis.md#share-room-lists-between-instances) |
+| [`ctx.setAlarm`](room-alarms.md#keep-alarms-across-restarts) | Another worker can neither move nor cancel the alarm | `configureAlarm({ store })` |
+
+**Counts or runs per worker, without a message:**
+
+| Feature | What that means |
+|---|---|
+| [Cron jobs](cron.md) | Every worker runs every job, unless a `leader` is set |
+| [`live.rateLimit`](rate-limiting.md), [upload limits](uploads.md#admission-limits), [`live.breaker`](circuit-breaker.md) | Every worker counts on its own. For calls there is a [limit in Redis](rate-limiting.md#global-rate-limiting-with-redis) |
+| [`ctx.publishThrottled` and `ctx.publishDebounced`](throttle-debounce.md) | Every worker has its own timer, so pages can end with different last values when two workers publish to one topic |
+| `ctx.compensate` in a room | A worker knows only the states after actions that ran on it |
+| [`introspect()`](introspection.md), [`live.metrics`](metrics.md) | Show the worker that answers. The adapter adds up its own metrics over all workers |
+| [`shortCodes`](rooms.md#unguessable-join--share-codes-shortcodes) without `secret` | A code of one worker means nothing to another one. Set `secret` |
+
+These lines come only with more than one I/O worker. With one I/O worker next to compute workers, all visitors share its memory. Only `live.lock` counts the compute workers too, because a cron job there can take the key of a call, and a push from a compute worker needs its option, because no visitor is connected there.
 
 ### Publishing
 
@@ -134,7 +168,3 @@ The relay between worker threads reaches open pages only. Server code on another
 | [`live.aggregate()`](aggregates.md) | Each worker counts its own events and sends that count to all pages | Every worker counts every event |
 | [`live.effect()`](effects.md) | Once, on the worker that published. With `leaderOnly` only if that worker leads | Once per worker, or once with `leaderOnly` |
 | [`live.webhooks.outbound()`](outbound-webhooks.md) | Once, from the worker that published. With a leader only if that worker leads | Once per worker, or once with a leader. On a sharded bus only for topics that the worker follows |
-
-Each worker keeps its own list of room members. Set [`platform.redis`](redis.md#share-room-lists-between-instances) so `live.room` and `live.multiplayer` show one list, even on a single machine with several workers.
-
-A room host (`owner: true`) needs that shared list. With several workers and no `platform.redis`, no room has a host and `ownerOnly` actions answer `FORBIDDEN`; each worker logs the reason once. See [room ownership](rooms.md#room-ownership-owner-true).

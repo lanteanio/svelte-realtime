@@ -102,7 +102,7 @@ import { installRevoke, configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_R
 	_resumeRevocationChannels, _deregisterRevocationConnection, _resetRevocationRegistry } from './server/revoke.js';
 export { configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_REASONS, _resetRevocationRegistry };
 import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-admission.js';
-import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
+import { _resetIdempotencyStore, _resetLock, installIdempotency, workerIdempotencyStore } from './server/idempotency.js';
 import { installPush, pushHooks, _openPushConnection, _resetPushRegistry } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig, _closeRateLimitGuest } from './server/rate-limit.js';
 import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _exportOf, _handlerOf, _hasNestedStream, _isOwnLayer, _made, _markLayer, _nthName, _routeLimit, _routeWrapperOf, _setExport, _setRouteWrapper, _shownRouteWrapper, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
@@ -185,7 +185,7 @@ export { _resetUploadAutoDiscovery };
 export { _armSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning };
 export { _crdtLoadError, _setCrdtRuntime, _resetCrdt };
 export { pushHooks, _resetPushRegistry };
-export { _resetIdempotencyStore, _resetLock };
+export { _resetIdempotencyStore, _resetLock, workerIdempotencyStore };
 export { _getAuthenticatedId, _resetUnusableIdWarning };
 export { _resetAdmission };
 export { WRAPPED_FOR_REPLAY, _resetReplayRouting };

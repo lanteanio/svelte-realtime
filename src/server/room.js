@@ -1,5 +1,6 @@
 // @ts-check
 import { _roomStore } from './room-redis.js';
+import { reportUnsharedState } from './deployment-error.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import { live, realtime } from '../server.js';
 import { wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
@@ -41,6 +42,10 @@ function _publishOwnerChange(ctx, topic, change, publishWire = ctx._publishWire)
 
 import { topicSuffix } from './topic-input.js';
 import { _checkOptionNames } from './option-names.js';
+
+const _reportLocalLists = () => reportUnsharedState('room-lists',
+	'Each worker keeps its own list of room members and open rooms, so a page sees only the people and the counts of its own worker. ' +
+	'Set platform.redis = createRedisClient(...) from svelte-adapter-uws-extensions/redis, or run one I/O worker.');
 
 // A room publishes its own streams on its topic plus one of these endings. A
 // room whose topic ends in one would share that topic with a stream of another
@@ -424,6 +429,7 @@ export const _roomRegister = function room(config) {
 		// when no local lobby viewer has registered the gate via subscribe.
 		if (listPredicate) _registerEnumGate(channel, listPredicate);
 		if (_roomStore(ctx.platform)) return _writeDirectory(ctx, rosterId, dataTopic, channel, tracker, safeArgs);
+		_reportLocalLists();
 		const idx = _roomsIndexFor(ctx.tenantId);
 		let entry = idx.get(dataTopic);
 		if (entry === undefined) {
@@ -642,6 +648,7 @@ export const _roomRegister = function room(config) {
 			// publishes 'join'. With no platform.redis this replica always is,
 			// matching the in-memory path. Both writes leave together; the owner
 			// change is announced first.
+			if (presenceData && !_roomStore(ctx.platform)) _reportLocalLists();
 			const present = presenceData || cursorConfig ? _clusterPresenceAcquire(ctx.platform, topic, userId, presenceData, {
 				row, isSticky,
 				announce: ({ version }) => {

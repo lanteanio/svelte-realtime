@@ -1,7 +1,7 @@
 // @ts-check
 import { _registerRevocationConnection, _deregisterRevocationConnection, _purgeRevocationUser, _resetRevocationSockets, _latestPushUser, _latestPushSession } from './revoke.js';
 import { LiveError } from './live-error.js';
-import { reportDeploymentFault } from './deployment-error.js';
+import { reportDeploymentFault, reportUnsharedState } from './deployment-error.js';
 import { _openRpcConnection } from './rpc-admission.js';
 import { _validIdReason } from './validate.js';
 import { _scalarId } from './identity.js';
@@ -15,6 +15,16 @@ import { hasPlatformCapability } from './platform-contract.js';
 import { _assertPlainOption, _isPromised, _plainValue } from './plain-value.js';
 import { _ensureTopicBroadcastWired, _tryTopicBroadcast } from './topic-broadcast.js';
 import { close } from '../server.js';
+
+const _reportLocalUserPush = () => reportUnsharedState('push-user',
+	'live.push() and live.notify() to a user see only the connections of their own worker, so a user on another worker gets nothing: push answers NOT_FOUND and notify is dropped. ' +
+	'Call live.configurePush({ remoteRegistry }) with createConnectionRegistry(redis, { identify }) from svelte-adapter-uws-extensions/redis/registry, or run one I/O worker.');
+const _reportLocalSessionPush = () => reportUnsharedState('push-session',
+	'live.push() and live.notify() to a session see only the connections of their own worker, so a session on another worker gets nothing: push answers NOT_FOUND and notify is dropped. ' +
+	'Call live.configurePush({ remoteRegistry }) with createConnectionRegistry(redis, { identify, sessionIdentify }) from svelte-adapter-uws-extensions/redis/registry, or run one I/O worker.');
+const _reportLocalTopicPush = () => reportUnsharedState('push-topic',
+	'live.push() and live.notify() to a topic reach only its subscribers on their own worker. ' +
+	'Set platform.topicBroadcast = createTopicBroadcast(redis) from svelte-adapter-uws-extensions/redis/topic-broadcast, or run one I/O worker.');
 
 /** One-shot flag for cross-tenant push route collision warning. Reset by `_resetPushRegistry`. */
 let _pushCrossTenantWarnFired = false;
@@ -524,6 +534,7 @@ const _livePush = async function push(target, event, data, options) {
 				return _localPushRequest(localFallback, event, data, options, 'sessionId', sessionId);
 			}
 		}
+		_reportLocalSessionPush();
 		return _localPushRequest(_latestPushSession(sessionId), event, data, options, 'sessionId', sessionId);
 	}
 
@@ -565,6 +576,7 @@ const _livePush = async function push(target, event, data, options) {
 			return _localPushRequest(localFallback, event, data, options, 'userId', userId);
 		}
 	}
+	_reportLocalUserPush();
 	return _localPushRequest(_latestPushUser(userId), event, data, options, 'userId', userId);
 };
 
@@ -657,6 +669,7 @@ async function _broadcastTopicRequest(topic, event, data, options) {
 			throw _translatePushError(err);
 		}
 	} else if (platform && hasPlatformCapability(platform, 'requestTopic')) {
+		_reportLocalTopicPush();
 		try {
 			results = await platform.requestTopic(topic, event, data, options || undefined);
 		} catch (err) {
@@ -825,6 +838,7 @@ const _liveNotify = function notify(target, event, data) {
 			}
 			return Promise.resolve();
 		}
+		_reportLocalSessionPush();
 		const sessionEntry = _latestPushSession(sessionId);
 		if (sessionEntry) _deliverLocalNotify(sessionEntry);
 		// Offline + no session entry: silent no-op (fire-and-forget contract).
@@ -842,6 +856,7 @@ const _liveNotify = function notify(target, event, data) {
 				cluster.broadcast(/** @type {any} */ (target).topic, event, data, { timeoutMs: _NOTIFY_INTERNAL_TIMEOUT_MS })
 					.catch(() => { /* discarded by design: notify never surfaces delivery state */ });
 			} else if (platform && hasPlatformCapability(platform, 'requestTopic')) {
+				_reportLocalTopicPush();
 				platform.requestTopic(/** @type {any} */ (target).topic, event, data, { timeoutMs: _NOTIFY_INTERNAL_TIMEOUT_MS })
 					.catch(() => { /* discarded by design: notify never surfaces delivery state */ });
 			} else {
@@ -886,6 +901,7 @@ const _liveNotify = function notify(target, event, data) {
 		}
 		return Promise.resolve();
 	}
+	_reportLocalUserPush();
 	const localEntry = _latestPushUser(userId);
 	if (localEntry) _deliverLocalNotify(localEntry);
 	// Offline + no cluster routing: silent no-op. The caller chose

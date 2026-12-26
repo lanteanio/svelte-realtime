@@ -26,7 +26,7 @@ For tools and dashboards, import the first five constants from `svelte-realtime/
 
 ## MAX_PUSH_REGISTRY (10,000,000)
 
-`pushHooks.open` tracks each identified connection in one per-process registry shared by `live.push`, `live.notify` and `live.revoke`. `pushHooks.close` removes it.
+`pushHooks.open` tracks each identified connection in one registry per worker, shared by `live.push`, `live.notify` and `live.revoke`. `pushHooks.close` removes it.
 
 A full registry warns once and closes new connections that require tracking with code `1013` (`revocation_registry_full`) until existing connections close. Check that `hooks.ws.js` calls `pushHooks.close` on disconnect.
 
@@ -79,7 +79,7 @@ For several instances, [set `platform.redis`](redis.md#share-room-lists-between-
 
 ## Idempotency results (12,000)
 
-The in-process `live.idempotent()` store has three independent pools. Running keys and cached results both count against the caller that created them. These limits apply per process.
+The in-process `live.idempotent()` store has three independent pools. Running keys and cached results both count against the caller that created them. These limits apply per worker.
 
 | Pool | Slots | Who can use them |
 | --- | --- | --- |

@@ -4,7 +4,7 @@ Call `introspect(options?)` to see the mix of registered handler types, how
 busy topics are, what cron has scheduled and where the server is in its
 lifecycle. The snapshot works for admin dashboards, readiness probes
 and debugging. By default it omits personal identifiers and presence
-rosters.
+rosters. It shows the [worker](clustering.md#what-each-worker-keeps-for-itself) that answers, not the whole server.
 
 ```js
 import { introspect } from 'svelte-realtime/server';

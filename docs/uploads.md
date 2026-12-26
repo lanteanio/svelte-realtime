@@ -103,13 +103,13 @@ Chunks crossing the threshold and any following chunks are held before reaching 
 
 ## Admission limits
 
-Each endpoint's options decide whether to admit a new upload. Limits span sessions and endpoints. Pass `Infinity` to lift a limit.
+Each endpoint's options decide whether to admit a new upload. Limits span sessions and endpoints, and each [worker](clustering.md#what-each-worker-keeps-for-itself) counts on its own. Pass `Infinity` to lift a limit.
 
 | Scope | Concurrent uploads | Unread bytes |
 | --- | --- | --- |
 | Authenticated user within a tenant | `maxConcurrentPerUser` (16) | |
 | Tenant | `maxConcurrentPerTenant` (100) | `maxBufferedBytesPerTenant` (256 MiB) |
-| Process | `maxConcurrentTotal` (1,000) | `maxBufferedBytesTotal` (1 GiB) |
+| Worker | `maxConcurrentTotal` (1,000) | `maxBufferedBytesTotal` (1 GiB) |
 
 Anonymous uploads count per connection. Require sign-in or use the adapter's connection limits to bound anonymous clients across connections. Without a tenant resolver there is no tenant limit. With one, unscoped uploads share a tenant quota.
 
