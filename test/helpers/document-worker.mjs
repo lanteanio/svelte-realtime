@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { compileModule } from 'svelte/compiler';
+import * as Y from 'yjs';
 import { createCrdtChannel } from 'svelte-adapter-uws/plugins/crdt/channel';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { connect } from 'svelte-adapter-uws/client';
@@ -116,6 +117,34 @@ const state = () => ({
 	mounts, errors, traffic, loaded: _crdtDecls.get('topic:board')?.authority.has('board') ?? false
 });
 
+/** What the server holds, read through a second mount of its own. */
+async function held() {
+	const reply = await sync([], 0);
+	let bytes = Buffer.from(reply.diff, 'base64');
+	if (reply.sync) {
+		const full = new Uint8Array(reply.sync.bytes);
+		full.set(bytes, 0);
+		let offset = bytes.length;
+		for (let part = 1; part < reply.sync.parts; part++) {
+			const chunk = await sync(null, 0, { token: reply.sync.token, part });
+			const piece = Buffer.from(chunk.diff, 'base64');
+			full.set(piece, offset);
+			offset += piece.length;
+		}
+		bytes = Buffer.from(full);
+	}
+	close.send(0);
+	return bytes;
+}
+
+function entries(bytes) {
+	const doc = new Y.Doc();
+	Y.applyUpdate(doc, bytes);
+	const { size } = doc.getMap('root');
+	doc.destroy();
+	return size;
+}
+
 const actions = {
 	async burst({ prefix, count }) {
 		for (let i = 0; i < count; i++) view.set(prefix + i, i);
@@ -123,23 +152,11 @@ const actions = {
 	async set({ key, value }) { view.set(key, value); },
 	async settled({ count }) {
 		await until(() => view.size >= count && view.synced && !view.degraded, count + ' entries');
-		// What the server holds, read through a second mount of its own.
-		const reply = await sync([], 0);
-		let bytes = Buffer.from(reply.diff, 'base64');
-		if (reply.sync) {
-			const full = new Uint8Array(reply.sync.bytes);
-			full.set(bytes, 0);
-			let offset = bytes.length;
-			for (let part = 1; part < reply.sync.parts; part++) {
-				const chunk = await sync(null, 0, { token: reply.sync.token, part });
-				const piece = Buffer.from(chunk.diff, 'base64');
-				full.set(piece, offset);
-				offset += piece.length;
-			}
-			bytes = Buffer.from(full);
-		}
-		close.send(0);
-		return { ...state(), server: Array.from(bytes) };
+		// Another mount does not wait for edits of this one that the store still decides on.
+		let server;
+		const end = Date.now() + 20000;
+		do server = await held(); while (entries(server) < count && Date.now() < end);
+		return { ...state(), server: Array.from(server) };
 	},
 	async state() { return state(); },
 	async refusal() { await until(() => view.lastRefusal && view.synced, 'a refusal'); return state(); },
