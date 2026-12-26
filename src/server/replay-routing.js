@@ -2,8 +2,8 @@
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { monotonicNow, setTimer } from '../shared/runtime.js';
 import { _IS_DEV } from './env.js';
-import { UNSEQUENCED, _noteTopicPublish, _platformPublish, _replayTarget, _resolveRedactor, _resolveTransform } from './publish-helpers.js';
-import { workerData } from 'node:worker_threads';
+import { UNSEQUENCED, _isBusWrapper, _noteTopicPublish, _platformPublish, _replayTarget, _resolveRedactor, _resolveTransform } from './publish-helpers.js';
+import { _multiWorker, _reportUnrelayedSequence } from './worker-sequence.js';
 import { _getBus } from './bus.js';
 import { _declaredStreamTopic, registry } from './state.js';
 import { _isSharedTopic, _isTenancyEnabled, _stripAnyTenantTopic, _SHARED_TOPIC_NS, _TENANT_TOPIC_NS } from './tenant.js';
@@ -201,7 +201,6 @@ export function _sharedReplayRefusal(fn, platform) {
 	return _sharesReplay(fn) && _mixesTenants(platform?.replay) ? _refuseSharedReplay() : null;
 }
 
-const _multiWorker = Number.isInteger(workerData?.totalWorkers) && workerData.totalWorkers > 1;
 const _AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 // Set by the first shared/asynchronous buffer: it lives outside this
 // process, so other processes read and write it too.
@@ -239,6 +238,7 @@ export function _inspectReplayOwners(platform) {
 	if (_mixesTenants(replay)) {
 		for (const streams of [_sharedReplayStreams, registry.values()]) for (const fn of streams) if (_sharesReplay(fn)) throw _refuseSharedReplay();
 	}
+	if (typeof replay?.publish === 'function' && !_countsEvents(platform)) _reportUnrelayedSequence();
 	if (!_hasNameRules || typeof replay?.publish !== 'function' || platform[WRAPPED_FOR_REPLAY]) return;
 	_observeReplayBuffer(replay);
 	_noteUnknownOwners();
@@ -257,6 +257,16 @@ function _noteUnknownOwners() {
 export function _isSharedReplay(replay) {
 	_observeReplayBuffer(replay);
 	return _sharedBuffer;
+}
+
+/**
+ * Whether a page gets every event with the number the store gave it. Among
+ * several workers that takes a store they share and a bus. Without both a
+ * cursor would skip what another worker published, so nobody may get one.
+ * @param {any} platform
+ */
+export function _countsEvents(platform) {
+	return !_multiWorker || ((!!_getBus() || _isBusWrapper(platform)) && _isSharedReplay(platform.replay));
 }
 
 /** @type {Set<Function>} */

@@ -61,7 +61,8 @@ test('built large document opens at 1 MiB default limit, reconnects, recovers af
 	const room = randomUUID(), hugeRoom = randomUUID(), actors = [];
 	try {
 		const client = await openActor(browser, 'large-reader', room, 'large-doc'); actors.push(client);
-		const seeded = await client.page.evaluate(() => window.__gapTest.seed(1048576 - 256));
+		// An adapter after 0.6.0-next.99 refuses client edits that reach into the last 512 bytes.
+		const seeded = await client.page.evaluate(() => window.__gapTest.seed(1048576 - 1024));
 		expect(seeded.bytes).toBeGreaterThan(1020 * 1024);
 		expect(seeded.bytes).toBeLessThanOrEqual(1048576);
 
@@ -83,7 +84,7 @@ test('built large document opens at 1 MiB default limit, reconnects, recovers af
 		await client.page.evaluate(() => { window.__gapTest.pause(); window.__gapTest.set('small', 'ok'); window.__gapTest.resume(); });
 		await expect(client.page.getByTestId('synced')).toHaveText('true', { timeout: 10000 });
 		await expect(client.page.getByTestId('size')).toHaveText(String(seeded.size + 1));
-		expect(await client.page.evaluate(() => window.__gapTest.get('small'))).toBe('ok');
+		expect(await client.page.evaluate(() => window.__gapTest.read())).toMatchObject({ small: 'ok', lastRefusal: null });
 
 		// Refused edit exceeding the 1 MiB default limit replaces the replica and reloads all parts.
 		await client.page.evaluate(() => window.__gapTest.set('tooBig', 'z'.repeat(8000)));

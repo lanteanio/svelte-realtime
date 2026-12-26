@@ -108,8 +108,8 @@ function generatedFactory(createSmoothView, adapter, status, rpc, network = {}, 
 	const { file } = boardSource();
 	const code = _generateClientStubs(file, 'board', 'src/live');
 	const executable = code.replace(/^(?:import |export \{).*;$/gm, '').replace(/^export const /gm, 'const ').replaceAll('import.meta.hot', 'undefined');
-	return new Function('__rpc', 'status', '__events', 'createSmoothView', 'smoothAdapter', 'smoothNetwork', executable + '\nreturn shape;')(
-		rpc, status, events, createSmoothView, adapter, network
+	return new Function('__rpc', '$smoothStatus', '__events', '$createSmoothView', '$smoothAdapter', '$bindIngress', '$connect', executable + '\nreturn shape;')(
+		rpc, status, events, createSmoothView, adapter, network.bindIngress, network.connect
 	);
 }
 

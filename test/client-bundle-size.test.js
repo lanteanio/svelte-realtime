@@ -1,7 +1,8 @@
 // Browser bundle composition. Each entry is bundled the way a Vite 8 production
 // client build bundles it: rolldown, browser conditions, minified ESM, with
 // import.meta.env folded for production and svelte left external. The
-// adapter's client stays external so these measurements reflect this package.
+// adapter's client stays external, so that these measurements reflect this
+// package, except where a test asks what stays of it.
 import { describe, it, expect } from 'vitest';
 import { rolldown } from 'rolldown';
 import { compileModule } from 'svelte/compiler';
@@ -13,6 +14,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { _generateClientStubs } from '../src/vite/codegen-client.js';
 import { _writeOfflineFlag } from '../src/vite/offline-flag.js';
+import { _streamPartsHelper } from '../src/vite/stream-parts.js';
 import { _writeSvelte5Client } from '../src/vite/svelte5-client.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -23,17 +25,20 @@ const ENTRY = '\0size-entry';
  *   `svelte-realtime/<subpath>` resolves through package.json exports
  * @param {boolean} [offlineLeftOut]
  * @param {boolean} [svelte5] Supply the client runtime as the Vite plugin does
+ * @param {boolean} [withAdapter] Bundle the adapter's client too
+ * @param {any[]} [plugins]
  */
-async function measure(code, offlineLeftOut = false, svelte5 = false) {
+async function measure(code, offlineLeftOut = false, svelte5 = false, withAdapter = false, plugins = []) {
 	const source = code.replaceAll('#/', join(root, 'src').split(sep).join('/') + '/');
 	const bundle = await rolldown({
 		input: ENTRY,
 		cwd: root,
 		platform: 'browser',
-		external: [/^svelte($|\/)/, /^svelte-adapter-uws($|\/)/],
+		external: [/^svelte($|\/)/, ...(withAdapter ? [] : [/^svelte-adapter-uws($|\/)/])],
 		resolve: { conditionNames: ['browser', 'import', 'default'] },
 		transform: { define: { 'import.meta.env.PROD': 'true', 'import.meta.env.DEV': 'false', 'import.meta.env.SSR': 'false', 'import.meta.env.MODE': '"production"' } },
 		plugins: [
+			...plugins,
 			...(offlineLeftOut ? [{ name: 'offline-left-out', transform: (code) => _writeOfflineFlag(code, false) }] : []),
 			...(svelte5 ? [{ name: 'svelte5-client', transform: _writeSvelte5Client }] : []),
 			{ name: 'size-entry', resolveId: (id) => (id === ENTRY ? id : null), load: (id) => (id === ENTRY ? source : null) },
@@ -57,7 +62,10 @@ async function measure(code, offlineLeftOut = false, svelte5 = false) {
 			.filter((id) => id !== ENTRY)
 			.map((id) => relative(root, id).split(sep).join('/'))
 			.sort();
-		return { modules, brotli, lazyChunks: chunks.length - 1, hasReplay: chunks.some((chunk) => chunk.code.includes('beforeReplay')), code: entry.code };
+		// The adapter's client is one file or several, depending on its version.
+		const adapter = dirname(fileURLToPath(import.meta.resolve('svelte-adapter-uws/client'))) + sep;
+		const adapterExports = Object.entries(entry.modules).flatMap(([id, module]) => id.startsWith(adapter + 'client') ? module.renderedExports : []);
+		return { modules, adapterExports, brotli, lazyChunks: chunks.length - 1, hasReplay: chunks.some((chunk) => chunk.code.includes('beforeReplay')), code: entry.code };
 	} finally {
 		await bundle.close();
 	}
@@ -94,6 +102,93 @@ describe('browser bundle composition', () => {
 		} finally {
 			rmSync(folder, { recursive: true, force: true });
 		}
+	});
+
+	it('takes only the network functions of the adapter for a smooth view', async () => {
+		const folder = mkdtempSync(join(tmpdir(), 'realtime-generated-smooth-'));
+		try {
+			// Names that the generated module uses itself are free for the app.
+			writeFileSync(join(folder, 'arena.js'), `// realtime-allow-public
+export const connect = live.smooth({ topic: 'arena', apply, initial: { x: 0 } });
+export const bindIngress = live.smooth({ topic: 'second', apply, initial: { x: 1 } });
+export const createSmoothView = live.public(() => 1);
+export const status = live.public(() => 2);`);
+			const result = await measure(_generateClientStubs(join(folder, 'arena.js'), 'arena', 'src/live'), true, false, true);
+			expect(result.adapterExports).toEqual(expect.arrayContaining(['bindIngress', 'connect']));
+			for (const unused of ['count', 'crud', 'latest', 'lookup']) expect(result.adapterExports).not.toContain(unused);
+			expect(result.lazyChunks).toBe(0);
+		} finally {
+			rmSync(folder, { recursive: true, force: true });
+		}
+	});
+
+	it('leaves the streams of a live file out of a page that only calls its functions', async () => {
+		const folder = mkdtempSync(join(tmpdir(), 'realtime-generated-mixed-'));
+		try {
+			writeFileSync(join(folder, 'orders.js'), `// realtime-allow-public
+export const create = live.public(() => 1);
+export const orders = live.stream('orders', () => []);
+export const byCustomer = live.stream((ctx, id) => 'orders:' + id, () => []);
+export const photo = live.upload(() => 1);
+export const board = live.room({ topic: (ctx, id) => 'board:' + id, init: () => [], actions: { move: () => {} } });`);
+			writeFileSync(join(folder, 'plain.js'), "// realtime-allow-public\nexport const create = live.public(() => 1);");
+			const page = (file, code) => {
+				const stubs = _generateClientStubs(join(folder, file), 'orders', 'src/live').replaceAll('svelte-realtime/client', '#/client.js');
+				writeFileSync(join(folder, 'stubs-' + file), stubs.replaceAll('#/', join(root, 'src').split(sep).join('/') + '/'));
+				return measure(code + ` from '${join(folder, 'stubs-' + file).split(sep).join('/')}';`, true);
+			};
+			const [only, call, stream] = [await page('plain.js', 'export { create }'), await page('orders.js', 'export { create }'), await page('orders.js', 'export { create, orders }')];
+			// What stays is a table or a number that no longer has a reader.
+			expect(call.brotli - only.brotli).toBeLessThan(100);
+			expect(stream.brotli - only.brotli).toBeGreaterThan(15_000);
+		} finally {
+			rmSync(folder, { recursive: true, force: true });
+		}
+	});
+
+	describe('a page pays for what it uses', () => {
+		const LIVE = `// realtime-allow-public
+import { live } from 'svelte-realtime/server';
+export const create = live.public(() => 1);
+export const orders = live.stream('orders', () => []);
+export const total = live.stream('total', () => 0, { merge: 'set' });
+export const history = live.stream('history', () => [], { replay: true });
+export const people = live.room({ topic: (ctx, id) => 'people:' + id, init: () => [], presence: () => ({}), cursors: true });
+export const view = live.smooth({ topic: 'view', apply, initial: { x: 0 } });`;
+		/** One page of a build: the generated module, the part helper and the page's own code. */
+		async function page(code) {
+			const folder = mkdtempSync(join(tmpdir(), 'realtime-page-size-'));
+			try {
+				writeFileSync(join(folder, 'orders.js'), LIVE);
+				const client = join(root, 'src/client.js').split(sep).join('/');
+				const stubs = _generateClientStubs(join(folder, 'orders.js'), 'orders', 'src/live', undefined, undefined, true);
+				const { plugin } = _streamPartsHelper();
+				return await measure(code, true, true, false, [
+					{ name: 'pages', resolveId: (id) => id === '$live/orders' ? '\0orders' : id === 'svelte-realtime/client' ? client : null, load: (id) => id === '\0orders' ? { code: stubs, moduleSideEffects: false } : null },
+					plugin
+				]);
+			} finally {
+				rmSync(folder, { recursive: true, force: true });
+			}
+		}
+		const parts = (/** @type {{ modules: string[] }} */ { modules }) => modules.filter((id) => /client\/stream-(?!page-parts|order)/.test(id)).map((id) => id.slice('src/client/stream-'.length, -3));
+		// Bytes after Brotli, two percent above what each page needs today.
+		it.each([
+			['only calls a function', "import { create } from '$live/orders'; create();", 5_366, []],
+			['shows rows', "import { orders } from '$live/orders'; orders.subscribe(show);", 17_350, ['merge-crud']],
+			['shows one value', "import { total } from '$live/orders'; total.subscribe(show);", 16_116, ['merge-set']],
+			['shows numbered rows', "import { history } from '$live/orders'; history.subscribe(show);", 19_286, ['merge-crud', 'replay']],
+			['edits rows', "import { create, orders } from '$live/orders'; orders.mutate(() => create(), change);", 25_038, ['edits', 'merge-crud']],
+			['uses everything', "import { configure, onSignal } from 'svelte-realtime/client'; import { create, history, orders, people, total } from '$live/orders'; configure({}); onSignal('a', show); for (const s of [history, orders, total, people.data(1), people.presence(1), people.cursors(1)]) { s.mutate(create, change); s.loadMore(); s.undo(); s.when(true); }", 30_307, ['edits', 'merge-crud', 'merge-cursor', 'merge-presence', 'merge-set', 'paging', 'replay', 'undo', 'when']],
+			['shows a smooth view', "import { view } from '$live/orders'; view.smooth({}).current;", 9_579, []]
+		])('that %s', async (_what, code, limit, wanted) => {
+			const result = await page(code);
+			expect(parts(result)).toEqual(wanted);
+			expect(result.lazyChunks).toBe(0);
+			expect(result.brotli).toBeLessThanOrEqual(limit);
+			// A limit far above the page would no longer notice growth.
+			expect(result.brotli).toBeGreaterThan(limit * 0.95);
+		});
 	});
 
 	it('leaves store tracking out of a client that calls only an RPC', async () => {

@@ -1,5 +1,4 @@
 // @ts-check
-import { workerData } from 'node:worker_threads';
 import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
 import { isProxy } from 'node:util/types';
 import { now as runtimeNow, microtask, setImmediateTimer } from '../shared/runtime.js';
@@ -28,8 +27,6 @@ import { _plainValue } from './plain-value.js';
 import { _resolveTenant, _tenantTopic, _makeTenantScope, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _isTenancyEnabled, _validTenantId, _sharedTopic, _assertPublishSharedTopic, _assertNotSharedPrefix, _publishShared } from './tenant.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 import { _report } from './reporter.js';
-
-const multiWorker = Number.isInteger(workerData?.totalWorkers) && workerData.totalWorkers > 1;
 
 // No application value from a failed context is safe to put on the wire or
 // in a diagnostic: tenant validation errors can contain the rejected id.
@@ -592,10 +589,10 @@ export function _getCtxHelpers(platform) {
 				return _ownsReplay ? _handedOver(result) : result;
 			}
 			const opts = finalOptions != null && typeof finalOptions === 'object' ? { ...finalOptions } : finalOptions;
-			// Only the adapter can admit a clustered sequence, or judge an option
-			// it may refuse. Keep its decision inside the caller's error boundary,
-			// including through a bus wrapper.
-			if (multiWorker || (opts != null && !_canDeferOptions(opts))) {
+			// Only the adapter can judge an option it may refuse. Keep its
+			// decision inside the caller's error boundary, including through a
+			// bus wrapper.
+			if (opts != null && !_canDeferOptions(opts)) {
 				if (pending !== null) _flushBatch();
 				try { _sendBatched([{ topic, event, data, options: opts }]); }
 				catch (err) { throw _publishRefusal(err, topic, event, data); }

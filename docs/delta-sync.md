@@ -96,7 +96,7 @@ export const auditFeed = live.stream(
     }
   }
 );
-// Single worker: publish each new row with its durable sequence. ctx.publish(`audit:${orgId}`, 'created', row, { seq: row.seq });
+// Publish each new row with its durable sequence: ctx.publish(`audit:${orgId}`, 'created', row, { seq: row.seq });
 ```
 
 ### Number events in commit order
@@ -112,9 +112,9 @@ The buffer needs every number after the cursor through its head. Even a legitima
 - Return every missed event oldest first as `{ event, data, seq }`. An empty array confirms the cursor.
 - A replacement loader snapshot clears the cursor unless the server established a caller-numbered head before loading. A counter from another numbering system cannot seed a log read.
 
-Without a buffer, `delta.fromSeq` can read the log directly. On a multi-worker adapter, use an ordered source to distribute each event to every worker.
+Without a buffer, `delta.fromSeq` can read the log directly. With several worker threads the numbers need a [bus](clustering.md#publishing). Without one, pages get the events without their numbers and load the stream again after a reconnect.
 
-Pass `{ seq: row.seq, relay: false }` on each local publish. See the [adapter's publish options](https://github.com/lanteanio/svelte-adapter-uws#platformpublishtopic-event-data-options).
+If a source of your own hands each event to every worker, pass `{ seq: row.seq, relay: false }` on each local publish. See the [adapter's publish options](https://github.com/lanteanio/svelte-adapter-uws#platformpublishtopic-event-data-options).
 
 With automatic replay numbering, a gap requires a fresh snapshot. A shared `live.flag` can recover directly from its latest buffered value.
 

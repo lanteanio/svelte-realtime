@@ -16,6 +16,7 @@ import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot } from './h
 import { _getSurfaceIdentityKey } from './identity.js';
 import { _tenantTopic, _resolveSurfaceTopic, _stripSurfaceTopic, _tenantKey, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _sharedTopic, _validateScope } from './tenant.js';
 import { _registerEnumGate, _filterEnumSnapshot } from './rooms-gate.js';
+import { ORDERED } from './worker-sequence.js';
 import { _ownerOnJoin, _ownerOnLeave, _ownerTransfer, _ownerGet, _ownerRead, _ownerEmit, _ownerClaimResolve, _ownerClaimAwait, _presenceClaimResolve, _presenceClaimAwait, _claimBarriersClear } from './room-owner.js';
 import {
 	_setMembership, _platformRoot, _watchRoom, _versioned,
@@ -921,7 +922,7 @@ export const _roomRegister = function room(config) {
 		const roomsStream = live.stream(
 			enumTopic,
 			(ctx) => _roomsSnapshot(ctx, true),
-			{ merge: 'crud', key: 'topic', scope }
+			{ merge: 'crud', key: 'topic', scope, [ORDERED]: true }
 		);
 		if (listPredicate) {
 			// Gate the subscriber's enum channel BEFORE the wire subscribe
@@ -1053,7 +1054,7 @@ export const _roomRegister = function room(config) {
 			// buffer engages only when the replay extension is wired; the __implicitReplay
 			// gate in dispatch keeps single-process apps from registering the topic or
 			// warning about a replay extension they never opted into.
-			{ merge: 'set', replay: { size: 1 }, scope }
+			{ merge: 'set', replay: { size: 1 }, scope, [ORDERED]: true }
 		);
 		/** @type {any} */ (roomExport).__ownerStream.__isFlag = true;
 		/** @type {any} */ (roomExport).__ownerStream.__implicitReplay = true;

@@ -21,18 +21,58 @@ CLUSTER_WORKERS=2 node build
 
 With more than one worker, `live.lock` needs its [`lock` option](concurrency.md#several-workers-or-servers). Without it, its calls are refused.
 
-With more than one worker, pass `{ seq: false }` as the last argument of `ctx.publish`. Otherwise the adapter refuses the implicit per-worker sequence during the call and the visitor gets `INTERNAL_ERROR` (unless you catch the error in the handler).
+### Publishing
 
-<!-- doc-code: ambient names="live" -->
+A publish needs no option. The event reaches the pages of every worker once, and the events of one worker arrive in the order it sent them. Each worker has its own memory, so keep a value that several workers change in a database or in Redis.
+
+### Two workers at the same moment
+
+Two visitors press a button at the same moment, each on another worker. Both events reach every page, but some pages can get them in the opposite order. A page that keeps the last event then shows the older value until the next event for it, or until it loads the stream again. A [bus](redis.md) does not change that, and separate processes behave the same.
+
+Give such a value a number that only grows and name it with [`rowVersion`](merge-strategies.md#ordering-writes-to-one-row). A single value becomes a list with one row:
+
+<!-- doc-code: ambient names="live, db" -->
 ```js
+export const counter = live.stream('count', async () => {
+  return [{ id: 1, n: await db.counter.get() }];
+}, { merge: 'crud', key: 'id', rowVersion: 'n' });
+
 export const increment = live(async (ctx) => {
   const n = await db.counter.increment();
-  ctx.publish('count', 'set', n, { seq: false });
+  ctx.publish('count', 'updated', { id: 1, n });
   return n;
 });
 ```
 
-For an externally ordered stream, supply the authoritative sequence and `relay: false` and provide fan-out through that authority. Use `ctx.publishBatched(entries)` for a group of updates.
+The page reads `counter.current[0].n`.
+
+| Stream | When two workers change the same thing at the same moment |
+|---|---|
+| `merge: 'crud'` with `rowVersion`, `created` and `updated` | Every page ends with the newest row |
+| The same, `deleted` | A late `created` can bring the row back, because its version went with it. Publish the row as `updated` with a mark such as `deleted: true` and a higher version, and hide marked rows in the page |
+| `merge: 'crud'` without `rowVersion`, `merge: 'set'`, also in rooms and channels | Pages can keep the older value |
+| `merge: 'latest'` | Every page has every event, not always in the same order |
+| `merge: 'presence'` and `merge: 'cursor'` | The last event for a key stays. This is right as long as one worker publishes for each key |
+
+Nothing can go wrong while each value is published from one worker at a time, for example by a [cron job](cron.md) with a leader. A stream with [`staleAfterMs`](stream-lifecycle.md#staleness-watchdog-and-per-stream-onerror) loads again after a quiet time and puts such pages right.
+
+When a stream is declared where this can happen, each worker logs [`publish.order.unrelayed`](errors.md#diagnostic-publish.order.unrelayed) once.
+
+### Numbers and reconnects
+
+The relay between workers cannot carry sequence numbers, because each worker would count on its own. What that means for a stream:
+
+| Stream | Without a bus | With [`realtime({ bus })`](redis.md) |
+|---|---|---|
+| Any stream without the options below | A page that was offline loads the stream again, as with one worker | The same |
+| [`replay: true`](delta-sync.md#replay) | A page that was offline loads the stream again. Events are still stored | A page that was offline gets the events it missed, if all workers share the [replay store](delta-sync.md) in Redis or PostgreSQL |
+| [`delta.fromSeq`](delta-sync.md#sequence-based-reconnect-with-deltafromseq) with `ctx.publish(..., { seq: row.seq })` | A page that was offline loads the stream again | The number arrives, and the page resumes from it |
+
+If a replay store or a number needs a bus that is not there, each worker logs [`publish.sequence.unrelayed`](errors.md#diagnostic-publish.sequence.unrelayed) once. The adapter's replay plugin keeps events in the memory of one worker and refuses to start with several.
+
+A source that hands each event to every worker by itself, such as a database listener in each of them, publishes with `{ seq: row.seq, relay: false }` and keeps its numbers without a bus.
+
+`ctx.platform.publishWire` and `publishWireBatch` belong to the adapter and still need `{ seq: false }` with several workers.
 
 ### A number for each worker
 
@@ -73,13 +113,13 @@ On `SIGTERM` or `SIGINT`, the primary stops accepting connections and signals al
 
 | Method | Cross-worker? | Notes in `live()` |
 |---|---|---|
-| `ctx.publish()` | Yes (relayed) | Pass `{ seq: false }` (or explicit `seq` + `relay: false`) when `CLUSTER_WORKERS > 1`; unchanged on separate `node build` processes |
+| `ctx.publish()` | Yes (relayed) | No option needed |
 | `ctx.platform.send()` | N/A (single ws) | Safe for the calling connection |
 | `ctx.platform.sendTo()` | **No** (local only) | Use with caution |
 | `ctx.platform.subscribers()` | **No** (local only) | Use with caution |
 | `ctx.platform.connections` | **No** (local only) | Use with caution |
 
-`ctx.publish()` relays across workers when given `{ seq: false }` (or explicit external ordering) and across separate processes with [Redis](redis.md). For targeted messaging, prefer `publish()` with a user-specific topic over `sendTo()`.
+`ctx.publish()` relays across workers, and across separate processes with [Redis](redis.md). For targeted messaging, prefer `publish()` with a user-specific topic over `sendTo()`.
 
 ### What server code sees of other workers
 
