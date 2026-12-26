@@ -2,10 +2,11 @@
 import { _registerRevocationConnection, _deregisterRevocationConnection, _purgeRevocationUser, _resetRevocationSockets, _latestPushUser, _latestPushSession, _revocationByUserId } from './revoke.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault, reportUnsharedState } from './deployment-error.js';
+import { _severalIoWorkers } from './worker-sequence.js';
 import { _openRpcConnection } from './rpc-admission.js';
 import { _validIdReason } from './validate.js';
 import { _scalarId } from './identity.js';
-import { monotonicNow } from '../shared/runtime.js';
+import { clearTimer, monotonicNow, setTimer } from '../shared/runtime.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _IS_DEV } from './env.js';
 import { state, _closedWs } from './state.js';
@@ -26,13 +27,30 @@ const _reportLocalTopicPush = () => reportUnsharedState('push-topic',
 	'live.push() and live.notify() to a topic reach only its subscribers on their own worker. ' +
 	'Set platform.topicBroadcast = createTopicBroadcast(redis) from svelte-adapter-uws-extensions/redis/topic-broadcast, or run one I/O worker.');
 
+/** How long a registry has to take in the users of this worker. */
+const REGISTRY_CHECK_MS = 10_000;
+/** The second look while it waits, and for good once it has reported. @type {any} */
+let _registryCheck = null;
+const _registryIsEmpty = () => _revocationByUserId.size > 0 && typeof _remoteRegistry?.size === 'function' && _remoteRegistry.size() === 0;
+
 /** A target is offline for the registry. Without its hooks it knows nobody,
- * although users are connected here, and no other worker reaches them. */
+ * although users are connected here, and no other worker reaches them. Its
+ * open hook waits for Redis before it takes a user in, so look again later. */
 function _reportEmptyRegistry() {
-	if (_revocationByUserId.size === 0 || typeof _remoteRegistry?.size !== 'function' || _remoteRegistry.size() !== 0) return;
-	reportUnsharedState('push-hooks',
-		'The registry of live.configurePush({ remoteRegistry }) knows no user of this worker although users are connected here, so live.push() and live.notify() from another worker do not reach them. ' +
-		'Call hooks.open and hooks.close of the registry in the open and close hooks of hooks.ws.js, and let its identify return the id of the user.');
+	if (_registryCheck !== null || !_severalIoWorkers || !_registryIsEmpty()) return;
+	_registryCheck = setTimer(() => {
+		if (!_registryIsEmpty()) { _registryCheck = null; return; }
+		reportUnsharedState('push-hooks',
+			'The registry of live.configurePush({ remoteRegistry }) knows no user of this worker although users are connected here, so live.push() and live.notify() from another worker do not reach them. ' +
+			'Check that open and close in hooks.ws.js call hooks.open and hooks.close of the registry, that its identify returns the user id, and that Redis answers.');
+	}, REGISTRY_CHECK_MS);
+	_registryCheck?.unref?.();
+}
+
+/** The server stops. */
+export function _stopRegistryCheck() {
+	if (_registryCheck !== null) clearTimer(_registryCheck);
+	_registryCheck = null;
 }
 
 /** One-shot flag for cross-tenant push route collision warning. Reset by `_resetPushRegistry`. */
@@ -952,6 +970,7 @@ const _liveNotify = function notify(target, event, data) {
  * @internal
  */
 export function _resetPushRegistry() {
+	_stopRegistryCheck();
 	_resetRevocationSockets();
 	state.pushIdentify = null;
 	state.pushSessionIdentify = null;

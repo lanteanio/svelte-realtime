@@ -2,13 +2,26 @@
 // several, each with the worker counts of the server in workerData, and tells
 // each connection of a user what to call. With `redis` every feature has the
 // option that shares its state. `registryHooks: false` leaves out the hooks of
-// the connection registry.
+// the connection registry. The command `later` runs the timers of the framework
+// that have waited for ten seconds in place of waiting for them.
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { parentPort, workerData } from 'node:worker_threads';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import * as Y from 'yjs';
 import { __register, configureAlarm, live, realtime, setOperationalEventSink, workerIdempotencyStore } from '../../src/server.js';
+import { setRuntimeEnv } from '../../src/shared/runtime.js';
+
+const waiting = new Map();
+setRuntimeEnv({ timers: {
+	set(callback, ms, ...args) {
+		if (ms !== 10_000) return setTimeout(callback, ms, ...args);
+		const handle = { ref: true, unref() { handle.ref = false; } };
+		waiting.set(handle, callback);
+		return handle;
+	},
+	clear(handle) { if (!waiting.delete(handle)) clearTimeout(handle); }
+} });
 
 const { redis: url, keyPrefix, saved, escape, deadLetter, registryHooks = true } = workerData;
 const reports = [];
@@ -118,7 +131,15 @@ const commands = {
 		return doc.getMap('lines').toJSON();
 	},
 	async orders() { return orders; },
-	async reports() { return { atLoad, reports }; }
+	async reports() { return { atLoad, reports }; },
+	/** Returns whether each timer lets the process end. */
+	async later() {
+		const due = [...waiting];
+		waiting.clear();
+		for (const [, callback] of due) callback();
+		return due.map(([handle]) => !handle.ref);
+	},
+	async stop() { await hooks.shutdown({ platform: server.platform }); return waiting.size; }
 };
 parentPort.on('message', async ({ id, command, input }) => {
 	try { parentPort.postMessage({ id, result: await commands[command](input) }); }

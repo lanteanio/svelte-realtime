@@ -44,7 +44,9 @@ export async function startWorkers(counts, { threads = 2, roles, ...options } = 
 			call: (user, rpc, args, extra) => ask('call', { user, rpc, args, ...extra }),
 			type: (user, line) => ask('type', { user, line }),
 			orders: () => ask('orders'),
-			reports: () => ask('reports')
+			reports: () => ask('reports'),
+			later: () => ask('later'),
+			stop: () => ask('stop')
 		};
 	});
 }

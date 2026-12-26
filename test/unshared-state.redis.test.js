@@ -34,15 +34,44 @@ it.skipIf(!process.env.REDIS_URL)('shares calls, documents, lists and connection
 	}
 });
 
-it.skipIf(!process.env.REDIS_URL)('still warns when a connection registry is set but its hooks are not called', async () => {
+const nobody = { userId: 'nobody' };
+const reasons = async (worker) => (await worker.reports()).reports.map(({ reason }) => reason);
+
+it.skipIf(!process.env.REDIS_URL)('warns ten seconds later when a connection registry is set but its hooks are not called', async () => {
 	const [a, b] = await startWorkers({ ioWorkers: 2, totalWorkers: 2 }, { redis: process.env.REDIS_URL, registryHooks: false });
-	await b.call('bob', 'ask/notify', [{ userId: 'nobody' }]);
+	await b.call('bob', 'ask/notify', [nobody]);
 	for (const target of [{ userId: 'bob' }, { sessionId: 's-bob' }]) {
 		expect((await a.call('ann', 'ask/push', [target])).data).not.toBe('delivered');
 	}
+	expect(await reasons(a)).toEqual([]);
+	// One timer for both pushes, and it keeps no process alive.
+	expect(await a.later()).toEqual([true]);
 	const { reports } = await a.reports();
 	expect(reports).toHaveLength(1);
 	expect(reports[0]).toMatchObject({ event: 'deployment.workers.unshared', severity: 'warn', reason: 'push-hooks' });
-	expect(reports[0].message).toMatch(/hooks\.open and hooks\.close.*#what-each-worker-keeps-for-itself$/);
-	await expect.poll(async () => (await b.reports()).reports.map(({ reason }) => reason), { timeout: 5000 }).toEqual(['push-hooks']);
+	expect(reports[0].message).toMatch(/hooks\.open and hooks\.close.*Redis answers.*#what-each-worker-keeps-for-itself$/);
+	await a.call('ann', 'ask/push', [nobody]);
+	expect(await a.later()).toEqual([]);
+	await expect.poll(async () => { await b.later(); return reasons(b); }, { timeout: 5000 }).toEqual(['push-hooks']);
+});
+
+it.skipIf(!process.env.REDIS_URL)('does not warn about right hooks when the first visitor pushes at once', async () => {
+	const workers = await startWorkers({ ioWorkers: 2, totalWorkers: 2 }, { threads: 4, redis: process.env.REDIS_URL });
+	await Promise.all(workers.map((worker, i) => worker.call('user' + i, 'ask/push', [nobody])));
+	// The registry has everybody once another worker reaches them.
+	await expect.poll(async () => (await workers[0].call('user0', 'ask/push', [{ userId: 'user3' }])).data, { timeout: 5000 }).toBe('delivered');
+	await expect.poll(async () => (await workers[3].call('user3', 'ask/push', [{ userId: 'user0' }])).data, { timeout: 5000 }).toBe('delivered');
+	const looked = (await Promise.all([workers[0], workers[3]].map((worker) => worker.later()))).flat();
+	expect(looked.length).toBeGreaterThan(0);
+	for (const worker of [workers[0], workers[3]]) expect(await reasons(worker)).toEqual([]);
+});
+
+it.skipIf(!process.env.REDIS_URL)('ends the second look with the server and never starts it on a single worker', async () => {
+	const [stopped] = await startWorkers({ ioWorkers: 2, totalWorkers: 2 }, { threads: 1, redis: process.env.REDIS_URL, registryHooks: false });
+	await stopped.call('ann', 'ask/push', [nobody]);
+	expect(await stopped.stop()).toBe(0);
+	const [single] = await startWorkers({ ioWorkers: 1, totalWorkers: 1 }, { threads: 1, redis: process.env.REDIS_URL, registryHooks: false });
+	await single.call('ann', 'ask/push', [nobody]);
+	expect(await single.later()).toEqual([]);
+	expect(await reasons(single)).toEqual([]);
 });
