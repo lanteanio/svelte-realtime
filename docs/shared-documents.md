@@ -8,7 +8,7 @@ Set `maxUpdateBytes` (positive safe integer, defaults to the smaller of 256 KiB 
 
 During sync the server tells the client the update limit and the adapter's configured WebSocket payload limit. If the reply omits them, the client uses 256 KiB for the update and 1 MiB for the encoded frame. Edits that exceed a limit together [go up in parts](#large-uploads).
 
-`svelte-adapter-uws` releases after `0.6.0-next.99` refuse to open a stored document that takes Yjs too long to build (`UPDATE_TOO_COMPLEX`), because the whole worker would stand still meanwhile. This can happen to a guestbook or a feed where thousands of people inserted at the same place without seeing each other. Double `maxSamePositionInserts` (default 256) of that declaration until the document opens. Each doubling allows one document to block the worker for twice as long, by default for about half a second. The limit then also gives each edit that many more comparisons.
+`svelte-adapter-uws` releases after `0.6.0-next.99` refuse to open a stored document that takes Yjs too long to build (`UPDATE_TOO_COMPLEX`), because the whole worker would stand still meanwhile. This can happen to a guestbook or a feed where thousands of people inserted at the same place without seeing each other. Double `maxSamePositionInserts` (default 256) of that declaration until the document opens. Each doubling allows one document to block the worker for twice as long, by default for one to two seconds. The limit then also gives each edit that many more comparisons.
 
 These releases also add three limits with fixed values that `live.doc`, `live.map` and `live.array` cannot change:
 
@@ -273,7 +273,7 @@ export const labels = live.map({
 
 Validation runs synchronously on an isolated Yjs document. Returning `false` refuses the edit with `VALIDATION`. Return `true` or no value to accept. Throw a `LiveError` for an application refusal.
 
-Keep the callback pure and do not retain the candidate. Its third argument identifies the tenant-qualified topic and the source. A `persist.load` snapshot uses a null context and source `load`. An edit uses the writer's context and source `client`.
+Keep the callback pure and do not retain the candidate. Its third argument identifies the tenant-qualified topic and the source. A `persist.load` snapshot uses a null context and source `load`. If it is refused there, the document stays closed and `lastRefusal` has the code `VALIDATION`, with the message and `params` of your `LiveError`. An edit uses the writer's context and source `client`.
 
 The server combines a mount's waiting edits into one candidate per turn. Rapid bursts can commit together without dropping frames. After 20 ms the other writers of the document get their turn, so a long burst can take several commits.
 

@@ -16,6 +16,7 @@ const realCrdtCodec = await import('svelte-adapter-uws/plugins/crdt');
 const realCrdtReplica = await import('svelte-adapter-uws/plugins/crdt/replica');
 const {
 	live,
+	LiveError,
 	realtime,
 	__register,
 	_prepareHmr,
@@ -589,6 +590,11 @@ describe('live.doc structural refusals on real server and client', () => {
 			doc.getMap('root').set('bad', 1);
 			return Y.encodeStateAsUpdate(doc);
 		}],
+		['content that validate refuses with a code of the app', 'VALIDATION', 'Too many labels', { limit: 1, actual: 2 }, 'The validate callback refused its content.', { validate: (_ctx, doc) => { if (doc.getMap('root').has('bad')) throw new LiveError('TOO_MANY_LABELS', 'Too many labels', { params: { limit: 1, actual: 2 } }); } }, () => {
+			const doc = new Y.Doc();
+			doc.getMap('root').set('bad', 1);
+			return Y.encodeStateAsUpdate(doc);
+		}],
 		['a document that takes too long to build', 'UPDATE_TOO_COMPLEX', 'Stored document takes too long to build', { limit: 4194304, actual: 4194305 }, 'Raise maxSamePositionInserts of this declaration.', {}, () => {
 			throw new realCrdtReplica.CrdtAuthorityError('UPDATE_TOO_COMPLEX', 'too many comparisons', { limit: 4194304, actual: 4194305 });
 		}]
@@ -625,6 +631,16 @@ describe('live.doc structural refusals on real server and client', () => {
 			view.resync();
 			await until(() => view.synced, 'the repaired document to open');
 			expect(view.degraded).toBe(false);
+		} finally { restore(); }
+	});
+
+	it('names a declaration with a topic function in the log', async () => {
+		const lines = [];
+		const restore = setOperationalEventSink((record) => { if (record.event === 'doc.persist.failed') lines.push(record); });
+		try {
+			await connectPeer(declare({ topic: () => 'board-1', persist: { load: async () => Uint8Array.of(1, 255, 7), store: async () => {} } }));
+			expect(lines).toHaveLength(1);
+			expect(lines[0].message).toContain("'board-1'");
 		} finally { restore(); }
 	});
 

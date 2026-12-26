@@ -1031,7 +1031,12 @@ export async function validateLoadedDoc(rec, config, name, bytes) {
 		if (!result.ok) throw rec.refusal(result.code, result.limit, result.actual);
 		fill(rec, doc, wholeDocument(rec, scratch, name));
 		if (doc.store.pendingStructs || doc.store.pendingDs) throw missingEdits();
-		checkResult(config.validate(null, doc, { topic: name, source: 'load' }));
+		try { checkResult(config.validate(null, doc, { topic: name, source: 'load' })); }
+		catch (error) {
+			// Under one code, so that the page and the log know that the content was refused.
+			if (!(error instanceof LiveError) || error.code === 'VALIDATION') throw error;
+			throw Object.assign(new LiveError('VALIDATION', error.message, error.params && { params: error.params }), { cause: error });
+		}
 		return bytes;
 	} finally {
 		doc.destroy();

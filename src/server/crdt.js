@@ -1101,7 +1101,7 @@ const STORED_CURES = {
 	UPDATE_TOO_COMPLEX: 'It takes too long to build. Raise maxSamePositionInserts of this declaration.',
 	DOCUMENT_TOO_LARGE: 'Raise maxDocumentBytes of this declaration.',
 	ROOT_TYPES_LIMIT_EXCEEDED: 'It has too many root types. Store rows in one root map.',
-	MALFORMED_UPDATE: 'Its bytes are damaged. Restore a valid copy.',
+	MALFORMED_UPDATE: 'Its bytes are damaged, or persist.load returned something else than bytes. Restore a valid copy.',
 	VALIDATION: 'The validate callback refused its content.'
 };
 const MAX_REPORTED_REFUSALS = 256;
@@ -1129,9 +1129,11 @@ function _storedRefusal(rec, name, error) {
 	if (!rec.reportedRefusals.has(key)) {
 		if (rec.reportedRefusals.size >= MAX_REPORTED_REFUSALS) rec.reportedRefusals.clear();
 		rec.reportedRefusals.add(key);
+		// The function has no name of its own. Its source holds no room or tenant.
+		const source = rec.key.startsWith('fn:') ? ' ' + JSON.stringify(rec.key.slice(3, 123)) : '';
 		emitRuntimeFailure({
 			component: 'server.crdt', event: 'doc.persist.failed', severity: 'error',
-			message: realtimeErrorMessage(REALTIME_ERROR_IDS.DOC_PERSIST, ' ' + rec.current.label + ' refused a stored document with ' + code + '. ' + STORED_CURES[code]),
+			message: realtimeErrorMessage(REALTIME_ERROR_IDS.DOC_PERSIST, ' ' + rec.current.label + source + ' refused a stored document with ' + code + '. ' + STORED_CURES[code]),
 			attributes: { op: 'load', code, ...(limit === undefined ? {} : { limit }), ...(actual === undefined ? {} : { actual }) }
 		}, { topic: name });
 	}
