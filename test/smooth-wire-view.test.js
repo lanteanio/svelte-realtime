@@ -398,8 +398,10 @@ describe('live.smooth wire views', () => {
 			expect(packCalls).toBe(1);
 			expect(platform.wirePublished.find((f) => f.event === 'update').data.data).toBe(falsy);
 			expect(platform.wireSent.find((f) => f.event === 'ack').data.state).toBe(falsy);
-			// All rooms read the one scripted drain, so let this one come to rest first.
-			await vi.advanceTimersByTimeAsync(1000);
+			// All rooms read the one scripted drain, so end this one before the next. Its
+			// ticks follow the real clock, no span of the fake one says when it is at rest.
+			_resetSmooth();
+			_setSmoothRuntime(rt.mod);
 		}
 
 		// -0 and +0 primitive states must not alias in the per-tick pack cache.
