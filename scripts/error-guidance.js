@@ -341,7 +341,7 @@ export const EVENT_GUIDANCE = Object.freeze({
 	'replay.buffer.silent': Object.freeze({
 		cause: 'The app has a `replay` stream, a flag or a room, and its shared replay store does not say `tellsLostEvents: true`. The Redis and PostgreSQL stores do after `svelte-adapter-uws-extensions` 0.6.0-next.66.',
 		consequence: 'An event that the store refuses still goes out live. A page that is offline at that moment is told on its return that it missed nothing, and keeps old rows until the next change. After a write whose reply was lost, open pages can miss the event as well.',
-		automaticRecovery: 'None. Reported once per process at startup.',
+		automaticRecovery: 'None. Reported once at startup, with `CLUSTER_WORKERS` once by each worker.',
 		nextAction: 'Update `svelte-adapter-uws-extensions` together with `svelte-realtime`. In a buffer of your own, call `sourceGap(platform, topic, { source: \'replay\' })` and refuse older cursors after a lost event, then set `tellsLostEvents: true` on it.'
 	}),
 	'replay.factory.unresolved': Object.freeze({
