@@ -1120,7 +1120,10 @@ async function _reloadStream(topic, bindings, kind, isFollowed) {
 			if (again && !again.fallback) run = again;
 			else putBack();
 		}
-		if (!isDone()) _publishReload(run.fn, topic, run.platform, run.result, events);
+		if (!isDone()) {
+			try { _publishReload(run.fn, topic, run.platform, run.result, events); }
+			catch (error) { throw new _RerunFailure(error, run.ctx, run.fn, true); }
+		}
 		return run;
 	} finally {
 		events.end(_forgetWatchedTopic);
@@ -1129,8 +1132,9 @@ async function _reloadStream(topic, bindings, kind, isFollowed) {
 
 /** Carries a re-run's error together with the ctx and stream it ran under. */
 class _RerunFailure {
-	/** @param {any} err @param {any} ctx @param {any} fn */
-	constructor(err, ctx, fn) {
+	/** @param {any} err @param {any} ctx @param {any} fn @param {boolean} [isLoaded] The loader answered, its rows could not be sent */
+	constructor(err, ctx, fn, isLoaded = false) {
+		this.isLoaded = isLoaded;
 		this.err = err;
 		this.ctx = ctx;
 		this.fn = fn;
@@ -1316,7 +1320,7 @@ function _invalidationReload(watcher, pendingOrigin) {
 			run = await _reloadStream(watcher.topic, watcher.bindings, 'invalidateOn', () => watcher.pending !== null);
 			heldBack = run?.fallback === true;
 		} catch (failure) {
-			heldBack = failure instanceof _RerunFailure && _retriesFailure(failure.fn, failure.err);
+			heldBack = failure instanceof _RerunFailure && !failure.isLoaded && _retriesFailure(failure.fn, failure.err);
 			// What the reporter publishes belongs to this reload until the reporter
 			// has settled, which may be long after the reload, and until the effects
 			// of those publishes had a turn.
