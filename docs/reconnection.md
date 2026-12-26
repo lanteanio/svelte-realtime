@@ -31,7 +31,8 @@ A stream asks again by itself when the server had no room for it or could not de
 | Code | Example |
 | --- | --- |
 | `OVERLOADED` | More streams open at once than [RPC admission](rpc-admission.md) admits, or [load shedding](load-shedding.md) |
-| `UNAVAILABLE` | The server shuts down, its subscribe hook threw, or an open [circuit breaker](circuit-breaker.md) has no `fallback`. `SERVICE_UNAVAILABLE` from your own code counts too |
+| `UNAVAILABLE` | The server shuts down, or its subscribe hook threw |
+| `SERVICE_UNAVAILABLE` | An open [circuit breaker](circuit-breaker.md) without a `fallback` |
 | `RATE_LIMITED` | A rate limit. The stream waits at least its `retryAfter` |
 
 The first wait is a quarter to half a second. It doubles with each refusal, up to a wait of 15 to 30 seconds, for as long as the view is open. Until a wait passes 4 seconds, `.error` stays `null`. After that `.error` shows the refusal until the stream has loaded. Rows that were on the page stay. A new connection starts over.

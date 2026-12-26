@@ -631,7 +631,7 @@ describe('stream circuit breaker fallback preserves screen state and recovers', 
 		}
 	}, 15000);
 
-	it('rejects loadMore with UNAVAILABLE without clearing rows or hasMore, and succeeds after recovery', async () => {
+	it('rejects loadMore with SERVICE_UNAVAILABLE without clearing rows or hasMore, and succeeds after recovery', async () => {
 		const { vi } = await import('vitest');
 		vi.resetModules();
 
@@ -659,10 +659,10 @@ describe('stream circuit breaker fallback preserves screen state and recovers', 
 			await until(() => Array.isArray(latest) && latest.length === 2, 'page 1');
 			expect(store.hasMore).toBe(true);
 
-			// Trip breaker open and call loadMore -> must reject with UNAVAILABLE and leave rows & hasMore intact.
+			// Trip breaker open and call loadMore -> must reject with SERVICE_UNAVAILABLE and leave rows & hasMore intact.
 			dbDown = true;
 			tripOpen(breaker);
-			await expect(store.loadMore()).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+			await expect(store.loadMore()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' });
 			expect(latest.map((r) => r.id)).toEqual(['1', '2']);
 			expect(store.hasMore).toBe(true);
 
@@ -1364,7 +1364,7 @@ describe('stream circuit breaker fallback preserves screen state and recovers', 
 			})
 		});
 
-		// 4. Stream breaker WITHOUT fallback still rejects with UNAVAILABLE.
+		// 4. Stream breaker WITHOUT fallback still rejects with SERVICE_UNAVAILABLE.
 		const noFbCb = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
 		tripOpen(noFbCb);
 		const noFbStream = live.stream('no-fb', live.breaker({ breaker: noFbCb, name: 'nofb' }, async () => [{ id: 'x' }]));
@@ -1429,13 +1429,13 @@ describe('stream circuit breaker fallback preserves screen state and recovers', 
 			await sleep(80);
 			expect(client.clientDelays.length).toBe(delaysAfterUnsub);
 
-			// 4. Stream breaker without fallback rejects with UNAVAILABLE.
+			// 4. Stream breaker without fallback rejects with SERVICE_UNAVAILABLE.
 			let noFbErr;
 			const sNoFb = client.rtClient.__stream('iso/noFb', {});
 			unsubs.push(sNoFb.subscribe(() => {}));
 			unsubs.push(sNoFb.error.subscribe((e) => { noFbErr = e; }));
 			await until(() => noFbErr !== null && noFbErr !== undefined, 'no-fallback error');
-			expect(noFbErr.code).toBe('UNAVAILABLE');
+			expect(noFbErr.code).toBe('SERVICE_UNAVAILABLE');
 
 			// 5. Plain RPC with fallback returns fallback unchanged.
 			const callRpc = client.rtClient.__rpc('iso/rpc');

@@ -2415,7 +2415,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// A fallback is not the next page: the client keeps its rows and its cursor.
 	const breakerFallback = tracked !== null && tracked.fallback;
 	if (breakerFallback && msg.cursor !== undefined) {
-		throw new LiveError('UNAVAILABLE', 'Service is temporarily unavailable, try again shortly');
+		throw new LiveError('SERVICE_UNAVAILABLE', 'Service is temporarily unavailable, try again shortly');
 	}
 
 	// The loader succeeded: arm the watchdog and invalidation watchers (one

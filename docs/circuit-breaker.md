@@ -1,6 +1,6 @@
 # Circuit breaker
 
-Wrap a stream or RPC initializer with a circuit breaker from `svelte-adapter-uws-extensions`. An open breaker returns the configured fallback. Without one it throws `UNAVAILABLE` with a retry message. Every [worker](clustering.md#what-each-worker-keeps-for-itself) has its own breaker.
+Wrap a stream or RPC initializer with a circuit breaker from `svelte-adapter-uws-extensions`. An open breaker returns the configured fallback. Without one it throws `SERVICE_UNAVAILABLE` with a retry message. Every [worker](clustering.md#what-each-worker-keeps-for-itself) has its own breaker.
 
 The breaker must provide a synchronous `guard()` or `isOpen()` at registration. Both APIs support optional `success()` and `failure(error)` callbacks. These may be async: Realtime does not wait for them and ignores a rejection.
 
@@ -21,7 +21,7 @@ export const items = live.stream('items',
 
 When `live.validated(schema, handler)` is passed directly to `live.breaker`, the schema runs before admission. Invalid input returns `VALIDATION` with its issues, even when a fallback is configured. Valid input reaches the handler in its transformed form. `guard()` admits each operation, including recovery probes.
 
-A guard-based breaker counts unexpected throws, the refusal of another open breaker inside it, and four `LiveError` codes as failures. Those codes are `INTERNAL_ERROR`, `LOCK_EXECUTION_TIMEOUT`, and `SERVICE_UNAVAILABLE` and `INTERNAL`, which your own code may throw. An `UNAVAILABLE` of your own is neutral.
+A guard-based breaker counts unexpected throws and four `LiveError` codes as failures. Those codes are `SERVICE_UNAVAILABLE`, `INTERNAL_ERROR`, `INTERNAL` and `LOCK_EXECUTION_TIMEOUT`. For a dependency that is down, throw `SERVICE_UNAVAILABLE` in your own code. `UNAVAILABLE`, the answer of a server that stops or reloads, is neutral.
 
 Other typed replies are neutral. Examples include application errors, capacity refusals, a lock waiter timing out and a peer answering `TIMEOUT` during `live.push`. If the caller disconnects first, a subsequent rejection or deadline is also neutral. So is an [upload](uploads.md#wrapping-an-upload) that ends before its handler.
 
@@ -45,9 +45,9 @@ The first refusal after registration or an admitted operation emits one `breaker
 On a stream, the fallback fills a page that has nothing to show yet. It never replaces what is on the screen: a page with rows keeps them, together with `hasMore` and its place in the list. The stream stays `connected` and asks again by itself, first after about 2 seconds and later at most 30 seconds apart, until the loader answers. While the breaker is open, these questions do not run the loader. A load that the breaker lets through as a test and that fails gets the same answer, and its error still reaches `onError`.
 
 - `.load()` returns the fallback, so a page that runs `load()` again passes it to `hydrate()`. Rows that were on the page come back after one round trip, if the fallback is the same each time. See [SSR hydration](ssr-hydration.md).
-- `loadMore()` rejects with `UNAVAILABLE` and changes nothing, so it can be called again.
+- `loadMore()` rejects with `SERVICE_UNAVAILABLE` and changes nothing, so it can be called again.
 - A reload through `invalidateOn` and a recomputation of `live.derived` publish nothing while the breaker holds them back. They run again on the server at the same intervals, so the change still reaches open pages. A `staleAfterMs` reload runs again after its usual time.
-- Without a `fallback` the subscription is refused with `UNAVAILABLE`. The stream [asks again](reconnection.md#when-the-server-refuses-a-subscription) and shows the error if that takes longer than a few seconds. A failed reload waits for its next trigger.
+- Without a `fallback` the subscription is refused with `SERVICE_UNAVAILABLE`. The stream [asks again](reconnection.md#when-the-server-refuses-a-subscription) and shows the error if that takes longer than a few seconds. A failed reload waits for its next trigger.
 
 This applies to a breaker around the loader, also through `pipe()`, `live.validated()` or the `init` of a room. A breaker that the loader calls for one part of its answer, such as `{ orders, recommendations: [] }`, returns its fallback with the other, fresh parts and nothing is repeated.
 

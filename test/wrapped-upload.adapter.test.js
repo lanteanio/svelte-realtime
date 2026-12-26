@@ -101,7 +101,7 @@ it.each([
 		await expect(send(bytes)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
 		await expect(send(bytes)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
 		expect(breaker.isHealthy).toBe(false);
-		await expect(send(bytes)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+		await expect(send(bytes)).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' });
 		await expect(__upload('files/queue-' + order)(bytes)).resolves.toBe('queued');
 		expect(runs).toBe(2);
 		breaker.reset();

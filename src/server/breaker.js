@@ -13,8 +13,6 @@ import { _RPC_DISCONNECTED, _RPC_DEADLINE, _watchRpcDeadline, _unwatchRpcDeadlin
  * Only these typed replies indicate failure of the protected operation.
  * A handler may use TIMEOUT for an unanswered push to another client.
  * BreakerAttempt accounts for the RPC's own deadline separately.
- * Realtime itself no longer uses SERVICE_UNAVAILABLE and INTERNAL, but an
- * application or a store may.
  */
 const _FAILURE_CODES = new Set([
 	'SERVICE_UNAVAILABLE',
@@ -23,19 +21,11 @@ const _FAILURE_CODES = new Set([
 	'LOCK_EXECUTION_TIMEOUT'
 ]);
 
-/**
- * What open breakers threw. A breaker around another one counts these, unlike
- * the UNAVAILABLE of a server that stops or reloads.
- * @type {WeakSet<object>}
- */
-const _openRefusals = new WeakSet();
-
 /** @param {unknown} err */
 function _isNeutralReply(err) {
 	try {
 		return (err instanceof LiveError || hasErrorBrand(err, LIVE_ERROR_BRAND))
-			&& !_FAILURE_CODES.has(/** @type {LiveError} */ (err).code)
-			&& !_openRefusals.has(/** @type {object} */ (err));
+			&& !_FAILURE_CODES.has(/** @type {LiveError} */ (err).code);
 	} catch { return false; }
 }
 
@@ -340,7 +330,7 @@ export function installBreaker(seams) {
 
 /**
  * Wrap a stream initFn call with a circuit breaker.
- * When the breaker is open, returns the fallback value or throws UNAVAILABLE.
+ * When the breaker is open, returns the fallback value or throws SERVICE_UNAVAILABLE.
  *
  * Wrappers run in the order they are declared, so a `live.scoped` predicate
  * inside the breaker would run after the breaker admitted the call: its
@@ -390,9 +380,7 @@ export const _breakerRegister = function breaker(options, fn) {
 			if (run) run.fallback = true;
 			return typeof fallback === 'function' ? fallback() : fallback;
 		}
-		const refusal = new LiveError('UNAVAILABLE', 'Service is temporarily unavailable, try again shortly');
-		_openRefusals.add(refusal);
-		throw refusal;
+		throw new LiveError('SERVICE_UNAVAILABLE', 'Service is temporarily unavailable, try again shortly');
 	};
 	/** @param {Function} wrapper */
 	const enter = (wrapper) => fallback === undefined ? undefined

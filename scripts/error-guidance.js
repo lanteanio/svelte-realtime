@@ -245,6 +245,12 @@ export const CODE_GUIDANCE = Object.freeze({
 		automaticRecovery: 'The mounted writer discards the refused local replica and reloads accepted state. A persisted snapshot above the limit cannot open until reduced within the limit.',
 		nextAction: 'Store rows inside one shared root map keyed by id (for example `doc.map(\'rows\').set(id, row)`) instead of creating a separate root container per row.'
 	}),
+	SERVICE_UNAVAILABLE: Object.freeze({
+		cause: 'A function wrapped with `live.breaker` is called while its circuit breaker is open and no `fallback` is configured.',
+		consequence: 'The call throws a SERVICE_UNAVAILABLE LiveError without running the wrapped function, and the client receives an RpcError. A `breaker.open` operational event is emitted once per open period.',
+		automaticRecovery: 'None for calls; they pass again once the breaker itself closes on its own reset schedule. A refused stream asks again while its view is open.',
+		nextAction: 'Check the dependency named in the `breaker.open` event. Consider a `fallback` for degraded responses, and retry after a delay.'
+	}),
 	SOURCE_ERROR: Object.freeze({
 		cause: 'The upload source fails while being read on the client, for example a Blob read error or a ReadableStream that errors, with no server response yet.',
 		consequence: 'The upload handle rejects with a SOURCE_ERROR RpcError carrying the original error message. A cancel frame is sent so the server discards the partial upload.',
@@ -288,10 +294,10 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Sign the user in and reconnect so the connection carries an identity with `id`, `user_id` or `userId`. Check the guard and the auth wiring in the upgrade hook.'
 	}),
 	UNAVAILABLE: Object.freeze({
-		cause: 'A function wrapped with `live.breaker` is called while its circuit breaker is open and no `fallback` is configured, the server is draining for graceful shutdown, the subscribe hook of the app threw or gave an answer that cannot be read, a smooth owner lease expires while preparing a sync reply, a development reload changes the live handlers or their guards during a call, a live module that calls `live.middleware()` could not be loaded, a room enumeration snapshot exceeds its work, size, or authorization deadline, or the server publishes before `realtime().init` has loaded the modules that declare stream policies.',
+		cause: 'The server is draining for graceful shutdown, the subscribe hook of the app threw or gave an answer that cannot be read, a smooth owner lease expires while preparing a sync reply, a development reload changes the live handlers or their guards during a call, a live module that calls `live.middleware()` could not be loaded, a room enumeration snapshot exceeds its work, size, or authorization deadline, or the server publishes before `realtime().init` has loaded the modules that declare stream policies.',
 		consequence: 'The call gets an error reply (RpcError on the client), or a server-side direct call throws a LiveError unless a `fallback` is configured. A smooth sync does not return an expired owner basis. A call crossing a development reload does not execute a stale handler or return a stale result. A room snapshot is refused before it can return a partially authorized list.',
-		automaticRecovery: 'None for the rejected call. Calls pass a breaker again once it closes on its own reset schedule. The client reconnects in the normal way once a draining server closes the socket; a refused stream asks again while its view is open and a document syncs again. A smooth view syncs again on the next connection, or when more commands wait than it can hold. A call refused during a development reload can be made again after the reload settles.',
-		nextAction: 'Retry after a delay or against a healthy instance. For an open breaker, check the dependency named in the `breaker.open` event and consider a `fallback`. For repeated smooth sync expiry, check coordinator latency and slow application callbacks. Pass a `fallback` for direct calls so pages render degraded during deploys. Retry a development call after its reload settles; use idempotent operations when a completed call lost its result. Await `realtime().init(ctx)` before publishing during startup.'
+		automaticRecovery: 'None for the rejected call. The client reconnects in the normal way once a draining server closes the socket; a refused stream asks again while its view is open and a document syncs again. A smooth view syncs again on the next connection, or when more commands wait than it can hold. A call refused during a development reload can be made again after the reload settles.',
+		nextAction: 'Retry against a healthy instance. For repeated smooth sync expiry, check coordinator latency and slow application callbacks. Pass a `fallback` for direct calls so pages render degraded during deploys. Retry a development call after its reload settles; use idempotent operations when a completed call lost its result. Await `realtime().init(ctx)` before publishing during startup.'
 	}),
 	UNKNOWN: Object.freeze({
 		cause: 'An RPC, batch, stream or upload error reply arrives with no `code` field, for example from an incompatible server or a custom handler that writes raw replies.',
@@ -567,7 +573,7 @@ export const EVENT_GUIDANCE = Object.freeze({
 	}),
 	'breaker.open': Object.freeze({
 		cause: 'A `live.breaker` wrapper finds its breaker open: `guard()` throws `CircuitBrokenError`, or `isOpen()` returns true. This is logged once per open period.',
-		consequence: 'The wrapped operation is not run. The caller gets the configured `fallback`, or an UNAVAILABLE error when no fallback is set.',
+		consequence: 'The wrapped operation is not run. The caller gets the configured `fallback`, or a SERVICE_UNAVAILABLE error when no fallback is set.',
 		automaticRecovery: 'The breaker library decides when to let calls through again. The first call that passes resets the report, so the next open period is logged again.',
 		nextAction: 'Investigate the failing dependency behind the breaker named in the `name` attribute. Check that the fallback is acceptable for users while the breaker stays open.'
 	}),

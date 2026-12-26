@@ -9903,7 +9903,7 @@ describe('live.breaker()', () => {
 		expect(response.data).toEqual([]);
 	});
 
-	it('throws UNAVAILABLE when circuit is open and no fallback', async () => {
+	it('throws SERVICE_UNAVAILABLE when circuit is open and no fallback', async () => {
 		const ws = mockWs({ id: 'u1' });
 		const platform = mockPlatform();
 
@@ -9917,7 +9917,7 @@ describe('live.breaker()', () => {
 
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(false);
-		expect(response.code).toBe('UNAVAILABLE');
+		expect(response.code).toBe('SERVICE_UNAVAILABLE');
 	});
 
 	it('calls success() on successful execution', async () => {

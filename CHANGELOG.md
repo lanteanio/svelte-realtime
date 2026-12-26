@@ -56,12 +56,6 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** No configuration changes.
   - **Compatibility:** An async function throws at declaration. A plain function that returns a promise counts as one that threw.
   - **Detail:** [Default changes](docs/0.6-upgrade.md#default-changes).
-- **Breaking: two error codes renamed.** An open `live.breaker` without a `fallback` answers `UNAVAILABLE` instead of `SERVICE_UNAVAILABLE`. A missing server capability answers `INTERNAL_ERROR` instead of `INTERNAL`, which only the 0.6 prereleases used.
-  - **Affects:** Applications that compare `error.code` with one of the old names, and dashboards that group metrics by them.
-  - **Action:** Look for the new names. While 0.5 servers still run, look for both.
-  - **Requires:** No configuration changes.
-  - **Compatibility:** Codes that your own handlers throw keep their names, and `live.breaker` counts them as before.
-  - **Detail:** [Default changes](docs/0.6-upgrade.md#default-changes).
 - **Breaking: wrapped binary functions.** A `live.binary` function inside a wrapper such as `live.rateLimit` or `live.validated` refuses every call. It was reached as a plain call, without its size limit.
   - **Affects:** Applications that wrap `live.binary(...)`.
   - **Action:** Put `live.binary(...)` outside the wrapper.
@@ -137,7 +131,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
-- **BREAKING** Two error codes have one name each now. An open `live.breaker` without a `fallback` answers `UNAVAILABLE` instead of `SERVICE_UNAVAILABLE`, and a missing server capability answers `INTERNAL_ERROR` instead of the `INTERNAL` of earlier 0.6 prereleases. Change the names where your code compares `error.code` or reads the `code` label of a metric. Codes that you throw yourself stay, and `live.breaker` still counts them.
+- A missing server capability, such as an adapter without the smooth plugin, answers `INTERNAL_ERROR`. Earlier 0.6 prereleases answered `INTERNAL`, 0.5 had neither. Change the name if your code compares `error.code` with it or groups metrics by it.
 - A production build gives each page only the parts of the stream client it uses: the merge kinds and numbered events its live files declare, and the code for `mutate()`, paging, undo, `hydrate()` and `when()` where the page or a dependency names the method. A page that only calls functions of a live file loads no stream client, also when another page shows a stream of that file. Nothing has to be configured; see [what a page loads](docs/vite.md#what-a-page-loads). The sizes below are what Realtime and the adapter released with it add to a page of a SvelteKit 3 app with one kind of page, minified and compressed with Brotli:
 
   | Page | `0.5.12` | `0.6.0-next.93` | now |
@@ -438,7 +432,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - The first `onConnect` callback waits for a hidden tab to become visible. A later disconnect and reconnect still drains queued calls in the background without repeating the callback on visibility changes.
 - The first `onConnect` waits until a hidden tab is shown, also when the first connection attempts failed. A reconnect in a hidden tab fires it at once and sends the queued calls. See [connection hooks](docs/connection-hooks.md).
-- A stream that the server refuses for the moment (`OVERLOADED`, `UNAVAILABLE` or `RATE_LIMITED`) [asks again](docs/reconnection.md#when-the-server-refuses-a-subscription) while its view is open. Before, it stayed empty or out of date until the next reconnect: a page with more than 64 streams, a page opened during load shedding or an open breaker, or a reload after a source gap.
+- A stream that the server refuses for the moment (`OVERLOADED`, `UNAVAILABLE`, `SERVICE_UNAVAILABLE` or `RATE_LIMITED`) [asks again](docs/reconnection.md#when-the-server-refuses-a-subscription) while its view is open. Before, it stayed empty or out of date until the next reconnect: a page with more than 64 streams, a page opened during load shedding or an open breaker, or a reload after a source gap.
 - After a reconnect all streams of a page subscribe again at once, in one frame, instead of each after a random 20 to 100 ms.
 - Queued calls go up when the connection drops during their upload and is back at once. With a stored queue the reconnect could come before the browser had released the lock of that upload, and the calls then waited for the next reconnect or page load.
 - A call of the [offline queue](docs/offline-queue.md#retrying-a-busy-server) that RPC admission refuses is held and sent again. It was dropped.

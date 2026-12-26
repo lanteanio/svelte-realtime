@@ -278,7 +278,7 @@ describe('live.breaker caller-refusal isolation over the real adapter', () => {
 				expect(await request(client, 'items/find', { args: ['internal'] })).toMatchObject({ ok: false, code: 'INTERNAL' });
 			}
 			expect(cb.state).toBe('broken');
-			expect(await request(client, 'items/find', { args: ['ok'] })).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+			expect(await request(client, 'items/find', { args: ['ok'] })).toMatchObject({ ok: false, code: 'SERVICE_UNAVAILABLE' });
 			// Directly wrapped invalid input still rejects with VALIDATION even while the breaker is open.
 			expect(await request(client, 'items/find', { args: [null] })).toMatchObject({ ok: false, code: 'VALIDATION' });
 		} finally {
