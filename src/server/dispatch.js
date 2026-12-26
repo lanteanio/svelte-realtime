@@ -2235,14 +2235,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// Before the loader reads: what another worker publishes after that has to
 	// arrive here.
 	const following = typeof topic === 'string' ? followPageTopic(topic) : undefined;
-	if (following) {
-		try { await following; }
-		catch { throw new LiveError('UNAVAILABLE', 'Could not follow the topic on the bus'); }
-		if (_closedWs.has(ws)) return { id, ok: false, code: 'CONNECTION_CLOSED', error: 'WebSocket closed' };
-		if (!subscribedRef.isActive()) return { id, ok: false, code: 'FORBIDDEN', error: 'Access denied' };
-		if (subscribedRef.cancelled) throw _CALL_ANSWERED;
-	}
-
+	// Awaited below, after the join hook, so that every leave hook has its join.
+	following?.catch(() => {});
 	_assertRegistrationRevision(registrationRevision);
 	if (/** @type {any} */ (fn).__onSubscribe) {
 		// `streamArgs` (3rd arg) lets a room enumeration registry capture the
@@ -2271,6 +2265,14 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 				}
 			}
 		}
+	}
+	if (following) {
+		try { await following; }
+		catch { throw new LiveError('UNAVAILABLE', 'Could not follow the topic on the bus'); }
+		if (_closedWs.has(ws)) return { id, ok: false, code: 'CONNECTION_CLOSED', error: 'WebSocket closed' };
+		if (!subscribedRef.isActive()) return { id, ok: false, code: 'FORBIDDEN', error: 'Access denied' };
+		if (subscribedRef.cancelled) throw _CALL_ANSWERED;
+		_assertRegistrationRevision(registrationRevision);
 	}
 	// The derived instance now owns its inputs. A close during a slow
 	// snapshot must be able to release them immediately.
