@@ -11,7 +11,20 @@ export { bindMultiplayerRpc as __bindCursorRpc } from './client/multiplayer-rpc.
 export { configure, combine, onSignal, onPush, _resetPushHandlers } from './client/misc.js';
 export { pendingMutations, uploading, offlineCheckpoint, offlinePersistence, clearOffline, _resetOffline } from './client/offline.js';
 export { createIndexedDbStore, createMemoryStore } from './client/offline-store.js';
-export { __stream, _createStreamAtSchemaVersion, createReactiveStream } from './client/stream.js';
+export { __stream, _createStreamAtSchemaVersion } from './client/stream-whole.js';
+export { __pageStream, createReactiveStream } from './client/stream.js';
+export { __allMerges } from './client/stream-merges.js';
+export { __mergeCrud } from './client/stream-merge-crud.js';
+export { __mergeCursor } from './client/stream-merge-cursor.js';
+export { __mergeLatest } from './client/stream-merge-latest.js';
+export { __mergePresence } from './client/stream-merge-presence.js';
+export { __mergeSet } from './client/stream-merge-set.js';
+export { __replay } from './client/stream-replay.js';
+export { __addEdits } from './client/stream-edits.js';
+export { __addPaging } from './client/stream-paging.js';
+export { __addUndo } from './client/stream-undo.js';
+export { __addHydrate } from './client/stream-hydrate.js';
+export { __addWhen } from './client/stream-when.js';
 
 /**
  * The adapter client's `onDerived`, `failure` and `status`, read from the
