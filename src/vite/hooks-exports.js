@@ -149,8 +149,8 @@ export function _holdInit(code, file, development = false, helper = '__holdForIn
 	if (source || body.some(statement => statement.type === 'ImportDeclaration' && statement.specifiers.some(({ local: { name } }) => name === local))) {
 		// The hook of another file. Its export goes, and the wrapped one takes the name.
 		const rest = code.slice(passed.end);
-		const comma = /^\s*,/.exec(rest)?.[0] ?? '';
-		const kept = code.slice(0, passed.start) + comma.replace(',', ' ') + rest.slice(comma.length);
+		const comma = /^(?:\s|\/\*[\s\S]*?\*\/|\/\/.*)*,/.exec(rest)?.[0] ?? '';
+		const kept = code.slice(0, passed.start) + comma.replace(/,$/, ' ') + rest.slice(comma.length);
 		const hook = source ? '$init' : local;
 		return head + (source ? `import { ${/^[\w$]+$/.test(local) ? local : JSON.stringify(local)} as $init } from ${JSON.stringify(source.value)}; ` : '') + kept +
 			`\nconst $heldInit = $holdForInit(${hook}${tail};\nexport { $heldInit as init };\n`;

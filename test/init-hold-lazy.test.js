@@ -1,7 +1,7 @@
 // The server side of the wait: who waits, and when the wait ends.
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { __holdForInit, __registerSetup, __registerStreamPolicy, __registerEffect, live, __register, _prepareHmr, configureAlarm, _activateDerived, _tickCron, __registerCron, _clearCron } from '../src/server.js';
+import { __holdForInit, __holdForServerInit, __registerSetup, __registerStreamPolicy, __registerEffect, live, __register, _prepareHmr, configureAlarm, _activateDerived, _tickCron, __registerCron, _clearCron } from '../src/server.js';
 import { memoryAlarmStore } from './helpers/alarm-store.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { _loadPolicies, _resolveAllLazy, _resetLazy } from '../src/server/lazy.js';
@@ -118,6 +118,32 @@ it('waits no longer for an init that failed, never ends or never runs', async ()
 	await vi.advanceTimersByTimeAsync(1_000);
 	await call;
 	expect(loaded).toBe(3);
+});
+
+it.each([['hooks.ws', (hooks) => __holdForInit(hooks, true)], ['hooks.server', (hooks) => __holdForServerInit(hooks)]])('wraps init in a frozen hook set of any kind: %s', async (_, wrap) => {
+	class Hooks {
+		#secret = 'private';
+		init() { return 'inherited init'; }
+		message() { return 'inherited'; }
+		get close() { return this.#secret; }
+	}
+	const symbol = Symbol('hook'), ran = [], open = () => {};
+	const set = Object.freeze(Object.defineProperties(Object.assign(Object.create({ unsubscribe: 'from the prototype' }), { open, init: async () => { ran.push('init'); }, [symbol]: 1 }), {
+		hidden: { value: 'hidden' }, close: { get: () => 'from a getter', enumerable: true }
+	}));
+	const { init, ...rest } = wrap(set);
+	expect(rest).toEqual({ open, close: 'from a getter', [symbol]: 1 });
+	expect(init).not.toBe(set.init);
+	await init();
+	expect(ran).toEqual(['init']);
+	const { hidden, unsubscribe } = wrap(set);
+	expect([hidden, unsubscribe]).toEqual(['hidden', 'from the prototype']);
+	const instance = wrap(Object.freeze(new Hooks()));
+	expect(instance.message()).toBe('inherited');
+	expect(await instance.init()).toBe('inherited init');
+	const own = wrap(live.room({ topic: (ctx, id) => 'board:' + id, init: async () => [] }).hooks);
+	expect(Object.keys(own)).toContain('open');
+	expect(typeof own.init).toBe('function');
 });
 
 it('leaves other files, other hooks and a missing hook alone', async () => {

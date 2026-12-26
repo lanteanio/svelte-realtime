@@ -1413,8 +1413,8 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Message patterns: <code>Calls wait for the init hook in src/hooks.ws, for at most 30 seconds from the start, because a live file has a stream policy or sets something up for every call. If init requests a page or an endpoint of its own server, that request may wait for init too: make the request after init, without awaiting it there.</code>; <code>Live files load now, before init in src/hooks.server has run. In development SvelteKit runs it with the first request. If a live file fails because it uses at its top what that init prepares, open a page and save the file.</code>
 - Cause: A call or a `.load()` has waited 5 seconds for the end of `init` in `src/hooks.ws`. Live files with `transform`, `piiRedact`, `replay`, `live.middleware()`, `live.rateLimits()` or `live.admission()` load after it, because they may use what it prepares. `init` is slow, or it awaits a request to its own server, which waits for `init` in turn. In `vite dev` a call can also wait for `init` in `src/hooks.server`, which SvelteKit runs with the first request.
 - Consequence: Calls, streams and pages that use `.load()` get no answer meanwhile.
-- Automatic recovery: They go on when `init` ends, at the latest 30 seconds after the start. For `init` in `src/hooks.server` a call waits 5 seconds.
-- Next action: Do not await a request to the own server in `init`; start it there without `await` instead. Give slow connections in `init` a timeout.
+- Automatic recovery: They go on when `init` ends, at the latest 30 seconds after the start. A live file that then loads too early and fails stays broken until the restart. For `init` in `src/hooks.server` a call waits 5 seconds.
+- Next action: Do not await a request to the own server in `init`; start it there without `await` instead. Make connections that can take that long in `init` of `src/hooks.server`, which ends before a built server listens.
 - Owning sources: [src/server/lazy.js](../src/server/lazy.js)
 
 <a id="diagnostic-lazy.registration.failed"></a>
