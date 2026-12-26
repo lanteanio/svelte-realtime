@@ -154,7 +154,7 @@ The subscribe reply confirms the sequence and generation that make up a checked 
 A frame from another generation, such as an unbuffered worker publish, triggers one resume after a random delay. The client checks the cursor before changing the view.
 
 - If the buffer still holds the original generation, the client keeps its view and cursor.
-- If the buffer restarted, the loader replaces the view.
+- If the buffer restarted or was cleared, the loader replaces the view.
 
 A `rehydrate` notice, a truncated replay or a persistent sequence gap also triggers recovery over the open socket. Application logs can number events sparsely, so a jump in their live numbers requests a snapshot on the next resume.
 
@@ -177,7 +177,7 @@ Further markers received before that request share the same reload.
 
 ### Auto-routing: `replay: true` is the only declaration you need
 
-Set `platform.replay = createReplay(redisClient)` in your hooks. A worker that loads the module uses `platform.replay.publish` for eligible topics. `ctx.tenant(id).publish(topic, ...)` writes to the tenant's buffer.
+Set `platform.replay = createReplay(redisClient)` in your hooks. The buffer keeps the events of 100 topics unless you [set `maxTopics`](#more-topics-than-the-buffer-holds). A worker that loads the module uses `platform.replay.publish` for eligible topics. `ctx.tenant(id).publish(topic, ...)` writes to the tenant's buffer.
 
 | Declaration | When replay starts |
 | --- | --- |
@@ -195,6 +195,26 @@ With a shared or async buffer or several workers, Realtime reports each stream o
 A stream with a `transform` follows its [projection](stream-options.md) instead: a static topic, a plain template or `transformTopic` is stored from declaration.
 
 Topics a worker recognizes consume no exact-topic capacity.
+
+### More topics than the buffer holds
+
+A replay buffer keeps the events of `maxTopics` topics, 100 by default. Redis and PostgreSQL buffers share that number among all servers. When one more topic gets its first event, the topic that was idle longest loses its events. An app with a topic per board, room or user can reach this limit soon. Set it above the number of topics in use at the same time:
+
+<!-- doc-code: ambient names="redisClient" -->
+```js
+import { createReplay } from 'svelte-adapter-uws-extensions/redis/replay';
+
+export const replay = createReplay(redisClient, { maxTopics: 5000 });
+```
+
+The rows of a dropped topic stay right, it only costs loads:
+
+- With `svelte-adapter-uws` later than `0.6.0-next.99` and extensions later than `0.6.0-next.66`, the topic keeps its number and epoch for 24 hours. An open page takes the next event as usual. A page that was away and missed one runs the loader.
+- Older buffers start the topic over. Its next event makes every page that shows it run the loader.
+
+Later versions warn once per process when dropped topics keep getting events. The error references of the [adapter](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/errors.md#adapter-err-replay-dropped-topics-in-use) and the [extensions](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/docs/replay-topics.md#the-topic-limit) say when.
+
+This `maxTopics` is not the one of `topicMetadata` below, which counts names and not events.
 
 ## Size exact-topic registries
 

@@ -13,6 +13,7 @@ import { connect } from 'svelte-adapter-uws/client';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
 import { live, realtime, __directCall, __register, _prepareHmr, _resetLifecycle } from '../src/server.js';
 import { __stream, quiescent, simulateOffline, resumeOnline } from '../src/client.js';
+import { adapterNewerThan } from './helpers/adapter-features.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(check, what) {
@@ -422,6 +423,41 @@ it('replaces a mounted view when the live replay generation restarts', async () 
 		expect(seen.at(-1)).toEqual(['2']);
 		expect(seen).not.toContainEqual(['1', '2']);
 	} finally { off(); }
+});
+
+// Through this version a dropped topic started over, and every page loaded again.
+it.runIf(adapterNewerThan('0.6.0-next.99'))('keeps the open pages of topics that the buffer has dropped', async () => {
+	const boards = Array.from({ length: 6 }, () => declare(10));
+	server.platform.replay = createReplay({ size: 10, maxTopics: 3 });
+	const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+	const views = boards.map((d) => {
+		d.write('created', { id: 1 });
+		const store = __stream(d.path, { merge: 'crud', key: 'id' });
+		return { store, off: store.subscribe(() => {}) };
+	});
+	const shown = (at) => ids(get(views[at].store) ?? []);
+	try {
+		for (const at of boards.keys()) await until(() => shown(at).length === 1, 'board ' + at);
+		// Every event is for a board that five others have pushed out.
+		for (let id = 2; id < 5; id++) for (const d of boards) d.write('created', { id });
+		for (const at of boards.keys()) await until(() => shown(at).length === 4, 'the events of board ' + at);
+		// Longer than a page waits before it asks about an epoch it does not know.
+		await sleep(300);
+		expect(boards.map((d) => d.loads)).toEqual([1, 1, 1, 1, 1, 1]);
+
+		// A page that missed an event of a dropped board loads that one only.
+		simulateOffline();
+		await sleep(20);
+		boards[0].write('deleted', { id: 1 });
+		for (const d of boards.slice(3)) d.write('created', { id: 5 });
+		resumeOnline();
+		await until(() => !shown(0).includes('1') && shown(5).length === 5, 'the missed events');
+		expect(shown(0)).toEqual(['2', '3', '4']);
+		expect(boards.map((d) => d.loads)).toEqual([2, 1, 1, 1, 1, 1]);
+	} finally {
+		for (const { off } of views) off();
+		warn.mockRestore();
+	}
 });
 
 it('applies live frames immediately and resumes from the buffer after them', async () => {
