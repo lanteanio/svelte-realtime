@@ -56,7 +56,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** No configuration changes.
   - **Compatibility:** An async function throws at declaration. A plain function that returns a promise counts as one that threw.
   - **Detail:** [Default changes](docs/0.6-upgrade.md#default-changes).
-- **Breaking: two error codes renamed.** An open `live.breaker` without a `fallback` answers `UNAVAILABLE` instead of `SERVICE_UNAVAILABLE`. A missing server capability, or a document `validate` that throws, answers `INTERNAL_ERROR` instead of `INTERNAL`.
+- **Breaking: two error codes renamed.** An open `live.breaker` without a `fallback` answers `UNAVAILABLE` instead of `SERVICE_UNAVAILABLE`. A missing server capability answers `INTERNAL_ERROR` instead of `INTERNAL`, which only the 0.6 prereleases used.
   - **Affects:** Applications that compare `error.code` with one of the old names, and dashboards that group metrics by them.
   - **Action:** Look for the new names. While 0.5 servers still run, look for both.
   - **Requires:** No configuration changes.
@@ -137,7 +137,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
-- **BREAKING** Two error codes have one name each now. An open `live.breaker` without a `fallback` answers `UNAVAILABLE` instead of `SERVICE_UNAVAILABLE`, and a missing server capability or a document `validate` that throws answers `INTERNAL_ERROR` instead of `INTERNAL`. Change the names where your code compares `error.code` or reads the `code` label of a metric. Codes that you throw yourself stay, and `live.breaker` still counts them.
+- **BREAKING** Two error codes have one name each now. An open `live.breaker` without a `fallback` answers `UNAVAILABLE` instead of `SERVICE_UNAVAILABLE`, and a missing server capability answers `INTERNAL_ERROR` instead of the `INTERNAL` of earlier 0.6 prereleases. Change the names where your code compares `error.code` or reads the `code` label of a metric. Codes that you throw yourself stay, and `live.breaker` still counts them.
 - A production build gives each page only the parts of the stream client it uses: the merge kinds and numbered events its live files declare, and the code for `mutate()`, paging, undo, `hydrate()` and `when()` where the page or a dependency names the method. A page that only calls functions of a live file loads no stream client, also when another page shows a stream of that file. Nothing has to be configured; see [what a page loads](docs/vite.md#what-a-page-loads). The sizes below are what Realtime and the adapter released with it add to a page of a SvelteKit 3 app with one kind of page, minified and compressed with Brotli:
 
   | Page | `0.5.12` | `0.6.0-next.93` | now |
