@@ -3,13 +3,16 @@
 // without topics. The first module that needs a topic adds them to it, see
 // adapter-topics.js.
 import { writable } from 'svelte/store';
-// @ts-ignore an older adapter does not have the last two, and no build uses this file with it
-import { connectCore, getCoreConnection, onReservedEvent } from 'svelte-adapter-uws/client/core';
+// @ts-ignore an older adapter does not have the last three, and no build uses this file with it
+import { connectCore, getCoreConnection, onReservedEvent, sessionGeneration } from 'svelte-adapter-uws/client/core';
 
 export { status as adapterStatus, failure as adapterFailure, revoked as adapterRevoked } from 'svelte-adapter-uws/client';
 
 /** @returns {any} */
 export const openConnection = () => getCoreConnection();
+
+/** @returns {number} */
+export const closedSessions = () => sessionGeneration();
 
 /** @param {any} options */
 export const connectWith = (options) => connectCore(options);

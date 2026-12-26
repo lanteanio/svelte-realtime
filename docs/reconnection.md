@@ -30,7 +30,7 @@ A stream asks again by itself when the server had no room for it or could not de
 
 | Code | Example |
 | --- | --- |
-| `OVERLOADED` | More streams open at once than [RPC admission](rpc-admission.md) admits, or [load shedding](load-shedding.md) |
+| `OVERLOADED` | More streams open at once than [RPC admission](rpc-admission.md) admits, [load shedding](load-shedding.md), or a connection that has [no room for the rows](batching.md#receiving-answers) |
 | `UNAVAILABLE` | The server shuts down, or its subscribe hook threw |
 | `SERVICE_UNAVAILABLE` | An open [circuit breaker](circuit-breaker.md) without a `fallback` |
 | `RATE_LIMITED` | A rate limit. The stream waits at least its `retryAfter` |

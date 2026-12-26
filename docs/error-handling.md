@@ -143,7 +143,9 @@ explicit `connect().close()`, close code `1008`, `4401` or `4403`, a
 Offline mutations depend on [persistence](offline-queue.md#durable-persistence-survive-a-reload).
 A stored mutation can survive a session expiring offline. Its call stays
 pending, `pendingMutations` still counts it and a later page load replays
-it. A mutation without a stored copy rejects with `CONNECTION_CLOSED`.
+it. If the server lets the page in as a guest instead of closing the
+connection, the mutation [waits for the sign-in](offline-queue.md#when-the-session-has-ended).
+There, `close()` and `connect()` do not send it. A mutation without a stored copy rejects with `CONNECTION_CLOSED`.
 This can happen when persistence is off, IndexedDB is unavailable or
 storage is blocked or full.
 
@@ -188,9 +190,10 @@ app. If you keep the page open, take these steps in the browser.
    server answers. You can supply the new user's rows with `hydrate()`
    between the close and the new connection.
 
-If the app uses the adapter directly before Realtime first subscribes, reload
-the page on account changes. A stream hydrated without a connection listener
-cannot observe an earlier change of account.
+With an adapter that does not export `sessionGeneration()`, which includes
+svelte-adapter-uws up to `0.6.0-next.99`, reload the page on account changes
+if the app used the adapter directly before Realtime first subscribed. A
+stream hydrated by then cannot observe an earlier change of account.
 
 A dropped connection keeps its rows during retries. If the server names a
 different topic, a channel discards the old rows and a stream needs a full

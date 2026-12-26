@@ -15,7 +15,7 @@ import { _configureOfflinePersistence, _offlineReady, _offlineScope, _startOffli
 const _OFFLINE_BUILD = typeof __SVELTE_REALTIME_OFFLINE__ === 'undefined' || __SVELTE_REALTIME_OFFLINE__ !== false;
 
 /**
- * @typedef {{ path: string, args: any[], queuedAt: number, resolve: Function, reject: Function, idempotencyKey?: string, timeout?: number, seq?: number, expiresAt?: number, retryAt?: number, idempotencyBackoff?: number, idempotencyHeld?: number, idempotencyLastTry?: boolean, restored?: boolean }} OfflineEntry
+ * @typedef {{ path: string, args: any[], queuedAt: number, resolve: Function, reject: Function, idempotencyKey?: string, timeout?: number, seq?: number, expiresAt?: number, retryAt?: number, idempotencyBackoff?: number, idempotencyHeld?: number, idempotencyLastTry?: boolean, refusedOn?: number, restored?: boolean }} OfflineEntry
  */
 
 const _CONFLICT_RESOLUTIONS = new Set(['lww', 'server-win', 'custom']);
@@ -32,8 +32,15 @@ const _IDEMPOTENCY_BACKOFF_MAX_MS = 300000;
 // late (a background tab) still finds the call in it.
 const _LAST_TRY_MARGIN_MS = 5000;
 
-/** A queued call set aside until its `retryAt`. */
-const _waiting = (entry, at) => entry.retryAt !== undefined && entry.retryAt > at;
+/** Connections so far. A drain that is still running at the next one does not start another. */
+let _reconnects = 0;
+
+/**
+ * A queued call set aside until its `retryAt`, or, refused for a guest, until
+ * the app resumes the page. A reconnect that happens by itself does not count:
+ * somebody else can have signed in on the device meanwhile.
+ */
+const _waiting = (entry, at) => (entry.retryAt !== undefined && entry.retryAt > at) || entry.refusedOn === clientState.resumed;
 
 /**
  * Whether a queued call is past its retention at `at`.
@@ -121,9 +128,6 @@ let _configListenerAttached = false;
 
 /** The active drain belongs to one queue scope. Older in-flight RPCs settle separately. */
 let _replayingScope = null;
-
-/** Reconnects so far. A drain that is still running then does not start another. */
-let _reconnects = 0;
 
 /**
  * Configure client-side connection hooks, RPC timeout, stream resume
@@ -398,6 +402,8 @@ async function _drainOfflineQueue() {
 		 * @type {Map<OfflineEntry, { path: string, args: any[] }>}
 		 */
 		const overrides = new Map();
+		/** Functions that refused a call again after the app resumed the page. */
+		const signedOut = new Set();
 
 		/** @param {OfflineEntry} entry @param {any} result */
 		function settleOk(entry, result) {
@@ -409,18 +415,24 @@ async function _drainOfflineQueue() {
 			entry.resolve(result);
 		}
 
-		/**
-		 * Set a call aside: reported like a failure and counted as a hole in the
-		 * upload order, but kept with its stored copy and pending caller.
-		 * @param {OfflineEntry} entry @param {any} err @param {number} retryAt
-		 */
-		function defer(entry, err, retryAt) {
-			if (scope !== _offlineScope() || entry.settled) return;
+		/** @param {OfflineEntry} entry */
+		function setAside(entry) {
 			deferred.add(entry);
 			clean = false;
 			lowestFailedSeq = Math.min(lowestFailedSeq, entry.seq ?? 0);
 			if (typeof entry.seq === 'number') _noteBatchFailure(entry.seq);
-			_setRetryAt(entry, retryAt);
+		}
+
+		/**
+		 * Set a call aside: reported like a failure and counted as a hole in the
+		 * upload order, but kept with its stored copy and pending caller. Without
+		 * `retryAt` it waits until the app resumes the page.
+		 * @param {OfflineEntry} entry @param {any} err @param {number} [retryAt]
+		 */
+		function defer(entry, err, retryAt) {
+			if (scope !== _offlineScope() || entry.settled) return;
+			setAside(entry);
+			if (retryAt !== undefined) _setRetryAt(entry, retryAt);
 			const over = overrides.get(entry);
 			_notifyReplayError({ path: over ? over.path : entry.path, args: over ? over.args : entry.args, queuedAt: entry.queuedAt }, err);
 		}
@@ -464,6 +476,12 @@ async function _drainOfflineQueue() {
 					cut = true;
 					return;
 				}
+				const resumed = clientState.resumed;
+				if (entry.refusedOn !== undefined && signedOut.has(path)) {
+					entry.refusedOn = resumed;
+					setAside(entry);
+					return;
+				}
 				try {
 					const result = await _sendRpc(path, args, entry.idempotencyKey, entry.timeout, true);
 					settleOk(entry, result);
@@ -475,6 +493,16 @@ async function _drainOfflineQueue() {
 					// server: not a replay failure.
 					if (_isConnectionLoss(err)) {
 						cut = true;
+						return;
+					}
+					// The session ended while the page was offline, and the server let
+					// it in as a guest. That says who is connected and nothing about
+					// the edit. Only a key says whose edit it is: without one it could
+					// go out as the next user.
+					if (err?.code === 'UNAUTHENTICATED' && offlineOpts?.persistKey !== undefined) {
+						if (entry.refusedOn !== undefined) signedOut.add(path);
+						entry.refusedOn = resumed;
+						defer(entry, err);
 						return;
 					}
 					// `scope` marks a refusal by admission: the call did not run.
@@ -780,7 +808,7 @@ async function _drainOfflineQueue() {
 			// calls queued behind it is an upload-order hole no drain may close.
 			// So does a drain that left the held head waiting.
 			if (!scope.peerSettled) {
-				if (early || _offlineQueue.some(entry => entry.retryAt !== undefined)) _carryBatch(lowestFailedSeq);
+				if (early || _offlineQueue.some(entry => entry.retryAt !== undefined || entry.refusedOn !== undefined)) _carryBatch(lowestFailedSeq);
 				else _endBatch();
 			}
 		}
@@ -831,7 +859,7 @@ async function _drainOfflineQueue() {
 		floorAt = _floorOf(scope);
 		let wakeAt = Infinity, urgentAt = Infinity, waitsForFloor = false;
 		for (const entry of _offlineQueue) {
-			if (!eligible(entry)) continue;
+			if (!eligible(entry) || entry.refusedOn === clientState.resumed) continue;
 			if (entry.retryAt !== undefined && _urgent(entry, entry.retryAt, floorAt, maxAge)) urgentAt = Math.min(urgentAt, entry.retryAt);
 			else if (entry.retryAt !== undefined && entry.retryAt > at) wakeAt = Math.min(wakeAt, entry.retryAt);
 			else waitsForFloor = true;

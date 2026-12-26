@@ -194,13 +194,13 @@ export class MultiplayerRoom {
 	 * to the room the view is in at that moment, and nothing follows the getter.
 	 */
 	here(): MultiplayerSend;
-	/** Send a cursor sample: finite `x` and `y`, or any other plain JSON fields. Invalid samples and samples over 2,048 serialized UTF-8 bytes are dropped. A generated view does not wait for a reply and returns a fulfilled promise. Use the export's `move` for a server reply. */
+	/** Send a cursor sample: finite `x` and `y`, or any other fields with a JSON form. Invalid samples and samples over 2,048 serialized UTF-8 bytes are dropped. A generated view does not wait for a reply and returns a fulfilled promise. Use the export's `move` for a server reply. */
 	move(...args: any[]): any;
 	/** Report finite coordinates or viewport dimensions under the same rules as `move`, also without waiting for a reply. */
 	reportViewport(...args: any[]): any;
 	/**
 	 * Emit a reaction with a non-empty token (up to 256 UTF-8 bytes) and optional
-	 * plain JSON metadata (32 entries, depth 4, 64 UTF-8 bytes per key).
+	 * metadata, an object sent as `JSON.stringify` writes it (32 entries, depth 4, 64 UTF-8 bytes per key).
 	 * The serialized { token, ...metadata } must fit in 2,048 UTF-8 bytes before
 	 * the server adds the sender key. The browser drops invalid payloads and
 	 * warns once per reason.

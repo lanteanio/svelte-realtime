@@ -7,6 +7,8 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { live, guard, LiveError, _presenceRefForTest } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
+import { checkCursor } from '../src/client/multiplayer-rpc.js';
+import { sanitizeCursor, sanitizeReaction } from '../src/shared/reaction.js';
 import { _resetStickyDropWarnings } from '../src/server/multiplayer.js';
 
 const settle = (ms = 20) => new Promise((r) => setTimeout(r, ms));
@@ -115,6 +117,92 @@ describe('multiplayer sends through the real dispatch path come from members onl
 		await send(...positional);
 		await vi.waitFor(() => expect(peer.value[0].value).toEqual(positional));
 		expect(warn).toHaveBeenCalledTimes(1);
+	});
+
+	class Point {
+		constructor() { this._x = 1; this.email = 'ann@example.org'; }
+		toJSON() { return { x: this._x, y: 2 }; }
+	}
+	class Vector {
+		constructor() { this.dx = 3; this.scale = () => 1; }
+	}
+	const rect = { x: 1, y: 2, width: 3, height: 4 };
+	const box = { __proto__: { get x() { return 1; }, toJSON: () => rect } };
+
+	it.each([
+		['a rectangle without own fields', box, rect],
+		['an instance with a toJSON()', new Point(), { x: 1, y: 2 }],
+		['an instance without one', new Vector(), { dx: 3 }],
+		['a date, a rectangle and instances in fields', { x: 1, y: 2, at: new Date(0), box, point: new Point(), speed: new Vector(), list: [box, new Vector()] },
+			{ x: 1, y: 2, at: '1970-01-01T00:00:00.000Z', box: rect, point: { x: 1, y: 2 }, speed: { dx: 3 }, list: [rect, { dx: 3 }] }],
+		['coordinates with a toJSON()', { x: { toJSON: () => 1 }, y: { toJSON: () => null }, z: 3 }, { x: 1, y: null, z: 3 }],
+		['a function as a coordinate', { x() {}, y: 2 }, { y: 2 }],
+		['the other coordinate as a function', { x: 1, y() {} }, { x: 1 }],
+		['functions and symbols in fields', { x: 1, y: 2, draw() {}, tag: Symbol('tag'), gone: { toJSON() {} } }, { x: 1, y: 2 }],
+		['an object without a prototype', Object.assign(Object.create(null), { x: 1, empty: Object.create(null) }), { x: 1, empty: {} }],
+		['an array', [5, 6], { value: [5, 6] }],
+		['the longest array', Array(31).fill(7), { value: Array(31).fill(7) }],
+		['the deepest array', [[[]]], { value: [[[]]] }],
+		['a text', 'B7', { value: 'B7' }],
+		['null', null, { value: null }],
+		['a boolean', false, { value: false }],
+		['a date', new Date(0), { value: '1970-01-01T00:00:00.000Z' }]
+	])('sends %s as JSON would write it, from both ends', async (_name, sample, expected) => {
+		const published = [];
+		const cap = (_topic, _event, data) => published.push(data);
+		const ctx = { user: { id: 'alice' }, ws: { id: 'ws-alice' }, tenantId: null, publish: cap, _publishWire: cap };
+		env = createTestEnv();
+		const board = live.multiplayer({ topic: (_ctx, id) => 'board:' + id, topicArgs: 1, init: async () => [], cursors: true, reactions: true });
+		for (const method of ['move', 'reportViewport']) {
+			await board[method === 'move' ? '__cursorMove' : '__cursorReportViewport'](ctx, 'c1', sample);
+			// What the browser sends, after its own copy.
+			const args = ['c1', sample];
+			expect(checkCursor(args, 1, method)).toBe(true);
+			await board[method === 'move' ? '__cursorMove' : '__cursorReportViewport'](ctx, ...JSON.parse(JSON.stringify(args)));
+			const viewport = method === 'move' ? {} : { viewport: true };
+			expect(published.splice(0).map(({ _p, _n, ...rest }) => rest)).toEqual([{ key: 'alice', ...expected, ...viewport }, { key: 'alice', ...expected, ...viewport }]);
+		}
+		if (sample === null) return;
+		const checked = sanitizeReaction('wave', sample);
+		expect(checked).toEqual('value' in expected ? { ok: false, reason: 'reaction metadata must be an object with fields' } : { ok: true, frame: { token: 'wave', ...expected }, metadata: expected });
+	});
+
+	it('asks toJSON() once and applies every limit to its result', () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		env = createTestEnv();
+		let calls = 0;
+		const counted = result => ({ toJSON() { calls++; return result; } });
+		expect(sanitizeCursor([counted({ x: 1, inner: counted([counted(2)]) })], 0, false)).toEqual({ x: 1, inner: [2] });
+		expect(calls).toBe(3);
+		const keys = {};
+		const wide = {};
+		for (let i = 0; i < 33; i++) wide['k' + i] = i;
+		for (const bad of [
+			{ text: 'a'.repeat(300_000) }, wide, { a: { b: { c: { d: {} } } } }, { ['k'.repeat(65)]: 1 }, { x: NaN }, { list: [, 1] }, { list: [undefined] }, { list: [() => 1] },
+			{ map: new Map([[1, 2]]) }, { text: new String('abc') }, new Map(), new (class {})(), keys, undefined, 1n, Symbol('x')
+		]) {
+			for (const sample of [bad, counted(bad)]) expect(sanitizeCursor([sample], 0, false)).toBeNull();
+			if (bad !== keys && typeof bad === 'object') {
+				expect(sanitizeReaction('wave', bad).ok).toBe(false);
+				expect(sanitizeReaction('wave', { inner: counted(bad) }).ok).toBe(false);
+			}
+		}
+		expect(sanitizeCursor(['a'.repeat(2049)], 0, false)).toBeNull();
+		for (const single of [Array(32).fill(0), Array(3).fill('a'.repeat(700)), [[[[]]]], new String('B7'), new Number(5)]) {
+			expect(sanitizeCursor([single], 0, false)).toBeNull();
+		}
+		for (const args of [['B7', 1], [[1, 2], 3], [{ x: 1, y: 2 }, {}], [null, null]]) expect(sanitizeCursor(args, 0, true)).toBeNull();
+		BigInt.prototype.toJSON = function () { return String(this); };
+		try { expect(sanitizeCursor([{ id: 5n }], 0, false)).toEqual({ id: '5' }); } finally { delete BigInt.prototype.toJSON; }
+		const throwing = { toJSON() { throw new Error('private'); } };
+		for (const sample of [throwing, { x: 1, y: 2, inner: throwing }]) {
+			expect(sanitizeCursor([sample], 0, false)).toBeNull();
+			expect(sanitizeReaction('wave', sample)).toEqual({ ok: false, reason: 'reaction payload is not JSON-serializable' });
+		}
+		const loop = { x: 1 };
+		loop.self = loop;
+		expect(sanitizeCursor([loop], 0, false)).toBeNull();
+		expect(warn).not.toHaveBeenCalled();
 	});
 
 	it('drops direct cursor handler samples with throwing getters or proxies and warns once', async () => {

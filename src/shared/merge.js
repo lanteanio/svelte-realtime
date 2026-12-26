@@ -107,12 +107,17 @@ export function mergeKeyField(merge, defaultKey) {
 	return (merge === 'presence' || merge === 'cursor') ? 'key' : defaultKey;
 }
 
+/** A whole number, or its text. Above 2^53 a number is no longer exact. @param {any} version */
+const digitsOnly = (version) => /^\d+$/.test(version) && (version === version + '' || Number.isSafeInteger(version));
+
 /**
  * Whether a crud row is older than the row held at its key, by the stream's
- * `rowVersion` field. Versions compare when both are numbers or both are
- * strings; a row without a comparable version is never stale. A write
- * (`created` / `updated`) must be newer than the held row; a delete is
- * stale only below the held version.
+ * `rowVersion` field. Two numbers, or two texts of one length, compare as they
+ * are. Otherwise whole numbers compare by value, also as text: database drivers
+ * return a 64-bit column as text. Two other texts compare by character, and a
+ * row without a comparable version is never stale. A write (`created` /
+ * `updated`) must be newer than the held row; a delete is stale only below the
+ * held version.
  *
  * @param {string | null | undefined} field - the stream's `rowVersion`
  * @param {any} incoming - the event's row
@@ -122,12 +127,17 @@ export function mergeKeyField(merge, defaultKey) {
  */
 export function isStaleRow(field, incoming, held, isDelete = false) {
 	if (!field || incoming == null || held == null) return false;
-	const next = incoming[field];
-	const prev = held[field];
-	if (typeof next !== typeof prev) return false;
-	if (typeof next === 'number') {
-		if (Number.isNaN(next) || Number.isNaN(prev)) return false;
-	} else if (typeof next !== 'string') return false;
+	let next = incoming[field];
+	let prev = held[field];
+	const type = typeof next;
+	if (type !== 'number' && type !== 'string') return false;
+	if (type !== typeof prev || next.length !== prev.length) {
+		if (digitsOnly(next) && digitsOnly(prev)) {
+			next = BigInt(next);
+			prev = BigInt(prev);
+		} else if (type !== typeof prev) return false;
+	}
+	// A comparison with NaN is false.
 	return isDelete ? next < prev : next <= prev;
 }
 
