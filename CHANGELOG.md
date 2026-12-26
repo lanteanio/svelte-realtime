@@ -50,6 +50,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** No configuration changes.
   - **Compatibility:** Binary functions without a wrapper work as before.
   - **Detail:** [Binary RPC](docs/binary-rpc.md).
+- **Changed: what a page loads.** A production build gives each page only the parts of the client it uses. A page that only calls functions loads about 12 KB of Realtime and its adapter, where `0.6.0-next.93` loaded 19 to 32 KB. One that shows rows loads 32 KB as before. Pages with `mutate()`, undo or a `live.smooth()` view load 6 to 13 KB more than in that version, because these can do more now.
+  - **Affects:** Applications built with Vite.
+  - **Action:** Write the methods of a stream by their name. One that is put together at runtime, such as `stream['mu' + 'tate']`, throws an error in a build when no other code names it.
+  - **Requires:** No configuration changes. The small size of a page of calls needs a `svelte-adapter-uws` newer than `0.6.0-next.99`; with that version it is 17 KB.
+  - **Compatibility:** Development, Vitest, library builds and a direct import from `svelte-realtime/client` have all parts.
+  - **Detail:** [What a page loads](docs/vite.md#what-a-page-loads).
 - **Changed: calls that wait for a live file.** Calls to a file that has not finished loading are limited to 4 MiB for one connection and 64 MiB for a worker, and further calls get `OVERLOADED`.
   - **Affects:** Applications with a live file that loads slowly or never finishes, and clients that send large calls right after connecting.
   - **Action:** Handle `OVERLOADED` on the client, and give a top-level `await` in a live file a time limit.
@@ -111,22 +117,26 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- A production build gives each page only the parts of the stream client it uses: the merge kinds and numbered events its live files declare, and the code for `mutate()`, paging, undo, `hydrate()` and `when()` where the page or a dependency names the method. A page that only calls functions of a live file loads no stream client, also when another page shows a stream of that file. Nothing has to be configured; see [what a page loads](docs/vite.md#what-a-page-loads). The sizes below are what Realtime and the adapter released with it add to a small SvelteKit 3 page, minified and compressed with Brotli:
+
+  | Page | `0.5.12` | `0.6.0-next.93` | now |
+  |---|---|---|---|
+  | calls a function, the live file has no stream | 5.9 KB | 18.6 KB | 11.9 KB |
+  | calls a function, the live file also has a stream | 10.3 KB | 31.7 KB | 11.9 KB, or 20.2 KB when another page shows the stream |
+  | shows rows | 10.6 KB | 32.0 KB | 32.0 KB, or 33.5 KB when another page only calls functions |
+  | shows rows and changes them with `mutate()` | 10.6 KB | 32.0 KB | 38.2 KB |
+  | uses rows, `replay`, `mutate()`, `loadMore()`, undo and `when()` | 10.7 KB | 32.0 KB | 41.5 KB |
+  | shows a `live.smooth()` view | - | 30.2 KB | 43.1 KB |
+
+  An app with three pages, one that calls, one that shows rows and one that changes them, loads 41.8 KB for all of them.
+- A page that only calls functions opens the connection without the topic code of the adapter's client, and the first page with a stream adds it to the same connection. This needs a `svelte-adapter-uws` newer than `0.6.0-next.99`.
+- In a build, a method name put together at runtime (`stream['mu' + 'tate']`) throws an error that says to write the name, unless another module names the method. A page built before the server changed the merge kind of a stream reports an error that asks for a reload.
+- A page with a `live.smooth()` view takes only the network functions it uses from the adapter's client, which saves 1.4 KB. The table above has the size of such a page.
 - With `svelte-adapter-uws` later than 0.6.0-next.99, `realtime({ authorizeWireSubscribe: false })` alone does not let clients subscribe on their own behind an `upgrade` hook. Without a subscribe hook of the app, set `websocket.authorizeWireSubscribe: false` on the adapter too. See [raw client subscriptions](docs/multi-tenancy.md#allow-raw-client-subscriptions).
 - The [document limits](docs/shared-documents.md) no longer name a limit of 4,096 items per update, which newer `svelte-adapter-uws` versions do not have. They say what `UPDATE_TOO_COMPLEX` stands for now, and that `live.doc` cannot change it.
 - The type docs of `ctx.now()` say that the value is refreshed about once a second, and what to use for exact times, durations and order. The platform of `createTestEnv()` has `now()` and `monotonic()` like the real one.
 - With `svelte-adapter-uws` later than 0.6.0-next.99, events that wait for an answer of `authorizeDelivery` are dropped when the connection leaves their topic meanwhile. See [delivery authorization](docs/delivery-authorization.md).
 - `createTestEnv({ hooks })` calls your `unsubscribe` hook as `svelte-adapter-uws` later than 0.6.0-next.99 does: also when a topic was unsubscribed while your `subscribe` hook was still deciding. A test that counts these calls can see [one more](docs/testing.md).
-- A page that only calls functions of a live file no longer loads the stream client because the file also has a stream. The sizes below are what Realtime and its adapter add to a small SvelteKit 3 page, minified and compressed with Brotli:
-- A page that only calls functions of a live file no longer loads the stream client because the file also has a stream, also when another page shows that stream. The sizes below are what Realtime and its adapter add to a small SvelteKit 3 page, minified and compressed with Brotli:
-
-  | Page | `0.5.12` | `0.6.0-next.93` | now |
-  |---|---|---|---|
-  | calls a function, the live file has no stream | 5.9 KB | 18.5 KB | 19.1 KB |
-  | calls a function, the live file also has a stream | 10.3 KB | 31.6 KB | 19.1 KB, or 20.3 KB when another page shows the stream |
-  | shows a stream and calls a function | 11.0 KB | 37.9 KB | 40.6 KB |
-  | shows a `live.smooth()` view | - | 30.0 KB | 42.5 KB |
-
-- A page with a `live.smooth()` view takes only the network functions it uses from the adapter's client, which saves 1.4 KB. The table above has the new size.
 - The README marks `svelte-adapter-ws` and `svelte-adapter-bunserve` as early versions that are not recommended before their 0.6.0.
 - [Manual setup](docs/manual-setup.md) says how to replace `@sveltejs/adapter-node`, and that plain WebSockets need only the adapter.
 - The [upgrade guide](docs/0.6-upgrade.md#promotion-and-rollback) says that pages opened on 0.6 have to be loaded again after a rollback to an older server.
