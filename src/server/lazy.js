@@ -441,7 +441,7 @@ async function _loadLazy(item, active, generation) {
 				source: 'svelte-realtime', dataClass: 'application',
 				component: 'server.lazy', event: 'lazy.registration.failed', severity: 'error',
 				message: realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION,
-					' a live module that calls live.middleware(). Every call is refused, because its check is missing. If the module needs something your init hook prepares, a call loaded it before init had finished. Fix the module, or call live.middleware() in src/hooks.ws.js.'),
+					' a live module that calls live.middleware(). Every call is refused, because its check is missing. If the module needs something your init hook prepares, a call, or a request for a page that imports the module, loaded it before init had finished. Prepare that in init of src/hooks.server. Fix the module, or call live.middleware() in src/hooks.ws.js.'),
 				attributes: { path, error: diagnosticErrorMessage(err) }
 			});
 			printDevStack(err);
@@ -535,9 +535,10 @@ export function _resetPolicies() {
 function _policyFailure({ name }, error) {
 	return new Error(`[svelte-realtime] ${name ?? 'A live module'} did not load: ${diagnosticErrorMessage(error)}\n` +
 		(_initHold?.wasOvertaken ? '  It loaded 5 minutes after the start, while init in src/hooks.ws was still running. Move what takes that long to init of src/hooks.server. A built server listens once that one has ended.\n' : '') +
-		'  It has or may have a stream with transform, piiRedact or replay, so it loads when init in src/hooks.ws has ended. ' +
-		'If it uses something outside of its functions that your own setup prepares, prepare that in init of src/hooks.server or src/hooks.ws. ' +
-		"The server cannot wait for an init that src/hooks.ws passes on with export * from: write export { init } from.", { cause: error });
+		'  It has or may have a stream with transform, piiRedact or replay, so a built server does not run without it. ' +
+		'If it uses something outside of its functions that your own setup prepares, prepare that in init of src/hooks.server, or in a file that src/hooks.server imports. That is always early enough.\n' +
+		'  init in src/hooks.ws can be too late: a request for a page or an endpoint that imports the live file runs it at once, and if it fails then, it stays broken until the restart. ' +
+		"Other requests wait for that init, but the server cannot wait for an init that src/hooks.ws passes on with export * from: write export { init } from.", { cause: error });
 }
 
 /** @returns {Promise<void> | null} null when nothing is missing; rejects when a required module fails */

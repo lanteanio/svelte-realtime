@@ -29,7 +29,7 @@ const hooks = realtime();
 export const { message, close, unsubscribe, shutdown } = hooks;
 // A connection that hears the topic without a stream.
 export async function open(ws, ctx) { await hooks.open(ws, ctx); await ctx.platform.subscribe(ws, 'members'); }
-const ORDERS = { ${Object.entries({ ...ORDERS, slow: SLOW, 'slow without rows': SLOW.replace(PUB, "console.log('INIT DONE');") }).map(([name, body]) => `${JSON.stringify(name)}: async (ctx) => { ${body} }`).join(',\n')} };
+const ORDERS = { ${Object.entries({ ...ORDERS, slow: SLOW, 'imported by hooks.server': ORDERS['in hooks.server'], 'a page during init': `await hooks.init(ctx); ${RUN.replace('800', '4_000')} ${PUB}`, 'slow without rows': SLOW.replace(PUB, "console.log('INIT DONE');") }).map(([name, body]) => `${JSON.stringify(name)}: async (ctx) => { ${body} }`).join(',\n')} };
 export async function init(ctx) { await ORDERS[process.env.ORDER](ctx); }
 `;
 const APP = {
@@ -89,6 +89,7 @@ async function withServer(root, order, mode, use) {
 	const app = {
 		frames,
 		log: () => log,
+		exitCode: () => ended.then(([code]) => code),
 		connect: async () => {
 			for (const until = Date.now() + 30_000; ; await new Promise((done) => setTimeout(done, 20))) {
 				if (child.exitCode !== null || Date.now() > until) throw new Error('No connection');
@@ -207,6 +208,38 @@ export const list = live.stream('members', async () => rows().map(({ id }) => ({
 				expect([await app.call('other/ping'), await app.call('members/list', true)]).toEqual(['pong', [{ id: 1 }]]);
 			});
 		}, 90_000);
+	});
+});
+
+describe('a page that imports the stream', () => {
+	withApp({
+		'src/hooks.ws.js': INIT,
+		'src/hooks.server.js': "import './prepare.js';\n" + APP['src/hooks.server.js'],
+		'src/prepare.js': `if (process.env.ORDER === 'imported by hooks.server') { ${RUN} }\n`,
+		// SvelteKit runs the modules of a page during the build as well.
+		'src/live/members.js': "import { building } from '$app/environment';\n" + APP['src/live/members.js'].replace('= globalThis', '= building ? null : globalThis'),
+		'src/routes/+page.server.js': "import { list } from '$live/members';\nexport const load = async ({ platform }) => ({ rows: await list.load(platform) });\n",
+		'src/routes/+page.svelte': '<script>let { data } = $props();</script>{data.rows.length} rows'
+	}, (root) => {
+		it('runs the live file at once, and the error of the server names the page and the place that is early enough', async () => {
+			const seen = [];
+			await expect(withServer(root(), 'a page during init', 'build', async (app) => {
+				await app.connect();
+				seen.push(await app.page(), app.log().includes('INIT DONE'), await app.exitCode());
+				throw new Error('The server has ended');
+			})).rejects.toThrow(/src\/live\/members\.js did not load: .*rows[^]*prepare that in init of src\/hooks\.server[^]*a request for a page or an endpoint that imports the live file/);
+			expect(seen).toEqual([500, false, 1]);
+		}, 60_000);
+
+		it.each([
+			['in hooks.server', 'build'], ['in hooks.server', 'dev'], ['imported by hooks.server', 'build'], ['imported by hooks.server', 'dev']
+		])('works from the first request on when src/hooks.server prepares what the file needs: %s, %s', async (order, mode) => {
+			await withServer(root(), order, mode, async (app) => {
+				await app.connect();
+				expect(await app.page()).toBe(200);
+				await works(app);
+			});
+		}, 60_000);
 	});
 });
 

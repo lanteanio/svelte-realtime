@@ -94,7 +94,7 @@ it('fails the start with the file, the reason and the remedy, and sends nothing'
 	const platform = mockPlatform();
 	__registerStreamPolicy(async () => { throw new Error('No client'); }, true, 'src/live/members.js');
 	const init = __holdForInit(async () => { _activateDerived(platform); setCronPlatform(platform); platform.publish('members', 'created', row(1)); });
-	await expect(init()).rejects.toThrow(/src\/live\/members\.js did not load: No client\n.*prepare that in init of src\/hooks\.server or src\/hooks\.ws/);
+	await expect(init()).rejects.toThrow(/src\/live\/members\.js did not load: No client\n.*prepare that in init of src\/hooks\.server, or in a file that src\/hooks\.server imports/);
 	expect(sent(platform)).toEqual([]);
 	expect(() => platform.publish('members', 'created', row(1))).toThrow('did not load, so nothing can be published');
 });

@@ -104,14 +104,18 @@ One new name can take about 130 calls of each such helper. Realtime keeps the an
 
 ### When modules with a policy load
 
-The server loads every module with a stream policy when it starts, once all of your `init` in `src/hooks.ws` has ended. So such a module can use at its top what your own setup prepares, for example a database client. Prepare it in `init` of `src/hooks.server` or of `src/hooks.ws`; there it may come before, beside or after `hooks.init(ctx)`:
+The server loads every module with a stream policy when it starts, once all of your `init` in `src/hooks.ws` has ended. If such a module uses at its top what your own setup prepares, for example a database client, prepare that in `init` of `src/hooks.server`:
 
 ```js
-export async function init(ctx) {
-  await hooks.init(ctx);
+// src/hooks.server.js
+export async function init() {
   await connectDatabase();
 }
 ```
+
+That is always early enough, because a built server listens only once this `init` has ended. A file that `src/hooks.server` imports at its top is as early, also with a top-level `await`.
+
+`init` of `src/hooks.ws` is early enough only for a module that no page or endpoint imports; there the setup may come before, beside or after `hooks.init(ctx)`. A request for a page that imports the stream runs the module at once, also while this `init` still runs. If the module fails then, it stays broken until the restart: the page answers with status 500, and the server ends with an error once `init` has ended. Without the module it does not know what to redact. SvelteKit also runs the modules of your pages during `vite build`, before any `init`: skip what needs the client there with `building` from `$app/environment`.
 
 What the server publishes meanwhile waits and then goes out in the same order, with every policy applied: up to 10,000 publishes or 64 MB, and past that `UNAVAILABLE`. Calls and `live.webhook()` handlers wait too, for at most 30 seconds from the start. After that every call is refused with `OVERLOADED` until `init` has ended, `.load()` throws `UNAVAILABLE`, and a webhook is answered while its publish still waits. Streams and the [offline queue](offline-queue.md#retrying-a-busy-server) ask again by themselves. If a database can take that long, connect to it in `init` of `src/hooks.server`: a built server listens only once that has ended. The modules, cron jobs and held publishes wait for the end of `init`, for 5 minutes. Then the server goes on without it. A module that fails then stays broken, and the server ends with an error if `init` still ends. HTTP requests are answered already, so send the server traffic only once its readiness check passes. A module that cannot load and may redact or transform fails the start, and the error names the file. After 10 seconds the server names the modules it still waits for, and goes on without those that neither redact nor transform.
 
