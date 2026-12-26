@@ -166,7 +166,6 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - The type docs of `ctx.now()` say that the value is refreshed about once a second, and what to use for exact times, durations and order. The platform of `createTestEnv()` has `now()` and `monotonic()` like the real one.
 - With `svelte-adapter-uws` later than 0.6.0-next.99, events that wait for an answer of `authorizeDelivery` are dropped when the connection leaves their topic meanwhile. See [delivery authorization](docs/delivery-authorization.md).
 - `createTestEnv({ hooks })` calls your `unsubscribe` hook as `svelte-adapter-uws` later than 0.6.0-next.99 does: also when a topic was unsubscribed while your `subscribe` hook was still deciding. A test that counts these calls can see [one more](docs/testing.md).
-- The README marks `svelte-adapter-ws` and `svelte-adapter-bunserve` as early versions that are not recommended before their 0.6.0.
 - [Manual setup](docs/manual-setup.md) says how to replace `@sveltejs/adapter-node`, and that plain WebSockets need only the adapter.
 - The [upgrade guide](docs/0.6-upgrade.md#promotion-and-rollback) says that pages opened on 0.6 have to be loaded again after a rollback to an older server.
 - The [upgrade guide](docs/0.6-upgrade.md#wire-and-storage-compatibility) says that a `live.idempotent` call retried across the switch between 0.5 and 0.6 runs its handler again, and what to do about it.
