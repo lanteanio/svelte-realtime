@@ -218,7 +218,7 @@ export const CODE_GUIDANCE = Object.freeze({
 	MALFORMED_UPDATE: Object.freeze({
 		cause: 'The CRDT authority could not decode a document update or persisted snapshot.',
 		consequence: 'The authority keeps accepted state and refuses the bytes. RPC callers receive MALFORMED_UPDATE.',
-		automaticRecovery: 'The mounted writer discards the refused replica and reloads accepted state.',
+		automaticRecovery: 'The mounted writer discards the refused replica and reloads accepted state. A damaged stored document stays closed: the view asks again after `resync()` or a reconnect.',
 		nextAction: 'Check the document producer or restore a valid snapshot when a cold load fails.'
 	}),
 	PAYLOAD_TOO_LARGE: Object.freeze({
@@ -312,10 +312,10 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Inspect the raw reply frame in the browser network panel and check the server version. Make sure every error reply includes a code, by throwing a LiveError in handlers.'
 	}),
 	UPDATE_TOO_COMPLEX: Object.freeze({
-		cause: 'One client update changes so many separate places in long arrays of plain values that Yjs would copy more than 134,217,728 of them, for example deleting every other one of 20,000 numbers. `svelte-adapter-uws` releases after `0.6.0-next.99` have this limit.',
+		cause: 'One client update changes so many separate places in long arrays of plain values that Yjs would copy more than 268,435,456 of them, for example deleting every other one of 30,000 numbers. Or a stored document takes Yjs too long to build. `svelte-adapter-uws` releases after `0.6.0-next.99` have these limits.',
 		consequence: 'The authority refuses the update and leaves accepted state intact. RPC callers receive UPDATE_TOO_COMPLEX with `limit` and `actual` in `params`. A mounted writer receives the refusal in `lastRefusal`.',
-		automaticRecovery: 'The mounted writer discards the refused local replica and reloads accepted state so subsequent edits build on accepted clocks. If the update only arrived before its predecessor, the writer keeps its changes, syncs and sends them again.',
-		nextAction: 'Split such a change into several transactions while connected, or keep the records in a map keyed by id. Edits made while disconnected or before the first sync upload together, up to maxUpdateBytes in one update, whatever their transactions.'
+		automaticRecovery: 'The mounted writer discards the refused local replica and reloads accepted state so subsequent edits build on accepted clocks. If the update only arrived before its predecessor, the writer keeps its changes, syncs and sends them again. A stored document stays closed: the view asks again after `resync()` or a reconnect.',
+		nextAction: 'For a stored document raise `maxSamePositionInserts` of the declaration. For an edit split such a change into several transactions while connected, or keep the records in a map keyed by id. Edits made while disconnected or before the first sync upload together, up to maxUpdateBytes in one update, whatever their transactions.'
 	}),
 	UPDATE_TOO_LARGE: Object.freeze({
 		cause: 'One edit cannot be sent in parts that fit: a single value in it exceeds the document update budget or the adapter WebSocket payload limit, or the document has no room for the edit. With svelte-adapter-uws up to 0.6.0-next.99, edits also exceed the limit together.',
@@ -728,7 +728,7 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'Configure `realtime({ aggregateGenerationStore: store })` with the same namespace and backing store on every worker before aggregate use, as described in `docs/aggregate-generations.md`.'
 	}),
 	'deployment.capability.missing': Object.freeze({
-		cause: 'The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, shared-platform, shared-replay-store, push-topic-platform, crdt-plugin, crdt-document-budget, crdt-admission-store, smooth-plugin, smooth-command-drain, smooth-cluster-ownership, room-owner-workers or lock-workers.',
+		cause: 'The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, shared-platform, shared-replay-store, push-topic-platform, crdt-plugin, crdt-document-budget, crdt-same-position-inserts, crdt-admission-store, smooth-plugin, smooth-command-drain, smooth-cluster-ownership, room-owner-workers or lock-workers.',
 		consequence: 'The operation returns its typed error (INTERNAL, UNAVAILABLE for clustered document validation without admissionStore, VALIDATION for a shared stream with replay whose store has no forgetTenantId, or VALIDATION for live.push({ topic }) without requestTopic; fire-and-forget live.notify({ topic }) resolves without delivering). With room-owner-workers no room has a host and ownerOnly actions answer FORBIDDEN. With lock-workers, live.lock calls answer UNAVAILABLE. Requests with the same configuration fault share one operator report in this runtime.',
 		automaticRecovery: 'After fixing the configuration, retry the operation. Restart the server when changing an installed dependency or a cached authority factory.',
 		nextAction: 'Read the capability and version requirement in the message and update the named component, or initialize the server platform before publishing or pushing. For room-owner-workers, set platform.redis or run one I/O worker. For lock-workers, pass the lock option as described in `docs/concurrency.md`, or run one worker.'

@@ -77,7 +77,7 @@ import {
 	_openDerived
 } from './server/state.js';
 import { _IS_DEV } from './server/env.js';
-import { _checkOptionNames } from './server/option-names.js';
+import { _checkOptionNames, _limitOption } from './server/option-names.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from './error-registry.js';
 import { _installTenantSubscribeGate, _createSubscribeHooks, _forgetGuardedTopic } from './server/subscribe-gate.js';
 import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _setMemberFields, _closeCursorPublishers, _releaseCursorPublisherTopic } from './server/presence.js';
@@ -3083,6 +3083,8 @@ live.channel = function channel(topic, options) {
 	return initFn;
 };
 
+const _BYTES = 'a number of bytes above 0, such as 10 * 1024 * 1024,';
+
 /**
  * Mark a function as a binary RPC handler.
  * The first argument after ctx is the raw ArrayBuffer.
@@ -3096,11 +3098,12 @@ live.binary = function binary(fn, options) {
 	_assertRpcWrapperTarget('live.binary()', fn);
 	if (/** @type {any} */ (fn)?.__isUpload === true) throw new LiveError('VALIDATION', '[svelte-realtime] live.binary() cannot wrap live.upload(); export the upload itself\n  See: https://svti.me/uploads');
 	validateFunctionTimeout(options?.timeout);
+	const maxSize = _limitOption('live.binary: maxSize', options?.maxSize, _BYTES);
 	fn = _handlerExport(fn);
 	_markRoute(fn, { timeout: options?.timeout, perRouteConcurrent: options?.perRouteConcurrent }, 'live.binary');
 	/** @type {any} */ (fn).__isLive = true;
 	/** @type {any} */ (fn).__isBinary = true;
-	if (options?.maxSize) /** @type {any} */ (fn).__maxBinarySize = options.maxSize;
+	if (maxSize !== undefined) /** @type {any} */ (fn).__maxBinarySize = maxSize;
 	return fn;
 };
 
@@ -3127,6 +3130,8 @@ live.upload = function upload(fn, options) {
 	_checkOptionNames('live.upload', options);
 	_assertRpcWrapperTarget('live.upload()', fn);
 	validateFunctionTimeout(options?.timeout);
+	const maxSize = _limitOption('live.upload: maxSize', options?.maxSize, _BYTES);
+	const maxConcurrentPerSession = _limitOption('live.upload: maxConcurrentPerSession', options?.maxConcurrentPerSession, 'a positive integer', true);
 	fn = _handlerExport(fn);
 	// Uploads always answer, even when the callback also serves a volatile RPC.
 	delete /** @type {any} */ (fn).__volatileRpc;
@@ -3164,8 +3169,8 @@ live.upload = function upload(fn, options) {
 	}
 	state.uploadEndpoints = true;
 	/** @type {any} */ (fn).__uploadOptions = {
-		maxSize: options?.maxSize ?? 104857600,
-		maxConcurrentPerSession: options?.maxConcurrentPerSession ?? 4,
+		maxSize: maxSize ?? 104857600,
+		maxConcurrentPerSession: maxConcurrentPerSession ?? 4,
 		maxConcurrentPerUser: options?.maxConcurrentPerUser ?? 16,
 		maxConcurrentPerTenant: options?.maxConcurrentPerTenant ?? 100,
 		maxConcurrentTotal: options?.maxConcurrentTotal ?? 1000,

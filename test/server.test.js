@@ -9254,7 +9254,7 @@ describe('schema evolution', () => {
 				1: (item) => ({ ...item, priority: item.priority ?? 'medium' }),
 				2: (item) => {
 					const { done, ...rest } = item;
-					return { ...rest, completed: done ?? false };
+					return { ...rest, completed: item.completed ?? done ?? false };
 				}
 			}
 		});
