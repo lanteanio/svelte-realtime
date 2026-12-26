@@ -2317,6 +2317,77 @@ describe('live.smooth cluster (platform.smooth)', () => {
 		expect(platform.wirePublished.filter((p) => p.event === 'update')).toHaveLength(0);
 	});
 
+	describe('relayed changes on a server that does not run the room', () => {
+		const tickMs = 50;
+		/** One viewer at 0, and the arrival time of every change on the wire. */
+		async function edge(options = {}, interest = {}) {
+			const { name } = declareShape({ tickMs, interest: { radius: 100, position: (s) => ({ x: s.x, y: s.y }), ...interest }, ...options });
+			const sc = scriptedSmoothCluster({ owner: false, instanceId: 'B' });
+			const platform = clusterPlatform(sc);
+			const sub = mockWs({ id: 'viewer' });
+			fire(sub, platform, name + '/shape/__smooth/sync', ['r1']);
+			await vi.advanceTimersByTimeAsync(1);
+			sc.emit.syncReply(WT, sc.calls.requestSync[0][3], { ack: 0, states: [{ key: 'viewer', state: { x: 0, y: 0 } }] });
+			await vi.advanceTimersByTimeAsync(1);
+			await call(sub, platform, name + '/shape/__smooth/center', ['r1', { x: 0, y: 0 }]);
+			await vi.advanceTimersByTimeAsync(200);
+			let seq = 0;
+			const sentAt = new Map(), seenAt = new Map(), passes = new Set();
+			const send = platform.sendWire;
+			platform.sendWire = (ws, topic, event, data, ...rest) => {
+				if (event === 'update') { seenAt.set(data.key + data.data.x, Date.now()); passes.add(Date.now()); }
+				return send.call(platform, ws, topic, event, data, ...rest);
+			};
+			const relay = (key, x) => {
+				sentAt.set(key + x, Date.now());
+				sc.emit.broadcast(WT, 'update', { key, data: { x, y: 0 } }, undefined, seq++, 'A');
+			};
+			const seen = (key) => [...seenAt].filter(([id]) => id.startsWith(key));
+			const age = () => Math.max(...[...seenAt].map(([id, at]) => at - sentAt.get(id)));
+			const report = () => call(sub, platform, name + '/shape/__smooth/center', ['r1', { x: 0, y: 0 }]);
+			return { relay, seen, age, passes, report };
+		}
+
+		it.each([
+			['a plain radius', {}],
+			['bands', { lod: [{ within: 50, rate: 1 }, { within: 100, rate: 4 }] }],
+			['a budget', { budget: 30 }],
+			['a hotspot', { hotspot: { nearest: 2, rate: 4 }, perViewer: true }]
+		])('are all delivered within half a tick with %s', async (_, interest) => {
+			const { relay, seen, age, report } = await edge({}, interest);
+			for (let i = 0; i < 40; i++) {
+				// One change for each tick, up to 1 ms early or late.
+				relay('near', i / 10);
+				if (i === 10 || i === 25) await report();
+				await vi.advanceTimersByTimeAsync(tickMs + [1, -1, -1, 1][i % 4]);
+			}
+			expect(seen('near')).toHaveLength(40);
+			expect(age()).toBeLessThanOrEqual(tickMs / 2);
+		});
+
+		it('of far entities keep their own rate, also when each tick arrives in two parts', async () => {
+			const { relay, seen, passes } = await edge({}, { lod: [{ within: 50, rate: 1 }, { within: 100, rate: 4 }] });
+			for (let i = 0; i < 40; i++) {
+				relay('near', i / 10);
+				relay('far', 70 + i / 10);
+				await vi.advanceTimersByTimeAsync(10);
+				relay('two', i / 10);
+				await vi.advanceTimersByTimeAsync(tickMs - 10);
+			}
+			expect(seen('near')).toHaveLength(40);
+			expect(seen('two')).toHaveLength(40);
+			expect(passes.size).toBeLessThanOrEqual(80);
+			// The first sight, and one of four ticks after it.
+			expect(seen('far').length).toBeGreaterThanOrEqual(10);
+			expect(seen('far').length).toBeLessThanOrEqual(12);
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(seen('far').at(-1)[0]).toBe('far73.9');
+			const { size } = passes;
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(passes.size).toBe(size);
+		});
+	});
+
 	it('non-owner delivers a stationary remote entity present only in the cold-join snapshot (never under-delivers)', async () => {
 		const { name } = declareShape({
 			tickMs: 20,

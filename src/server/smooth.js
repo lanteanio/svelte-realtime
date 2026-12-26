@@ -1129,6 +1129,11 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 			interestTick: 0,
 			interestDirty: false,
 			quietTicks: 0,
+			// When relayed changes were last delivered and the counter above last
+			// moved on, and whether the pending timer comes in time for new ones.
+			culledAt: -Infinity,
+			interestTickAt: null,
+			cullSoon: false,
 			// Per-identity re-sync allowance (see _smoothSyncAdmit). Entries follow
 			// the registry's lifecycle (dropped on close / purge).
 			syncRate: new Map(),
@@ -1711,10 +1716,12 @@ function _observeSmoothDrop(rec, count, backoff = false) {
 }
 
 function _scheduleSmoothTick(rec) {
+	rec.cullSoon = false;
 	rec.timer = setTimer(rec.onTimer, Math.max(0, Math.round(rec.tickDue - monotonicNow())));
 }
 
-function _armSmoothTick(rec) {
+/** @param {any} rec @param {number} [due] a full tick from now without it */
+function _armSmoothTick(rec, due) {
 	if (rec.ticking) {
 		// During a callback reserve the next deadline once. The burst schedules
 		// one physical timer when it yields back to I/O.
@@ -1729,8 +1736,32 @@ function _armSmoothTick(rec) {
 		rec.tickHealth.windowTicks = 0;
 		rec.tickHealth.achievedHz = null;
 	}
-	rec.tickDue = now + rec.tickMs;
+	rec.tickDue = due ?? now + rec.tickMs;
 	_scheduleSmoothTick(rec);
+}
+
+/** The relayed changes of one tick arrive within a few milliseconds. */
+const SMOOTH_RELAY_GATHER_MS = 4;
+
+/**
+ * Deliver relayed changes soon after the first one of a tick. A wait of a whole
+ * tick ends when the next one arrives, which then replaces a change that nobody
+ * has seen. Deliveries stay half a tick apart, so a tick that arrives in parts
+ * causes two of them at most. Called for every relayed change.
+ * @param {any} rec
+ */
+function _armSmoothCull(rec) {
+	if (rec.cullSoon && rec.timer !== null) return;
+	if (rec.ticking) return _armSmoothTick(rec);
+	const half = rec.tickMs / 2;
+	const due = Math.max(monotonicNow() + Math.min(SMOOTH_RELAY_GATHER_MS, half), rec.culledAt + half);
+	if (rec.timer === null) _armSmoothTick(rec, due);
+	else if (rec.tickDue > due) {
+		clearTimer(rec.timer);
+		rec.tickDue = due;
+		_scheduleSmoothTick(rec);
+	}
+	rec.cullSoon = true;
 }
 
 function _runSmoothTicks(rec) {
@@ -3871,10 +3902,10 @@ function _smoothCullTick(rec) {
 		rec.pendingRelay = new Map();
 		return;
 	}
-	// No separate idle frame travels over the relay. Allow time for the
-	// next regular publication, bounding the wait at very low rates.
+	// No separate idle frame travels over the relay. Wait clearly longer than
+	// until the next regular publication, bounding the wait at very low rates.
 	if (rec.shadowDirty) rec.quietTicks = 0;
-	const final = waiting && ++rec.quietTicks >= Math.min(rec.broadcastEvery, 60);
+	const final = waiting && ++rec.quietTicks >= Math.min(rec.broadcastEvery, 60) * 1.5;
 	if (waiting && !final && !rec.interestDirty) {
 		_armSmoothTick(rec);
 		return;
@@ -3899,9 +3930,16 @@ function _smoothCullTick(rec) {
 		catalogLen++;
 	}
 	catalog.length = catalogLen;
+	// The second part of a tick is no tick of its own for the far entities.
+	const now = rec.culledAt = monotonicNow();
+	if (rec.interestTickAt === null) rec.interestTickAt = now;
+	else if (now - rec.interestTickAt >= rec.tickMs * 0.75) {
+		rec.interestTickAt = now;
+		rec.interestTick++;
+	}
 	let relevancy;
 	try {
-		relevancy = rec.interest.compute(catalog, rec.registry.keys(), rec.interestTick++, rec.budgetOf ?? undefined, rec.sleeping, final, rec.noEcho ? rec.pendingRelay : undefined);
+		relevancy = rec.interest.compute(catalog, rec.registry.keys(), rec.interestTick, rec.budgetOf ?? undefined, rec.sleeping, final, rec.noEcho ? rec.pendingRelay : undefined);
 	} finally {
 		for (let i = 0; i < catalogLen; i++) catalog[i].state = undefined;
 	}
@@ -5813,7 +5851,7 @@ function _ensureSmoothCluster(smooth) {
 					rec.shadow.set(data.key, data.data);
 					rec.pendingRelay.set(data.key, { state: data.data, exclude: excludeIdentity });
 					rec.shadowDirty = true;
-					_armSmoothTick(rec);
+					_armSmoothCull(rec);
 					return;
 				}
 				if (event === 'remove' && data) {
