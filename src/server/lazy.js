@@ -50,8 +50,6 @@ let _initNotice = null;
  */
 /** @type {InitHold | null} */
 let _initHold = null;
-/** Whether an init of this process has started. A development server runs one for each edit of the hooks. */
-let _initStarted = false;
 /** What init itself calls must not wait for its end. */
 const _insideInit = new AsyncLocalStorage();
 
@@ -115,16 +113,15 @@ export function _untilInitEnds(step) {
  * import: one early call to any file would break it until the restart.
  * @template T
  * @param {T} hook
- * @param {boolean} [development] - later evaluations of the hooks may never get an init
+ * @param {boolean} [development] - hold from the start of init, because hooks can be loaded without one
  * @returns {T}
  */
 export function __holdForInit(hook, development = false) {
 	const init = _initOf(hook);
 	if (init === null) return hook;
-	if (!development || !_initStarted) _beginHold();
+	if (!development) _beginHold();
 	/** @this {any} @param {any[]} args */
 	function heldInit(...args) {
-		_initStarted = true;
 		const hold = _beginHold();
 		hold.isRunning = true;
 		// Rows of an endpoint that publishes before realtime().init runs.

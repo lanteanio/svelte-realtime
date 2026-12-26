@@ -152,6 +152,14 @@ describe('in development', () => {
 		warn.mockRestore();
 	});
 
+	it('waits for no init that nobody runs', async () => {
+		const load = members('members-alone');
+		__holdForInit(async () => {}, true);
+		__registerStreamPolicy(load, true, 'src/live/members.js', 'members');
+		await _resolveAllLazy();
+		expect(load).toHaveBeenCalledOnce();
+	});
+
 	it('starts with a file that fails, and an edit repairs it', async () => {
 		const platform = mockPlatform();
 		__registerStreamPolicy(async () => { throw new Error('No client'); }, true, 'src/live/members.js', 'members');
