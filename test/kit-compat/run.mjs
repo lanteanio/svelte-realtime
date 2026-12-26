@@ -604,6 +604,8 @@ async function runFixture() {
 				// still fails.
 				if (mode !== 'dev' || !output.includes('optimized dependencies changed. reloading')) throw error;
 				console.log('Reloading the first page once: Vite broadcast its optimizer reload before the page connected');
+				// That page could not fetch modules of the bundle Vite had replaced.
+				for (let i = pageErrors.length; i--;) if (pageErrors[i].startsWith('Failed to fetch dynamically imported module: ')) pageErrors.splice(i, 1);
 				await page.reload();
 				await settled();
 			}
