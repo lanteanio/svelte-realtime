@@ -3,7 +3,7 @@ import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createSmoothCluster } from 'svelte-adapter-uws-extensions/redis/smooth';
 import * as smoothRuntime from 'svelte-adapter-uws/plugins/smooth';
-import { live, handleRpc, close, __register, _setSmoothRuntime, _resetSmooth } from '../../src/server.js';
+import { live, handleRpc, close, __register, createRedisForgetClusterStore, startForgetCluster, _setSmoothRuntime, _resetSmooth } from '../../src/server.js';
 import { _smoothTopics } from '../../src/server/smooth.js';
 
 const cfg = JSON.parse(process.argv[2]);
@@ -27,6 +27,7 @@ const shape = live.smooth({
 	apply: (state, cmd) => ({ x: state.x + (cmd.dx || 0), y: state.y + (cmd.dy || 0) }),
 	...(cfg.onMissing && { onMissing: (state) => ({ x: state.x + 1, y: state.y }) }),
 	...(interest && { interest }),
+	...(cfg.snapshot && { snapshot: true, snapshotDebounceMs: 100 }),
 	onEmpty: (topic) => { empties.push(topic); }
 });
 
@@ -51,6 +52,9 @@ server = await createTestServer({
 	}
 });
 server.platform.smooth = cluster;
+const erasure = cfg.forget && await startForgetCluster({
+	store: createRedisForgetClusterStore(redis.redis, { namespace: cfg.forget, workers: ['a', 'b'] }), worker: cfg.worker, pollIntervalMs: 25
+});
 
 process.on('message', async (msg) => {
 	if (msg.type === 'inspect') {
@@ -69,12 +73,24 @@ process.on('message', async (msg) => {
 		});
 		return;
 	}
+	if (msg.type === 'shutdown') {
+		// A planned stop: the pages are closed first, then the process ends.
+		await server.close();
+		await new Promise(done => setTimeout(done, 100));
+		process.exit(0);
+	}
+	if (msg.type === 'forget') {
+		const result = await live.forget(msg.user).catch(({ code, message }) => ({ code, message }));
+		process.send({ type: 'forgotten', id: msg.id, result });
+		return;
+	}
 	if (msg.type === 'stop') {
+		await erasure?.close();
 		_resetSmooth();
 		await server.close();
 		await cluster.destroy?.();
-		await redis.close?.().catch?.(() => {});
-		process.disconnect();
+		await redis.quit().catch(() => {});
+		process.exit(0);
 	}
 });
 

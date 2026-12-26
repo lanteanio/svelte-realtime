@@ -38,20 +38,45 @@ On the server, a valid notice recomputes derived streams. It does not call effec
 Enable delta sync for efficient reconnection on streams with large datasets. Instead of refetching all data, the server sends only what changed since the client's last known version.
 <!-- doc-code: ambient names="live" -->
 ```js
-export const inventory = live.stream('inventory', async (ctx) => {
-  return db.inventory.all();
-}, {
+export const inventory = live.stream('inventory', (ctx) => db.inventory.all(ctx), {
   merge: 'crud',
   key: 'sku',
   delta: {
-    version: () => db.inventory.lastModified(),
-    diff: async (sinceVersion) => {
-      const changes = await db.inventory.changedSince(sinceVersion);
-      return changes; // null to force full refetch
+    version: (ctx) => db.inventoryLog.head(ctx),
+    async diff(sinceVersion, ctx) {
+      const { trimmedThrough, entries } = await db.inventoryLog.after(sinceVersion, ctx);
+      if (sinceVersion < trimmedThrough) return null; // the log starts later: load everything
+      return entries.map(({ sku, row }) => row === null ? { sku, _deleted: true } : row);
     }
   }
 });
 ```
+
+Here every write to the inventory also adds an entry to a log, in the same transaction. `head` returns the highest number in the log, also after pruning. `after` returns the entries above `sinceVersion` in commit order, each with the row after the write or `null` for a deletion, and the highest number that was pruned.
+
+### Choose a version
+
+A version has to change with every write to the rows, deletes included, and must never return to an earlier value. Number the writes in commit order, or a late commit is missed. These do not hold up:
+
+| Version | What goes wrong |
+| --- | --- |
+| The newest `updated_at` | Deleting a row leaves it as it is or takes it back, so the row stays on the page. |
+| A row count | One row added and one deleted look like no change. |
+| A hash of the rows | `diff` cannot tell from a hash what changed, so it has to return `null`. |
+
+If the server answers that nothing changed although live events reached the page since that version, the client loads the rows in full to be safe. A stream whose live events do not raise the version, such as progress that is not stored, therefore loads in full on the first reconnect after such an event. A reload by [`staleAfterMs`](stream-options.md) counts as such an event too.
+
+The version is read before the loader runs. A write in between is sent once more on the next reconnect, and `crud` replaces the row.
+
+### Report deleted rows
+
+Return rows from `diff` only with `merge: 'crud'`. With any other merge, return `null` so that the page loads in full: `latest` would show rows twice that also arrived live, `presence` and `cursor` ignore them.
+
+A row that `diff` leaves out stays on the page. Return a deleted row as its key with `_deleted: true`.
+
+An empty array tells the client to keep its rows and take the new version.
+
+### What the server answers
 
 On first connection the client receives the full dataset and a `version`. On reconnect it sends the last known `version`.
 
@@ -66,7 +91,7 @@ A backend without `read()` can use an independent application version if the cli
 
 Return original rows from `delta.diff` and put original event payloads in `data` for `delta.fromSeq`. Realtime runs `transform` before `piiRedact`. If either throws, the loader supplies a fresh snapshot. Events in the replay buffer were already projected at publish time.
 
-- For a diff, Realtime transforms each row and redacts the resulting list, just as on the initial load. Mark a removed row with `_deleted: true` and include the fields needed to project its key. Realtime preserves the marker.
+- For a diff, Realtime transforms each row and redacts the resulting list, just as on the initial load. A deleted row needs the fields its key is projected from. Realtime preserves the `_deleted` marker.
 - A log event is projected like a live event, including `deleted` events: arrays item by item, `null` unchanged. Realtime keeps `event` and `seq` outside the projection.
 
 Keep the projected keys and row order intact in a custom diff redactor. Realtime reloads the snapshot if the list length changes, if a deletion no longer matches the projected key at that position, or if copying the list or deleted row would bypass a custom `toJSON` method.
@@ -238,11 +263,23 @@ With the replay plugin installed, `replay: true` routes sequenced events from al
 - Top-level `publish()` and inbound `live.webhook()` events
 - Calls to `ctx.publish` inside cron handlers and automatic cron results from `live.cron('* * * * * *', topic, async (ctx) => result)` when `result !== undefined`
 
-Avoid `ctx.publishThrottled` and `ctx.publishDebounced` for a `replay: true` stream. They publish with `{ seq: false }` and bypass the replay buffer.
+Avoid `ctx.publishThrottled` and `ctx.publishDebounced` for a `replay: true` stream. They publish with `{ seq: false }` and bypass the replay buffer, so a page that is offline at that moment never gets the event. The same holds for [`jitterMs`](broadcast-jitter.md).
 
-Realtime calls the replay buffer once. A synchronous return from `ctx.publish()` confirms routing only. The buffer decides whether local delivery can proceed after a storage failure.
+Realtime calls the replay buffer once. A synchronous return from `ctx.publish()` confirms routing only, so a call can answer before the buffer does. Incomplete storage, retention or fan-out emits `replay.publish.incomplete` through the operational event sink, including in production.
 
-Incomplete storage, retention or fan-out emits `replay.publish.incomplete` through the operational event sink, including in production.
+What the pages see when the buffer fails depends on what it could confirm:
+
+| Outcome of the buffer | Realtime |
+| --- | --- |
+| `storage-rejected`, not stored and not sent | Sends the event live without a number, then has the pages load again |
+| `indeterminate`, `fanout-failed`, or the buffer rejects | Does not send the event a second time, only has the pages load again |
+| `degraded`, `retention-failed` | Nothing, the buffer has sent the event |
+
+The pages load again through a [gap notice](#external-change-source-gaps) for the topic, which spreads the loads over five seconds. It goes out once no publish has failed for two seconds, or after 30 seconds while publishes keep failing, but not before the buffer answers again. Until then Realtime asks it with `replay.seq(topic)`, after two seconds and then with growing pauses of up to ten. A question that is refused, or not answered within 30 seconds, is followed by one about another topic. The first answer stands for all topics. Two rounds of notices are at least 30 seconds apart, because a buffer can answer and still refuse to write. A buffer without `seq` is not asked.
+
+A loader that reads another database than the buffer can still meet one that is away. The same happens in an app with two buffers, or with one on a cluster, while only a part of it answers, because the pages of all topics are told together. The page then keeps its rows, but `store.status` is `error` and it gets no more events until it reconnects or is loaded again. Throw `new LiveError('UNAVAILABLE')` from the loader when its database does not answer: the page then [asks again by itself](reconnection.md#when-the-server-refuses-a-subscription).
+
+A page that is offline when the notice goes out does not get it: when it returns within `resumeMaxCursorAgeMs` (60 seconds), the buffer cannot tell it about an event that was never stored.
 
 A boolean from an older buffer cannot confirm storage, so Realtime reports an indeterminate outcome. It never automatically retries an event that might have reached a subscriber.
 

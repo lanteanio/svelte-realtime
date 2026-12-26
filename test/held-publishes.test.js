@@ -3,13 +3,15 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-	__expectServerInit, __holdForInit, __holdForServerInit, __register, __registerStreamPolicy, _activateDerived, _beginHmrReload,
-	_prepareHmr, _restoreHmr, live, publish, realtime, setCronPlatform
+	__directCall, __expectServerInit, __holdForInit, __holdForServerInit, __register, __registerStreamPolicy, _activateDerived, _beginHmrReload,
+	_prepareHmr, _restoreHmr, handleRpc, live, publish, realtime, setCronPlatform
 } from '../src/server.js';
 import { _getCtxHelpers, _publishTransformedAndRedacted } from '../src/server/ctx.js';
 import { _afterInit, _isLazyResolved, _resetLazy, _resolveAllLazy } from '../src/server/lazy.js';
 import { _debouncePublish, _throttlePublish } from '../src/server/publish-helpers.js';
+import { toArrayBuffer } from './helpers/encode.js';
 import { MOCK_PLATFORM_CONTRACT, mockPlatform } from './helpers/mock-platform.js';
+import { mockWs } from './helpers/mock-ws.js';
 
 const row = (id) => ({ id, email: 'SECRET' });
 const sent = (platform) => platform.published.filter(({ topic }) => topic.startsWith('members')).map(({ data }) => data);
@@ -92,7 +94,7 @@ it('fails the start with the file, the reason and the remedy, and sends nothing'
 	const platform = mockPlatform();
 	__registerStreamPolicy(async () => { throw new Error('No client'); }, true, 'src/live/members.js');
 	const init = __holdForInit(async () => { _activateDerived(platform); setCronPlatform(platform); platform.publish('members', 'created', row(1)); });
-	await expect(init()).rejects.toThrow(/src\/live\/members\.js did not load: No client\n.*prepare that in init of src\/hooks\.server or src\/hooks\.ws/);
+	await expect(init()).rejects.toThrow(/src\/live\/members\.js did not load: No client\n.*prepare that in init of src\/hooks\.server, or in a file that src\/hooks\.server imports/);
 	expect(sent(platform)).toEqual([]);
 	expect(() => platform.publish('members', 'created', row(1))).toThrow('did not load, so nothing can be published');
 });
@@ -134,25 +136,97 @@ it('loads the files after an init that takes long, whatever else waits for them'
 	expect(sent(platform)).toEqual([{ id: 1 }, { id: 2 }]);
 });
 
-it.each([['a call after 30 seconds', 31_000, true], ['nobody after 5 minutes', 301_000, false]])('serves with an init that never ends: %s', async (_, ms, hasCall) => {
+it.each([['calls all the time', true], ['nobody calls', false]])('serves with an init that never ends: %s', async (_, hasCall) => {
 	vi.useFakeTimers();
-	const order = [], platform = mockPlatform(), topic = 'members-never-' + ms;
+	const order = [], platform = mockPlatform(), topic = 'members-never-' + hasCall;
 	const hooks = realtime({ platformContract: MOCK_PLATFORM_CONTRACT, bus: { wrap: (inner) => inner, activate: async () => { order.push('bus'); }, deactivate: async () => {} } });
 	__registerStreamPolicy(members(topic), true, 'src/live/members.js');
 	__holdForInit(async (ctx) => { await hooks.init(ctx); await new Promise(() => {}); })({ platform }).catch((failure) => order.push(failure.message));
 	platform.publish(topic, 'created', row(1));
-	await vi.advanceTimersByTimeAsync(ms);
-	if (hasCall) {
+	for (let second = 0; second < 299; second += 23) {
+		const call = hasCall && _resolveAllLazy();
+		await vi.advanceTimersByTimeAsync(23_000);
+		if (hasCall && second > 30) expect(await call).toBe(true);
 		expect(sent(platform)).toEqual([]);
-		await _resolveAllLazy();
 	}
+	await vi.advanceTimersByTimeAsync(1_000);
+	if (hasCall) await _resolveAllLazy();
 	for (let i = 0; i < 20 && sent(platform).length === 0; i++) await vi.advanceTimersByTimeAsync(0);
 	expect(order).toEqual(['bus']);
 	expect(sent(platform)).toEqual([{ id: 1 }]);
 	expect(_isLazyResolved()).toBe(hasCall);
 });
 
-it('goes on after 30 seconds, and an init that ends later still fails with the file', async () => {
+it('refuses calls while init takes long, and answers them once it has ended', async () => {
+	vi.useFakeTimers();
+	const platform = mockPlatform(), topic = 'members-late', path = 'members-late/list', load = members(topic);
+	const other = vi.fn(async () => 'pong');
+	__register('members-late/ping', live.public(live(other)));
+	__register(path, live.stream(topic, async () => [row(7)], { public: true, piiRedact: { fields: { email: 'omit' } } }));
+	let isReady = false, finish, calls = 0;
+	__registerStreamPolicy(async () => { if (!isReady) throw new Error('No client'); await load(); }, true, 'src/live/members.js');
+	const running = __holdForInit(async () => {
+		setCronPlatform(platform);
+		await new Promise((done) => { finish = done; });
+		isReady = true;
+	})();
+	platform.publish(topic, 'created', row(1));
+	const call = (frame) => {
+		const id = 'call-' + ++calls;
+		handleRpc(mockWs(), toArrayBuffer(frame.batch ? frame : { ...frame, id, args: [] }), platform);
+		return () => platform.sent.find(({ topic, event }) => topic === '__rpc' && event === (frame.batch ? '__batch' : id))?.data;
+	};
+	const refused = { ok: false, code: 'OVERLOADED', error: 'The server is still starting; retry', reason: 'queue_full', scope: 'global' };
+	// One that has waited since the start, and those that come later.
+	const early = call({ rpc: 'members-late/ping' });
+	await vi.advanceTimersByTimeAsync(29_000);
+	expect(early()).toBeUndefined();
+	await vi.advanceTimersByTimeAsync(2_000);
+	const late = [early, call({ rpc: 'members-late/ping' }), call({ rpc: path, stream: true })];
+	const batch = call({ batch: [{ rpc: 'members-late/ping', id: 'one', args: [] }] });
+	await expect(__directCall(path, [], platform)).rejects.toMatchObject({ code: 'UNAVAILABLE', message: 'The server is still starting; retry' });
+	await vi.advanceTimersByTimeAsync(0);
+	for (const answer of late) expect(answer()).toMatchObject(refused);
+	expect(batch().batch[0]).toMatchObject(refused);
+	expect(other).not.toHaveBeenCalled();
+	finish();
+	await running;
+	expect(load).toHaveBeenCalledOnce();
+	expect(sent(platform)).toEqual([{ id: 1 }]);
+	const ping = call({ rpc: 'members-late/ping' }), list = call({ rpc: path, stream: true });
+	await vi.advanceTimersByTimeAsync(0);
+	expect(ping()).toMatchObject({ ok: true, data: 'pong' });
+	expect(list()).toMatchObject({ ok: true, data: [{ id: 7 }] });
+	expect(JSON.stringify([platform.sent, platform.published])).not.toContain('SECRET');
+});
+
+it('lets no call pass whose wait ends in the moment in which init does', async () => {
+	vi.useFakeTimers();
+	const platform = mockPlatform();
+	let isLoaded = false;
+	__register('members-moment/ping', live.public(live(async () => isLoaded)));
+	__registerStreamPolicy(async () => { await new Promise((done) => setTimeout(done, 50)); isLoaded = true; }, true, 'src/live/members.js');
+	let finish;
+	const running = __holdForInit(async () => { setCronPlatform(platform); await new Promise((done) => { finish = done; }); })();
+	await vi.advanceTimersByTimeAsync(31_000);
+	// One in every microtask, before and after the ones in which init ends.
+	const calls = (async () => {
+		for (let id = 0; id < 24; id++) {
+			handleRpc(mockWs(), toArrayBuffer({ rpc: 'members-moment/ping', id: 'call-' + id, args: [] }), platform);
+			await null;
+		}
+	})();
+	finish();
+	await calls;
+	await vi.advanceTimersByTimeAsync(50);
+	await running;
+	await vi.advanceTimersByTimeAsync(0);
+	const answers = platform.sent.filter(({ topic }) => topic === '__rpc').map(({ data }) => data.ok ? data.data : data.code);
+	expect(answers).toHaveLength(24);
+	expect(new Set(answers)).toEqual(new Set(['OVERLOADED', true]));
+});
+
+it('goes on after 5 minutes, and an init that ends later still fails with the file', async () => {
 	vi.useFakeTimers();
 	const platform = mockPlatform();
 	__registerStreamPolicy(async () => { throw new Error('No client'); }, true, 'src/live/members.js');
@@ -160,9 +234,11 @@ it('goes on after 30 seconds, and an init that ends later still fails with the f
 	const running = __holdForInit(async () => { setCronPlatform(platform); await new Promise((done) => { finish = done; }); })();
 	const call = _resolveAllLazy();
 	await vi.advanceTimersByTimeAsync(30_000);
-	await call;
+	expect(await call).toBe(true);
+	await vi.advanceTimersByTimeAsync(270_000);
+	expect(await _resolveAllLazy()).toBeUndefined();
 	finish();
-	await expect(running).rejects.toThrow(/src\/live\/members\.js did not load: No client\n.*A call loaded it 30 seconds after the start/);
+	await expect(running).rejects.toThrow(/src\/live\/members\.js did not load: No client\n.*It loaded 5 minutes after the start/);
 });
 
 it('lets init call a live function without loading the files', async () => {

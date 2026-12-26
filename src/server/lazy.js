@@ -47,8 +47,8 @@ const _FIRST_REQUEST_MS = 5_000;
 let _initNotice = null;
 /**
  * Pending while the app's init hook has not ended. `steps` is what
- * realtime().init leaves until then. When it is late, calls go on, and at the
- * limit all other work does.
+ * realtime().init leaves until then. When it is late, calls no longer wait, and
+ * at the limit everything goes on.
  * @typedef {{ calls: PromiseWithResolvers<void>, others: PromiseWithResolvers<void>, timer: any, isRunning: boolean, isLate: boolean, isPastLimit: boolean, wasOvertaken: boolean, steps: Array<() => unknown>, finishing: Promise<void> | null }} InitHold
  */
 /** @type {InitHold | null} */
@@ -65,8 +65,8 @@ function _beginHold() {
 	const hold = _initHold = { calls: Promise.withResolvers(), others: Promise.withResolvers(), timer: null, isRunning: false, isLate: false, isPastLimit: false, wasOvertaken: false, steps: [], finishing: null };
 	hold.timer = setTimer(() => {
 		if (!hold.isRunning) return _endHold(hold);
-		// init may still prepare what the policy files use, so nothing but a call
-		// loads them before its end. One that fails now fails until the restart.
+		// init may still prepare what these files use, and one that fails now
+		// fails until the restart. So calls are refused until its end.
 		hold.isLate = true;
 		hold.timer = setTimer(() => {
 			hold.isPastLimit = true;
@@ -258,6 +258,17 @@ function _initPending() {
 	return _serverInit.ended;
 }
 
+/** Whether a file has yet to load that may use at its top what init prepares: one with a policy, or with a check or limit for every call. */
+const _isInitNeeded = () => _policiesPending || _lazyQueue.some(item => item.type === 'setup');
+
+/**
+ * Whether a visitor has to try again later: init takes long, and such a file
+ * could fail for good if it loads before its end.
+ */
+function _isStarting() {
+	return _initHold !== null && _initHold.isLate && !_initHold.isPastLimit && _initHold.finishing === null && _insideInit.getStore() === undefined && _isInitNeeded();
+}
+
 function _reportInitWait() {
 	emitOperationalEvent({
 		source: 'svelte-realtime', dataClass: 'operational',
@@ -430,7 +441,7 @@ async function _loadLazy(item, active, generation) {
 				source: 'svelte-realtime', dataClass: 'application',
 				component: 'server.lazy', event: 'lazy.registration.failed', severity: 'error',
 				message: realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION,
-					' a live module that calls live.middleware(). Every call is refused, because its check is missing. If the module needs something your init hook prepares, a call loaded it before init had finished. Fix the module, or call live.middleware() in src/hooks.ws.js.'),
+					' a live module that calls live.middleware(). Every call is refused, because its check is missing. If the module needs something your init hook prepares, a call, or a request for a page that imports the module, loaded it before init had finished. Prepare that in init of src/hooks.server. Fix the module, or call live.middleware() in src/hooks.ws.js.'),
 				attributes: { path, error: diagnosticErrorMessage(err) }
 			});
 			printDevStack(err);
@@ -523,10 +534,11 @@ export function _resetPolicies() {
 /** Why a file did not load, and what to do. @param {PolicyModule} module @param {unknown} error */
 function _policyFailure({ name }, error) {
 	return new Error(`[svelte-realtime] ${name ?? 'A live module'} did not load: ${diagnosticErrorMessage(error)}\n` +
-		(_initHold?.wasOvertaken ? '  A call loaded it 30 seconds after the start, while init in src/hooks.ws was still running. Move what takes that long to init of src/hooks.server. A built server listens once that one has ended.\n' : '') +
-		'  It has or may have a stream with transform, piiRedact or replay, so it loads when init in src/hooks.ws has ended. ' +
-		'If it uses something outside of its functions that your own setup prepares, prepare that in init of src/hooks.server or src/hooks.ws. ' +
-		"The server cannot wait for an init that src/hooks.ws passes on with export * from: write export { init } from.", { cause: error });
+		(_initHold?.wasOvertaken ? '  It loaded 5 minutes after the start, while init in src/hooks.ws was still running. Move what takes that long to init of src/hooks.server. A built server listens once that one has ended.\n' : '') +
+		'  It has or may have a stream with transform, piiRedact or replay, so a built server does not run without it. ' +
+		'If it uses something outside of its functions that your own setup prepares, prepare that in init of src/hooks.server, or in a file that src/hooks.server imports. That is always early enough.\n' +
+		'  init in src/hooks.ws can be too late: a request for a page or an endpoint that imports the live file runs it at once, and if it fails then, it stays broken until the restart. ' +
+		"Other requests wait for that init, but the server cannot wait for an init that src/hooks.ws passes on with export * from: write export { init } from.", { cause: error });
 }
 
 /** @returns {Promise<void> | null} null when nothing is missing; rejects when a required module fails */
@@ -650,6 +662,8 @@ export function _policiesSettled() {
 	if (_initHold !== null && _insideInit.getStore() === true) return null;
 	const init = _initPending();
 	if (init !== null) return init.then(() => _policiesSettled() ?? undefined);
+	// What the caller publishes waits.
+	if (_isStarting()) return null;
 	const loading = _loadPolicies();
 	return loading && Promise.race([loading.catch(() => {}), /** @type {Promise<void>} */ (_policyLate)]);
 }
@@ -657,6 +671,7 @@ export function _policiesSettled() {
 /**
  * Resolve all deferred (lazy) cron/derived/effect/aggregate/room-action registrations.
  * Concurrent callers await one drain. A later registration starts a new drain.
+ * @returns {Promise<true | undefined>} true when nothing was loaded, because the server is still starting
  */
 export async function _resolveAllLazy() {
 	if (_hmrReload !== null) {
@@ -666,7 +681,7 @@ export async function _resolveAllLazy() {
 	if (_isLazyResolved()) return;
 	// What a visitor asks for waits for the end of init, before the modules with
 	// policies are asked for: their import would run too early as well.
-	const init = _policiesPending || _lazyQueue.some(item => item.type === 'setup') ? _initPending() : null;
+	const init = _isInitNeeded() ? _initPending() : null;
 	if (init !== null) {
 		if (_initNotice === null && _initHold !== null) {
 			_initNotice = setTimer(_reportInitWait, _INIT_NOTICE_MS);
@@ -675,6 +690,7 @@ export async function _resolveAllLazy() {
 		await init;
 		return _resolveAllLazy();
 	}
+	if (_isStarting()) return true;
 	// A module that fails or hangs keeps publishes refused, and other calls still run.
 	const policies = _policiesSettled();
 	if (policies !== null) {

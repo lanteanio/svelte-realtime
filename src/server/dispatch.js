@@ -36,7 +36,7 @@ import { _getIdentityKey, _getSurfaceIdentityKey, _getAuthenticatedId } from './
 import { _bindAlarmCtx } from './alarm.js';
 import { topicFamily, beginTopicAdmission, endTopicAdmission } from './topic-reservations.js';
 import { _countsEvents, _reserveReplayTopic, _sharedReplayRefusal } from './replay-routing.js';
-import { _checkProjectionOwner, _reserveRedactTopic, _resolveRedactor, _transformRow, _projectBusWrapper, _projectWrapper } from './publish-helpers.js';
+import { _checkProjectionOwner, _reserveRedactTopic, _resolveCoalesce, _resolveRedactor, _transformRow, _projectBusWrapper, _projectWrapper } from './publish-helpers.js';
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
 import { _stripAnyTenantTopic, _resolveSurfaceTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
@@ -47,7 +47,7 @@ import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _h
 import { _isShuttingDown, _enterInFlight, _exitInFlight, _isRetiredLifecyclePlatform, _observeLifecyclePlatform, _linkLifecyclePlatform } from './lifecycle.js';
 import { protocolMismatchMessage, protocolMismatchReason } from './protocol-policy.js';
 import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authorization.js';
-import { RPC_ROUTE, _RPC_DISCONNECTED, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc, _QUEUE_FULL, _CONNECTION_QUEUE_FULL, _CLOSED_WAITING } from './rpc-admission.js';
+import { RPC_ROUTE, _RPC_DISCONNECTED, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc, _QUEUE_FULL, _CONNECTION_QUEUE_FULL, _STARTING, _CLOSED_WAITING } from './rpc-admission.js';
 import { _roughSize } from './early-events.js';
 import { _lazyGeneration } from './lazy.js';
 import { _checkOptionNames, _limitOption } from './option-names.js';
@@ -236,7 +236,7 @@ export function _resolveWhenLoaded(ws, entry, path, requestId, frame, payloadByt
 
 /** What the wait for all modules answers when the call may go on. @type {{ reason?: undefined, scope?: undefined }} */
 const _LOADED = Object.freeze({});
-const _loadAll = () => _resolveAllLazy().then(() => _LOADED);
+const _loadAll = () => _resolveAllLazy().then(isStarting => isStarting ? _STARTING : _LOADED);
 let _allKey = {};
 let _allGeneration = -1;
 
@@ -2327,7 +2327,9 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// Where numbers get lost between workers a store can still hold the value
 	// of a flag, but a cursor into it would skip events.
 	const counts = !replayOpts || !platform.replay || _countsEvents(platform);
-	const replay = replayOpts && (counts || sharedFlag) ? platform.replay : undefined;
+	// The buffer never sees a coalesced value, so it cannot tell what a page missed.
+	// Another stream on the same topic can be the one that coalesces.
+	const replay = replayOpts && !(/** @type {any} */ (fn).__coalesceBy || _resolveCoalesce(topic)) && (counts || sharedFlag) ? platform.replay : undefined;
 	const hasLog = typeof deltaOpts?.fromSeq === 'function';
 	const applicationReplay = !!replayOpts && hasLog;
 	const logCursor = hasLog && !olderSchema && clientEpoch === undefined && Number.isSafeInteger(clientSeq) && clientSeq >= 0;
@@ -2345,9 +2347,10 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// checked. Read the replay head before loading, even on a full snapshot.
 	const versionedPipe = clientVersion !== undefined && !!(/** @type {any} */ (fn).__isPiped);
 	let snapshot = olderSchema || versionedPipe;
+	let currentVersion;
 	if (!olderSchema && clientVersion !== undefined && deltaOpts?.version && (versionedPipe || (!needsReplayCheck && deltaOpts.diff))) {
 		try {
-			const currentVersion = await deltaOpts.version(ctx, ...streamArgs);
+			currentVersion = await deltaOpts.version(ctx, ...streamArgs);
 			_assertRegistrationRevision(registrationRevision);
 			if (currentVersion === clientVersion) {
 				snapshot = false;
@@ -2477,10 +2480,17 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 					...(roomSelf !== undefined && { self: roomSelf })
 				};
 				if (respSeq !== undefined) deltaResp.seq = respSeq;
+				if (currentVersion !== undefined) deltaResp.version = currentVersion;
 				armReloads();
 				return deltaResp;
 			}
 		} catch {}
+	}
+
+	// Read before the loader: a write that lands while it runs then makes the
+	// next version differ, so the client asks for that write again.
+	if (deltaOpts?.version && currentVersion === undefined) {
+		try { currentVersion = await deltaOpts.version(ctx, ...streamArgs); } catch {}
 	}
 
 	let result;
@@ -2559,9 +2569,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			response.applicationSeq = !replay || !!head;
 			if (!head) response.seq = null;
 		}
-		if (deltaOpts && deltaOpts.version) {
-			try { response.version = await deltaOpts.version(ctx, ...streamArgs); } catch {}
-		}
+		response.version = currentVersion;
 	}
 	if (serverVersion !== undefined) response.schemaVersion = serverVersion;
 	if (roomSelf !== undefined) /** @type {any} */ (response).self = roomSelf;
@@ -2906,6 +2914,7 @@ function _overloaded(path, rejection, metricsStart, ws) {
 	const { reason, scope } = rejection;
 	_recordRpcMetrics(path, 'OVERLOADED', metricsStart, ws);
 	_recordRpcOverload(path, reason, scope);
+	if (rejection === _STARTING) return { ok: false, code: 'OVERLOADED', error: 'The server is still starting; retry', reason, scope };
 	if (rejection.expired) return { ok: false, code: 'OVERLOADED', error: 'The call waited past its deadline', reason, scope };
 	if (reason === 'queue_full') return { ok: false, code: 'OVERLOADED', error: 'The call queue is full', reason, scope };
 	return { ok: false, code: 'OVERLOADED', error: 'Too many concurrent calls', reason, scope };
@@ -3470,7 +3479,7 @@ async function _runDirectCall(path, args, platform, options, execution) {
 		throw new LiveError('UNAVAILABLE', 'Server is shutting down');
 	}
 	if (!_isLazyResolved()) {
-		await _resolveAllLazy();
+		if (await _resolveAllLazy()) throw new LiveError('UNAVAILABLE', 'The server is still starting; retry');
 		if (_isHmrReloading && _isHmrReloading()) {
 			throw new LiveError('UNAVAILABLE', 'Live handlers are reloading; retry');
 		}

@@ -227,6 +227,7 @@ Code that uses `$store === undefined` for loading and otherwise treats the value
 
 - Most apps: do nothing. Cron + RPC + derived publishes to `replay: true` topics now reach the buffer automatically.
 - Apps with a custom `wrapWithReplay` proxy: add `[WRAPPED_FOR_REPLAY] = true` to keep the proxy authoritative, OR drop the proxy and let the framework own routing.
+- Apps whose replay buffer refuses writes on purpose, so that nobody sees an event that is not stored: this no longer holds for `ctx.publish`. The event goes out live and [the pages load again](docs/delta-sync.md#which-publishes-enter-replay). To show only what is stored, [write to the buffer yourself](docs/delta-sync.md#write-directly-to-a-replay-buffer).
 - Apps that wired cron-side replay separately via `setCronPlatform(wrapWithReplay(platform))`: drop the cron-side wrap. The framework now routes cron auto-publishes through replay automatically. Bus wrapping still needs `configureCron({ bus })` for cluster fan-out (orthogonal concern).
 
 ### `live.upload` aggregate pre-handler buffer cap raised; chunk-0 frames may be rejected with `OVERLOADED`

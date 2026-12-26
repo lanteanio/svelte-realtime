@@ -1026,7 +1026,8 @@ export interface StreamOptions<
 	 * checked read covers every missed event in the same generation. Live frames
 	 * without generation proof still update the view and require a snapshot on
 	 * the next resume. If the buffer was reset, trimmed, or lacks checked reads, the loader
-	 * supplies a fresh snapshot.
+	 * supplies a fresh snapshot. No effect together with `coalesceBy`, whose values
+	 * are not stored: there the loader answers every resume.
 	 * @default false
 	 */
 	replay?: boolean | { size?: number };
@@ -1136,12 +1137,21 @@ export interface StreamOptions<
 	 * one parameter on such a stream warns in dev.
 	 */
 	delta?: {
-		/** Return the current version/hash of this topic's data. Must be fast. */
+		/**
+		 * Return the current version of this topic's data. Must be fast. It has to
+		 * change with every write, deletes included, and never return to an earlier
+		 * value, like the number of the last entry in a change log. With a hash,
+		 * `diff` has to return `null`.
+		 */
 		version?(ctx: LiveContext, ...args: any[]): any | Promise<any>;
 		/**
-		 * Return original changed rows, including `_deleted: true` for removals.
-		 * Keep projected keys and row order intact in a custom redactor.
-		 * Return null to try sequence recovery or reload. Piped streams reload on a version change.
+		 * Return the original rows changed since that version, and each deleted one as
+		 * its key with `_deleted: true`. A row that is left out stays on the page.
+		 * Return null when the changes are not all known any more, and always with a
+		 * merge other than `crud`, which would show rows twice or leave them out: the
+		 * client then tries sequence recovery or loads everything. Keep projected keys
+		 * and row order intact in a custom redactor. Piped streams reload on a version
+		 * change.
 		 */
 		diff?(sinceVersion: any, ctx: LiveContext, ...args: any[]): any[] | Promise<any[] | null> | null;
 		/**
@@ -4906,7 +4916,8 @@ export interface SmoothClusterHandlers {
 	onSyncReply(topic: string, correlation: string, payload: { ack: number; states: Array<{ key: string; state: any }> }, epoch: SmoothOwnershipEpoch): void;
 	onBroadcast(topic: string, event: string, data: any, excludeIdentity: string | undefined, sequence: number, ownerInstance: string, epoch: SmoothOwnershipEpoch): void;
 	onAck(topic: string, identity: string, payload: { id: number; state: any; t: number }, epoch: SmoothOwnershipEpoch): void;
-	onLeave(topic: string, identity: string, origin: string): void;
+	/** `erased` is true for a leave that `live.forget` sent. */
+	onLeave(topic: string, identity: string, origin: string, erased?: boolean): void;
 	onShoot(topic: string, identity: string, origin: string, payload: any): void;
 }
 
@@ -4929,7 +4940,8 @@ export interface SmoothCluster {
 	sendSyncReply(topic: string, correlation: string, origin: string, payload: { ack: number; states: Array<{ key: string; state: any }> }, epoch: SmoothOwnershipEpoch): void;
 	relayBroadcast(topic: string, event: string, data: any, excludeIdentity: string | undefined, sequence: number, epoch: SmoothOwnershipEpoch): void;
 	relayAck(topic: string, identity: string, origin: string, payload: { id: number; state: any; t: number }, epoch: SmoothOwnershipEpoch): void;
-	relayLeave(topic: string, identity: string, origin: string): void;
+	/** `erased` marks a leave that `live.forget` sends. Pass it on to `onLeave`. */
+	relayLeave(topic: string, identity: string, origin: string, erased?: boolean): void;
 	relayShoot?(topic: string, identity: string, origin: string, payload: any): void;
 	readSnapshot?(topic: string): Promise<Array<{ key: string; state: any }> | null>;
 	writeSnapshot?(topic: string, states: Array<{ key: string; state: any }>, epoch: SmoothOwnershipEpoch): Promise<unknown>;

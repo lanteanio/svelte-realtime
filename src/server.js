@@ -103,7 +103,7 @@ import { installRevoke, configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_R
 export { configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_REASONS, _resetRevocationRegistry };
 import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-admission.js';
 import { _resetIdempotencyStore, _resetLock, installIdempotency, workerIdempotencyStore } from './server/idempotency.js';
-import { installPush, pushHooks, _openPushConnection, _resetPushRegistry } from './server/push.js';
+import { installPush, pushHooks, _openPushConnection, _resetPushRegistry, _stopRegistryCheck } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig, _closeRateLimitGuest } from './server/rate-limit.js';
 import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _exportOf, _handlerOf, _hasNestedStream, _isOwnLayer, _made, _markLayer, _nthName, _routeLimit, _routeWrapperOf, _setExport, _setRouteWrapper, _shownRouteWrapper, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
 import { CALL_PATH, ON_CALL_REFUSED } from './server/registration.js';
@@ -166,7 +166,7 @@ _installLifecycle(_stopBackgroundWork, platform => {
 	_resumeAlarms();
 	for (const [topic, entry] of _topicStaleWatch) _armStaleWatch(topic, entry, entry.staleAfterMs);
 	for (const entry of aggregateRegistry.values()) restartSnapshots(entry);
-}, _invalidateRpcLanes, _shutdownRoomInstances, () => { _reportEarlyLost(); _dropGenerationWaits(); }, _saveDocsOnShutdown, _finishWork, _flushDeferredPublishes);
+}, _invalidateRpcLanes, _shutdownRoomInstances, () => { _reportEarlyLost(); _dropGenerationWaits(); _stopRegistryCheck(); }, _saveDocsOnShutdown, _finishWork, _flushDeferredPublishes);
 export { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest };
 import { _armSilentTopicWatch, _disarmSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning, installDevWarnings } from './server/dev-warnings.js';
 import { _drainUploadsOnClose, _drainUploadsForTest, _resetUploadAutoDiscovery, installUpload } from './server/upload.js';
@@ -2779,6 +2779,9 @@ live.stream = function stream(topic, initFn, options) {
 	}
 	if (volatileOpt && replay) {
 		throw new Error('[svelte-realtime] live.stream cannot combine volatile: true with replay - volatile messages are intentionally not buffered for resume. Drop replay or drop volatile.');
+	}
+	if (_IS_DEV && coalesceBy && replay) {
+		console.warn("[svelte-realtime] live.stream('" + (typeof topic === 'string' ? topic : '<topic function>') + "', ..., { coalesceBy, replay }): replay has no effect together with coalesceBy. A page that comes back loads the current values. Remove replay.");
 	}
 	if (staleAfterMs !== undefined) {
 		if (typeof staleAfterMs !== 'number' || !Number.isFinite(staleAfterMs) || staleAfterMs <= 0 || staleAfterMs > _MAX_TIMER_DELAY_MS) {

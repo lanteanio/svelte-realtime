@@ -19,6 +19,7 @@ import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnost
 import { printDevStack } from './runtime-failure.js';
 import { _serializationError, _reportUnserializableResponse } from './response-serialize.js';
 import { _report } from './reporter.js';
+import { _STARTING } from './rpc-admission.js';
 
 const textDecoder = new TextDecoder();
 
@@ -1055,7 +1056,7 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 			const loaded = await _whenAllLoaded(ws, argsHeader);
 			if (upload.phase === 'settled') return;
 			if (loaded.reason !== undefined) {
-				upload.fail('OVERLOADED', 'too many calls wait for a module to load; retry shortly');
+				upload.fail('OVERLOADED', loaded === _STARTING ? 'the server is still starting; retry shortly' : 'too many calls wait for a module to load; retry shortly');
 				return;
 			}
 		}
