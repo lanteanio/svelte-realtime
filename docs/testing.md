@@ -65,7 +65,7 @@ Pass your `hooks.ws` exports or the result of `realtime(...)` as `createTestEnv(
 - The harness runs `subscribeBatch`, or `subscribe` if there is no batch hook. It runs `unsubscribe` when it cleans up a revoked or denied subscription.
 - It reads the answers of your hooks [as the server does](multi-tenancy.md): only `true`, `null` and `undefined` allow.
 - It ignores `open`, `close`, `message`, `init`, `shutdown` and `upgrade`. A plugin membership your gate created is therefore not left through `hooks.close` on `disconnect()`.
-- It calls your `unsubscribe` hook as `svelte-adapter-uws` does after `0.6.0-next.99`: also when a topic was unsubscribed while your `subscribe` hook was still deciding, once that hook has answered. If the topic was already joined, that is a second call.
+- It calls your `unsubscribe` hook as `svelte-adapter-uws` does after `0.6.0-next.99`: also when a topic was unsubscribed while your `subscribe` hook was still deciding, once that hook has answered. If your hook had joined it already, that is a second call.
 - Pass `hooks: {}` to test a missing tenant hook export. Without the option the built-in tenant guard applies.
 - The harness keeps subscriptions as in-memory membership, not as adapter wire state. It does not model presence or cursor taps, publish grants, derived taps, or the raw frames the adapter sends when a socket unsubscribes. Test those against a running adapter.
 - A subscribe on a socket after `disconnect()` answers `CONNECTION_CLOSED`. The adapter answers `null` there and counts the call as aborted on a closed socket.

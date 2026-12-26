@@ -169,7 +169,7 @@ describe('room .hooks wiring', () => {
 
 	it('denies it with the three-hook destructure once the connection has sent an RPC', async () => {
 		const { message, close, unsubscribe } = board.hooks;
-		await start({ message, close, unsubscribe });
+		await start({ message, close, unsubscribe }, { authorizeWireSubscribe: false });
 		const intruder = await connect({ id: 'mallory' });
 		expect(await intruder.call('collab/ping')).toMatchObject({ ok: true, data: 'pong' });
 		expect(await intruder.wire('board:secret')).toMatchObject({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' });
@@ -327,7 +327,7 @@ describe('an RPC hook that calls handleRpc itself', () => {
 			message(ws, { data, platform }) { api.handleRpc(ws, data, platform); },
 			close: api.close,
 			unsubscribe: api.unsubscribe
-		});
+		}, { authorizeWireSubscribe: false });
 		const intruder = await connect({ id: 'mallory' });
 		expect(await intruder.call('collab/ping')).toMatchObject({ ok: true, data: 'pong' });
 		expect(await intruder.wire('board:secret')).toMatchObject({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' });

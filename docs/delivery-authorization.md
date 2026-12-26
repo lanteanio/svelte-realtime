@@ -136,7 +136,8 @@ admission names it (`rpc` and `args`) until the connection leaves the topic.
 `svelte-adapter-uws` releases after `0.6.0-next.99` drop a frame still held for
 a topic once the connection has left it, without asking the policy. Binary
 Smooth frames still go out, because later ones build on them, and older releases
-send every held frame. A frame sent after an unsubscribe keeps its attribution;
+send every held frame. A frame that still goes out after an unsubscribe keeps its
+attribution;
 the connection remembers its last 64 retired topics (and that retired
 attribution persists until replaced by a later stream subscribe on the same
 topic, evicted past 64 retired topics, or cleared when the connection closes,

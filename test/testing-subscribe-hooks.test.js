@@ -371,3 +371,20 @@ it('validates wire topics and enforces pending and landed per-socket subscriptio
 	subs.delete('fill:65535');
 	expect(await env.platform.subscribe(seenWs, 'new-room')).toBeNull();
 });
+
+it('keeps a topic that was subscribed again while an earlier subscribe hook still decided', async () => {
+	const gates = [], release = vi.fn();
+	let ws;
+	env = createTestEnv({ hooks: { subscribe: () => new Promise(resolve => gates.push(resolve)), unsubscribe: release } });
+	env.register('grab', { socket: live(ctx => { ws = ctx.ws; }) });
+	await env.connect({ id: 'ada' }).call('grab/socket');
+	const first = env.platform.subscribe(ws, 'room');
+	env.platform.unsubscribe(ws, 'room');
+	const second = env.platform.subscribe(ws, 'room');
+	gates[1](true);
+	expect(await second).toBeNull();
+	gates[0](true);
+	expect(await first).toBeNull();
+	expect(ws.isSubscribed('room')).toBe(true);
+	expect(release).not.toHaveBeenCalled();
+});
