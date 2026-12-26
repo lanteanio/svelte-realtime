@@ -151,18 +151,22 @@ Browser clients authenticate via cookies set during login. Native clients typica
 // src/hooks.ws.js
 import { realtime } from 'svelte-realtime/server';
 export const { open, close, message, unsubscribe, init, shutdown } = realtime();
-export function upgrade({ cookies, url }) {
+export async function upgrade({ cookies, url }) {
   // Browser - cookie auth
-  const session = cookies.session_id;
-  if (session) return validateSession(session);
+  let session = cookies.session_id ? await validateSession(cookies.session_id) : null;
 
   // Native app - token auth via query string
-  const token = new URL(url, 'http://n').searchParams.get('token');
-  if (token) return validateToken(token);
+  if (!session) {
+    const token = new URL(url, 'http://n').searchParams.get('token');
+    if (token) session = await validateToken(token);
+  }
 
-  return false;
+  if (!session) return false;
+  return { id: session.userId, name: session.name };
 }
 ```
+
+A lookup answers `null` or `undefined` for an unknown or expired session, and returning that accepts the visitor without a user. Test the answer and return `false` to refuse. `await` the lookup even if yours answers at once: a promise always passes a test.
 
 The native client passes the token in the URL:
 <!-- doc-code: ambient names="configure" -->
@@ -185,13 +189,13 @@ Use an HTTP preflight to refresh cookies on connect.
 // src/hooks.ws.js
 import { realtime } from 'svelte-realtime/server';
 export const { open, close, message, unsubscribe, init, shutdown } = realtime();
-export function upgrade({ cookies }) {
-  const session = validateSession(cookies.session_id);
+export async function upgrade({ cookies }) {
+  const session = await validateSession(cookies.session_id);
   return session ? { id: session.userId, name: session.name } : false;
 }
 
-export function authenticate({ cookies }) {
-  const session = validateSession(cookies.get('session_id'));
+export async function authenticate({ cookies }) {
+  const session = await validateSession(cookies.get('session_id'));
   if (!session) return false;
 
   if (shouldRotate(session)) {

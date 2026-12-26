@@ -37,6 +37,23 @@ describe('chat module', () => {
 });
 ```
 
+## Replace a live file
+
+To test a `load` function, an endpoint, a hook or a component without its live file, mock the import from `$live/...`. The mock reaches every file that imports it.
+
+```js
+import { expect, it, vi } from 'vitest';
+import { load } from '../src/routes/+page.server.js';
+
+vi.mock('$live/orders', () => ({ orders: { load: vi.fn(async () => [{ id: 7 }]) } }));
+
+it('loads the orders', async () => {
+  expect(await load({ platform: {}, locals: {} })).toEqual({ orders: [{ id: 7 }] });
+});
+```
+
+Without a mock, a live function called through `$live/...` is refused in a test too. Import the file by its path to call the function itself.
+
 ## Test your subscription hooks
 
 Pass your `hooks.ws` exports or the result of `realtime(...)` as `createTestEnv({ hooks })` to exercise subscription gates.
@@ -54,7 +71,7 @@ Pass your `hooks.ws` exports or the result of `realtime(...)` as `createTestEnv(
 | Method | Description |
 |---|---|
 | `register(moduleName, exports)` | Register a module's live functions |
-| `connect(userData)` | Create a fake connected client |
+| `connect(userData)` | Create a fake connected client. `connect()` and `connect(null)` make a guest, as after an `upgrade` hook that returned `{}`. Test separately what your `upgrade` returns: coming adapter versions refuse the connection when it returns `null` or nothing |
 | `cleanup()` | Remove this environment's registrations and restore any it replaced, without interrupting other environments or calls in flight (call in `afterEach`) |
 | `platform` | The mock platform object |
 | `tick(ms?)` | Deprecated no-op. In Vitest, call `vi.useFakeTimers()` before setup and `vi.advanceTimersByTime(ms)` to advance the clock. |

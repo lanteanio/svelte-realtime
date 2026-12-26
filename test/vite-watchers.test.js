@@ -114,12 +114,13 @@ it.each([['once the watcher is ready', undefined], ['on every load without a wat
 it('invalidates an SSR-only stub without requesting a client update', async () => {
 	const { plugin, server, start } = fixture();
 	await start();
-	const stub = { id: '\0live:chat' };
-	server.moduleGraph.getModuleById.mockImplementation(id => id === stub.id ? stub : null);
+	// The server graph holds a copy for each kind of file that imports the stub.
+	const stubs = new Map(['', '?component', '?server'].map((from) => ['\0live:chat' + from, { id: '\0live:chat' + from }]));
+	server.moduleGraph.getModuleById.mockImplementation(id => stubs.get(id) ?? null);
 	server.environments = { client: { moduleGraph: { getModuleById: () => undefined, getModulesByFile: () => undefined } } };
 	const result = await plugin.handleHotUpdate({ server, file: join(liveDir, 'chat.js'), modules: [] });
 	expect(result).toEqual([]);
-	expect(server.moduleGraph.invalidateModule).toHaveBeenCalledWith(stub);
+	for (const stub of stubs.values()) expect(server.moduleGraph.invalidateModule).toHaveBeenCalledWith(stub);
 });
 
 it('loads the server registry without starting a client dependency crawl before navigation', async () => {

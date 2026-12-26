@@ -6,7 +6,7 @@ import { _handlerOf } from './stream-declaration.js';
 import { CALL_HANDLER, CALL_PATH, _assertRegistrationRevision } from './registration.js';
 import { _IS_DEV } from './env.js';
 import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './validate.js';
-import { state } from './state.js';
+import { registry, state } from './state.js';
 import { _contextFailure, _getCtxHelpers, _buildCtx } from './ctx.js';
 import { _recordRpcMetrics, _recordRejectedRpc, _registeredPathLabel } from './metrics.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
@@ -23,11 +23,13 @@ const textDecoder = new TextDecoder();
 // Seam: the guard / middleware / lazy-resolve / registry machinery stays in
 // server.js (entangled with the registry + _globalMiddleware); the upload pump
 // reaches it through these, injected at init.
-let _unknownPathReply, _resolveAllLazy, _resolveRegistryEntry, _resolveGuard, _runGuard, _runWithMiddleware;
+let _unknownPathReply, _isLazyResolved, _resolveRegistryEntry, _resolveWhenLoaded, _whenAllLoaded, _resolveGuard, _runGuard, _runWithMiddleware;
 export function installUpload(seams) {
 	_unknownPathReply = seams.unknownPathReply;
-	_resolveAllLazy = seams.resolveAllLazy;
 	_resolveRegistryEntry = seams.resolveRegistryEntry;
+	_isLazyResolved = seams.isLazyResolved;
+	_whenAllLoaded = seams.whenAllLoaded;
+	_resolveWhenLoaded = seams.resolveWhenLoaded;
 	_resolveGuard = seams.resolveGuard;
 	_runGuard = seams.runGuard;
 	_runWithMiddleware = seams.runWithMiddleware;
@@ -1046,11 +1048,28 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 			return;
 		}
 
-		await _resolveAllLazy();
-		if (upload.phase === 'settled') return;
+		// The chunks that arrive during both waits have their own limit; these count the header.
+		if (!_isLazyResolved()) {
+			const loaded = await _whenAllLoaded(ws, argsHeader);
+			if (upload.phase === 'settled') return;
+			if (loaded.reason !== undefined) {
+				upload.fail('OVERLOADED', 'too many calls wait for a module to load; retry shortly');
+				return;
+			}
+		}
 
 		const registrationRevision = state.registrationRevision;
-		const fn = await _resolveRegistryEntry(path);
+		const entry = /** @type {any} */ (registry.get(path));
+		let fn;
+		if (entry?.__lazy) {
+			const resolved = await _resolveWhenLoaded(ws, entry, path, _streamIdHex(streamId), argsHeader);
+			if (resolved.reason !== undefined) {
+				upload.fail('OVERLOADED', 'too many calls wait for a module to load; retry shortly');
+				return;
+			}
+			if (resolved.failure) throw resolved.error;
+			fn = resolved.fn;
+		} else fn = await _resolveRegistryEntry(path);
 		if (upload.phase === 'settled') return;
 
 		if (!fn) {

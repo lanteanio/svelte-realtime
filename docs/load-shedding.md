@@ -2,16 +2,16 @@
 
 Under sustained pressure, drop low-priority traffic before it reaches the handler.
 
-- `live.admission(config)` registers named pressure rules.
+- `live.admission(config)` registers named pressure rules. Call it in `src/hooks.ws.js` or a file that this one imports, where it is in place before the first call.
 - `ctx.shed(className)` checks them in a handler.
 - The `classOfService` stream option gates new subscribes automatically.
 
 ```js
-import { live, LiveError, PRESSURE_REASONS } from 'svelte-realtime/server';
+// src/hooks.ws.js
+import { live, PRESSURE_REASONS } from 'svelte-realtime/server';
 
 const ACTIVE_PRESSURE_REASONS = PRESSURE_REASONS.filter((reason) => reason !== 'NONE');
 
-// Register classes once at startup
 live.admission({
   classes: {
     background: ACTIVE_PRESSURE_REASONS,                    // shed under any active pressure
@@ -19,6 +19,11 @@ live.admission({
     realtime: (snapshot) => snapshot.publishRate > 8000      // custom predicate
   }
 });
+```
+
+```js
+// src/live/browse.js
+import { live, LiveError } from 'svelte-realtime/server';
 
 // Stream gating: new subscribes shed under matching pressure
 export const browseList = live.stream('browse:list', loader, {
@@ -45,8 +50,8 @@ If several conditions apply, the first one in this precedence order wins.
 
 The frozen `PRESSURE_REASONS` array lists the same values from least to
 most severe. It defines both the runtime validation rules and the exported
-`live.PressureReason` type. Use a predicate to inspect the full pressure
-snapshot.
+`live.PressureReason` type. Use a synchronous predicate to inspect the full
+pressure snapshot.
 
 `live.admission()` checks your rules at registration. An unknown reason
 throws an error prefixed with `[svelte-realtime]` at startup. Pass `null`

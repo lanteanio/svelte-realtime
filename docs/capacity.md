@@ -99,7 +99,7 @@ With a tenant resolver, each trusted `ctx.tenantId` gets up to 1,000 slots. Unsc
 
 Signed-in identities count across connections. Guests count per connection and cannot use either reserve. Even in a guest-only app a new guest key needing space at 9,000 overall or 900 in its tenant gets `IDEMPOTENCY_CAPACITY`. Eligible signed-in callers can fill the rest.
 
-A server call without a user, such as a `.load()` or form action, shares one identity bucket per tenant. It cannot replace results because visitors are indistinguishable. A visitor varying `keyFrom` input can exhaust this share for all signed-out callers. Pass a user to `.load()`, keep visitor input out of the key or shorten `ttl`.
+A server call without a user, such as a `.load()`, shares one identity bucket per tenant. It cannot replace results because visitors are indistinguishable. A visitor varying `keyFrom` input can exhaust this share for all signed-out callers. Pass a user to `.load()`, keep visitor input out of the key or shorten `ttl`.
 
 ### Budget scheduled work
 

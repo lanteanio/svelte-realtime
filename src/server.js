@@ -22,10 +22,11 @@ import { request as httpsRequest } from 'node:https';
 import { lookup as nodeDnsLookup } from 'node:dns';
 import { taggedContextField, topicInput } from './server/topic-input.js';
 import { LiveError } from './server/live-error.js';
+import { _assertPlainOption, _isPromised } from './server/plain-value.js';
 import { LIVE_ERROR_BRAND, hasErrorBrand } from './shared/error-brand.js';
 import { reportDeploymentFault } from './server/deployment-error.js';
 import { emitOperationalEvent } from './shared/diagnostic.js';
-import { reportObserverFailure } from './server/runtime-failure.js';
+import { emitRuntimeFailure, reportObserverFailure } from './server/runtime-failure.js';
 import { _subscribeTracked } from './server/membership.js';
 import { _outsideLocks } from './server/lock-signal.js';
 import { releaseSubscription } from 'svelte-adapter-uws/subscriptions';
@@ -112,7 +113,8 @@ import { _validateLaneTimeout } from './server/work-lane.js';
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtCurrentConfigs, _saveDocsOnShutdown, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothDropForReload, _smoothRestoreForReload, _smoothLiteralTopics, installSmooth } from './server/smooth.js';
 import { _reportEarlyLost } from './server/early-events.js';
-import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload as _beginReload, _isHmrReloading, _loadForEvents, _waitForHmrReload } from './server/lazy.js';
+import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload as _beginReload, _isHmrReloading, _loadForEvents, _waitForHmrReload, __holdForInit } from './server/lazy.js';
+export { __holdForInit };
 export { _isHmrReloading };
 export function _beginHmrReload(timeoutMs) {
 	const finish = _beginReload(timeoutMs);
@@ -168,7 +170,7 @@ export { configureWebhooks, getDeadLetter, replayDeadLetter, createDeadLetterSto
 import { _multiplayerRegister, installMultiplayer } from './server/multiplayer.js';
 import { _roomRegister, installRoom } from './server/room.js';
 import { _flagRegister, _derivedRegister, _configureDynamicDerived, _effectRegister, _aggregateRegister, installReactiveFamilies } from './server/reactive-families.js';
-import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy, _registerFixedMessageAlias } from './server/dispatch.js';
+import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy, _registerFixedMessageAlias, _registerPayloadHandler, _resolveWhenLoaded, _whenAllLoaded, _dropLoadingCalls } from './server/dispatch.js';
 export { handleRpc, guard, __directCall, message, createMessage };
 installDispatch({ isLazyResolved: _isLazyResolved, isHmrReloading: _isHmrReloading, trackStreamSub: _trackStreamSub, rollbackStreamSubscribe: _rollbackStreamSubscribe, streamReleaseGeneration: _streamReleaseGeneration, registerStaleWatch: _registerStaleWatch, registerInvalidationWatch: _registerInvalidationWatch, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, hasModuleGuard: (/** @type {string} */ path) => guards.has(path) && guards.get(path) !== _noModuleGuard, resolveAllLazy: _resolveAllLazy, runWithMiddleware: _runWithMiddleware, hasMiddleware: () => _globalMiddleware.length > 0, validate: _validate, callTopicFn: _callTopicFn, applyInitTransform: _applyTransform });
 installAlarms({ resolveRegistryEntry: _resolveRegistryEntry });
@@ -558,7 +560,7 @@ function _checkTopicResult(fn, ctx, args, result, report) {
 	}
 	if (typeof result !== 'string') {
 		throw new LiveError('INVALID_REQUEST',
-			'Topic function must return a string, got ' + (result && typeof result === 'object' && typeof result.then === 'function' ? 'Promise (topic functions must not be async)' : typeof result)
+			'Topic function must return a string, got ' + (_isPromised(result) ? 'Promise (topic functions must not be async)' : typeof result)
 		);
 	}
 	const objectMarker = result.includes('[object Object]');
@@ -642,6 +644,19 @@ let _topicWsCountsWarnFired = false;
 
 /** @type {Array<(ctx: any, next: () => Promise<any>) => Promise<any>>} */
 const _globalMiddleware = [];
+
+/** Stands first in the chain after a live module with middleware failed to load. */
+const _refuseEveryCall = async () => {
+	throw new LiveError('UNAVAILABLE', 'The server could not load a check that runs before every call');
+};
+
+function _refuseCalls() {
+	if (_globalMiddleware[0] !== _refuseEveryCall) _globalMiddleware.unshift(_refuseEveryCall);
+}
+
+/** How many live modules are loading because of a call into them. */
+let _routesLoading = 0;
+let _lateMiddlewareReported = false;
 
 /**
  * Copy stream metadata from a source function to a wrapper.
@@ -1667,6 +1682,29 @@ function _propagateWrapperPath(fn, path) {
 /** The route name for what runs when a subscriber leaves. @param {any} fn */
 const _leavePath = (fn) => (fn.__routePath === undefined ? undefined : fn.__routePath + '//unsubscribe');
 
+/** Paths already named by the warning below. @type {Set<string>} */
+const _jobRouteWarned = new Set();
+
+/**
+ * A cron job or an effect runs on its schedule or on a publish, never as a
+ * call. `live.deprecate()` and `live.public()` return the job itself, so an
+ * export such as `live.deprecate(importedJob)` reaches the registry as if it
+ * were a route. It gets none; only `live(job)` makes a job callable.
+ * @param {string} path
+ * @param {any} fn
+ * @returns {boolean}
+ */
+function _isJobNotRoute(path, fn) {
+	if ((fn.__isCron !== true && fn.__isEffect !== true) || fn.__isLive === true) return false;
+	if (_IS_DEV && !_jobRouteWarned.has(path) && _jobRouteWarned.size < 64) {
+		_jobRouteWarned.add(path);
+		console.warn('[svelte-realtime] "' + path + '" exports ' + (fn.__isCron ? 'a cron job' : 'an effect') +
+			' through live.deprecate() or live.public(). Such an export cannot be called from a page. ' +
+			'To make the job callable on purpose, export live(job).\n  See: https://svti.me/cron');
+	}
+	return true;
+}
+
 /**
  * Register a live function in the registry.
  * Called by the Vite-generated registry module.
@@ -1676,7 +1714,10 @@ const _leavePath = (fn) => (fn.__routePath === undefined ? undefined : fn.__rout
  * @param {string} [modulePath] - Explicit module path for guard resolution (used by room sub-handlers)
  */
 export function __register(path, fn, modulePath) {
-	if (!/** @type {any} */ (fn).__lazy) _assertGateRoute(fn);
+	if (!/** @type {any} */ (fn).__lazy) {
+		_assertGateRoute(fn);
+		if (_isJobNotRoute(path, fn)) return;
+	}
 	state.registrationRevision++;
 	if (/** @type {any} */ (fn).__lazy) _keepLoaded(registry.get(path), fn);
 	else _replaceStreamProjection(path, registry.get(path), fn);
@@ -1689,6 +1730,7 @@ export function __register(path, fn, modulePath) {
 	/** @type {any} */ (fn).__modulePath = modulePath || path.substring(0, path.lastIndexOf('/'));
 	_propagateWrapperPath(fn, path);
 	_rpcRoute(path, fn);
+	_registerPayloadHandler(fn);
 	_registerStreamProjection(fn);
 	if (/** @type {any} */ (fn).__isStream && /** @type {any} */ (fn).__onUnsubscribe) {
 		_streamsWithUnsubscribe.add(fn);
@@ -1716,11 +1758,14 @@ function _keepLoaded(existing, loader) {
  * @returns {Promise<{ fn: any, fallback: boolean }>}
  */
 async function _loadLazy(entry) {
+	_routesLoading++;
 	try {
 		return { fn: await entry(), fallback: false };
 	} catch (error) {
 		if (entry.__loaded) return { fn: entry.__loaded, fallback: true };
 		throw error;
+	} finally {
+		_routesLoading--;
 	}
 }
 
@@ -1744,7 +1789,7 @@ async function _resolveRegistryEntry(path, bypassHmrBarrier = false) {
 	if (registry.get(path) !== entry) return _resolveRegistryEntry(path, bypassHmrBarrier);
 	// The module still fails to load: serve the loaded entry, keep the loader.
 	if (fallback) { _registerStreamProjection(fn); return fn; }
-	if (!fn) {
+	if (!fn || _isJobNotRoute(path, fn)) {
 		registry.delete(path);
 		return null;
 	}
@@ -1754,6 +1799,7 @@ async function _resolveRegistryEntry(path, bypassHmrBarrier = false) {
 	/** @type {any} */ (fn).__modulePath = hint || path.substring(0, path.lastIndexOf('/'));
 	_propagateWrapperPath(fn, path);
 	_rpcRoute(path, fn);
+	_registerPayloadHandler(fn);
 	_registerStreamProjection(fn);
 	if (/** @type {any} */ (fn).__isStream && /** @type {any} */ (fn).__onUnsubscribe) {
 		_streamsWithUnsubscribe.add(fn);
@@ -2623,6 +2669,7 @@ live.stream = function stream(topic, initFn, options) {
 	if (coalesceBy !== undefined && typeof coalesceBy !== 'function') {
 		throw new Error('[svelte-realtime] live.stream coalesceBy must be a function (data) => key');
 	}
+	_assertPlainOption(coalesceBy, 'live.stream: coalesceBy', 'Put the key on the event before you publish it.');
 	if (classOfService !== undefined && typeof classOfService !== 'string') {
 		throw new Error('[svelte-realtime] live.stream classOfService must be a string naming a class registered via live.admission()');
 	}
@@ -2632,6 +2679,7 @@ live.stream = function stream(topic, initFn, options) {
 	if (transform !== undefined && typeof transform !== 'function') {
 		throw new Error('[svelte-realtime] live.stream transform must be a function (data) => projection');
 	}
+	_assertPlainOption(transform, 'live.stream: transform', 'Look values up in the loader, or before you publish.');
 	if (transformTopic !== undefined && (typeof transformTopic !== 'function' || transformTopic.constructor?.name === 'AsyncFunction' || !transform || typeof topic !== 'function')) {
 		throw new TypeError('[svelte-realtime] live.stream transformTopic requires a synchronous selector, a topic factory and a transform');
 	}
@@ -3091,11 +3139,20 @@ live.upload = function upload(fn, options) {
  */
 live.middleware = function middleware(fn) {
 	_globalMiddleware.push(fn);
+	// The plugin loads a live module that calls this before the first call. A
+	// file which that module imports is not seen there, and comes too late.
+	if (_routesLoading === 0 || _lateMiddlewareReported) return;
+	_lateMiddlewareReported = true;
+	emitRuntimeFailure({
+		component: 'server.middleware', event: 'middleware.registered.late', severity: 'warn',
+		message: 'live.middleware() ran while a call loaded a live module. All calls before that ran without this middleware. Call live.middleware() in src/hooks.ws.js.'
+	}, {});
 };
 
 /** Test-only: clear all registered global middleware. */
 export function _resetMiddleware() {
 	_globalMiddleware.length = 0;
+	_lateMiddlewareReported = false;
 }
 
 /**
@@ -5945,7 +6002,7 @@ function _assertPrivacySecretConfigured() {
 	);
 }
 
-installLazy({ registerCron: __registerCron, register: __register, registerDerived: __registerDerived, registerEffect: __registerEffect, registerWebhookOut: __registerWebhookOut, registerAggregate: __registerAggregate, deliverEarly: _deliverEarly });
+installLazy({ registerCron: __registerCron, register: __register, registerDerived: __registerDerived, registerEffect: __registerEffect, registerWebhookOut: __registerWebhookOut, registerAggregate: __registerAggregate, deliverEarly: _deliverEarly, refuseCalls: _refuseCalls });
 
 /**
  * Register room actions lazily. Called by the Vite-generated registry module
@@ -5955,6 +6012,17 @@ installLazy({ registerCron: __registerCron, register: __register, registerDerive
  */
 export function __registerRoomActions(basePath, loader) {
 	_queueLazy({ type: 'room-actions', path: basePath, loader });
+}
+
+/**
+ * Load a live module before the first call, because it sets something up for
+ * every call. Called by the Vite-generated registry module.
+ * @param {string} path
+ * @param {Function} loader
+ * @param {boolean} middleware - refuse all calls when the module does not load
+ */
+export function __registerSetup(path, loader, middleware) {
+	_queueLazy({ type: 'setup', path, loader, middleware });
 }
 
 let _hmrGeneration = 0;
@@ -5969,6 +6037,7 @@ export function _prepareHmr() {
 	state.registrationRevision++;
 	const snap = {
 		lazyQueue: _snapshotLazyQueue(),
+		refusesCalls: _globalMiddleware[0] === _refuseEveryCall,
 		hasDynamicDerived: _hasDynamicDerived,
 		generation: ++_hmrGeneration,
 		registry: new Map(registry),
@@ -6025,6 +6094,9 @@ export function _prepareHmr() {
 
 	// Erasure retry timers start over; the forget config and the work it owes stay.
 	_restartForgetTimers();
+
+	// The reload loads the module with the missing middleware again.
+	if (snap.refusesCalls) _globalMiddleware.shift();
 
 	// Clear lazy queue and reset lazy init state
 	_lazyQueue.length = 0;
@@ -6107,6 +6179,7 @@ export function _restoreHmr(snap) {
 	if (snap.generation !== undefined && snap.generation !== _hmrGeneration) return;
 	_prepareHmr();
 	for (const entry of snap.lazyQueue || []) _queueLazy(entry);
+	if (snap.refusesCalls) _refuseCalls();
 	_hasDynamicDerived = snap.hasDynamicDerived || false;
 	_declaredCoalesce.clear();
 	_declaredCoalescePattern.clear();
@@ -6202,7 +6275,7 @@ live.webhooks = {
 	outbound(...args) { return _webhooksOutboundRegister(...args); }
 };
 
-installUpload({ unknownPathReply: _unknownPathReply, resolveAllLazy: _resolveAllLazy, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, runGuard: _runGuard, runWithMiddleware: _runWithMiddleware });
+installUpload({ unknownPathReply: _unknownPathReply, isLazyResolved: _isLazyResolved, whenAllLoaded: _whenAllLoaded, resolveRegistryEntry: _resolveRegistryEntry, resolveWhenLoaded: _resolveWhenLoaded, resolveGuard: _resolveGuard, runGuard: _runGuard, runWithMiddleware: _runWithMiddleware });
 
 /**
  * Run global middleware chain, then call `handler`.
@@ -6428,6 +6501,8 @@ function _drainConnectionState(ws, ctx, forTest) {
 		// and drop its queued calls; running calls keep their permits until their
 		// handlers settle.
 		_closeRpcConnection(user, ws);
+		// Drop the calls that still wait for the import of their module, too.
+		_dropLoadingCalls(ws);
 	}
 	_closeRateLimitGuest(ws);
 
@@ -6682,7 +6757,10 @@ const subscriberOwners = new WeakMap();
  * // src/hooks.ws.js (single-replica)
  * import { realtime } from 'svelte-realtime/server';
  * export const { upgrade, open, close, message, unsubscribe, init, shutdown } = realtime({
- *   upgrade: ({ cookies }) => validate(cookies),
+ *   upgrade: async ({ cookies }) => {
+ *     const session = await validateSession(cookies.session_id);
+ *     return session ? { id: session.userId } : false;
+ *   },
  * });
  * ```
  *
@@ -6697,7 +6775,10 @@ const subscriberOwners = new WeakMap();
  * export const { upgrade, open, close, message, unsubscribe, init, shutdown } = realtime({
  *   bus: createPubSubBus(redis),
  *   leader: createLeader(redis).isLeader,
- *   upgrade: ({ cookies }) => validate(cookies),
+ *   upgrade: async ({ cookies }) => {
+ *     const session = await validateSession(cookies.session_id);
+ *     return session ? { id: session.userId } : false;
+ *   },
  * });
  * ```
  *

@@ -85,7 +85,9 @@ access: live.access.org({ orgField: 'organizationId' })
 
 `ctx.user` is whatever your `upgrade()` hook returned. The adapter turns an empty result into an object, so a visitor without a session arrives as `{ remoteAddress: '...' }`. `if (!ctx.user)` therefore never refuses anyone.
 
-Check for an ID instead. In a module guard:
+In `upgrade()`, return `false` to turn a visitor away and `{}` to accept one without a user. `null` and `undefined` are accepted like `{}`, so do not return what a session lookup answered: `await` it, test it, and return `false` when it found nobody. Some session libraries answer with an object such as `{ user: null }` when nobody is signed in. An object is an accepted visitor, so test the field inside.
+
+In guards and handlers, check for an ID instead of `!ctx.user`. In a module guard:
 
 ```js
 // src/live/orders.js

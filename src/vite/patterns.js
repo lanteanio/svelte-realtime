@@ -77,6 +77,11 @@ export const SCOPED_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.scoped\s*\(/
 // A schedule, an effect or a namespace is not callable from a client, marked or not.
 export const DEPRECATE_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.deprecate\s*\((?!\s*live\s*\.\s*(?:cron|effect|webhooks?|room|multiplayer|smooth|doc|map|array)\b)/g;
 
+// What counts for more than the file it is in: `live.middleware(...)` and the
+// like, also with the name taken out of `live` first, and a `piiRedact` policy,
+// which covers every stream on its topic.
+export const SETUP_CALL_RE = /\bpiiRedact\b|\blive\s*(?:\?\s*)?\.\s*(?:middleware|rateLimits|admission)\b|\{[^{}]*\b(?:middleware|rateLimits|admission)\b[^{}]*\}\s*=\s*live\b/g;
+
 // _liveSource unwraps stream declarations before these RPC patterns run.
 export const RPC_EXPORT_PATTERNS = [
 	LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VALIDATED_EXPORT_RE, LOCK_EXPORT_RE, IDEMPOTENT_EXPORT_RE,

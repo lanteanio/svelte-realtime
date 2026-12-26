@@ -14,10 +14,11 @@ import { _requireClusterGenerationStore, _refreshAggregateTopology } from './agg
 import { REALTIME_ERROR_IDS, ALARM_STORE_MIN_EXTENSIONS_VERSION, realtimeErrorMessage } from '../error-registry.js';
 import { state, registry } from './state.js';
 import { _IS_DEV } from './env.js';
+import { _assertPlainOption, _plainValue } from './plain-value.js';
 import { wallEpoch, monotonicNow, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { _MAX_TIMER_DELAY_MS } from '../shared/function-timeout.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
-import { _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
+import { _afterInit, _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
 import { _getCtxHelpers, _buildPersistedCtx } from './ctx.js';
 import { _outsideLocks } from './lock-signal.js';
 import { CALL_PATH } from './registration.js';
@@ -210,6 +211,7 @@ export function configureAlarm(config) {
 		if (leader !== null && typeof leader !== 'function') {
 			throw new Error('[svelte-realtime] configureAlarm: leader must be a function or null');
 		}
+		_assertPlainOption(leader, 'configureAlarm: leader', 'Keep the lease up to date in the background and return its cached state.');
 		if (typeof leader === 'function') _requireClusterGenerationStore('alarm-leader');
 	}
 	const resetSweep = (store !== undefined && store !== _alarmStore)
@@ -515,7 +517,7 @@ async function _fireClaim(wireTopic, entry) {
 	const leader = state.alarmLeader;
 	if (leader !== null && !entry.store) {
 		let isLeader;
-		try { isLeader = leader(); }
+		try { isLeader = _plainValue(leader(), 'leader'); }
 		catch (err) {
 			_reportLeaderFailure(err, false);
 			isLeader = false;
@@ -718,7 +720,7 @@ export async function _pollAlarms() {
 function _canRecoverAlarms() {
 	const leader = state.alarmLeader;
 	if (leader === null) return true;
-	try { return leader(); }
+	try { return _plainValue(leader(), 'leader'); }
 	catch (err) {
 		_reportLeaderFailure(err, true);
 		return false;
@@ -955,7 +957,7 @@ async function _pollAlarmRows() {
 /** Start the recovery poll (idempotent). Only meaningful when a store with `due` is wired. */
 function _ensureAlarmPoll() {
 	if (_alarmPollTimer) return;
-	const poll = () => { _pollAlarms().catch(() => {}); };
+	const poll = () => { _afterInit(_pollAlarms).catch(() => {}); };
 	_alarmPollTimer = setIntervalTimer(poll, _alarmPollMs);
 	if (_alarmPollTimer && _alarmPollTimer.unref) _alarmPollTimer.unref();
 	// A short startup tick so a freshly-(re)started leader recovers overdue orphans

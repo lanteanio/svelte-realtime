@@ -34,9 +34,18 @@ The default in-process lock queues up to 1,000 callers per key in FIFO order. A 
 
 Set `maxWaitersPerKey` to a non-negative safe integer to change the limit. Set it to `0` to reject any contention.
 
-For several instances, pass `lock: createDistributedLock(redis)` from the extensions package. Any custom lock providing `withLock(key, fn, opts?) -> Promise<result>` works. A lock that can lose its key passes an `AbortSignal` to `fn`.
+For several workers or servers, pass `lock: createDistributedLock(redis)` from the extensions package. Any custom lock providing `withLock(key, fn, opts?) -> Promise<result>` works. A lock that can lose its key passes an `AbortSignal` to `fn`.
 
 Custom locks control their own ordering and capacity. Configure the limit on the instance. `live.lock` rejects a configuration that combines `lock` with `maxWaitersPerKey`.
+
+## Several workers or servers
+
+The default lock holds a key inside one worker thread. With `CLUSTER_WORKERS` above 1, one caller in each worker would run at the same time, so a `live.lock` without the `lock` option refuses its calls there with `UNAVAILABLE` and does not run the handler. That includes cron jobs and effects. A call whose key is `null` still runs. Each worker reports [`REALTIME-ERR-DEPLOYMENT-CAPABILITY`](errors.md#realtime-err-deployment-capability) once with the reason `lock-workers`. Choose one:
+
+- `lock: createDistributedLock(redis)` holds the key for all workers and servers.
+- `lock: createLock()` from `svelte-adapter-uws/plugins/lock` keeps one lock in each worker, for work that only has to be saved once per worker. Pass `maxWaitersPerKey` (at least 1) to `createLock` then.
+
+Several servers with one worker each are not recognized: there the default lock holds a key on one server only. Where a code, a balance or a stock count must not be used twice, also put a condition into the database write, or a unique index.
 
 ## Bounded wait with `maxWaitMs`
 

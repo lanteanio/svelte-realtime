@@ -41,6 +41,10 @@ actions. On action calls the payload follows the room arguments, so
 only the first two parameters. Replace `db.members.has` with your membership
 lookup using the authenticated user's ID.
 
+A room publishes its presence, owner, cursor and reaction streams on its own topic plus `:presence`, `:owner`, `:cursors` or `:reactions`. A room whose own topic ends in one of these four is refused with `INVALID_TOPIC` on its streams and actions, whether or not the corresponding surface is enabled. With the topic `'board:' + id`, the room `sales:presence` would otherwise share a topic with the presence stream of the room `sales` without asking that room's guard. The id `owner` alone is refused too, because `board:owner` has the same ending. To allow such ids, put the id elsewhere in the topic, for example `'board:' + id + ':room'`.
+
+A `live.stream` or `live.channel` of your own may use such a topic. It then receives the events of that room without asking the room's guard, so guard it yourself.
+
 The generated client exposes the streams and actions declared on the room. When you define the room in TypeScript, the client also infers action parameters and return types. Pass the topic arguments (here, `boardId`) before the action payload.
 
 ```svelte
@@ -205,7 +209,7 @@ How it behaves:
 - **This is the lobby occupancy read.** A room that is missing from the view has no subscribers (or, with a predicate, is hidden from this caller), so show it as 0. `count` counts connections subscribed to the room's data stream, so two tabs of one user count twice.
 
   It carries no identities, which makes it safe to show to anyone who can see the room; to see who is in a room, join it and read its `presence`. The extensions `createPresence()` store is a separate registry: its `count(topic)` and `list(topic)` do not see `live.room` presence or membership and report 0 for a room with players in it.
-- **Room details.** Opening the room runs `meta(args)`. The result is frozen, so use it for details like name, map and cap. If `meta` throws, the room still opens with empty metadata. Put changing values in the room's data stream.
+- **Room details.** Opening the room runs `meta(args)`. The result is frozen, so use it for details like name, map and cap. `meta` must be synchronous. If it throws or returns a promise, the room still opens with empty metadata. Put changing values in the room's data stream.
 - **Off by default.** Omitting both `meta` and `enumerable` skips the registry and enumeration stream.
 
 

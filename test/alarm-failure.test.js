@@ -90,12 +90,16 @@ describe('durable alarm execution retention', () => {
 	it('dispatches an explicit requeue only on an eligible recovery poll', async () => {
 		fired.mockRejectedValueOnce(new Error('failed'));
 		await ctx.setAlarm(10010); await vi.advanceTimersByTimeAsync(10);
-		let leader = false;
-		configureAlarm({ store, leader: () => leader, pollMs: 5000 });
+		let leader = () => false;
+		configureAlarm({ store, leader: () => leader(), pollMs: 5000 });
 		expect(await store.requeue(topic, '1', 1, { at: 10010 })).toBe(true);
 		await vi.advanceTimersByTimeAsync(5000);
 		expect(fired).toHaveBeenCalledTimes(1);
-		leader = true;
+		// A promise is no answer, and its failure is handled.
+		leader = () => Promise.reject(new Error('lookup failed'));
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(fired).toHaveBeenCalledTimes(1);
+		leader = () => true;
 		await vi.advanceTimersByTimeAsync(4999);
 		expect(fired).toHaveBeenCalledTimes(1);
 		await vi.advanceTimersByTimeAsync(1);

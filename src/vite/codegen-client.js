@@ -22,9 +22,10 @@ export const _NOOP_RPC = `function $noopRpc() {
  * @param {string} modulePath
  * @param {string} dir
  * @param {number} [reconcileIntervalMs]
+ * @param {Set<string>} [reported] - exports whose missing stub is already explained
  * @returns {string}
  */
-export function _generateClientStubs(filePath, modulePath, dir, reconcileIntervalMs) {
+export function _generateClientStubs(filePath, modulePath, dir, reconcileIntervalMs, reported) {
 	// Declarations are found in `scan` and read from `source` (see _liveSource).
 	const { scan, text: source, publicMarked, hasDefault } = _liveSource(_readCached(filePath), `${dir}/${modulePath}`);
 
@@ -545,7 +546,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 	allExportRe.lastIndex = 0;
 	while ((match = allExportRe.exec(scan)) !== null) {
 		const name = match[1];
-		if (name === '_guard' || exportedNames.has(name)) continue;
+		if (name === '_guard' || exportedNames.has(name) || reported?.has(name)) continue;
 		if (name.startsWith('_')) {
 			// Reserved names starting with _ (except _guard)
 			console.warn(

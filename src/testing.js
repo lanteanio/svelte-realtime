@@ -960,8 +960,10 @@ export function createTestEnv(options) {
 	}
 
 	/**
-	 * Create a fake connected user.
-	 * @param {any} upgradeData - User data (like what upgrade() returns)
+	 * Create a fake connected user. The connection is open already, so nothing
+	 * here decides what an answer of `upgrade()` means: without data it is a
+	 * guest, as after an `upgrade()` that returned `{}`.
+	 * @param {any} upgradeData - User data (the object that upgrade() returns)
 	 * @returns {TestClient}
 	 */
 	function connect(upgradeData) {

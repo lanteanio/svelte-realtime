@@ -67,7 +67,7 @@ Choose a mode for each field.
 
 Redaction leaves your object unchanged. If the redactor throws, the server drops the publish or clears the initial data. This includes dynamic topics covered by a declaration-time pattern before any local subscription.
 
-Every subscriber to a covered topic sees the same redaction. This preserves native fan-out and keeps raw fields out of replay. To show admins a field that members cannot see, use separate streams with [access control](access-control.md) and their own policies. Use field rules for objects and the function form for scalars.
+Every subscriber to a covered topic sees the same redaction. This preserves native fan-out and keeps raw fields out of replay. That holds for a second stream on the same topic too: if only one of the streams declares `piiRedact`, the first load, `.load()`, `delta` answers, reloads and live events of the other one go through the same policy. A live file with `piiRedact` loads before the first call for this. Two cases are not covered: a topic function that reads `ctx`, until the redacting stream has had a subscriber on that server, and a file with the policy that fails to load. Declare `piiRedact` on both streams to be safe. To show admins a field that members cannot see, use separate streams with [access control](access-control.md) and their own policies. Use field rules for objects and the function form for scalars.
 
 ## Protect dynamic topics across workers
 

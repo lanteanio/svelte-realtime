@@ -17,3 +17,8 @@ export const DEVTOOLS_ID = '\0live-devtools';
 // module keeps it a dependency that HMR clears together with the registry.
 export const SERVER_PUBLIC_ID = '/@svelte-realtime-server';
 export const SERVER_ID = '\0live-server';
+
+// Server-graph module with the stand-ins that generated modules hand out in
+// place of live functions.
+export const SERVER_CALLS_PUBLIC_ID = '/@svelte-realtime-server-calls';
+export const SERVER_CALLS_ID = '\0live-server-calls';

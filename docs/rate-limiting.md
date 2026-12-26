@@ -4,7 +4,7 @@
 
 `live.rateLimit()` counts calls in a sliding window on each worker. For a shared limit across replicas, use `svelte-adapter-uws-extensions/redis/ratelimit`.
 
-Set `points` and `window` to positive finite numbers. The window is in milliseconds. You can also supply a `key(ctx)` function and a `name`. Any other option, including `interval` or `store`, throws at declaration.
+Set `points` and `window` to positive finite numbers. The window is in milliseconds. You can also supply a `key(ctx)` function and a `name`. The key is used at once, so `key` must be synchronous and return a string or a number, such as `ctx.user.id`: an async function is refused at declaration, and a call whose key is a promise or a plain object fails. An array or an id object with a text of its own works. When the key is `undefined` or `null`, all such callers share one limit, and development warns once. Any other option, including `interval` or `store`, throws at declaration.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const sendMessage = live.rateLimit({ points: 5, window: 10000 }, async (ctx, text) => {

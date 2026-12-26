@@ -36,7 +36,7 @@ it('uses the active stream declarations even before a local subscription', async
 		const failures = [];
 		__register('updates/deferred', live.stream('deferred', async () => row, {
 			...options,
-			async transform() { throw new Error('failed'); },
+			transform() { return Promise.reject(new Error('failed')); },
 			async onError(error) { failures.push(error.message); throw new Error('report failed'); }
 		}));
 		expect(apply('deferred', row)).toBeNull();

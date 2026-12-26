@@ -26,8 +26,10 @@ export function init(ctx) {
   return hooks.init(ctx);
 }
 
-export function upgrade({ cookies }) {
-  return validateSession(cookies.session_id) || false;
+export async function upgrade({ cookies }) {
+  const session = await validateSession(cookies.session_id);
+  if (!session) return false;
+  return { id: session.userId, name: session.name };
 }
 ```
 
@@ -127,8 +129,10 @@ Single-replica is the same file with no config:
 // src/hooks.ws.js (single-replica)
 import { realtime } from 'svelte-realtime/server';
 export const { open, close, message, unsubscribe, init, shutdown } = realtime();
-export function upgrade({ cookies }) {
-  return validateSession(cookies.session_id) || false;
+export async function upgrade({ cookies }) {
+  const session = await validateSession(cookies.session_id);
+  if (!session) return false;
+  return { id: session.userId, name: session.name };
 }
 ```
 
@@ -168,8 +172,10 @@ export async function shutdown() {
   await bus.deactivate();
 }
 
-export function upgrade({ cookies }) {
-  return validateSession(cookies.session_id) || false;
+export async function upgrade({ cookies }) {
+  const session = await validateSession(cookies.session_id);
+  if (!session) return false;
+  return { id: session.userId, name: session.name };
 }
 ```
 
@@ -212,7 +218,11 @@ const leader = createLeader(redis);
 const limiter = createRateLimit(redis, { points: 30, interval: 10000 });
 
 export const { open, close, unsubscribe, init, shutdown } = realtime({ bus, leader: leader.isLeader });
-export function upgrade({ cookies }) { return validateSession(cookies.session_id) || false; }
+export async function upgrade({ cookies }) {
+  const session = await validateSession(cookies.session_id);
+  if (!session) return false;
+  return { id: session.userId, name: session.name };
+}
 
 export const message = createMessage({
   async beforeExecute(ws, rpcPath) {

@@ -7,6 +7,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { createRetryBudget, createWebhookAdmission, createWebhookBreaker } from 'svelte-adapter-uws/plugins/webhooks';
+import { checkUrl } from 'svelte-adapter-uws/safe-url';
 import { configureWebhooks, getDeadLetter, replayDeadLetter, setOperationalEventSink, realtime, live, __registerWebhookOut, _resetAggregates, _prepareHmr } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 import { _fireWebhookOut } from '../src/server/webhook-out.js';
@@ -285,5 +286,22 @@ describe('_fireWebhookOut threads the controls into delivery', () => {
 			nat64Prefix: '64:ff9b:1:a::/96'
 		});
 		expect(hook.__webhookOutConfig.nat64Prefix).toBe('64:ff9b:1:a::/96');
+	});
+
+	// Adapters up to 0.6.0-next.99 ignore a prefix they cannot read.
+	it.runIf(checkUrl('https://example.com/', { nat64Prefix: '64:ff9b::' }).safe === false)('refuses a nat64Prefix that cannot be read when the webhook is declared', async () => {
+		const { live } = await import('../src/server.js');
+		const declare = (config) => () => live.webhooks.outbound(['orders'], config);
+		for (const nat64Prefix of ['2a01:4f8:1::', '"2a01:4f8:1::/96"', '2a01:4f8:1::/95', '2a01:4f8:1:/96', 96]) {
+			for (const url of ['https://example.com/events', () => 'https://example.com/events']) {
+				expect(declare({ url, nat64Prefix }), String(nat64Prefix)).toThrow(/nat64Prefix must be an IPv6 address.*'64:ff9b::\/96'/);
+			}
+			expect(declare({ url: () => 'https://example.com/events', nat64Prefix, urlMode: 'allowlist', allow: ['example.com'] })).toThrow(/nat64Prefix/);
+			// Nothing reads the prefix when the range checks are off.
+			expect(declare({ url: 'https://example.com/events', nat64Prefix, urlMode: 'off' })).not.toThrow();
+		}
+		for (const nat64Prefix of [undefined, '', '64:ff9b::/96', ' 2a01:4f8:1::/96\n']) {
+			expect(declare({ url: 'https://example.com/events', nat64Prefix })).not.toThrow();
+		}
 	});
 });

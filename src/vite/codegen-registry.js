@@ -5,9 +5,9 @@ import { parse } from '@babel/parser';
 import { _readCached } from './source-cache.js';
 import { _canonicalLiveFile, _respellUnder } from './paths.js';
 import { _runtimeExports } from './hooks-exports.js';
-import { _readStringLiteral, _skipStringContent, _findMatchingBrace, _extractTemplatePattern, _parseArrowReturnTemplate, _warnUnsafeExports, _locate } from './scanner.js';
+import { _readStringLiteral, _skipStringContent, _findMatchingBrace, _extractTemplatePattern, _parseArrowReturnTemplate, _warnUnsafeExports, _locate, _findInCode } from './scanner.js';
 import { _extractAggregateWindows, _extractFlagDecl, _extractStreamScope, _liveSource } from './extract-options.js';
-import { RPC_EXPORT_PATTERNS, LIVE_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, SCOPED_EXPORT_RE, DEPRECATE_EXPORT_RE } from './patterns.js';
+import { RPC_EXPORT_PATTERNS, SETUP_CALL_RE, LIVE_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, SCOPED_EXPORT_RE, DEPRECATE_EXPORT_RE } from './patterns.js';
 
 /**
  * Parse the body of a defineTopics({...}) call, returning an array of
@@ -404,6 +404,15 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		// graph, after an unlink has already completed. Omit only absent files;
 		// a present module whose import fails must still fail as a load error.
 		if (development) lines.push(`if (__present(${_importPath})) {`);
+
+		// What such a file sets up counts for every call, so it loads before the
+		// first one. If a file with middleware fails to load, calls are refused.
+		// A mention in a comment only loads the file earlier.
+		const setup = eager ? [] : _findInCode(SETUP_CALL_RE, source);
+		if (setup.length > 0) {
+			const middleware = setup.some(({ text, code }) => code && /\bmiddleware\b/.test(text));
+			register('__registerSetup', rel, `__L(() => import(${_importPath}).then(() => null)), ${middleware}`);
+		}
 
 		// Register live() exports
 		/** @type {Set<string>} */

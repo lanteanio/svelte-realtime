@@ -6,6 +6,7 @@ import { _validPathRe } from './validate.js';
 import { _IS_DEV } from './env.js';
 import { _publishBackgroundGauges, _registerBackgroundMetrics, _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
 import { _publishRpcGauges } from './rpc-admission.js';
+import { _assertPlainOption, _plainValue } from './plain-value.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 
 /**
@@ -112,7 +113,7 @@ function _cohortOf(ws) {
 	let cohort = _cohortByWs.get(ws);
 	if (cohort !== undefined) return cohort;
 	try {
-		const raw = mi.cohortFn(typeof ws.getUserData === 'function' ? ws.getUserData() : undefined);
+		const raw = _plainValue(mi.cohortFn(typeof ws.getUserData === 'function' ? ws.getUserData() : undefined), 'live.metrics: cohort');
 		cohort = typeof raw === 'string' && raw.length > 0 && raw.length <= 32 ? raw : 'unknown';
 	} catch {
 		cohort = 'unknown';
@@ -209,6 +210,7 @@ const _liveMetrics = function metrics(registry, options = {}) {
 	if (options.cohort !== undefined && typeof options.cohort !== 'function') {
 		throw new Error('[svelte-realtime] live.metrics: cohort must be a function (userData) => string');
 	}
+	_assertPlainOption(options.cohort, 'live.metrics: cohort', 'Decide it in the upgrade hook and keep it in the user data.');
 	// The extensions factories take name and help separately. Adapt them
 	// once, including registrations made later by live.perfBudget. Never
 	// retry a failed registration, which could already have created a series.

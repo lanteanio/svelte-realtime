@@ -74,6 +74,15 @@ A refused call runs nothing and holds nothing: no guard, no middleware, no handl
 
 On the client it rejects with `RpcError` code `OVERLOADED` carrying `reason` and `scope`. Retry only calls that are safe to repeat, after a backoff; an idempotency key makes a mutation safe to repeat.
 
+### Calls to a module that is still loading
+
+A file of live functions is imported at the first call to one of them. Until the import has finished the function is not known, so the limits above cannot count the call. Such calls are limited by the data they hold instead: 4 MiB for one connection and 64 MiB for a worker. A call beyond that is refused at once with `queue_full` and the scope `connection` or `global`. A connection that closes frees what its waiting calls held. The first call to a function may always wait. A batch counts as a whole while one of its entries waits. An upload counts with the arguments it sends; its chunks have the [limits of uploads](uploads.md).
+
+The top level of a file may never finish, for example when it has an `await` on a database that does not answer. Its callers then get `OVERLOADED` or their own timeout.
+
+- A file with plain live functions holds up only the calls to its own functions.
+- A file that declares a cron job, effect, webhook, aggregate, derived stream, room or `piiRedact`, or that calls `live.middleware()`, `live.rateLimits()` or `live.admission()`, loads before the first call. Every call waits for it, under the same limits. While the `init` hook of a build still runs, calls wait for its end too if a file has `piiRedact` or one of these three calls, for at most 30 seconds from the start. That needs an `init` declared in `src/hooks.ws.js` itself, and includes requests that `init` makes to its own server. After a minute the log names the file.
+
 ## What counts
 
 - RPC calls, binary calls and each entry of a `batch()` take places, and each is admitted or refused on its own. A parallel batch of 50 calls from one connection runs 32 and queues the rest. A refused entry of a sequential batch fails like any other failing entry, and the batch goes on with the next one.

@@ -330,12 +330,13 @@ describe('live.rateLimits across JSON RPC, 0x00 binary RPC, and 0x01 upload fram
 
 		// First call via 0x00 binary frame consumes point 1.
 		expect(await client.binaryRpc('rl/shared', new Uint8Array([1, 2]))).toMatchObject({ ok: true, data: 2 });
-		// Second call via JSON RPC to the same path consumes point 2 (even though binary handlers expect binary payloads, the bucket is charged per path+identity).
+		// Second call via JSON RPC to the same path consumes point 2 although it is refused: a binary handler reads a payload that JSON does not carry.
 		const second = await client.jsonRpc('rl/shared');
+		expect(second.ok).toBe(false);
 		expect(second.code).not.toBe('RATE_LIMITED');
 		// Third call via binary frame hits the exhausted shared path bucket.
 		const third = await client.binaryRpc('rl/shared', new Uint8Array([3]));
 		expect(third).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
-		expect(runs).toBe(2);
+		expect(runs).toBe(1);
 	});
 });

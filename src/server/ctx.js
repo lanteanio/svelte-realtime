@@ -10,7 +10,7 @@ import { _canRelayCoalesced, _getBus } from './bus.js';
 import { _IS_DEV } from './env.js';
 import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _watchedTopics, _lazyWatchers, _topicCoalesce, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish, _hasReplayRedactors } from './replay-routing.js';
-import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
+import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _transformRow, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
 import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendRemaining } from './publish-guard.js';
 import { _reactiveHops, _runAtHop } from './reactive-hops.js';
 import { _validUserIdReason } from './validate.js';
@@ -22,6 +22,7 @@ import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { _compensateUnavailable } from './history-compensation.js';
 import { _observeSilentTopicPublish, _activatePublishRateWarning } from './dev-warnings.js';
 import { hasPlatformCapability } from './platform-contract.js';
+import { _plainValue } from './plain-value.js';
 import { _resolveTenant, _tenantTopic, _makeTenantScope, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _isTenancyEnabled, _validTenantId, _sharedTopic, _assertPublishSharedTopic, _assertNotSharedPrefix, _publishShared } from './tenant.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 
@@ -624,6 +625,7 @@ export function _getCtxHelpers(platform) {
 			if (c) {
 				try {
 					coalesceKey = c.coalesceBy(data);
+					if (typeof coalesceKey === 'object') _plainValue(coalesceKey, 'live.stream: coalesceBy');
 				} catch (err) {
 					if (c.onError) {
 						try { c.onError(err, null, topic); } catch {}
@@ -639,7 +641,7 @@ export function _getCtxHelpers(platform) {
 			let wireData;
 			if (t) {
 				try {
-					wireData = data == null ? data : (Array.isArray(data) ? _applyTransform(t.transform, data) : t.transform(data));
+					wireData = data == null ? data : (Array.isArray(data) ? _applyTransform(t.transform, data) : _transformRow(t.transform, data));
 				} catch (err) {
 					if (t.onError) {
 						try { t.onError(err, null, topic); } catch {}
@@ -887,6 +889,7 @@ export function _getCtxHelpers(platform) {
 				if (c) {
 					try {
 						coalesceKey = c.coalesceBy(rawData);
+						if (typeof coalesceKey === 'object') _plainValue(coalesceKey, 'live.stream: coalesceBy');
 					} catch (err) {
 						if (c.onError) {
 							try { c.onError(err, null, wireTopic); } catch {}
@@ -899,7 +902,7 @@ export function _getCtxHelpers(platform) {
 				let wireData = rawData;
 				if (t) {
 					try {
-						wireData = rawData == null ? rawData : (Array.isArray(rawData) ? _applyTransform(t.transform, rawData) : t.transform(rawData));
+						wireData = rawData == null ? rawData : (Array.isArray(rawData) ? _applyTransform(t.transform, rawData) : _transformRow(t.transform, rawData));
 					} catch (err) {
 						if (t.onError) {
 							try { t.onError(err, null, wireTopic); } catch {}

@@ -58,6 +58,12 @@ describe('leaderOnly multi-node gating for reactive watchers', () => {
 		expect(seen).toHaveLength(1);
 
 		shouldThrow = false;
+		isLeader = Promise.resolve(true);
+		platform.publish('orders', 'created', { id: 3 });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(seen).toHaveLength(1);
+
 		isLeader = true;
 		platform.publish('orders', 'created', { id: 4 });
 		await vi.waitFor(() => expect(seen).toHaveLength(2));

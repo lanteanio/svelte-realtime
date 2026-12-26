@@ -1,6 +1,6 @@
 # SSR hydration
 
-Call live functions from `+page.server.js` to load data server-side, then hydrate the client-side stream store to avoid loading spinners.
+Read a stream with `.load()` in `+page.server.js`, then hydrate the client-side stream store to avoid loading spinners.
 
 ```js
 // src/routes/chat/+page.server.js
@@ -36,7 +36,28 @@ Page data has no replay or pagination cursor. Hydrating a released stream during
 
 While a [`live.breaker`](circuit-breaker.md#streams-during-an-outage) around the loader is open, `.load()` returns its `fallback`. The first visit shows it. If the stream had rows on the page, they are gone for one round trip and come back when the server says that it answered with the fallback. Use a `fallback` that is the same each time: the client recognizes it by its content, and one that contains a time or a random value replaces the rows until the outage is over. Local edits stay with them, and so do the events from that round trip. If more than 1,024 of them or 4 MiB arrive, the rows would be out of date, so the fallback stays until the outage is over.
 
-Guards still run during `.load()` calls. Pass `{ user }` as the second argument if your guard or init function needs user data.
+Middleware and guards still run during `.load()` calls. Pass `{ user }` as the second argument if your guard or init function needs user data.
+
+## Calling live functions on the server
+
+A `live()` function, an upload or a binary function runs with `ctx`, middleware and `_guard` only when a browser calls it over the WebSocket. In server code the import from `$live/...` therefore never runs it:
+
+| Where it is called | What happens |
+| --- | --- |
+| `load` in `+page.js` or `+page.server.js`, a form action, `+server.js`, `hooks.server.js` | The call rejects with an error that names the function. An awaited call in `load` answers with status 500. `.send()` and `.fireAndForget()` have no answer: the log names the function. |
+| A component while its page is rendered: the top of the script, an async function called there, or `{#await list()}` | The call gets no answer on the server. The page is sent in its waiting state, and the browser makes the call. The same holds for a helper module that makes the call while it is loaded. The log names the page and the function once. |
+| `await list()` at the top of a component or in its markup, with Svelte's `experimental.async` | The page waits for the answer and is never sent. Put the call in a `<svelte:boundary>` with a `pending` snippet, which the server renders instead. |
+| An event handler, `onMount`, or behind `browser` from `$app/environment` | Runs in the browser as before. |
+
+SvelteKit runs the `load` of a `+page.js` on the server for a direct visit and in the browser after a click on a link, so the same call works in one case and is refused in the other.
+
+For data in the first HTML, read a stream with `.load(platform, { user: locals.user })`, or move what both sides need into a function in `src/lib/server` that checks the user itself. In `load`, endpoints and hooks, catch the rejection of a call that you do not await: as with any promise, one that nobody handles ends the Node process.
+
+Look for the line `was called while the server rendered` in the log after an upgrade. If the page only needs the data in the browser, move the call to `onMount`, and the line goes away. A function that a `.svelte` file exports counts as part of a page, so a `load` that awaits it does not finish. A build that prerenders a page which waits for a live function does not finish either; the line names the page.
+
+Before SvelteKit 2.56, a call from a helper module cannot be told from one of a component. It gets no answer, so a `load` that awaits it through such a helper does not finish. Import from `$live/...` in the route file itself, or update SvelteKit.
+
+Constants, helpers and `live.webhook` handlers of a live file can be imported on the server as before. A live file that uses a live function of another one, for example inside `live.rateLimit()`, imports it by its path, such as `./orders.js`; the `_guard` of that file does not run then. Server code and tests that call a handler with a `ctx` of their own import the file by its path, such as `../src/live/chat.js`. To replace a live file in a test, [mock it](testing.md#replace-a-live-file).
 
 ## Dynamic streams
 

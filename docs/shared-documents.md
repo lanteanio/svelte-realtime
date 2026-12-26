@@ -114,7 +114,7 @@ Up to 1,024 sync requests can wait for admission on each socket. Excess requests
   Snapshot size or format refusals have typed codes on budget-aware authorities. For unexpected loading or adapter-plugin failures, inspect the server RPC `onError` cause and correlate the request ID with the operational event.
 - **Status is on the store**: `synced` (this connection completed its exchange), `degraded` (the exchange is failing and retrying - also folded into the shared `health` store), `access`, `readOnly`. Documents survive dev-server hot reloads with their unsaved edits intact. An edited guard, validator, store or persistence hook applies at once. `maxUpdateBytes`, `maxDocumentBytes`, `gc` and the persistence schedule keep their values until the dev server restarts, and the console names the document when its limits changed.
 - **Transport.** Each connection negotiates binary document frames (`crdt.protocol:1`) with a fallback to JSON envelopes. Updates use a reliable send without a reply. Buffering may delay an edit, but dropping one on a volatile channel would leave replicas out of sync.
-- **Large documents open in parts.** The browser client drops messages above 1 MiB, so a sync answer above 512 KiB is split. The server keeps one copy per mount until the last part, the end of the mount or 30 seconds without a request for a further part. One more sync then brings what others changed in the meantime. A connection can hold 16 MiB of copies and all connections of a server 256 MiB together. Further syncs get `OVERLOADED` and are repeated. One answer can carry up to 8 MiB. A document that cannot be sent is refused with `DOCUMENT_TOO_LARGE` or `ROOT_TYPES_LIMIT_EXCEEDED` and `{ limit, actual }`: the view sets `lastRefusal`, is `degraded`, and asks again only after `resync()` or a reconnect.
+- **Large documents open in parts.** The browser client drops messages above 1 MiB, so a sync answer above 512 KiB is split. The server keeps one copy per mount until the last part, the end of the mount or 30 seconds without a request for a further part. One more sync then brings what others changed in the meantime. A connection can hold 16 MiB of copies and all connections of a server 256 MiB together. When those are taken, whoever holds more copies than the newcomer would then have gives one up, the largest holder first, and its client starts that sync again. It keeps the copies that are furthest along. A signed-in user counts across connections, a guest per connection. Nobody loses their only copy, and a crowd that opens several documents each gets them one after another. If that does not make enough room, or a connection is at its own limit, further syncs get `OVERLOADED` and are repeated. One answer can carry up to 8 MiB. A document that cannot be sent is refused with `DOCUMENT_TOO_LARGE` or `ROOT_TYPES_LIMIT_EXCEEDED` and `{ limit, actual }`: the view sets `lastRefusal`, is `degraded`, and asks again only after `resync()` or a reconnect.
 
 A write replaces the entire plain JSON value. To change only the title, use `m.set(k, { ...m.get(k), title })`. Give nested collaborative structures their own named containers on the same document.
 
@@ -156,13 +156,21 @@ Validation runs synchronously on an isolated Yjs document. Returning `false` ref
 
 Keep the callback pure and do not retain the candidate. Its third argument identifies the tenant-qualified topic and the source. A `persist.load` snapshot uses a null context and source `load`. An edit uses the writer's context and source `client`.
 
-The server combines a mount's waiting edits into one candidate per turn. Rapid bursts can commit together without dropping frames.
+The server combines a mount's waiting edits into one candidate per turn. Rapid bursts can commit together without dropping frames. After 20 ms the other writers of the document get their turn, so a long burst can take several commits.
+
+An edit that builds on one the server never received is answered with `UNAVAILABLE`. The client syncs and uploads what is missing, also while the user types on.
+
+After a refused edit the server copies the document again to decide the next one. The refused edits of one connection may cost 100 ms in a row and a tenth of the time after that, over all documents and mounts it has open. Past that, its edits are answered with `UNAVAILABLE`, stay in the editor and arrive with a later sync. That sync sends them as one update. If one of them is refused then, the client discards all of them. A writer whose edits are refused again and again in such a heavy document therefore loses more of their own later edits. Other connections go on. At most they wait for one new copy, which takes about a tenth of a second for a document of 14,000 small values.
+
+Edits that wait for their decision take up to 2 MiB for each writer and 4 MiB for each document. Further ones are answered with `OVERLOADED` and arrive with a later sync.
 
 | Result | What the writer sees |
 | --- | --- |
 | Unexpected exception | The error stays on the server. The writer receives `INTERNAL`. |
 | Transient admission failures (`OVERLOADED`, `UNAVAILABLE`) or missing earlier edits | A state-vector resync preserves local edits. An application `LiveError` with the same code still refuses the edit. |
 | `VALIDATION`, `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `ROOT_TYPES_LIMIT_EXCEEDED`, `UPDATE_TOO_COMPLEX` or `MALFORMED_UPDATE` | The client discards optimistic changes, reloads the accepted version and exposes `lastRefusal`. |
+
+The adapter also answers `UPDATE_TOO_COMPLEX` when an update arrives before its predecessor and the document has no room left for updates that wait. The client then keeps its changes, syncs and sends them again in one update. If the same happens after two syncs in a row, the refusal stands and the row above applies.
 
 Validation and incremental store admission reuse a separate checking replica per document. Only the incremental update commits. For a single-key edit the store received about 25 bytes in this benchmark.
 

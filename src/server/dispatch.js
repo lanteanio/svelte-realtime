@@ -26,13 +26,13 @@ import { reserveDerivedSources } from './watcher-sources.js';
 import { _endStreamAdmissions } from './stream-admission.js';
 import { _contextFailure, _getCtxHelpers, _buildCtx, _startCall, _endCall } from './ctx.js';
 import { _rateLimitConfig, _checkRegistryRateLimit } from './rate-limit.js';
-import { _recordRpcMetrics, _recordRpcDelivery, _recordRejectedRpc, _recordRpcOverload, _rpcClosedSockets } from './metrics.js';
+import { _recordRpcMetrics, _recordRpcDelivery, _recordRejectedRpc, _recordRpcOverload, _registeredPathLabel, _rpcClosedSockets } from './metrics.js';
 import { _shouldShed } from './admission.js';
 import { _getIdentityKey, _getSurfaceIdentityKey, _getAuthenticatedId } from './identity.js';
 import { _bindAlarmCtx } from './alarm.js';
 import { topicFamily, beginTopicAdmission, endTopicAdmission } from './topic-reservations.js';
 import { _reserveReplayTopic } from './replay-routing.js';
-import { _checkProjectionOwner, _reserveRedactTopic } from './publish-helpers.js';
+import { _checkProjectionOwner, _reserveRedactTopic, _resolveRedactor, _transformRow } from './publish-helpers.js';
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
 import { _stripAnyTenantTopic, _resolveSurfaceTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
@@ -43,7 +43,9 @@ import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _h
 import { _isShuttingDown, _enterInFlight, _exitInFlight, _isRetiredLifecyclePlatform, _observeLifecyclePlatform, _linkLifecyclePlatform } from './lifecycle.js';
 import { protocolMismatchMessage, protocolMismatchReason } from './protocol-policy.js';
 import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authorization.js';
-import { RPC_ROUTE, _RPC_DISCONNECTED, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc } from './rpc-admission.js';
+import { RPC_ROUTE, _RPC_DISCONNECTED, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc, _QUEUE_FULL, _CONNECTION_QUEUE_FULL, _CLOSED_WAITING } from './rpc-admission.js';
+import { _roughSize } from './early-events.js';
+import { _lazyGeneration } from './lazy.js';
 
 const textDecoder = new TextDecoder();
 
@@ -116,6 +118,144 @@ async function _resolveForCall(path, requestId) {
 		}
 		return { failure: { ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error' }, error: err };
 	}
+}
+
+// Calls that wait for an import: of their own live module, or of all modules
+// that load before the first call. Their route is not known yet, so the
+// admission cannot count them, and an import can take for ever: a top-level
+// await on a database that does not answer. They are limited by the data they
+// hold, and a connection that closes gives its place back.
+/** The most data that waits on this worker, and for one connection. */
+const _LOADING_MAX_BYTES = 64 * 1024 * 1024;
+const _LOADING_MAX_CONNECTION_BYTES = 4 * 1024 * 1024;
+/** About what a waiting call takes besides its frame. */
+const _LOADING_CALL_BYTES = 2048;
+let _loadingBytes = 0;
+/** @typedef {{ settle: (result: any) => void }} LoadingCall */
+/** @type {WeakMap<object, { bytes: number, calls: Set<LoadingCall> }>} */
+const _loadingConnections = new WeakMap();
+/**
+ * What a frame holds and how many of its calls wait. A batch stays in memory
+ * as a whole until its last entry is done, so it counts once, in full, while
+ * any entry waits.
+ * @type {WeakMap<object, { bytes: number, waiting: number }>}
+ */
+const _loadingFrames = new WeakMap();
+/** As many calls for one import start a load of their own. A later one may finish first; further calls share the newest. */
+const _LOADING_MAX_LOADS = 16;
+/**
+ * The loads under way for a key, each with the calls that wait for it.
+ * @type {WeakMap<object, Set<LoadingCall>[]>}
+ */
+const _loadingKeys = new WeakMap();
+
+/**
+ * Let a call wait for an import. Answers a rejection instead when the call may
+ * not wait, because its connection or the worker already holds as much as may
+ * wait, or when its connection closes.
+ * @param {object} ws
+ * @param {object} key - calls with the same key wait for the same import
+ * @param {object} frame - the parsed frame of the call, or the batch it is in
+ * @param {number} payloadBytes - binary data the call holds besides the frame
+ * @param {() => Promise<any>} start
+ * @returns {Promise<any>}
+ */
+function _whenLoaded(ws, key, frame, payloadBytes, start) {
+	// A batch goes on with its next entry after a close, and nothing would drop that one.
+	if (_closedWs.has(ws)) return Promise.resolve(_CLOSED_WAITING);
+	let held = _loadingFrames.get(frame);
+	if (held === undefined) _loadingFrames.set(frame, held = { bytes: _roughSize(frame) + payloadBytes, waiting: 0 });
+	const cost = _LOADING_CALL_BYTES + (held.waiting === 0 ? held.bytes : 0);
+	let waiting = _loadingConnections.get(ws);
+	let loads = _loadingKeys.get(key);
+	if (loads === undefined) _loadingKeys.set(key, loads = []);
+	// The first call for an import may always wait, so that calls which wait for one
+	// module cannot keep another module from loading. The adapter limits its size.
+	if (loads.length !== 0) {
+		if (waiting && waiting.bytes !== 0 && waiting.bytes + cost > _LOADING_MAX_CONNECTION_BYTES) return Promise.resolve(_CONNECTION_QUEUE_FULL);
+		if (_loadingBytes !== 0 && _loadingBytes + cost > _LOADING_MAX_BYTES) return Promise.resolve(_QUEUE_FULL);
+	}
+	if (!waiting) _loadingConnections.set(ws, waiting = { bytes: 0, calls: new Set() });
+	/** @type {Set<LoadingCall>} */
+	let calls;
+	if (loads.length < _LOADING_MAX_LOADS) {
+		// A load that never settles keeps its place, so at most this many stay behind for a key.
+		const own = calls = new Set(), under = loads;
+		under.push(own);
+		const load = start();
+		/** @param {any} result */
+		const end = result => {
+			under.splice(under.indexOf(own), 1);
+			for (const call of own) call.settle(result);
+		};
+		load.then(end, () => end(load));
+	} else calls = loads[loads.length - 1];
+	const connection = waiting, shared = held;
+	shared.waiting++;
+	connection.bytes += cost;
+	_loadingBytes += cost;
+	return new Promise(resolve => {
+		/** @type {LoadingCall} */
+		const call = {
+			settle(result) {
+				connection.calls.delete(call);
+				calls.delete(call);
+				const freed = _LOADING_CALL_BYTES + (--shared.waiting === 0 ? shared.bytes : 0);
+				connection.bytes -= freed;
+				_loadingBytes -= freed;
+				resolve(result);
+			}
+		};
+		connection.calls.add(call);
+		calls.add(call);
+	});
+}
+
+/**
+ * Resolve the function of a call whose module is not loaded yet.
+ *
+ * A development reload registers a new entry, so an edited module does not wait
+ * for the version that hangs.
+ * @param {object} ws
+ * @param {Function} entry - the lazy registry entry of the path
+ * @param {string} path
+ * @param {string | undefined} requestId
+ * @param {object} frame
+ * @param {number} [payloadBytes]
+ * @returns {Promise<any>}
+ */
+export function _resolveWhenLoaded(ws, entry, path, requestId, frame, payloadBytes = 0) {
+	return _whenLoaded(ws, entry, frame, payloadBytes, () => _resolveForCall(path, requestId));
+}
+
+/** What the wait for all modules answers when the call may go on. @type {{ reason?: undefined, scope?: undefined }} */
+const _LOADED = Object.freeze({});
+const _loadAll = () => _resolveAllLazy().then(() => _LOADED);
+let _allKey = {};
+let _allGeneration = -1;
+
+/**
+ * Wait for the modules that load before the first call. Answers a rejection,
+ * which has a `reason`, when the call may not wait.
+ * @param {object} ws @param {object} frame @param {number} [payloadBytes]
+ * @returns {Promise<any>}
+ */
+export function _whenAllLoaded(ws, frame, payloadBytes = 0) {
+	// Calls after a development reload do not wait for the modules before it.
+	if (_allGeneration !== _lazyGeneration) {
+		_allGeneration = _lazyGeneration;
+		_allKey = {};
+	}
+	return _whenLoaded(ws, _allKey, frame, payloadBytes, _loadAll);
+}
+
+/** What the calls that wait for an import hold, in bytes. */
+export function _loadingBytesForTest() { return _loadingBytes; }
+
+/** The connection closed, so nobody waits for its calls any more. @param {object} ws */
+export function _dropLoadingCalls(ws) {
+	const waiting = _loadingConnections.get(ws);
+	if (waiting) for (const call of [...waiting.calls]) call.settle(_CLOSED_WAITING);
 }
 
 function diagnosticError(error) {
@@ -398,6 +538,12 @@ const _defaultMessagePolicy = { options: Object.freeze({}), transform: null };
 const _messagePolicies = new WeakMap();
 /** @type {WeakMap<Function, (args: any[]) => number>} */
 const _smoothSyncHandlers = new WeakMap();
+/**
+ * Handlers that a plain call has to reach through the general dispatcher.
+ * Filled on registration, so an ordinary call pays one lookup for all of them.
+ * @type {WeakSet<Function>}
+ */
+const _notPlain = new WeakSet();
 // Order syncs before asynchronous middleware and guards can finish out of
 // order. Direct invocations (including custom registries) get an order too.
 let _smoothSequence = 0;
@@ -459,7 +605,19 @@ export function _bindIngressRpcPolicy(ws, platform, hook) {
  * @param {{ command: Function, run: Function, contextual: boolean, center?: Function, report?: Function }} [immediate] */
 export function _registerSmoothSyncHandler(fn, version, immediate) {
 	_smoothSyncHandlers.set(fn, version);
+	_notPlain.add(fn);
 	if (immediate) _smoothCommands.set(fn, immediate);
+}
+
+/** An upload or binary function reads a payload that a plain call does not carry. @param {any} fn */
+export function _registerPayloadHandler(fn) {
+	// A wrapper such as live.rateLimit around a binary function has no mark of
+	// its own, and the function inside still reads the payload.
+	const seen = new Set();
+	for (let cur = fn; typeof cur === 'function' && !seen.has(cur); cur = cur.__wrappedFn) {
+		if (cur.__isUpload || cur.__isBinary) { _notPlain.add(fn); return; }
+		seen.add(cur);
+	}
 }
 
 /** Whether a transport binding can run calls under this connection's message hook. */
@@ -757,6 +915,29 @@ function _maskedPathReply(user) {
 }
 
 /**
+ * Refuse a plain call to a function that reads a payload. While paths are
+ * masked the caller learns nothing, so development says it in the log.
+ * @param {any} fn @param {string} path @param {any} ctx
+ */
+function _refusePlainCall(fn, path, ctx) {
+	const reason = fn.__isUpload
+		? 'This is an upload endpoint: it needs an upload, not a plain call'
+		: 'This is a binary endpoint: it needs a binary payload, not a plain call';
+	if (!state.maskNotFound) throw new LiveError('INVALID_REQUEST', reason);
+	if (_IS_DEV) {
+		console.warn(formatDiagnostic({
+			source: 'svelte-realtime',
+			component: 'server.rpc',
+			event: 'rpc.path.wrong-kind',
+			severity: 'warn',
+			message: 'A plain call reached an upload or binary endpoint.',
+			attributes: { path, reason, help: fn.__isUpload ? 'https://svti.me/uploads' : 'https://svti.me/binary' }
+		}));
+	}
+	return _maskedPathReply(ctx.user);
+}
+
+/**
  * Check whether a raw WebSocket message is an RPC request and handle it.
  *
  * @param {any} ws
@@ -949,7 +1130,7 @@ function _tryExecutePlainRpc(ws, msg, platform, options) {
 	const { rpc: path, args } = msg;
 	if (!_validPathRe.test(path) || (args !== undefined && !Array.isArray(args))) return false;
 	const fn = registry.get(path);
-	if (!fn || /** @type {any} */ (fn).__lazy || /** @type {any} */ (fn).__isStream || _smoothSyncHandlers.has(fn)) return false;
+	if (!fn || /** @type {any} */ (fn).__lazy || /** @type {any} */ (fn).__isStream || _notPlain.has(fn)) return false;
 	const modulePath = /** @type {any} */ (fn).__modulePath || path.substring(0, path.lastIndexOf('/'));
 	if (_hasModuleGuard(modulePath)) return false;
 	if (_protocolRejection(ws, platform) || _isShuttingDown(platform)) return false;
@@ -1359,7 +1540,16 @@ async function _executeBatch(ws, msg, platform, options) {
 		return _rejectOversizedBatch(ws, platform, options, _batchMetricsStart);
 	}
 
-	if (!_isLazyResolved()) await _resolveAllLazy();
+	if (!_isLazyResolved()) {
+		const loaded = await _whenAllLoaded(ws, msg);
+		if (loaded.reason !== undefined) {
+			const refused = batch.map(call => _invalidBatchEntry(call, _batchMetricsStart) ??
+				{ id: call.id, ..._overloaded(_registeredPathLabel(call.rpc), loaded, _batchMetricsStart, ws), requestId: _operationRequestId(call.id) });
+			_respond(ws, platform, '__batch', { batch: refused }, undefined,
+				state.metricsInstruments ? batch.map(call => typeof call?.id === 'string' ? call.rpc : null) : undefined, true, options, batch);
+			return;
+		}
+	}
 	const registrationRevision = state.registrationRevision;
 
 	/** @type {Array<{ id: string, ok: boolean, data?: any, code?: string, error?: string }>} */
@@ -1381,7 +1571,7 @@ async function _executeBatch(ws, msg, platform, options) {
 			/** @type {RpcTrack} */
 			const track = {};
 			if (call.stream === true || options?.onError) (streamTracks ||= [])[i] = track;
-			results[i] = await _executeSingleRpc(ws, call, platform, options, track);
+			results[i] = await _executeSingleRpc(ws, call, platform, options, track, undefined, false, msg);
 			if (track.pending) await track.pending;
 		}
 	} else {
@@ -1390,7 +1580,7 @@ async function _executeBatch(ws, msg, platform, options) {
 			if (invalid) return invalid;
 			const track = (call.stream === true || options?.onError) ? {} : undefined;
 			if (track) (streamTracks ||= [])[i] = track;
-			return _executeSingleRpc(ws, call, platform, options, track);
+			return _executeSingleRpc(ws, call, platform, options, track, undefined, false, msg);
 		}));
 	}
 
@@ -1504,6 +1694,18 @@ function _continuesApplicationLog(read, since) {
 	return read.seq === since;
 }
 
+/**
+ * The redactor for rows that a stream reads itself: its own, or else the one
+ * another stream declared for the topic. Every live event and reload of the
+ * topic goes through that one, so a load must not show what they hide.
+ * @param {any} fn @param {any} topic - the wire name
+ * @returns {{ redact: Function, onError?: Function | null } | null}
+ */
+function _loadRedactor(fn, topic) {
+	if (fn.__streamPiiRedact) return { redact: fn.__streamPiiRedact, onError: fn.__streamOnError };
+	return _resolveRedactor(topic, !!fn.__derivedDynamic);
+}
+
 // A diff has the loader's row shape. Keep deletion markers outside both
 // projections, which can return fresh or frozen objects and lists.
 function _projectDiff(rows, transform, redact, key = 'id') {
@@ -1514,7 +1716,7 @@ function _projectDiff(rows, transform, redact, key = 'id') {
 	for (let i = 0; i < length; i++) {
 		const row = rows[i];
 		const removed = row?._deleted === true;
-		if (transform) projected[i] = transform(row);
+		if (transform) projected[i] = _transformRow(transform, row);
 		if (removed) (deleted ??= []).push({ index: i, id: projected[i]?.[key] });
 	}
 	const data = redact ? redact(projected) : projected;
@@ -1970,7 +2172,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 				_assertRegistrationRevision(registrationRevision);
 				// A null diff permits log recovery. A failed projection requires a snapshot.
 				snapshot = rows != null;
-				const diff = Array.isArray(rows) && _projectDiff(rows, transform, redact, streamOpts.key);
+				const diff = Array.isArray(rows) && _projectDiff(rows, transform, _loadRedactor(fn, topic)?.redact, streamOpts.key);
 				if (diff) {
 					armReloads();
 					return { id, ok: true, data: diff, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, delta: true, version: currentVersion, ...(roomSelf !== undefined && { self: roomSelf }) };
@@ -2063,6 +2265,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 				// The log supplies original event payloads. Buffered events
 				// above already passed through both hooks at publish time.
 				// Arrays and empty payloads follow the same rules as live events.
+				const redact = _loadRedactor(fn, topic)?.redact;
 				if (transform || redact) {
 					events = events.map(({ event, data, seq }) => {
 						if (transform) data = _applyInitTransform(transform, data);
@@ -2131,12 +2334,12 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// is non-mutating and handles arrays itself, so it applies to the whole
 	// result. Fail-closed: a throwing redactor must never return un-redacted
 	// initial data, so drop to null and surface to the stream's onError.
-	if (redact && resultData != null) {
+	const redactor = resultData == null ? null : _loadRedactor(fn, topic);
+	if (redactor) {
 		try {
-			resultData = redact(resultData);
+			resultData = redactor.redact(resultData);
 		} catch (err) {
-			const onErr = /** @type {any} */ (fn).__streamOnError;
-			if (onErr) { try { onErr(err, ctx, topic); } catch {} }
+			if (redactor.onError) { try { redactor.onError(err, ctx, topic); } catch {} }
 			resultData = null;
 		}
 	}
@@ -2197,7 +2400,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
  * waits for it to settle. Counting happens before the first `await` so there is
  * no gap between the gate check and the in-flight increment.
  */
-async function _executeSingleRpc(ws, msg, platform, options, track, accepts, isVolatile = false) {
+async function _executeSingleRpc(ws, msg, platform, options, track, accepts, isVolatile = false, frame = msg) {
 	const requestId = isVolatile ? msg.id : _operationRequestId(msg.id);
 	const protocolRejection = _protocolRejection(ws, platform);
 	if (protocolRejection) {
@@ -2216,15 +2419,15 @@ async function _executeSingleRpc(ws, msg, platform, options, track, accepts, isV
 				kind: 'server',
 				parent: platform.traceContext,
 				attributes: { 'rpc.system': 'svelte-realtime' }
-			}, () => _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts, isVolatile))
-			: await _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts, isVolatile);
+			}, () => _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts, isVolatile, frame))
+			: await _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts, isVolatile, frame);
 		return _withFailureRequestId(result, requestId);
 	} finally {
 		_exitInFlight();
 	}
 }
 
-async function _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts, isVolatile) {
+async function _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts, isVolatile, frame) {
 	const { rpc: path, id, args: rawArgs, stream: isStream, cursor: clientCursor } = msg;
 	const _metricsStart = state.metricsInstruments ? monotonicNow() : 0;
 
@@ -2244,7 +2447,8 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 	// path before loading and apply the stamp only to genuine sync handlers.
 	const syncOrder = typeof path === 'string' && path.endsWith('/__smooth/sync') ? ++_smoothSequence : 0;
 	if (!_isLazyResolved()) {
-		await _resolveAllLazy();
+		const loaded = await _whenAllLoaded(ws, frame);
+		if (loaded.reason !== undefined) return { id, ..._overloaded(_registeredPathLabel(path), loaded, _metricsStart, ws) };
 		if (_isHmrReloading && _isHmrReloading()) {
 			_recordRpcMetrics('__unknown__', 'UNAVAILABLE', _metricsStart);
 			return { id, ok: false, code: 'UNAVAILABLE', error: 'Live handlers are reloading; retry' };
@@ -2255,7 +2459,8 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 	const args = rawArgs || [];
 	let fn = registry.get(path);
 	if (fn === undefined || /** @type {any} */ (fn).__lazy) {
-		const resolved = await _resolveForCall(path, requestId);
+		const resolved = fn === undefined ? await _resolveForCall(path, requestId) : await _resolveWhenLoaded(ws, fn, path, requestId, frame);
+		if (resolved.reason !== undefined) return { id, ..._overloaded(path, resolved, _metricsStart, ws) };
 		if (resolved.failure) {
 			if (options?.onError) {
 				try { options.onError(path, resolved.error, _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, requestId)); } catch {}
@@ -2353,6 +2558,12 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 			if (state.maskNotFound) return { id, ..._maskedPathReply(ctx.user) };
 			throw new LiveError('INVALID_REQUEST', 'Streams must be subscribed, not called');
 		}
+		// Asked of the set first: reading a missing mark of an export is slow.
+		const needsPayload = _notPlain.has(fn) && !_smoothSyncHandlers.has(fn);
+		if (needsPayload && state.maskNotFound) {
+			_checkRegistryRateLimit(fn, path, ctx);
+			return { id, ..._refusePlainCall(fn, path, ctx) };
+		}
 
 		if (options?.beforeExecute) {
 			await options.beforeExecute(ws, path, args);
@@ -2376,6 +2587,8 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 				return { id, ok: false, code: 'RATE_LIMITED', error: 'Too many requests', retryAfter: _retryAfter };
 			}
 			_assertRegistrationRevision(registrationRevision);
+			// Refused after the limit, so refused calls use it up too.
+			if (needsPayload) _refusePlainCall(fn, path, ctx);
 			let result = _handlerOf(fn)(ctx, ...args);
 			// Only objects and functions can be thenables. Let await inspect
 			// them directly, including a getter for then that can throw.
@@ -2541,7 +2754,11 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 	}
 
 	if (!_isLazyResolved()) {
-		await _resolveAllLazy();
+		const loaded = await _whenAllLoaded(ws, header, payload.byteLength);
+		if (loaded.reason !== undefined) {
+			_respond(ws, platform, id, _overloaded(_registeredPathLabel(path), loaded, _metricsStart, ws), requestId, path);
+			return;
+		}
 		if (_isHmrReloading && _isHmrReloading()) {
 			_recordRpcMetrics('__unknown__', 'UNAVAILABLE', _metricsStart);
 			_respond(ws, platform, id, { ok: false, code: 'UNAVAILABLE', error: 'Live handlers are reloading; retry' }, requestId, path);
@@ -2551,7 +2768,11 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 	const registrationRevision = state.registrationRevision;
 	let fn = registry.get(path);
 	if (fn === undefined || /** @type {any} */ (fn).__lazy) {
-		const resolved = await _resolveForCall(path, requestId);
+		const resolved = fn === undefined ? await _resolveForCall(path, requestId) : await _resolveWhenLoaded(ws, fn, path, requestId, header, payload.byteLength);
+		if (resolved.reason !== undefined) {
+			_respond(ws, platform, id, _overloaded(path, resolved, _metricsStart, ws), requestId, path);
+			return;
+		}
 		if (resolved.failure) {
 			if (options?.onError) {
 				try { options.onError(path, resolved.error, _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), null, null, requestId)); } catch {}
@@ -3142,17 +3363,18 @@ async function _runDirectCall(path, args, platform, options, execution) {
 		// PII redaction on the resume/unchanged egress, after transform. Mirrors
 		// the paginated-vs-whole split above. Fail-closed: a throwing redactor
 		// nulls the data rather than returning un-redacted resume payload.
-		const initRedact = /** @type {any} */ (fn).__streamPiiRedact;
-		if (initRedact && result != null) {
+		let wireTopic = topic;
+		try { if (typeof topic === 'string') wireTopic = _resolveSurfaceTopic(/** @type {any} */ (fn).__streamScope, ctx.tenantId, topic); } catch {}
+		const redactor = result == null ? null : _loadRedactor(fn, wireTopic);
+		if (redactor) {
 			try {
 				if (result && typeof result === 'object' && !Array.isArray(result) && 'data' in result && 'hasMore' in result) {
-					result = { ...result, data: initRedact(result.data) };
+					result = { ...result, data: redactor.redact(result.data) };
 				} else {
-					result = initRedact(result);
+					result = redactor.redact(result);
 				}
 			} catch (err) {
-				const onErr = /** @type {any} */ (fn).__streamOnError;
-				if (onErr) { try { onErr(err, ctx, topic); } catch {} }
+				if (redactor.onError) { try { redactor.onError(err, ctx, topic); } catch {} }
 				if (result && typeof result === 'object' && !Array.isArray(result) && 'data' in result && 'hasMore' in result) result = { ...result, data: null };
 				else result = null;
 			}

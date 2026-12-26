@@ -93,6 +93,8 @@ export const avatar = live.scoped(
 
 Uploads always return a result. An existing `live.upload(live.volatile(fn))` declaration works as an ordinary upload. Wrapping the upload itself in `live.volatile`, `live.binary`, `live.gate` or `pipe` fails on the server and during the Vite build. Upload responses carry no deprecation notice, so tell callers about a deprecated endpoint separately.
 
+Declare the `live.upload(...)` in the file under `src/live` that exports it, inline or in a constant of that file. The build reads that file alone to decide which client stub an export gets. An upload that is imported from another module, or held in a variable that is assigned again, gets a plain RPC stub without progress or cancel, and the build warns about it. The code the handler calls can live anywhere.
+
 ## Authorization during upload
 
 Guards and global middleware run before the first chunk reaches the handler. By default this is the only check. For revocable sessions, set `reauthEvery` to a byte count. The module guard rechecks the live `ctx` each time that many more bytes arrive.

@@ -19,6 +19,8 @@ svelte-realtime also works with the adapter's `CLUSTER_WORKERS` mode, which spaw
 CLUSTER_WORKERS=2 node build
 ```
 
+With more than one worker, `live.lock` needs its [`lock` option](concurrency.md#several-workers-or-servers). Without it, its calls are refused.
+
 With more than one worker, pass `{ seq: false }` as the last argument of `ctx.publish`. Otherwise the adapter refuses the implicit per-worker sequence during the call and the visitor gets `INTERNAL_ERROR` (unless you catch the error in the handler).
 
 <!-- doc-code: ambient names="live" -->

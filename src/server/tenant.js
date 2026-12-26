@@ -1,5 +1,6 @@
 // @ts-check
 import { LiveError } from './live-error.js';
+import { _assertPlainOption, _plainValue } from './plain-value.js';
 
 /**
  * Multi-tenancy scoping (`live.tenant` / `realtime({ tenant })`). Tenant
@@ -370,6 +371,7 @@ export function _setTenantResolver(fn) {
 	if (fn !== null && typeof fn !== 'function') {
 		throw new LiveError('VALIDATION', 'realtime({ tenant }) must be a function (user) => id | null, or null to disable.');
 	}
+	_assertPlainOption(fn, 'realtime: tenant', 'Look the tenant up in the upgrade hook and keep it in the user data.');
 	_tenantResolver = fn;
 }
 
@@ -398,7 +400,7 @@ export function _isTenancyEnabled() {
  */
 export function _resolveTenant(user) {
 	if (_tenantResolver === null) return null;
-	const id = _tenantResolver(user);
+	const id = _plainValue(_tenantResolver(user), 'realtime: tenant');
 	if (id === null || id === undefined) return null;
 	return _validTenantId(id);
 }

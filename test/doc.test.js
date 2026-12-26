@@ -443,17 +443,152 @@ describe('live.doc sync', () => {
 		const platform = wirePlatform();
 		const open = (ws, room, mount) => call(ws, platform, name + '/board/__doc/sync', [room, [], mount]);
 
-		// 256 MiB hold 34 copies of 7.5 MiB, two per connection.
-		const sockets = Array.from({ length: 18 }, (_, i) => mockWs({ id: 'u' + i }));
-		for (let i = 0; i < 34; i++) expect((await open(sockets[i >> 1], 'r' + (i % 2), i % 2)).ok).toBe(true);
-		expect(await open(sockets[17], 'r0', 0)).toMatchObject({ ok: false, code: 'OVERLOADED' });
+		// 256 MiB hold 34 copies of 7.5 MiB, one per connection.
+		const sockets = Array.from({ length: 36 }, (_, i) => mockWs({ id: 'u' + i }));
+		for (let i = 0; i < 34; i++) expect((await open(sockets[i], 'r0', 0)).ok).toBe(true);
+		// Nobody holds more than one, so nobody gives way.
+		expect(await open(sockets[34], 'r0', 0)).toMatchObject({ ok: false, code: 'OVERLOADED' });
 		// A repeated sync replaces its own copy.
 		expect((await open(sockets[0], 'r0', 0)).ok).toBe(true);
-		expect(await open(sockets[17], 'r0', 0)).toMatchObject({ ok: false, code: 'OVERLOADED' });
+		expect(await open(sockets[34], 'r0', 0)).toMatchObject({ ok: false, code: 'OVERLOADED' });
 		_drainCrdtOnClose(sockets[0]);
-		expect((await open(sockets[17], 'r0', 0)).ok).toBe(true);
-		expect((await open(sockets[17], 'r1', 1)).ok).toBe(true);
-		expect(await open(sockets[0], 'r0', 0)).toMatchObject({ ok: false, code: 'OVERLOADED' });
+		expect((await open(sockets[34], 'r0', 0)).ok).toBe(true);
+		expect(await open(sockets[35], 'r0', 0)).toMatchObject({ ok: false, code: 'OVERLOADED' });
+	});
+
+	it('takes a copy from whoever holds the most when the copies of all connections are full', async () => {
+		const large = new Uint8Array(7.5 * 1024 * 1024);
+		_resetCrdt();
+		const chunkRt = fakeRuntime();
+		chunkRt.authority.diff = () => large;
+		_setCrdtRuntime(chunkRt.mod);
+		const { name } = declareBoard();
+		const platform = wirePlatform();
+		const open = (ws, room, mount) => call(ws, platform, name + '/board/__doc/sync', [room, [], mount]);
+		const next = (ws, token, part = 1) => call(ws, platform, name + '/board/__doc/sync', ['r0', null, 0, { token, part }]);
+
+		// One user holds a copy on each of 32 connections and never fetches a further part.
+		const hoarder = Array.from({ length: 32 }, () => mockWs({ id: 'hoarder' }));
+		const held = [];
+		for (const ws of hoarder) held.push((await open(ws, 'r0', 0)).data.sync.token);
+		// Two others hold one copy each, and the 256 MiB are taken.
+		const slow = mockWs({ id: 'slow' });
+		const slowToken = (await open(slow, 'r0', 0)).data.sync.token;
+		const second = mockWs({ id: 'second' });
+		expect((await open(second, 'r0', 0)).ok).toBe(true);
+
+		// The next one is served. The user with 32 copies gives up the newest one.
+		const late = mockWs({ id: 'late' });
+		const answer = await open(late, 'r0', 0);
+		expect(answer.ok).toBe(true);
+		expect((await next(late, answer.data.sync.token)).ok).toBe(true);
+		expect(await next(hoarder[31], held[31])).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+		// A single copy stays, however long its client takes for the next part.
+		expect((await next(slow, slowToken)).ok).toBe(true);
+		// Fetching a part of every copy keeps none of the room: the same user gives
+		// way again, with the copy that is least far along.
+		for (let i = 0; i < 31; i++) expect((await next(hoarder[i], held[i])).ok).toBe(true);
+		for (let i = 0; i < 31; i++) if (i !== 7) expect((await next(hoarder[i], held[i], 2)).ok).toBe(true);
+		expect((await open(mockWs({ id: 'later' }), 'r0', 0)).ok).toBe(true);
+		expect(await next(hoarder[7], held[7], 2)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+		expect((await next(hoarder[0], held[0], 3)).ok).toBe(true);
+		expect((await next(slow, slowToken, 2)).ok).toBe(true);
+	});
+
+	/** Open a document like the client: part after part over the person's own line, again one second after a refusal. */
+	function reader(platform, path, ws, partMs) {
+		let line = 0;
+		const get = async (args) => {
+			const id = 'c' + ++_id;
+			handleRpc(ws, toArrayBuffer({ rpc: path, id, args }), platform);
+			let at;
+			while ((at = platform.sent.findIndex(sent => sent.event === id)) === -1) await new Promise(r => setTimeout(r, 1));
+			const answer = platform.sent.splice(at, 1)[0].data;
+			line = Math.max(line, Date.now()) + partMs;
+			await new Promise(r => setTimeout(r, line - Date.now()));
+			return answer;
+		};
+		return async (room, mount) => {
+			for (;;) {
+				const first = await get([room, [], mount]);
+				let ok = first.ok;
+				for (let part = 1; ok && part < first.data.sync.parts; part++) {
+					ok = (await get([room, null, mount, { token: first.data.sync.token, part }])).ok;
+				}
+				if (ok) return Date.now();
+				await new Promise(r => setTimeout(r, 1000));
+			}
+		};
+	}
+
+	it.each([[40, 2, 7], [36, 3, 5]])('lets %i people who open %i large documents each at the same time finish', async (people, documents, mib) => {
+		const large = new Uint8Array(mib * 1024 * 1024);
+		_resetCrdt();
+		const chunkRt = fakeRuntime();
+		chunkRt.authority.diff = () => large;
+		_setCrdtRuntime(chunkRt.mod);
+		const { name } = declareBoard();
+		const platform = wirePlatform();
+		let opened = 0;
+		for (let i = 0; i < people; i++) {
+			const open = reader(platform, name + '/board/__doc/sync', mockWs({ id: 'u' + i }), 100);
+			for (let d = 0; d < documents; d++) open('r' + d, d).then(() => { opened++; });
+		}
+		for (let s = 0; s < 30 && opened < people * documents; s++) await vi.advanceTimersByTimeAsync(1000);
+		expect(opened).toBe(people * documents);
+	}, 30000);
+
+	it.each([['never fetch', 0], ['fetch a part every four seconds', 4000]])('opens two documents of one person next to 18 guests who hold two copies each and %s', async (_name, every) => {
+		const large = new Uint8Array(7 * 1024 * 1024);
+		_resetCrdt();
+		const chunkRt = fakeRuntime();
+		chunkRt.authority.diff = () => large;
+		_setCrdtRuntime(chunkRt.mod);
+		const { name } = declareBoard({ guard: () => true });
+		const platform = wirePlatform();
+		const path = name + '/board/__doc/sync';
+		for (let i = 0; i < 18; i++) {
+			const ws = mockWs();
+			for (let mount = 0; mount < 2; mount++) {
+				if (every) reader(platform, path, ws, every / 2)('r' + mount, mount);
+				else {
+					const hold = async () => { await call(ws, platform, path, ['r' + mount, [], mount]); setTimeout(hold, 20000); };
+					hold();
+				}
+			}
+		}
+		await vi.advanceTimersByTimeAsync(100);
+		const open = reader(platform, path, mockWs({ id: 'ann' }), 100);
+		const start = Date.now();
+		const times = [];
+		for (let d = 0; d < 2; d++) open('r' + d, d).then(at => times.push(at - start));
+		await vi.advanceTimersByTimeAsync(8000);
+		expect(times).toHaveLength(2);
+	}, 30000);
+
+	it('takes no copy away when that would not make enough room', async () => {
+		_resetCrdt();
+		const chunkRt = fakeRuntime();
+		let size = 7.5 * 1024 * 1024;
+		chunkRt.authority.diff = () => new Uint8Array(size);
+		_setCrdtRuntime(chunkRt.mod);
+		const { name } = declareBoard();
+		const platform = wirePlatform();
+		const open = (ws, room, mount) => call(ws, platform, name + '/board/__doc/sync', [room, [], mount]);
+		// 254 MiB in single copies, and one user with two small ones.
+		for (let i = 0; i < 34; i++) {
+			if (i === 33) size = 6.5 * 1024 * 1024;
+			expect((await open(mockWs({ id: 'single' + i }), 'r0', 0)).ok).toBe(true);
+		}
+		size = 600 * 1024;
+		const two = mockWs({ id: 'two' });
+		const tokens = [];
+		for (let i = 0; i < 2; i++) tokens.push((await open(two, 'r' + i, i)).data.sync.token);
+		size = 7.5 * 1024 * 1024;
+		expect(await open(mockWs({ id: 'late' }), 'r0', 0)).toMatchObject({ ok: false, code: 'OVERLOADED' });
+		for (let i = 0; i < 2; i++) {
+			expect((await call(two, platform, name + '/board/__doc/sync', ['r' + i, null, i, { token: tokens[i], part: 1 }])).ok).toBe(true);
+		}
 	});
 
 	it('refuses an oversized state vector whose metadata alone cannot fit in a sync frame', async () => {

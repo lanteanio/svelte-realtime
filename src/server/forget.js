@@ -881,10 +881,16 @@ async function _runErasure(jobs, job, run, onForget) {
  * @param {{rowsAffected: number, surfaces: Record<string,number>}} result @param {number} at */
 function _notifyForget(callback, userIdHash, tenantId, cascade, result, at) {
 	if (!callback) return;
-	try {
-		callback({ userIdHash, tenantId, cascade, rowsAffected: result.rowsAffected, surfaces: { ...result.surfaces }, at });
-	} catch (err) {
+	const failed = (/** @type {unknown} */ err) => {
 		if (_IS_DEV) console.error('[svelte-realtime] live.forget onForget hook threw (erasure already completed):', err);
+	};
+	try {
+		// An audit hook usually writes somewhere and returns that promise.
+		// Nobody waits for it, and its rejection counts like a throw.
+		const pending = callback({ userIdHash, tenantId, cascade, rowsAffected: result.rowsAffected, surfaces: { ...result.surfaces }, at });
+		if (typeof pending?.then === 'function') Promise.resolve(pending).catch(failed);
+	} catch (err) {
+		failed(err);
 	}
 }
 

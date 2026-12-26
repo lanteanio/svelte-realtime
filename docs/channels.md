@@ -41,7 +41,7 @@ For high-frequency streams where a missed frame is acceptable (telemetry pings, 
 <!-- doc-code: ambient names="live" -->
 ```js
 export const cursors = live.stream(
-  (ctx, roomId) => `room:${roomId}:cursors`,
+  (ctx, roomId) => `pointers:${roomId}`,
   loader,
   { merge: 'cursor', volatile: true }
 );

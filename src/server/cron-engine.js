@@ -12,9 +12,10 @@ import { _projectAndRedactOrDrop, REDACT_DROP, UNSEQUENCED } from './publish-hel
 import { _setBus } from './bus.js';
 import { CALL_PATH } from './registration.js';
 import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
-import { _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
+import { _afterInit, _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
+import { _assertPlainOption, _plainValue } from './plain-value.js';
 
 /** @type {ReturnType<typeof setTimeout> | null} */
 let _cronInterval = null;
@@ -321,6 +322,7 @@ export function configureCron(config) {
 		} else if (typeof config.leader !== 'function') {
 			throw new Error('[svelte-realtime] configureCron: leader must be a function or null');
 		} else {
+			_assertPlainOption(config.leader, 'configureCron: leader', 'Keep the lease up to date in the background and return its cached state.');
 			_requireClusterGenerationStore('cron-leader');
 			state.cronLeader = config.leader;
 		}
@@ -491,7 +493,7 @@ export async function _tickCron(_at, epoch) {
 	if (_isShuttingDown() || (epoch !== undefined && epoch !== _cronEpoch)) return;
 	if (!_isLazyResolved()) {
 		try {
-			await _resolveAllLazy();
+			await _afterInit(_resolveAllLazy);
 		} catch (err) {
 			if (state.serverErrorHandler) {
 				try { state.serverErrorHandler('*', err); } catch { /* observer-only */ }
@@ -526,7 +528,8 @@ export async function _tickCron(_at, epoch) {
 	if (leader !== null) {
 		let leaderFailed = false;
 		try {
-			isLeader = leader();
+			// A promise is truthy whatever it resolves to.
+			isLeader = _plainValue(leader(), 'leader');
 		} catch (err) {
 			isLeader = false;
 			leaderFailed = true;

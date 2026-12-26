@@ -3,12 +3,17 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, resolve, relative, sep } from 'node:path';
 import { debuglog } from 'node:util';
 import { activeAdapter, flattenPlugins } from './adapter.js';
-import { VIRTUAL_PREFIX, REGISTRY_ID, REGISTRY_PUBLIC_ID, DEVTOOLS_ID, DEVTOOLS_PUBLIC_ID, SERVER_ID, SERVER_PUBLIC_ID } from './constants.js';
+import { VIRTUAL_PREFIX, REGISTRY_ID, REGISTRY_PUBLIC_ID, DEVTOOLS_ID, DEVTOOLS_PUBLIC_ID, SERVER_ID, SERVER_PUBLIC_ID, SERVER_CALLS_ID, SERVER_CALLS_PUBLIC_ID } from './constants.js';
 import { _fileCache, _codeCache, _warnedExports, _readCached, _readChangedSource } from './source-cache.js';
 import { _writeTypeDeclarations } from './codegen-types.js';
 import { _checkHooksFile, _buildTopicsRegistry, _generateRegistry, _resolveFile } from './codegen-registry.js';
-import { _generateSsrStubs } from './codegen-ssr.js';
+import { _allExportNames, _callNames, _generateSsrStubs } from './codegen-ssr.js';
+import { _findInCode } from './scanner.js';
+import { _holdInit } from './hooks-exports.js';
+import { _liveSource } from './extract-options.js';
+import { _generateServerCalls, _serverVariant, KIT_SERVER, SERVER_VARIANTS } from './codegen-server-calls.js';
 import { _generateClientStubs } from './codegen-client.js';
+import { _reportUnreadExports } from './unread-exports.js';
 import { _guardStoreCalls } from './store-calls.js';
 import { _injectSvelte5ClientInOptimizer, _isCurrentModule, _writeSvelte5Client } from './svelte5-client.js';
 import { _loadRegistryDirect, _hmrReloadRegistry, _loadServerModule, _serverModuleGraph, _serverEnvironment, _scopeHookReloads } from './hmr.js';
@@ -17,7 +22,7 @@ import { _injectDevtools } from './devtools-inject.js';
 import { _createRegistryQueue } from './registry-queue.js';
 import { _includeGeneratedDeps, _generatedClientImports, CLIENT_DEPS, DEVTOOLS_DEPS, ADAPTER_CLIENT_DEPS } from './optimize-deps.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
-import { _installedSvelteVersion, _runeSubpathError } from './svelte-version.js';
+import { _installedVersion, _runeSubpathError } from './svelte-version.js';
 import { _offlineSourceFiles, _offlineUsage, _scannedSourcePath, _sourceUsesOffline } from './offline-usage.js';
 import { _isVitest, _leaveOfflineOutOfOptimizer, _offlineBrowserInputs, _offlineDecision, _svelteOptionsPending, _writeOfflineFlag } from './offline-flag.js';
 
@@ -66,6 +71,8 @@ export default function svelteRealtime(options) {
 	let root = '';
 	/** @type {string | null} */
 	let configRoot = null;
+	/** Whether Vitest runs the modules. */
+	let testing = false;
 	/** @type {string} */
 	let liveDir = '';
 	/** @type {boolean} */
@@ -355,6 +362,7 @@ export default function svelteRealtime(options) {
 			liveDir = resolve(root, dir);
 			isSsr = !!config.build?.ssr;
 			isDev = config.command === 'serve';
+			testing = _isVitest(config.plugins);
 			if (isDev) {
 				for (const aliases of new Set([config.resolve?.alias, config.environments?.client?.resolve?.alias])) {
 					if (Array.isArray(aliases)) _mirrorServerAlias(aliases);
@@ -382,7 +390,7 @@ export default function svelteRealtime(options) {
 				// @ts-ignore Vite 8 passes a Rolldown context, Vite 5-7 do not.
 				_leaveOfflineOutOfOptimizer(config, !!this?.meta?.rolldownVersion);
 			}
-			svelteVersion = _installedSvelteVersion(root);
+			svelteVersion = _installedVersion(root);
 			if (isDev && !config.isPreview && svelteVersion?.major === 5) {
 				// @ts-ignore Vite 8 passes a Rolldown context, Vite 5-7 do not.
 				_injectSvelte5ClientInOptimizer(config, !!this?.meta?.rolldownVersion);
@@ -507,6 +515,7 @@ export default function svelteRealtime(options) {
 			}
 			if (id === REGISTRY_ID || id === REGISTRY_PUBLIC_ID) return ssr ? REGISTRY_ID : null;
 			if (id === SERVER_ID || id === SERVER_PUBLIC_ID) return ssr ? SERVER_ID : null;
+			if (id === SERVER_CALLS_ID || id === SERVER_CALLS_PUBLIC_ID) return ssr ? SERVER_CALLS_ID : null;
 			if (id.startsWith('$live/')) {
 				const modulePath = id.slice(6); // strip '$live/'
 				// Shared helper modules (e.g. board.shared.js) are plain modules the app
@@ -518,8 +527,12 @@ export default function svelteRealtime(options) {
 					if (real) return real;
 				}
 				const file = _resolveFile(liveDir, modulePath);
-				if (file) return VIRTUAL_PREFIX + relative(liveDir, file).split(sep).join('/').replace(/\.(?:[jt]s|mjs)$/, '');
-				return VIRTUAL_PREFIX + modulePath;
+				// A test mocks the module under the id that it has for the test
+				// file, so under Vitest every importer gets that one.
+				const variant = ssr && !testing ? _serverVariant(importer, resolve(root, 'src').split(sep).join('/'), liveDir.split(sep).join('/')) : '';
+				if (file && variant === '?live') warnLiveImport(importer.split('?')[0], id, file);
+				if (file) return VIRTUAL_PREFIX + relative(liveDir, file).split(sep).join('/').replace(/\.(?:[jt]s|mjs)$/, '') + variant;
+				return VIRTUAL_PREFIX + modulePath + variant;
 			}
 			return null;
 		},
@@ -530,6 +543,12 @@ export default function svelteRealtime(options) {
 				return isDev && devtools ? "import { __devtools } from 'svelte-realtime/client';\nif (__devtools) window.__svelte_realtime_devtools = __devtools;\nimport('svelte-realtime/devtools');" : '';
 			}
 			if (id === SERVER_ID) return ssr ? "export * from 'svelte-realtime/server';" : null;
+			if (id === SERVER_CALLS_ID) {
+				if (!ssr) return null;
+				// Vite throws for a SvelteKit whose package does not export the module.
+				return Promise.resolve().then(() => this.resolve(KIT_SERVER)).catch(() => null)
+					.then(found => _generateServerCalls(found ? _installedVersion(root, '@sveltejs/kit') : null));
+			}
 
 			// Registry module (server graph only).
 			if (id === REGISTRY_ID) {
@@ -545,7 +564,7 @@ export default function svelteRealtime(options) {
 
 			// $live/ virtual module
 			if (id.startsWith(VIRTUAL_PREFIX)) {
-				let modulePath = id.slice(VIRTUAL_PREFIX.length);
+				let [modulePath, from = testing ? 'test' : ''] = id.slice(VIRTUAL_PREFIX.length).split('?');
 				const filePath = _resolveFile(liveDir, modulePath);
 
 				if (!filePath) {
@@ -558,27 +577,49 @@ export default function svelteRealtime(options) {
 				modulePath = relative(liveDir, filePath).split(sep).join('/').replace(/\.(?:[jt]s|mjs)$/, '');
 
 				// Code gen cache: avoid re-parsing when source content hasn't changed
-				const cacheKey = (ssr ? 'ssr:' : 'client:') + filePath;
+				const cacheKey = (ssr ? 'ssr:' + from + ':' : 'client:') + filePath;
 				const source = _readCached(filePath);
 				const cached = _codeCache.get(cacheKey);
 				if (cached && cached.content === source && (ssr || cached.reconcileIntervalMs === reconcileIntervalMs)) {
 					return cached.code;
 				}
 
-				let code;
+				/**
+				 * The source file an import leads to, or null when Vite finds none.
+				 * @param {string} from
+				 * @param {string} [importer]
+				 */
+				const sourceOf = async (from, importer = filePath) => {
+					const found = await this.resolve(from, importer);
+					if (!found || found.external) return null;
+					const id = found.id.split('?')[0];
+					return id.startsWith(VIRTUAL_PREFIX) ? _resolveFile(liveDir, id.slice(VIRTUAL_PREFIX.length)) : id;
+				};
+
 				if (ssr) {
-					code = _generateSsrStubs(filePath, modulePath, dir);
-				} else {
-					code = _generateClientStubs(filePath, modulePath, dir, reconcileIntervalMs);
+					// The names can come from other files too, so this code is not cached.
+					if (isDev && from !== '' && from !== 'test') {
+						return _allExportNames(source, filePath, sourceOf).then(names => _generateSsrStubs(filePath, modulePath, dir, from, names));
+					}
+					const code = _generateSsrStubs(filePath, modulePath, dir, from);
+					_codeCache.set(cacheKey, { content: source, code, reconcileIntervalMs });
+					return code;
+				}
+				/** @param {Set<string>} [reported] */
+				const generate = (reported) => {
+					const code = _generateClientStubs(filePath, modulePath, dir, reconcileIntervalMs, reported);
 					const runeError = _runeSubpathError(code, modulePath, svelteVersion);
 					if (runeError) {
 						this.error(runeError);
 						return null;
 					}
-				}
-
-				_codeCache.set(cacheKey, { content: source, code, reconcileIntervalMs });
-				return code;
+					_codeCache.set(cacheKey, { content: source, code, reconcileIntervalMs });
+					return code;
+				};
+				// Only an export this file does not settle needs to ask Vite where
+				// its imports lead; every other module is generated right here.
+				const reporting = _reportUnreadExports(source, dir + '/' + modulePath, sourceOf);
+				return reporting ? reporting.then(generate) : generate();
 			}
 
 			return null;
@@ -613,9 +654,8 @@ export default function svelteRealtime(options) {
 			// exact same graph, so the handler and its registrations always share
 			// one instance - the first `npm run dev` behaves identically to every
 			// one after it. Production builds package the registry as its own
-			// SSR chunk (config() for Kit 2, buildStart() for Kit 3), so this
-			// dev-only seam never touches built output.
-			if (!isDev) return guarded;
+			// SSR chunk (config() for Kit 2, buildStart() for Kit 3), so a build
+			// only learns here when the init hook has ended.
 			// Only the server (SSR) graph loads hooks.ws; gating on ssr keeps
 			// the server-side registry import out of any client bundle even if
 			// a client module ever pulled the hooks file in.
@@ -630,6 +670,10 @@ export default function svelteRealtime(options) {
 			if (!inRoot) return guarded;
 			const hooksPath = inRoot.slice(rootNorm.endsWith('/') ? rootNorm.length : rootNorm.length + 1);
 			if (!/^src\/hooks\.ws\.(?:js|ts|mjs)$/.test(hooksPath)) return guarded;
+			if (!isDev) {
+				const held = _holdInit(guarded?.code ?? code, clean);
+				return held === null ? guarded : { code: held, map: null };
+			}
 			if (code.includes(REGISTRY_PUBLIC_ID)) return guarded;
 			return { code: `import '${REGISTRY_PUBLIC_ID}';\n` + (guarded?.code ?? code), map: null };
 		},
@@ -850,10 +894,10 @@ export default function svelteRealtime(options) {
 
 				// The legacy hook expects Vite's combined module even on Vite 6+.
 				const rel = relative(liveDir, file).replace(/\\/g, '/').replace(/\.[jt]s$/, '');
-				const mod = server.moduleGraph.getModuleById(VIRTUAL_PREFIX + rel);
-				if (mod) server.moduleGraph.invalidateModule(mod);
+				const mods = ['', ...SERVER_VARIANTS].map(variant => server.moduleGraph.getModuleById(VIRTUAL_PREFIX + rel + variant)).filter(Boolean);
+				for (const mod of mods) server.moduleGraph.invalidateModule(mod);
 				const client = server.environments?.client?.moduleGraph;
-				if (mod && (!client || client.getModuleById(VIRTUAL_PREFIX + rel))) return [mod];
+				if (mods.length > 0 && (!client || client.getModuleById(VIRTUAL_PREFIX + rel))) return mods;
 				// A browser that never imported the stub needs no update, unless a
 				// page imports the file itself: then Vite updates that module. Before
 				// Vite 6 one graph serves both sides, so there any importer besides
@@ -864,6 +908,30 @@ export default function svelteRealtime(options) {
 			});
 		}
 	};
+
+	/**
+	 * Name the live functions that a live file imports through `$live/...`.
+	 * They refuse every call there, also behind a wrapper such as
+	 * live.rateLimit(), so its callers would only see INTERNAL_ERROR.
+	 * @param {string} importer @param {string} specifier @param {string} file
+	 */
+	function warnLiveImport(importer, specifier, file) {
+		/** @type {string[]} */
+		let imported;
+		try {
+			const from = specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+			imported = _findInCode(new RegExp(`\\b(?:import|export)\\s*(?:\\w+\\s*,\\s*)?\\{([^}]*)\\}\\s*from\\s*['"]${from}['"]`, 'g'), _readCached(importer))
+				.filter(({ code }) => code).flatMap(({ text }) => text.slice(text.indexOf('{') + 1, text.indexOf('}')).split(',').map(name => name.trim().split(/\s+as\s+/)[0]));
+		} catch { return; }
+		const calls = _callNames(_liveSource(_readCached(file), dir + '/' + relative(liveDir, file).split(sep).join('/').replace(/\.[jt]s$/, '')).scan);
+		const names = calls.filter(name => imported.includes(name));
+		const key = 'live-import\0' + importer + '\0' + specifier + '\0' + names;
+		if (names.length === 0 || _warnedExports.has(key)) return;
+		_warnedExports.add(key);
+		const below = relative(resolve(importer, '..'), file).split(sep).join('/');
+		const path = below.startsWith('.') ? below : './' + below;
+		console.warn(`[svelte-realtime] ${relative(root, importer).split(sep).join('/')} imports ${names.map(name => `'${name}'`).join(', ')} from '${specifier}'. A live function refuses every call there, also behind a wrapper such as live.rateLimit(). Import it by its path: '${path}'. The _guard of that file does not run then.\n  See: https://svti.me/ssr`);
+	}
 
 	/**
 	 * Reload the server handlers for one write of a live file, unless an
@@ -895,7 +963,7 @@ export default function svelteRealtime(options) {
 			} else {
 				_fileCache.delete(file);
 				_codeCache.delete('client:' + file);
-				_codeCache.delete('ssr:' + file);
+				for (const variant of ['', ...SERVER_VARIANTS]) _codeCache.delete('ssr:' + variant.slice(1) + ':' + file);
 			}
 			if (source !== undefined) _fileCache.set(file, source);
 

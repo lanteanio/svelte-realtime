@@ -122,6 +122,11 @@ export const _webhooksOutboundRegister = function outbound(sources, config) {
 	if (config.urlMode !== undefined && config.urlMode !== 'strict' && config.urlMode !== 'allowlist' && config.urlMode !== 'off') {
 		throw new Error("[svelte-realtime] live.webhooks.outbound: urlMode must be 'strict', 'allowlist', or 'off'");
 	}
+	// The adapter refuses every URL while the prefix cannot be read. Say so at
+	// the start, also when `url` is a function that is first asked at an event.
+	if (config.urlMode !== 'off' && checkUrl('https://example.com/', { nat64Prefix: config.nat64Prefix }).reason === 'invalid-nat64-prefix') {
+		throw new Error("[svelte-realtime] live.webhooks.outbound: nat64Prefix must be an IPv6 address, a slash and one of 32, 40, 48, 56, 64, 96, such as '64:ff9b::/96'");
+	}
 	if (config.secret !== undefined && (typeof config.secret !== 'string' || config.secret.length === 0)) {
 		throw new Error('[svelte-realtime] live.webhooks.outbound: secret must be a non-empty string');
 	}

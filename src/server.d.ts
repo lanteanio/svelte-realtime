@@ -1336,7 +1336,7 @@ export interface StreamOptions<
 	 * @example
 	 * ```js
 	 * export const cursors = live.stream(
-	 *   (ctx, roomId) => `room:${roomId}:cursors`,
+	 *   (ctx, roomId) => `pointers:${roomId}`,
 	 *   loader,
 	 *   { merge: 'cursor', volatile: true }
 	 * );
@@ -2635,6 +2635,9 @@ export namespace live {
 
 	/**
 	 * Register a global middleware that runs before per-module guards for every RPC/stream call.
+	 * Call it in `src/hooks.ws.js` or a file that this one imports, where it is
+	 * in place before the first call.
+	 *
 	 * Middleware receives `(ctx, next)` - call `next()` to continue the chain and
 	 * return its result. Throw a LiveError, or return `{ ok: false, code, error }`,
 	 * to reject the call at once (a handler already started runs to its end).
@@ -2655,6 +2658,7 @@ export namespace live {
 	 *
 	 * @example
 	 * ```js
+	 * // src/hooks.ws.js
 	 * live.middleware(async (ctx, next) => {
 	 *   const start = Date.now();
 	 *   const result = await next();
@@ -3127,10 +3131,15 @@ export namespace live {
 	 * (the handler runs unguarded for that call). A key containing NUL
 	 * rejects with `VALIDATION` before the lock is acquired.
 	 *
-	 * Default lock is in-process. For multi-instance deployments, pass
+	 * Default lock is in-process and holds a key inside one worker thread.
+	 * For several workers or servers, pass
 	 * `lock: createDistributedLock(redis)` from
 	 * `svelte-adapter-uws-extensions/redis/lock` (or any object exposing
-	 * `withLock(key, fn)` matching the contract).
+	 * `withLock(key, fn)` matching the contract). With `CLUSTER_WORKERS`
+	 * above 1 the option is required: without it, calls that need the lock
+	 * reject with `UNAVAILABLE` and the handler does not run.
+	 * `lock: createLock()` from `svelte-adapter-uws/plugins/lock` keeps one
+	 * lock in each worker on purpose.
 	 *
 	 * Every acquisition provides `ctx.lockSignal`. It aborts if the lock
 	 * reports lease loss or its execution deadline expires. Read it once at
@@ -3445,7 +3454,7 @@ export namespace live {
 				rowsAffected: number;
 				surfaces: Record<string, number>;
 				at: number;
-			}) => void;
+			}) => void | Promise<void>;
 		}
 	): Promise<ForgetResult>;
 
@@ -4298,7 +4307,8 @@ export namespace live {
 	 * `live.stream({ classOfService })` auto-rejects new subscribes under
 	 * matching pressure with the `OVERLOADED` code.
 	 *
-	 * Pass `null` to clear (tests).
+	 * Call it in `src/hooks.ws.js` or a file that this one imports, where it is
+	 * in place before the first call. Pass `null` to clear (tests).
 	 *
 	 * Zero overhead when never called: `ctx.shed` returns `false` and
 	 * `classOfService` is a no-op.
@@ -4359,8 +4369,8 @@ export namespace live {
 	function breaker<T extends Function>(
 		options: {
 			breaker: ({ guard: () => void | (() => void); readonly isHealthy?: boolean } | { isOpen: () => boolean }) & {
-				success?: () => void;
-				failure?: (error: any) => void;
+				success?: () => void | Promise<void>;
+				failure?: (error: any) => void | Promise<void>;
 			};
 			name?: string;
 			fallback?: any;
@@ -4554,7 +4564,7 @@ export interface RoomConfig {
 	topic: (ctx: LiveContext, ...args: any[]) => string | ResolvedTopicName;
 	/** Function that returns initial data for the room. */
 	init: (ctx: LiveContext, ...args: any[]) => any;
-	/** Function that returns presence data for the connecting user. */
+	/** Synchronous function that returns presence data for the connecting user. */
 	presence?: (ctx: LiveContext) => any;
 	/** Enable cursor tracking. Pass `true` or `{ throttle: ms }`. */
 	cursors?: boolean | { throttle?: number };
@@ -4582,7 +4592,7 @@ export interface RoomConfig {
 	 * Per-room metadata for a lobby browser, resolved once when a room opens
 	 * (its first subscriber arrives). Providing it opts the room into
 	 * enumeration, so the generated `<export>.rooms()` lists the active rooms,
-	 * each `{ args, count, meta }`. Receives the room-identifying args. A throwing
+	 * each `{ args, count, meta }`. Receives the room-identifying args and must be synchronous. A throwing
 	 * `meta` never blocks the room (the room still appears, with empty meta).
 	 */
 	meta?: (...args: any[]) => any;
@@ -4758,7 +4768,7 @@ export interface MultiplayerConfig {
 	topic: (ctx: LiveContext, ...args: any[]) => string | ResolvedTopicName;
 	/** Initial data for the room's data stream. Defaults to an empty list. */
 	init?: (ctx: LiveContext, ...args: any[]) => any;
-	/** Presence payload for the connecting user. Drives the roster. */
+	/** Presence payload for the connecting user, returned synchronously. Drives the roster. */
 	presence?: (ctx: LiveContext) => any;
 	/** Enable cursor tracking. Pass `true` or `{ throttle: ms }`. */
 	cursors?: boolean | { throttle?: number };
@@ -5360,7 +5370,7 @@ export interface SmoothHitTestConfig {
 	teleportThreshold?: number;
 	/**
 	 * Optional latency observations when a render timestamp is available.
-	 * Missing echoes use only the capped interpolation delay and a throwing hook never affects the shot. Off by default.
+	 * Missing echoes use only the capped interpolation delay and a throwing or rejecting hook never affects the shot. Off by default.
 	 */
 	detectionHook?: (info: {
 		identity: string;
@@ -5371,7 +5381,7 @@ export interface SmoothHitTestConfig {
 		divergence: number;
 		/** No usable server timestamp was echoed for this sample. */
 		ackMissing: boolean;
-	}) => void;
+	}) => void | Promise<void>;
 	/**
 	 * Opt-in, off by default. A graded benefit-of-the-doubt for a defender that broke
 	 * line of sight to the shooter in flight: a candidate visible to the shooter at the
@@ -5802,7 +5812,7 @@ export interface OutboundWebhookConfig {
 	urlMode?: 'strict' | 'allowlist' | 'off';
 	/** Allowlisted hostnames when `urlMode: 'allowlist'`. */
 	allow?: string[];
-	/** Optional NAT64 prefix (e.g. `'64:ff9b::/96'`) forwarded to the adapter SSRF URL guard. */
+	/** Optional NAT64 prefix (e.g. `'64:ff9b::/96'`) forwarded to the adapter SSRF URL guard. A value it cannot read throws at the declaration. */
 	nat64Prefix?: string;
 	/**
 	 * Additional URL restriction, applied as a logical AND on top of the
@@ -6809,7 +6819,7 @@ export function resumeForgetJobs(opts?: {
 		rowsAffected: number;
 		surfaces: Record<string, number>;
 		at: number;
-	}) => void;
+	}) => void | Promise<void>;
 }): Promise<{
 	total: number;
 	completed: number;
@@ -7032,6 +7042,21 @@ export function __registerFlag(topic: string, initialValue?: any, options?: { sc
  * @internal
  */
 export function __registerRoomActions(basePath: string, loader: Function): void;
+
+/**
+ * Load a live module before the first call, because it sets something up for
+ * every call. Called by the Vite-generated registry module.
+ * @internal
+ */
+export function __registerSetup(path: string, loader: Function, middleware: boolean): void;
+
+/**
+ * Wrap the exported `init` hook, or an object that has it, so that live modules
+ * which load before the first call wait for its end. Called by the
+ * Vite-transformed `src/hooks.ws` file of a build.
+ * @internal
+ */
+export function __holdForInit<T>(hook: T): T;
 
 /**
  * Activate derived stream listeners after platform is available.
@@ -7877,7 +7902,10 @@ export interface RealtimeHooks {
  * ```js
  * import { realtime } from 'svelte-realtime/server';
  * export const { open, close, message, unsubscribe, init, shutdown } = realtime();
- * export function upgrade({ cookies }) { return validate(cookies); }
+ * export async function upgrade({ cookies }) {
+ *   const session = await validateSession(cookies.session_id);
+ *   return session ? { id: session.userId } : false;
+ * }
  * ```
  *
  * Cluster:
@@ -7891,7 +7919,10 @@ export interface RealtimeHooks {
  *   bus: createPubSubBus(redis),
  *   leader: createLeader(redis).isLeader,
  * });
- * export function upgrade({ cookies }) { return validate(cookies); }
+ * export async function upgrade({ cookies }) {
+ *   const session = await validateSession(cookies.session_id);
+ *   return session ? { id: session.userId } : false;
+ * }
  * ```
  *
  * The same handlers work in either mode. Return or await `init(ctx)` in

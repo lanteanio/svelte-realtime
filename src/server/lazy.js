@@ -4,12 +4,14 @@ import { _clearEarly, _hasEarly, _reloadEarly } from './early-events.js';
 import { _validSegmentRe } from './validate.js';
 import { setTimer, clearTimer, microtask } from '../shared/runtime.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
+import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { isNativeError } from 'node:util/types';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 // Seam: the register fns _resolveAllLazy dispatches to live in server.js (and
 // cron-engine for registerCron); injected at init.
-let __registerCron, __register, __registerDerived, __registerEffect, __registerWebhookOut, __registerAggregate, _deliverEarly;
+let __registerCron, __register, __registerDerived, __registerEffect, __registerWebhookOut, __registerAggregate, _deliverEarly, _refuseCalls;
 export function installLazy(seams) {
 	__registerCron = seams.registerCron;
 	__register = seams.register;
@@ -18,6 +20,7 @@ export function installLazy(seams) {
 	__registerWebhookOut = seams.registerWebhookOut;
 	__registerAggregate = seams.registerAggregate;
 	_deliverEarly = seams.deliverEarly;
+	_refuseCalls = seams.refuseCalls;
 }
 
 /** @type {Promise<void> | null} */
@@ -28,6 +31,81 @@ let _lazyResolved = false;
 export let _lazyGeneration = 0;
 /** @type {Map<any, Promise<any>> | null} Registrations of the active drain that are not done, with their modules. */
 let _activeQueue = null;
+
+/** How long live files that count for every call wait for the app's init hook, counted from the start. */
+const _INIT_HOLD_MS = 30_000;
+/** After this long the log says that calls wait for it. */
+const _INIT_NOTICE_MS = 5_000;
+/** Set while calls wait for init and the log has not said so. @type {any} */
+let _initNotice = null;
+/** Pending while the app's init hook has not ended. @type {Promise<void> | null} */
+let _initHold = null;
+/** What init itself calls must not wait for its end. */
+const _insideInit = new AsyncLocalStorage();
+
+/**
+ * Wrap what `init` is exported from in src/hooks.ws.js, the hook or an object
+ * that has it. The Vite plugin adds the call to builds.
+ *
+ * The server takes connections while init runs. A live file that loads before
+ * the first call may use at its top what init prepares, and Node keeps a failed
+ * import: one early call to any file would break it until the restart.
+ * @template T
+ * @param {T} hook
+ * @returns {T}
+ */
+export function __holdForInit(hook) {
+	const init = typeof hook === 'function' ? hook : /** @type {any} */ (hook)?.init;
+	if (typeof init !== 'function') return hook;
+	/** @type {() => void} */
+	let release;
+	const hold = _initHold = new Promise((/** @type {(value: void) => void} */ resolve) => { release = resolve; });
+	const timer = setTimer(end, _INIT_HOLD_MS);
+	timer?.unref?.();
+	function end() {
+		clearTimer(timer);
+		// A store that stays on would cost every later call of the process.
+		if (_initHold === hold) {
+			_initHold = null;
+			_insideInit.disable();
+			clearTimer(_initNotice);
+			_initNotice = null;
+		}
+		release();
+	}
+	/** @this {any} @param {any[]} args */
+	function heldInit(...args) {
+		try {
+			const running = _insideInit.run(true, () => init.apply(this, args));
+			Promise.resolve(running).then(end, end);
+			return running;
+		} catch (error) { end(); throw error; }
+	}
+	return /** @type {any} */ (typeof hook === 'function' ? heldInit : new Proxy(/** @type {any} */ (hook), {
+		get: (target, key) => key === 'init' ? heldInit : Reflect.get(target, key)
+	}));
+}
+
+function _reportInitWait() {
+	emitOperationalEvent({
+		source: 'svelte-realtime', dataClass: 'operational',
+		component: 'server.lazy', event: 'lazy.init.waiting', severity: 'warn',
+		message: 'Calls wait for the init hook in src/hooks.ws, for at most 30 seconds from the start, because a live file sets something up for every call. ' +
+			'If init requests a page or an endpoint of its own server, that request may wait for init too: make the request after init, without awaiting it there.',
+		attributes: {}
+	});
+}
+
+/**
+ * Run what init only starts and does not wait for, such as a poll, so that it
+ * waits for the end of init like a visitor.
+ * @template T
+ * @param {() => T} fn
+ * @returns {T}
+ */
+export function _afterInit(fn) {
+	return _initHold === null ? fn() : _insideInit.run(undefined, fn);
+}
 
 /** After this long a module that has not loaded is reported, and its events are no longer kept. */
 const _STALLED_MS = 60_000;
@@ -117,10 +195,13 @@ async function _loadLazy(item, active, generation) {
 	const { type, path, loader } = item;
 	const stalled = setTimer(() => {
 		if (generation !== _lazyGeneration) return;
-		emitRuntimeFailure({
+		// Nobody gets an answer meanwhile, so the line has to name the file.
+		emitOperationalEvent({
+			source: 'svelte-realtime', dataClass: 'application',
 			component: 'server.lazy', event: 'lazy.registration.stalled', severity: 'error',
-			message: 'A live module has not finished loading. What it declares stays inactive until it has.'
-		}, { path });
+			message: 'A live module has not finished loading. Every call waits for it, and what it declares stays inactive until it has.',
+			attributes: { path }
+		});
 		_releaseWatcher(item);
 	}, _STALLED_MS);
 	stalled.unref?.();
@@ -168,6 +249,19 @@ async function _loadLazy(item, active, generation) {
 		if (_lazyWatchers.has(item)) _deliverEarly(type, path);
 	} catch (err) {
 		if (generation !== _lazyGeneration) return;
+		if (item.middleware) {
+			_refuseCalls();
+			// The whole server is out of service until somebody fixes this one
+			// file, so the line has to name it and the reason.
+			emitOperationalEvent({
+				source: 'svelte-realtime', dataClass: 'application',
+				component: 'server.lazy', event: 'lazy.registration.failed', severity: 'error',
+				message: realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION,
+					' a live module that calls live.middleware(). Every call is refused, because its check is missing. If the module needs something your init hook prepares, a call loaded it before init had finished. Fix the module, or call live.middleware() in src/hooks.ws.js.'),
+				attributes: { path, error: diagnosticErrorMessage(err) }
+			});
+			return;
+		}
 		emitRuntimeFailure({
 			component: 'server.lazy', event: 'lazy.registration.failed', severity: 'error',
 			message: realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION, ' a live module.')
@@ -191,6 +285,14 @@ export async function _resolveAllLazy() {
 		if (_hmrReload !== null) return;
 	}
 	if (_lazyResolved) return;
+	if (_initHold !== null && !_insideInit.getStore() && _lazyQueue.some(item => item.type === 'setup')) {
+		if (_initNotice === null) {
+			_initNotice = setTimer(_reportInitWait, _INIT_NOTICE_MS);
+			_initNotice?.unref?.();
+		}
+		await _initHold;
+		return _resolveAllLazy();
+	}
 	if (_lazyInitPromise) {
 		await _lazyInitPromise;
 		if (!_isLazyResolved()) return _resolveAllLazy();
@@ -279,7 +381,7 @@ export function _loadForEvents() {
 	const done = () => {
 		if (generation === _lazyGeneration && (_hmrReload !== null || _lazyWatchers.size === 0)) _loadingForEvents = false;
 	};
-	_resolveAllLazy().then(done, done);
+	_afterInit(_resolveAllLazy).then(done, done);
 }
 
 /** Capture queued declarations and the uncommitted tail of an active drain. */

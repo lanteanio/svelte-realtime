@@ -138,10 +138,10 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Fix the call according to the message. Keep batches within the limit, pass JSON-encodable arrays as args, subscribe to streams, and avoid reserved topic prefixes. Do not resend the same request unchanged.'
 	}),
 	INVALID_TOPIC: Object.freeze({
-		cause: 'A ctx publish helper or `tenant.publish()` receives a topic that starts with \'__\', which is reserved for the framework, or a connection without a tenant publishes to a topic with the tenant prefix. A publish also refuses a topic that is not a string or that holds a quote, a backslash, a control character or an unpaired surrogate, because no frame can carry it.',
-		consequence: 'The publish throws an INVALID_TOPIC LiveError and nothing is broadcast.',
+		cause: 'A ctx publish helper or `tenant.publish()` receives a topic that starts with \'__\', which is reserved for the framework, or a connection without a tenant publishes to a topic with the tenant prefix. A publish also refuses a topic that is not a string or that holds a quote, a backslash, a control character or an unpaired surrogate, because no frame can carry it. A `live.room` or `live.multiplayer` refuses a room whose topic ends in `:presence`, `:owner`, `:cursors` or `:reactions`, because that topic is a stream of another room.',
+		consequence: 'The publish throws an INVALID_TOPIC LiveError and nothing is broadcast. A refused room answers its streams and actions with INVALID_TOPIC; nothing is subscribed and no action runs.',
 		automaticRecovery: 'None.',
-		nextAction: 'Rename the topic. When part of the name comes from a client, check that part before the publish, or catch the error in the handler. For an intentional cross-tenant publish, use `ctx.tenant(id).publish(...)`. Use `platform.publish(...)` only for deliberate system channels.'
+		nextAction: 'Rename the topic. When part of the name comes from a client, check that part before the publish, or catch the error in the handler. For an intentional cross-tenant publish, use `ctx.tenant(id).publish(...)`. Use `platform.publish(...)` only for deliberate system channels. For a room, put the id elsewhere in the topic, as in `board:<id>:room`.'
 	}),
 	INVALID_USER_ID: Object.freeze({
 		cause: '`ctx.signal(userId, ...)` received a value that is not a non-empty string of at most 256 characters, or that contains a control character, double quote or backslash.',
@@ -300,7 +300,7 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Sign the user in and reconnect so the connection carries an identity with `id`, `user_id` or `userId`. Check the guard and the auth wiring in the upgrade hook.'
 	}),
 	UNAVAILABLE: Object.freeze({
-		cause: 'The server is draining for graceful shutdown, a smooth owner lease expires while preparing a sync reply, a development reload changes the live handlers or their guards during a call, or a room enumeration snapshot exceeds its work, size, or authorization deadline.',
+		cause: 'The server is draining for graceful shutdown, a smooth owner lease expires while preparing a sync reply, a development reload changes the live handlers or their guards during a call, a live module that calls `live.middleware()` could not be loaded, or a room enumeration snapshot exceeds its work, size, or authorization deadline.',
 		consequence: 'The call gets an error reply (RpcError on the client), or a server-side direct call throws a LiveError unless a `fallback` is configured. A smooth sync does not return an expired owner basis. A call crossing a development reload does not execute a stale handler or return a stale result. A room snapshot is refused before it can return a partially authorized list.',
 		automaticRecovery: 'None for the rejected call. The client reconnects in the normal way once a draining server closes the socket; a smooth view retries its sync. A call refused during a development reload can be made again after the reload settles.',
 		nextAction: 'Retry against a healthy instance. For repeated smooth sync expiry, check coordinator latency and slow application callbacks. Pass a `fallback` for direct calls so pages render degraded during deploys. Retry a development call after its reload settles; use idempotent operations when a completed call lost its result.'
@@ -314,7 +314,7 @@ export const CODE_GUIDANCE = Object.freeze({
 	UPDATE_TOO_COMPLEX: Object.freeze({
 		cause: 'One client update changes so many separate places in long arrays of plain values that Yjs would copy more than 134,217,728 of them, for example deleting every other one of 20,000 numbers. `svelte-adapter-uws` releases after `0.6.0-next.99` have this limit.',
 		consequence: 'The authority refuses the update and leaves accepted state intact. RPC callers receive UPDATE_TOO_COMPLEX with `limit` and `actual` in `params`. A mounted writer receives the refusal in `lastRefusal`.',
-		automaticRecovery: 'The mounted writer discards the refused local replica and reloads accepted state so subsequent edits build on accepted clocks.',
+		automaticRecovery: 'The mounted writer discards the refused local replica and reloads accepted state so subsequent edits build on accepted clocks. If the update only arrived before its predecessor, the writer keeps its changes, syncs and sends them again.',
 		nextAction: 'Split such a change into several transactions while connected, or keep the records in a map keyed by id. Edits made while disconnected or before the first sync upload as one update, whatever their transactions.'
 	}),
 	UPDATE_TOO_LARGE: Object.freeze({
@@ -415,10 +415,16 @@ export const EVENT_GUIDANCE = Object.freeze({
 	'smooth.tick.callback-failed': registryGuidance(REALTIME_ERROR_IDS.SMOOTH_DRAIN),
 	'lazy.registration.failed': registryGuidance(REALTIME_ERROR_IDS.LAZY_REGISTRATION),
 	'reactive.chain.stopped': registryGuidance(REALTIME_ERROR_IDS.REACTIVE_CHAIN_STOPPED),
+	'lazy.init.waiting': Object.freeze({
+		cause: 'In a build, a call or a `.load()` has waited 5 seconds for the end of the `init` hook in `src/hooks.ws`. Live files with `piiRedact`, `live.middleware()`, `live.rateLimits()` or `live.admission()` load after it, because they may use what it prepares. `init` is slow, or it awaits a request to its own server, which waits for `init` in turn.',
+		consequence: 'Calls, streams and pages that use `.load()` get no answer meanwhile.',
+		automaticRecovery: 'They go on when `init` ends, at the latest 30 seconds after the start.',
+		nextAction: 'Do not await a request to the own server in `init`; start it there without `await` instead. Give slow connections in `init` a timeout.'
+	}),
 	'lazy.registration.stalled': Object.freeze({
 		cause: 'The import of a live module has not finished after 60 seconds, usually because of a top-level `await`.',
-		consequence: 'Its streams, effects, webhooks, aggregates and jobs are not active. Events published meanwhile are lost for them.',
-		automaticRecovery: 'The module becomes active if its import finishes later.',
+		consequence: 'Every call waits for it, up to 4 MiB of calls for a connection and 64 MiB for the worker. Further calls get `OVERLOADED`. Its streams, effects, webhooks, aggregates and jobs are not active, and events published meanwhile are lost for them. The `path` attribute names the file.',
+		automaticRecovery: 'The calls go on and the module becomes active if its import finishes later.',
 		nextAction: 'Find the top-level `await` that does not settle and give it a timeout, or move the work into a function.'
 	}),
 	'reactive.early-events.dropped': Object.freeze({
@@ -674,10 +680,10 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'Configure `realtime({ aggregateGenerationStore: store })` with the same namespace and backing store on every worker before aggregate use, as described in `docs/aggregate-generations.md`.'
 	}),
 	'deployment.capability.missing': Object.freeze({
-		cause: 'The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, shared-platform, push-topic-platform, crdt-plugin, crdt-document-budget, crdt-admission-store, smooth-plugin, smooth-command-drain, smooth-cluster-ownership or room-owner-workers.',
-		consequence: 'The operation returns its typed error (INTERNAL, UNAVAILABLE for clustered document validation without admissionStore, or VALIDATION for live.push({ topic }) without requestTopic; fire-and-forget live.notify({ topic }) resolves without delivering). With room-owner-workers no room has a host and ownerOnly actions answer FORBIDDEN. Requests with the same configuration fault share one operator report in this runtime.',
+		cause: 'The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, shared-platform, push-topic-platform, crdt-plugin, crdt-document-budget, crdt-admission-store, smooth-plugin, smooth-command-drain, smooth-cluster-ownership, room-owner-workers or lock-workers.',
+		consequence: 'The operation returns its typed error (INTERNAL, UNAVAILABLE for clustered document validation without admissionStore, or VALIDATION for live.push({ topic }) without requestTopic; fire-and-forget live.notify({ topic }) resolves without delivering). With room-owner-workers no room has a host and ownerOnly actions answer FORBIDDEN. With lock-workers, live.lock calls answer UNAVAILABLE. Requests with the same configuration fault share one operator report in this runtime.',
 		automaticRecovery: 'After fixing the configuration, retry the operation. Restart the server when changing an installed dependency or a cached authority factory.',
-		nextAction: 'Read the capability and version requirement in the message and update the named component, or initialize the server platform before publishing or pushing. For room-owner-workers, set platform.redis or run one I/O worker.'
+		nextAction: 'Read the capability and version requirement in the message and update the named component, or initialize the server platform before publishing or pushing. For room-owner-workers, set platform.redis or run one I/O worker. For lock-workers, pass the lock option as described in `docs/concurrency.md`, or run one worker.'
 	}),
 	'rpc.module.load-failed': Object.freeze({
 		cause: 'Loading the live module behind a called path threw, for example a syntax error saved in development or a module whose top level throws. A path whose handler is already loaded serves the call directly and never reaches this event.',
@@ -727,6 +733,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None on the server. The `onError` option, if set, receives the error. Retrying is up to the client.',
 		nextAction: 'Use the path, requestId and error to fix the bug. Throw a LiveError with a specific code for expected failures such as validation or missing records.'
 	}),
+	'middleware.registered.late': Object.freeze({
+		cause: 'A call loaded a live module for the first time, and `live.middleware()` ran while it loaded. The Vite plugin loads a live module that calls it before the first call, but it does not see the call in a file that a live module imports. Reported once per worker.',
+		consequence: 'All calls since the start ran without this middleware. When it is a login check, visitors without a session were served.',
+		automaticRecovery: 'The middleware runs for every call from now on.',
+		nextAction: 'Call `live.middleware()` in `src/hooks.ws.js`, or in a file that it imports.'
+	}),
 	'rpc.middleware.next-after-answer': Object.freeze({
 		cause: 'A middleware calls `next()` after the RPC already has an answer, for example from a timer or after returning its own envelope.',
 		consequence: 'The rest of the chain does not run: inner middleware, guard and handler are skipped for that late call, and that `next()` returns a rejected promise. The client keeps the answer it already got.',
@@ -738,6 +750,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		consequence: 'The call is refused with NOT_FOUND, or with FORBIDDEN or UNAUTHENTICATED under `maskNotFound`. Metrics record it under a bounded unknown label.',
 		automaticRecovery: 'None. The call is answered with the refusal and not retried.',
 		nextAction: 'Check that the client and server builds match and that the module exporting the function is registered. Look for typos in the path or a renamed export.'
+	}),
+	'rpc.path.wrong-kind': Object.freeze({
+		cause: 'A plain JSON call names an upload or a binary endpoint while `maskNotFound` is on. Emitted only in development.',
+		consequence: 'The handler does not run. The caller gets FORBIDDEN or UNAUTHENTICATED, as for an unknown path. With `maskNotFound: false` it gets INVALID_REQUEST with the reason instead.',
+		automaticRecovery: 'None. The call is answered with the refusal and not retried.',
+		nextAction: 'Call the endpoint through its generated client function. If that function is a plain call, declare `live.upload(...)` or `live.binary(...)` in the live module that exports it; the build warns about such an export.'
 	}),
 	'revocation.transport.subscribe-failed': Object.freeze({
 		cause: 'The cross-instance revocation transport passed to `configureRevocation({ transport })` or `realtime({ revocation: { transport } })` rejected its `subscribe()` promise.',
