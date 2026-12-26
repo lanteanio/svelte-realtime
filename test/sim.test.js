@@ -71,7 +71,7 @@ describe('runLiveSim', () => {
 		expect(r.invariantViolations.every((v) => v.category === 'live.stream-incomplete')).toBe(true);
 	});
 
-	it('drops stale rows by the stream rowVersion when checking completeness', async () => {
+	it.each([['numbers', 9, 10], ['text', '9', '10']])('drops stale rows by the stream rowVersion when checking completeness (%s)', async (_kind, older, newer) => {
 		const { live } = await import('../src/server.js');
 		const module = () => ({
 			rows: live.stream('rows', async () => [], { merge: 'crud', key: 'id', rowVersion: 'v' })
@@ -80,11 +80,11 @@ describe('runLiveSim', () => {
 			const c = api.connect({ userId: 'u0' });
 			c.subscribe('sim/rows');
 			await api.flush();
-			api.publish('rows', 'created', { id: 1, v: 2, name: 'new' });
-			api.publish('rows', 'updated', { id: 1, v: 1, name: 'old' });
-			api.publish('rows', 'deleted', { id: 1, v: 1 });
+			api.publish('rows', 'created', { id: 1, v: newer, name: 'new' });
+			api.publish('rows', 'updated', { id: 1, v: older, name: 'old' });
+			api.publish('rows', 'deleted', { id: 1, v: older });
 			await api.flush();
-			api.authoritative('rows', [{ id: 1, v: 2, name: 'new' }], { rowVersion: 'v' });
+			api.authoritative('rows', [{ id: 1, v: newer, name: 'new' }], { rowVersion: 'v' });
 		};
 		const r = await runLiveSim({ seed: 'row-version', module, scenario });
 		expect(r.metrics.authoritativeChecks).toBe(1);

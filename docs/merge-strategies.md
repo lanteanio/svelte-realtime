@@ -49,7 +49,7 @@ For ordered writes, have the publisher set a monotonic revision from a shared st
 | `deleted` | Ignore older deletes. Deleting a row also removes its version, so a late or repeated `created` can bring it back. If two servers or workers can write the row at the same moment, publish `updated` with a mark such as `deleted: true` and a higher version instead, and hide marked rows. |
 | Version absent or incomparable | Apply in arrival order. |
 
-Use numbers or fixed-width strings such as `'0009'` and `'0010'`. Strings compare character by character, so `'10'` sorts before `'9'`. Dropped events emit no value notification in Node or in a browser animation frame. Pending optimistic mutations settle as usual.
+Use a number, or a string that spells a whole number such as `'10'`. PostgreSQL drivers return a `BIGINT` column, `nextval()` and `COUNT()` as strings, and those work as they are, also next to a number. Other strings, such as ULIDs, ISO times or decimals, compare character by character and need a fixed width. So do digits that hold two values, such as a time followed by a counter. Dropped events emit no value notification in Node or in a browser animation frame. Pending optimistic mutations settle as usual.
 
 `seq` only advances the resume cursor. It keeps the highest sequence until the next subscribe answer sets it. If the socket drops before an earlier event arrives, the next resume skips it.
 
