@@ -24,7 +24,7 @@ import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from 
 import { state, registry, guards, cronRegistry, _pendingSubscribeHooks, _closedWs, _topicWsCounts } from './state.js';
 import { _getBus } from './bus.js';
 import { _ensureWrap, _relayUnwrapped, _armWireSubscribe, _prepareDynamicDerivedSources } from './reactive.js';
-import { reserveDerivedSources } from './watcher-sources.js';
+import { followPageTopic, reserveDerivedSources } from './watcher-sources.js';
 import { _endStreamAdmissions } from './stream-admission.js';
 import { _contextFailure, _getCtxHelpers, _buildCtx, _startCall, _endCall } from './ctx.js';
 import { _rateLimitConfig, _checkRegistryRateLimit } from './rate-limit.js';
@@ -2136,6 +2136,17 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	subscribedRef.isActive = _trackStreamSub(ws, topic, fn, ctx, msg.rpc);
 	subscribedRef.topic = topic;
 	subscribedRef.owner = subscribedRef.isActive.owner;
+
+	// Before the loader reads: what another worker publishes after that has to
+	// arrive here.
+	const following = typeof topic === 'string' ? followPageTopic(topic) : undefined;
+	if (following) {
+		try { await following; }
+		catch { throw new LiveError('UNAVAILABLE', 'Could not follow the topic on the bus'); }
+		if (_closedWs.has(ws)) return { id, ok: false, code: 'CONNECTION_CLOSED', error: 'WebSocket closed' };
+		if (!subscribedRef.isActive()) return { id, ok: false, code: 'FORBIDDEN', error: 'Access denied' };
+		if (subscribedRef.cancelled) throw _CALL_ANSWERED;
+	}
 
 	_assertRegistrationRevision(registrationRevision);
 	if (/** @type {any} */ (fn).__onSubscribe) {

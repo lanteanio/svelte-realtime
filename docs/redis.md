@@ -122,13 +122,65 @@ that only receives sends no commands, so its clients see no notice.
 
 The bus does not carry `live.revoke`. See [revocation on several servers](revoke.md#several-servers).
 
-## Watch topics on a sharded bus
+## Sharded bus
 
-With `redis/sharded-pubsub`, `realtime({ bus })` loads watcher declarations at
-startup and follows the sources of flags, effects, derived streams and
-aggregates. Each distinct source costs one subscription per worker even when
-no local socket follows it. A failure to follow these sources rejects startup.
-Manual `setBus` wiring leaves subscription management to the application.
+`createShardedBus` sends each topic over a Redis channel of its own, which pays
+off in a [Redis Cluster with many topics](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/main/docs/extensions/sharded-pubsub.md#when-to-use-which-bus).
+It takes the place of `createPubSubBus` and needs Redis 7:
+
+```js
+// src/hooks.ws.js
+import { realtime } from 'svelte-realtime/server';
+import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
+import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pubsub';
+
+export const { open, close, message, unsubscribe, init, shutdown } = realtime({
+  bus: createShardedBus(createRedisClient())
+});
+```
+
+A worker receives only the topics it follows. Realtime follows the topic of
+every stream and room that a page of this worker has open, and leaves it when
+the last page does, so export `unsubscribe` and `close`. The first page of a
+topic waits for the answer of Redis before its data is loaded. If Redis refuses
+the topic, the page gets `UNAVAILABLE` and the server logs
+[`reactive.source.follow-failed`](errors.md#diagnostic-reactive.source.follow-failed).
+This works with [manual wiring](#manual-wiring) too.
+
+### Topics that pages join without a stream
+
+If your own code calls `platform.subscribe(ws, topic)`, for example in `open`,
+add the hooks of the bus. They count for themselves, so a topic can also belong
+to a stream:
+
+<!-- doc-code: ambient names="realtime, bus" -->
+```js
+// src/hooks.ws.js
+const hooks = realtime({ bus, subscribe: bus.hooks.subscribe });
+export const { open, message, subscribe, init, shutdown } = hooks;
+
+export function unsubscribe(ws, topic, ctx) {
+  hooks.unsubscribe(ws, topic, ctx);
+  return bus.hooks.unsubscribe(ws, topic);
+}
+
+export function close(ws, ctx) {
+  hooks.close(ws, ctx);
+  return bus.hooks.close(ws);
+}
+```
+
+`bus.hooks.subscribe` allows every topic. If you have a `subscribe` check of your
+own, for example for [topics that a page subscribes to itself](0.6-upgrade.md#topics-that-a-page-subscribes-to-itself),
+call it only for the topics that the check allows.
+
+### Watchers
+
+`realtime({ bus })` loads watcher declarations at startup and follows the
+sources of flags, effects, derived streams and aggregates. Each distinct source
+costs one subscription per worker even when no page has it open. A failure to
+follow these sources rejects startup. With manual `setBus` wiring, call
+`bus.followBatch([...sources])` for them after `bus.activate(platform)`.
 
 An ordinary watcher runs on each worker that receives the event. With
 `leaderOnly`, every worker follows the static source so leadership can move.
@@ -142,10 +194,7 @@ open. If the bus refuses a source, the join fails with `UNAVAILABLE`. Choose
 static sources when a leader must compute even without a local view.
 See [outbound webhooks](outbound-webhooks.md) for webhook-only sources.
 
-For socket subscriptions use the bus's `subscribe` and `subscribeBatch` hooks to follow shard channels, and
-call both the Realtime and bus hooks on `unsubscribe` and `close`. Preserve
-the original subscription hooks when exporting them. If you have custom
-authorization, follow only topics your application has authorized.
+## One server without Redis
 
 Single-replica is the same file with no config:
 

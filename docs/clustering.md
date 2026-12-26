@@ -176,4 +176,4 @@ The relay between worker threads reaches open pages only. Server code on another
 | `live.derived()` with dynamic sources | Only events published on a worker that has a page with this view open | Every event |
 | [`live.aggregate()`](aggregates.md) | Each worker counts its own events and sends that count to all pages | Every worker counts every event |
 | [`live.effect()`](effects.md) | Once, on the worker that published. With `leaderOnly` only if that worker leads | Once per worker, or once with `leaderOnly` |
-| [`live.webhooks.outbound()`](outbound-webhooks.md) | Once, from the worker that published. With a leader only if that worker leads | Once per worker, or once with a leader. On a sharded bus only for topics that the worker follows |
+| [`live.webhooks.outbound()`](outbound-webhooks.md) | Once, from the worker that published. With a leader only if that worker leads | Once per worker, or once with a leader. On a [sharded bus](redis.md#sharded-bus) only for topics that the worker follows |
