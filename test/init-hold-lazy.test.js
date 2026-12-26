@@ -1,10 +1,11 @@
 // The server side of the wait: who waits, and when the wait ends.
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { __holdForInit, __registerSetup, __registerEffect, live, __register, _prepareHmr, configureAlarm, _activateDerived, _tickCron, __registerCron, _clearCron } from '../src/server.js';
+import { __holdForInit, __registerSetup, __registerStreamPolicy, __registerEffect, live, __register, _prepareHmr, configureAlarm, _activateDerived, _tickCron, __registerCron, _clearCron } from '../src/server.js';
 import { memoryAlarmStore } from './helpers/alarm-store.js';
 import { mockPlatform } from './helpers/mock-platform.js';
-import { _resolveAllLazy, _resetLazy } from '../src/server/lazy.js';
+import { _loadPolicies, _resolveAllLazy, _resetLazy } from '../src/server/lazy.js';
+import { _projectAndRedactOrDrop } from '../src/server/publish-helpers.js';
 
 let loaded;
 beforeEach(() => {
@@ -30,6 +31,30 @@ it('loads setup files after init, but at once for what init calls itself', async
 	__registerSetup('again', async () => { loaded++; return null; }, false);
 	await __holdForInit(async () => { await null; await _resolveAllLazy(); })();
 	expect(loaded).toBe(2);
+});
+
+it('loads a file with a stream policy when init asks for it, not for a visitor or a publish before', async () => {
+	const policy = vi.fn(async () => null);
+	__registerStreamPolicy(policy, true);
+	let ask, finish;
+	const running = __holdForInit(async () => {
+		await new Promise((done) => { ask = done; });
+		await _loadPolicies();
+		await new Promise((done) => { finish = done; });
+	})();
+	const call = _resolveAllLazy();
+	expect(() => _projectAndRedactOrDrop('rows', { id: 1 }, false)).toThrow('not loaded yet');
+	await vi.advanceTimersByTimeAsync(5000);
+	expect(policy).not.toHaveBeenCalled();
+	ask();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(policy).toHaveBeenCalledTimes(1);
+	expect(_projectAndRedactOrDrop('rows', { id: 1 }, false)).toEqual({ id: 1 });
+	expect(loaded).toBe(0);
+	finish();
+	await running;
+	await call;
+	expect(loaded).toBe(1);
 });
 
 it.each([
