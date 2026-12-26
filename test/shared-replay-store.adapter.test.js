@@ -38,6 +38,9 @@ afterEach(async () => {
 /** The buffer of the adapter, with the erasure of a durable store. */
 const store = (extra = { purgeUser: async () => 0 }) => Object.assign(createReplay({ size: 10 }), extra);
 
+/** The method that Realtime stores with: newer buffers answer the outcome from `publish` itself. */
+const watchStored = replay => vi.spyOn(replay, typeof replay.publishOutcome === 'function' ? 'publishOutcome' : 'publish');
+
 async function start({ replay, tenants = true, late = false, wrapped = false }) {
 	const hooks = realtime(tenants ? { tenant: user => user?.tenant ?? null } : {});
 	server = await createTestServer({ handler: {
@@ -110,7 +113,7 @@ it('refuses a publish to a shared stream and stores nothing, while tenant stream
 	__register('shared/post', live.public(ctx => { ctx.shared.publish('gallery', 'created', { id: 1 }); }));
 	__register('shared/batch', live.public(ctx => { ctx.shared.batch([{ topic: 'gallery', event: 'created', data: { id: 1 } }]); }));
 	const replay = store();
-	const stored = vi.spyOn(replay, 'publishOutcome');
+	const stored = watchStored(replay);
 	const call = await start({ replay, late: true });
 	expect(await call('own/read', [], true)).toMatchObject({ ok: true });
 	expect(await call('own/post')).toMatchObject({ ok: true });
@@ -134,7 +137,7 @@ it.each([
 	kinds.stream();
 	__register('shared/post', live.public(ctx => { ctx.shared.publish('gallery', 'created', { id: 1 }); }));
 	const replay = make();
-	const stored = vi.spyOn(replay, 'publishOutcome');
+	const stored = watchStored(replay);
 	const call = await start({ replay, tenants });
 	expect(await call('shared/read', [], true)).toMatchObject({ ok: true });
 	expect(await call('shared/post')).toMatchObject({ ok: true });
@@ -149,7 +152,7 @@ it('keeps the buffers that Realtime itself uses in shared rooms and flags', asyn
 	__register('shared/room/__data', live.public(room.__dataStream));
 	__register('shared/room/__owner', live.public(room.__ownerStream));
 	const replay = store();
-	const stored = vi.spyOn(replay, 'publishOutcome');
+	const stored = watchStored(replay);
 	const call = await start({ replay });
 	expect(await call('shared/flag', [], true)).toMatchObject({ ok: true });
 	expect(await call('shared/set')).toMatchObject({ ok: true });
