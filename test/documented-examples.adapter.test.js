@@ -243,6 +243,23 @@ it('answers a binary payload above maxSize and loses the connection only above t
 	expect(stored.size).toBe(1);
 });
 
+it('keeps finished todos finished for tabs of every version with the schema example', async () => {
+	const rows = [{ id: 1, text: 'Pay the rent', priority: 'high', completed: true }, { id: 2, text: 'Buy milk', priority: 'medium', completed: false }];
+	const run = async (all) => (await runExample(findExample('docs/schema-evolution.md', 'migrate:'), {}, { live, db: { todos: { all: async () => all } } })).todos;
+	__register('todos/now', live.public(await run(rows)));
+	__register('todos/old', live.public(await run([{ id: 1, text: 'Pay the rent', done: true }, { id: 2, text: 'Buy milk' }])));
+	const tab = await openTab(await start(), 'u1');
+	const { subscribeAt } = await import('../src/testing-client.js');
+	const options = { merge: 'crud', key: 'id' };
+	const now = tab.__stream('todos/now', options);
+	for (const store of [now, ...[1, 2, 3].map((schemaVersion) => subscribeAt(now, { schemaVersion }))]) {
+		const todos = tab.watch(store);
+		await expect.poll(() => todos.value).toEqual(rows);
+	}
+	const old = tab.watch(subscribeAt(tab.__stream('todos/old', options), { schemaVersion: 1 }));
+	await expect.poll(() => old.value).toEqual([{ ...rows[0], priority: 'medium' }, rows[1]]);
+});
+
 it('shows a new row once to the sender and to others with the optimistic examples', async () => {
 	const rows = [];
 	const insert = live.public(live(async (ctx, row) => {

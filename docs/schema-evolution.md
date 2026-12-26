@@ -1,6 +1,6 @@
 # Schema evolution
 
-Versioned streams with declarative migration functions. When you change a data shape, old clients receive migrated data automatically.
+Versioned streams with declarative migration functions. When a tab reports an older version of a stream, the server runs the functions on the rows of its answer.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const todos = live.stream('todos', async (ctx) => {
@@ -15,13 +15,22 @@ export const todos = live.stream('todos', async (ctx) => {
     // v2 -> v3: rename 'done' to 'completed'
     2: (item) => {
       const { done, ...rest } = item;
-      return { ...rest, completed: done ?? false };
+      return { ...rest, completed: item.completed ?? done ?? false };
     }
   }
 });
 ```
 
-The Vite plugin includes the stream version in the client stub. On reconnect, the client sends its version. If the server is ahead, migration functions chain in order (v1 -> v2 -> v3). If versions match, no migration runs.
+**The functions run on the rows that your loader returns today.** After a deploy these usually have the new shape already, and only the tab is old. So every function has to leave a new row as it is: `item.completed ?? done ?? false` keeps a finished todo finished, while `done ?? false` alone would show it as open.
+
+A tab that reconnects sends the version of its last answer. If the server is ahead, the functions chain in order (v1 -> v2 -> v3) over that one answer. If the versions match, or the tab sends none, no function runs. Live events and pages from `loadMore()` are not changed.
+
+## Rename, retype or remove a field
+
+The functions lead forward. The code in an open tab still reads `done` and does not know `completed`, so after a rename it shows every todo as open until somebody reloads the page. A new field with a default is no problem. For any other change do one of these:
+
+- Send both fields for one release, in the rows and in every event you publish. Then `migrate` has to keep `done` as well.
+- Raise `protocolVersion` in [`configure()` and `realtime()`](connection-hooks.md), and ask for a reload when `health` becomes `'outdated'`.
 
 ## Try a migration
 
@@ -57,4 +66,4 @@ const v1Messages = subscribeAt(messages('room-1'), { schemaVersion: 1 });
 
 The panel migrates the initial subscription response once. That gives you the same starting state a stale client sees after reconnecting in production. Each live event then merges into that state in the server's current format, with no further migration.
 
-Use `svelte-realtime/testing/client` to simulate an older client catching up after a long disconnect. Production clients negotiate their schema version automatically.
+Use `svelte-realtime/testing/client` to simulate an older client catching up after a long disconnect. Test with rows in the old and in the new shape.
