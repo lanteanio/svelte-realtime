@@ -168,11 +168,21 @@ function _initOf(hook) {
 	return typeof init === 'function' ? init : null;
 }
 
-/** @param {any} hook @param {Function} init */
+/**
+ * The same hooks with another init. The set can be frozen, like the one of a
+ * room, so it stays as it is, and a proxy may not answer another value for it.
+ * @param {any} hook @param {Function} init
+ */
 function _withInit(hook, init) {
-	return /** @type {any} */ (typeof hook === 'function' ? init : new Proxy(hook, {
-		get: (target, key) => key === 'init' ? init : Reflect.get(target, key)
-	}));
+	if (typeof hook === 'function') return init;
+	const copy = Object.create(hook, { init: { value: init, writable: true, configurable: true } });
+	for (const key of Reflect.ownKeys(hook)) {
+		Object.defineProperty(copy, key, {
+			value: key === 'init' ? init : hook[key],
+			enumerable: Object.prototype.propertyIsEnumerable.call(hook, key), writable: true, configurable: true
+		});
+	}
+	return copy;
 }
 
 /**
