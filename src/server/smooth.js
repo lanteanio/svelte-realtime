@@ -627,6 +627,7 @@ export function _purgeSmoothUser(tenantId, identity) {
 		count += _smoothCancelHeldSync(rec, targetKey);
 		if (rec.pendingJoins?.delete(targetKey)) count++;
 		if (rec.entityPhase && !rec.authority.get(targetKey)) _releasePhase(rec, targetKey);
+		if (!rec.authority?.get(targetKey)) rec.motion?.delete(targetKey);
 		// A live entity keeps its marker until it leaves, so its departure
 		// still reaches viewers that only know it from a snapshot.
 		if (rec.sleeping && !rec.authority?.get(targetKey) && rec.sleeping.delete(targetKey)) {
@@ -1048,6 +1049,11 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 			rearm: false,
 			pendingWire: new Map(),
 			pendingJoins: new Set(),
+			// Publication history per entity, and those whose stop the viewers
+			// have not been told yet (see _smoothNoteMotion).
+			motion: new Map(),
+			moving: [],
+			tickTime: 0,
 			noEcho: cfg.noEcho,
 			timer: null,
 			tickDue: 0,
@@ -4609,6 +4615,7 @@ function _smoothTick(rec, startedAt) {
 		return false;
 	}
 	const epoch = rec.ownerEpoch;
+	rec.tickTime = rec.tickDue;
 	if (cluster) _smoothRenew(rec, cluster);
 	const lagMs = startedAt - rec.tickDue;
 	if (rec.tickHealth !== null || lagMs >= rec.tickMs) _observeSmoothTick(rec, startedAt, lagMs);
@@ -4720,6 +4727,8 @@ function _unqueuePhase(rec, key, phase) {
 
 function _resetPhases(rec) {
 	rec.pendingWire.clear();
+	rec.motion.clear();
+	rec.moving.length = 0;
 	if (!rec.entityPhase) return;
 	rec.entityPhase.clear();
 	rec.phaseNext = 0;
@@ -4727,6 +4736,87 @@ function _resetPhases(rec) {
 		rec.phaseCounts.fill(0);
 		for (const bucket of rec.pendingBuckets) bucket.clear();
 	} else rec.pendingBuckets.clear();
+}
+
+/**
+ * A longer pause than this starts a new motion. Viewers do not extrapolate
+ * across such a gap (the default `snapGapMs`).
+ */
+const SMOOTH_PAUSE_MAX_MS = 500;
+
+/**
+ * Only changes are published, and a viewer cannot tell an entity that stopped
+ * from missing frames. So its last state goes out once more after two ticks
+ * without a change, or later when the entity pauses between its changes:
+ * commands can arrive less often than the room ticks. Times are tick deadlines,
+ * so a late tick does not look like a pause.
+ * @param {any} rec @param {any[]} updates the changes of this tick, with a sleep key only the published ones
+ */
+function _smoothNoteMotion(rec, updates) {
+	const { moving } = rec;
+	let changed = 0;
+	// Reading the records again costs less than looking up every mover.
+	if (!rec.sleeping) {
+		for (let i = 0; i < moving.length; i++) {
+			const m = moving[i];
+			if (m.entity.state === m.state) continue;
+			_smoothMoved(m, rec.tickTime, m.entity.state);
+			changed++;
+		}
+	}
+	if (changed === updates.length) return;
+	for (let i = 0; i < updates.length; i++) {
+		const u = updates[i];
+		let m = rec.motion.get(u.key);
+		if (m === undefined) {
+			// Nobody has seen it anywhere else.
+			if (u.joined) continue;
+			m = { key: u.key, entity: null, at: -Infinity, gap: 0, pause: 0, state: undefined, waiting: false };
+			rec.motion.set(u.key, m);
+		}
+		if (m.at !== rec.tickTime) _smoothMoved(m, rec.tickTime, u.state);
+		if (m.waiting) continue;
+		m.entity = rec.authority.get(u.key);
+		if (m.entity === undefined) continue;
+		m.waiting = true;
+		moving.push(m);
+	}
+}
+
+function _smoothMoved(m, now, state) {
+	const gap = now - m.at;
+	const paused = gap > SMOOTH_PAUSE_MAX_MS;
+	m.pause = paused ? SMOOTH_PAUSE_MAX_MS : Math.max(gap, m.gap);
+	m.gap = paused ? 0 : gap;
+	m.at = now;
+	m.state = state;
+}
+
+/**
+ * The entities that have come to rest, as updates that repeat their last
+ * state. Each one is returned once.
+ * @param {any} rec @returns {any[] | null}
+ */
+function _smoothRested(rec) {
+	const { moving, tickMs } = rec;
+	let rested = null;
+	let kept = 0;
+	for (let i = 0; i < moving.length; i++) {
+		const m = moving[i];
+		// Half a tick absorbs the rounding of a fractional tickMs.
+		if (rec.tickTime - m.at < Math.max(2 * tickMs, m.pause + tickMs) - tickMs / 2) {
+			moving[kept++] = m;
+			continue;
+		}
+		if (rec.authority.get(m.key) === m.entity) {
+			// The owner predicts it, so it counts as commanded.
+			(rested ??= []).push({ key: m.key, state: m.state, ws: m.entity.ws, commanded: true, rest: true });
+		} else if (rec.motion.get(m.key) === m) rec.motion.delete(m.key);
+		m.waiting = false;
+		m.entity = m.state = undefined;
+	}
+	moving.length = kept;
+	return rested;
 }
 
 function _clearSmoothSleepers(rec) {
@@ -4800,7 +4890,7 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 				// a departed joiner must not return, and a moved one must not rewind.
 				// Copy a borrowed array only when appending an announcement.
 				if (rec.world === null && updates === drained.updates) updates = updates.slice();
-				updates.push({ key, state: entity.state, ws: entity.ws, commanded: true });
+				updates.push({ key, state: entity.state, ws: entity.ws, commanded: true, joined: true });
 			}
 			rec.pendingJoins.clear();
 		}
@@ -4835,7 +4925,16 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 			});
 			if (cluster && !_smoothOwnerValid(rec, epoch)) return;
 		}
-		const final = (idle && !worldRun?.rearm) || (!wireUpdates.length && !rec.pendingWire.size);
+		const asleep = idle && !worldRun?.rearm;
+		const final = asleep || (!wireUpdates.length && !rec.pendingWire.size);
+		_smoothNoteMotion(rec, rec.sleeping ? wireUpdates : updates);
+		// With a lower broadcast rate the repeats share the frame of the next
+		// publication. Staggered rooms and idle ones have none to wait for.
+		if (rec.moving.length && (asleep || rec.entityPhase || rec.tickNo % rec.broadcastEvery === 0)) {
+			const rested = _smoothRested(rec);
+			// The drain may have lent the array.
+			if (rested !== null) wireUpdates = wireUpdates.length ? wireUpdates.concat(rested) : rested;
+		}
 		const wantInterest = rec.interest !== null && (wireUpdates.length > 0 ||
 			(rec.interestDirty && !rec.pendingWire.size) || (final && rec.interest.owed));
 		const catalog = (rec.lagComp !== null || wantInterest) ? rec.authority.catalog() : null;
@@ -4845,6 +4944,8 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 			for (let i = 0; i < wireUpdates.length; i++) {
 				const u = wireUpdates[i];
 				moved.set(u.key, { state: u.state, exclude: rec.noEcho && u.commanded ? u.key : undefined });
+				if (u.rest) rec.interest.rest(u.key, u.state);
+				else rec.interest.wake(u.key);
 			}
 		}
 		const relevancy = wantInterest
@@ -4897,7 +4998,11 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 				}
 				const relayExclude = rec.noEcho && u.commanded && _isSmoothSurrogate(u.ws) ? u.key : undefined;
 				if (typeof cluster.relayBroadcast === 'function') {
-					if (_smoothOwnerValid(rec, epoch)) cluster.relayBroadcast(rec.wireTopic, 'update', { key: u.key, data: u.state }, relayExclude, rec.eventSeq++, epoch);
+					if (_smoothOwnerValid(rec, epoch)) {
+						// An edge that filters per viewer has to know a repeat when it sees one.
+						const data = relevancy && u.rest ? { key: u.key, data: u.state, rest: true } : { key: u.key, data: u.state };
+						cluster.relayBroadcast(rec.wireTopic, 'update', data, relayExclude, rec.eventSeq++, epoch);
+					}
 				}
 			}
 		}
@@ -4987,9 +5092,10 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 	// stay owned). Single-instance keeps the original demand-armed behavior.
 	if (cluster) {
 		_armSmoothTick(rec);
-	} else if (!idle || (worldRun !== null && worldRun.rearm) || rec.interest?.owed) {
+	} else if (!idle || (worldRun !== null && worldRun.rearm) || rec.moving.length > 0 || rec.interest?.owed) {
 		// World mutation, a pending world injection, or the hook returning true
-		// (its explicit heartbeat) sustains the tick like drained motion does.
+		// (its explicit heartbeat) sustains the tick like drained motion does,
+		// and so does an entity whose stop has not been published yet.
 		_armSmoothTick(rec);
 	} else if (rec.lagComp !== null && t - rec.lagCompLastActive < rec.cfg.hitTest.maxRewindMs) {
 		// hitTest grace: keep recording the still board for one rewind window after
@@ -5519,6 +5625,7 @@ function _smoothForget(rec) {
  */
 function _smoothRelayRemove(rec, key) {
 	if (rec.entityPhase) _releasePhase(rec, key);
+	rec.motion.delete(key);
 	const rested = rec.sleeping?.get(key);
 	if (rested) rec.sleeping.delete(key);
 	rec.pendingAcks.delete(key);
@@ -5848,6 +5955,11 @@ function _ensureSmoothCluster(smooth) {
 						_smoothWakeOrChange(rec, data.key, data.data);
 						if (accepted !== rec.lastSeenEpoch) return;
 					}
+					// The owner repeats the last state of an entity that stopped. It is
+					// a new object here, so name the one it stands for.
+					const known = data.rest === true ? rec.shadow.get(data.key) : undefined;
+					if (known === undefined) rec.interest.wake(data.key);
+					else rec.interest.rest(data.key, known);
 					rec.shadow.set(data.key, data.data);
 					rec.pendingRelay.set(data.key, { state: data.data, exclude: excludeIdentity });
 					rec.shadowDirty = true;

@@ -314,6 +314,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- When the server changes an edit of a shared document as it accepts it, the page that made the edit gets the changed form too. It kept a state that nobody else had.
+- An entity of a `live.smooth()` room that stops in full motion no longer runs past its place on other screens. The server [says its last state once more](docs/smoothed-entities.md#prediction-and-delivery), also with `broadcastHz`, `stagger`, `interest` and on several servers. With `svelte-adapter-uws` later than `0.6.0-next.99` a room in which nobody moves is no longer reported as `stalled` either. `onTick` runs for up to about half a second after the last change.
 - Streams that a page opens together, and all of them after a reconnect, show their rows as soon as each is ready. They waited for the slowest loader, and above 1 MiB together none of them loaded or stayed live. Calls in a `batch()` settle one by one too. See [receiving answers](docs/batching.md#receiving-answers).
 - A stream whose rows a slow connection has no room for asks again. It ended in `TIMEOUT` after 30 seconds.
 - `rowVersion` orders whole numbers by value when they arrive as text, which is how PostgreSQL drivers return a `BIGINT` column. Open pages dropped most edits without a word, because `'1235'` counted as older than `'250'`. A page that is open needs a reload to get this. See [ordering writes](docs/merge-strategies.md#ordering-writes-to-one-row).

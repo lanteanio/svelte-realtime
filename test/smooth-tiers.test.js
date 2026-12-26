@@ -122,7 +122,7 @@ it.each([
 	['distance', { lod }, false],
 	['edge hotspot', { hotspot }, true],
 	['edge distance', { lod }, true]
-])('paces %s updates and flushes the last off-slot position once on idle', async (_, policy, edge) => {
+])('paces %s updates and flushes the last off-slot position on idle', async (_, policy, edge) => {
 	const { start, near, overflow, command, relay, frames } = room({ perViewer: true, ...policy }, edge);
 	await start();
 	for (let i = 1; i <= 5; i++) {
@@ -143,8 +143,10 @@ it.each([
 	if (edge) await tick();
 	expect(frames('overflow').at(-1)).toEqual({ x: 75, y: 0 });
 	await vi.advanceTimersByTimeAsync(200);
-	expect(frames('overflow')).toHaveLength(2);
-	expect(frames('near')).toHaveLength(5);
+	// The room says each last place once more. On the edge that takes a word from the owner.
+	const again = edge ? 0 : 1;
+	expect(frames('overflow')).toHaveLength(2 + again);
+	expect(frames('near')).toHaveLength(5 + again);
 });
 
 it('waits a publication interval before declaring the edge quiet at a reduced broadcast rate', async () => {

@@ -191,6 +191,7 @@ The browser's own undo knows nothing of the edits of others. After one of them i
 - **Sync on connect.** The replica doubles as the offline queue. Whenever a connection opens, the client sends a compact state vector. It downloads missing changes and uploads edits the server lacks.
 
   Repeating the exchange is safe. Overlapping changes merge once. If a frame goes missing, for example under backpressure, a dependency gap triggers the same exchange.
+- **An edit the server changed comes back.** The server can accept an edit in another form than the page sent, for example together with an earlier one that was waiting for it. The page then gets the accepted form as everybody else does. An edit that is accepted as it is goes to the others only.
 
 ### Large uploads
 

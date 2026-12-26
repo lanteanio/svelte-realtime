@@ -176,7 +176,8 @@ describe('a throwing smooth callback inside the authoritative tick', () => {
 		expect(room.record().authority.get(failing.you).queue).toEqual([]);
 
 		// After a quiet minute the backoff starts over and a valid command applies.
-		tick(); // the other entity comes to rest and the room stops ticking
+		// The other entity comes to rest, its place goes out once more and the room stops ticking.
+		for (let i = 0; i < 3; i++) tick();
 		expect(ticks.size).toBe(0);
 		mono += 60_000;
 		await room.command(failing, [{ id: 500, cmd: { dx: 7 } }]);

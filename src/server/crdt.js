@@ -787,8 +787,9 @@ function _docWireCodec(codec) {
 	};
 }
 
-/** @param {Uint8Array} a @param {Uint8Array} b */
+/** @param {Uint8Array | number[]} a @param {Uint8Array | number[]} b */
 function _sameBytes(a, b) {
+	if (a === b) return true;
 	if (a.length !== b.length) return false;
 	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
 	return true;
@@ -1431,6 +1432,7 @@ export function _crdtRegister(kind, config) {
 				admissions: new Map(),
 				syncSnapshots: new Set(),
 				broadcast: _publishUpdate,
+				sameBytes: _sameBytes,
 				merge: _mergeAndFanOut,
 				announce: _announceCommit,
 				retire: _retireDoc,
@@ -2143,7 +2145,9 @@ export function _crdtRegister(kind, config) {
 			rec.platform = ctx.platform;
 			rec.caps = getPlatformCapabilities(_platformSource(ctx));
 		}
-		_publishUpdate(rec, name, out, ctx.ws);
+		// The authority can change an update, for example to include edits that
+		// waited for it. The sender does not have those either.
+		_publishUpdate(rec, name, out, _sameBytes(out, bytes) ? ctx.ws : undefined);
 		// Clustered: relay the applied bytes so every other instance's replica
 		// converges and its local subscribers see the edit. Only client-
 		// originated updates relay (the inbound relay handler never re-relays),

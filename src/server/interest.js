@@ -241,6 +241,10 @@ export function createInterestState(interest, isObserver) {
 	/** @type {Map<string, number>} entity key -> catalog index, for own-center lookup */
 	const indexByKey = new Map();
 	let rebuildKeys = false;
+	/** @type {Map<string, { was: any }>} entities at rest whose viewers have to be told, with the state that is repeated */
+	const resting = new Map();
+	/** @type {Array<{ was: any } | undefined>} the entry of `resting` per catalog index */
+	const rests = [];
 
 	function clearCatalog() {
 		indexByKey.clear();
@@ -533,6 +537,10 @@ export function createInterestState(interest, isObserver) {
 	 * still on the shooter's screen and stays hittable; one never delivered never
 	 * entered the membership at all.
 	 *
+	 * An entity passed to `rest` is delivered once more, unchanged, to every
+	 * viewer who has its last state. A viewer who gets that state only in this
+	 * pass is told in the next one.
+	 *
 	 * @param {Array<{ key: string, state: any }>} catalog the authority catalog
 	 * @param {Iterable<string>} subscribers the local subscriber identities
 	 * @param {number} tick a monotonic integer tick counter (drives the LOD cadence)
@@ -557,6 +565,13 @@ export function createInterestState(interest, isObserver) {
 			hasPos = new Uint8Array(next);
 		}
 		if (sleeping) versions.length = n;
+		// Entities that came to rest. One stays listed until every viewer who
+		// has its last state was told that it is the last one.
+		const settling = resting.size > 0;
+		if (settling) {
+			for (let i = 0; i < n; i++) rests[i] = resting.get(catalog[i].key);
+			resting.clear();
+		}
 
 		// 1. Resolve every entity's position once; collect the always-visible ones.
 		alwaysVisible.length = 0;
@@ -675,7 +690,7 @@ export function createInterestState(interest, isObserver) {
 				const state = asleep || catalog[idx].state;
 				let prev = lodForS.get(key);
 				if (prev === undefined) {
-					prev = { band: -1, sent: undefined, visit: mark };
+					prev = { band: -1, sent: undefined, visit: mark, told: false };
 					lodForS.set(key, prev);
 				} else if (prev.visit !== mark) {
 					prev.visit = mark;
@@ -683,13 +698,19 @@ export function createInterestState(interest, isObserver) {
 				}
 				const prevSent = prev.sent;
 				const changed = state !== prevSent;
+				const rest = settling ? rests[idx] : undefined;
+				// On a relaying server the repeat is a new object, so it counts for
+				// the viewers who have the state it stands for.
+				const repeat = rest !== undefined && !prev.told && (!changed || prevSent === rest.was);
 				if (!positioned || wholeBoard) {
 					// Always-visible, or any entity for an uncentered subscriber: band 0,
 					// delivered on every change (no distance throttle).
 					prev.band = 0;
-					if (changed) {
+					if (changed || repeat) {
 						relevant.add(key);
 						prev.sent = state;
+						prev.told = repeat;
+						if (rest !== undefined && !repeat) resting.set(key, rest);
 					}
 					continue;
 				}
@@ -699,7 +720,7 @@ export function createInterestState(interest, isObserver) {
 				const prevBand = prev.band;
 				const band = bandFor(bands, d2, prevBand);
 				prev.band = band;
-				if (!changed && !rankHotspot) continue;
+				if (!changed && !repeat && !rankHotspot) continue;
 				const distant = rankHotspot && !asleep && key !== identity && (!nearest.has(idx) || (omitExtra && idx === extra));
 				const rate = distant ? Math.max(bands.rate[band], hotspot.rate) : bands.rate[band];
 				// Keep a peer's overflow slot across movement. Recomputing it from
@@ -711,11 +732,13 @@ export function createInterestState(interest, isObserver) {
 				// the entity's id-staggered slot within the band's period. An entity is
 				// delivered only when the cadence allows AND its state actually changed,
 				// so a stationary in-range entity is never re-sent.
-				const cadence = flush || asleep || (sleeping && sleepMarkers.has(prevSent)) || prevBand < 0 || band !== prevBand || rate <= 1 || tick % rate === phase % rate;
+				const cadence = flush || asleep || rest !== undefined || (sleeping && sleepMarkers.has(prevSent)) || prevBand < 0 || band !== prevBand || rate <= 1 || tick % rate === phase % rate;
 				if (distant) prev.phase = phase;
 				if (changed && !cadence) owed = true;
-				if (changed && cadence) {
+				if ((changed || repeat) && cadence) {
 					prev.sent = state;
+					prev.told = repeat;
+					if (rest !== undefined && !repeat) resting.set(key, rest);
 					relevant.add(key);
 					// The delivery pass omits commanded self echoes and own
 					// catch-up copies. Only charge an actual self delivery.
@@ -752,6 +775,9 @@ export function createInterestState(interest, isObserver) {
 						if (record === undefined) continue;
 						record.band = duePrevBand[j];
 						record.sent = duePrevSent[j];
+						record.told = false;
+						const at = settling ? indexByKey.get(key) : undefined;
+						if (at !== undefined && rests[at] !== undefined) resting.set(key, rests[at]);
 					}
 				}
 			}
@@ -792,6 +818,8 @@ export function createInterestState(interest, isObserver) {
 		for (const id of lod.keys()) if (!relevancy.has(id)) lod.delete(id);
 		for (const id of sendCadence.keys()) if (!relevancy.has(id)) sendCadence.delete(id);
 
+		if (settling) rests.length = 0;
+
 		// Keep the index + positions queryable between ticks for the lag-comp candidate
 		// broadphase (candidatesAt) - a shot resolves against this last-tick snapshot. The
 		// next compute's buildSoA() (or the else-branch release above) frees the retained
@@ -808,7 +836,14 @@ export function createInterestState(interest, isObserver) {
 		releaseSubscriber,
 		purgeIdentity,
 		compute,
-		get owed() { return owed; },
+		get owed() { return owed || resting.size > 0; },
+		/**
+		 * An entity came to rest: the next pass tells the viewers so.
+		 * @param {string} key @param {any} was the state they have, which is said once more
+		 */
+		rest(key, was) { resting.set(key, { was }); },
+		/** The entity moves on. @param {string} key */
+		wake(key) { if (resting.size > 0) resting.delete(key); },
 		/**
 		 * Forget what every subscriber was sent about an entity that was removed
 		 * for everyone. If it comes back with the same state object, it is new to them.
@@ -816,6 +851,7 @@ export function createInterestState(interest, isObserver) {
 		 */
 		forgetEntity(key) {
 			for (const sent of lod.values()) sent.delete(key);
+			resting.delete(key);
 		},
 		/**
 		 * Entity keys that left `identity`'s area of interest on the most recent
@@ -988,6 +1024,7 @@ export function createInterestState(interest, isObserver) {
 		/** Forget delivered state after a handoff while preserving subscriber centers. */
 		invalidateDelivery() {
 			owed = false;
+			resting.clear();
 			lod.clear();
 			sendCadence.clear();
 			last = new Map();
@@ -997,6 +1034,7 @@ export function createInterestState(interest, isObserver) {
 		/** Drop every center, band record, cadence, and the spatial scratch (topic teardown). */
 		reset() {
 			owed = false;
+			resting.clear();
 			centers.clear();
 			passCenters.clear();
 			exits.clear();
