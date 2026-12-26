@@ -118,8 +118,8 @@ describe('a row published on the platform itself', () => {
 		expect(row).toEqual({ id: '1', passwordHash: 'raw' });
 	});
 
-	it('refuses an async transform like publish() does', async () => {
-		__register('projection/late', live.stream('late', () => [], { transform: async row => row }));
+	it('refuses a transform that returns a promise like publish() does', async () => {
+		__register('projection/late', live.stream('late', () => [], { transform: row => Promise.resolve(row) }));
 		declare();
 		const { platform } = await start();
 		expect(() => platform.publish('late', 'updated', raw())).toThrow('synchronous');
