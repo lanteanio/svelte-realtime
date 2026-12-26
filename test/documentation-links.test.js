@@ -56,6 +56,9 @@ describe('documentation link gates', () => {
 		expect((await check('bad')).kind).toBe('http-error');
 		expect(looksLikeSoft404('<h1>Guide to HTTP 404 responses</h1>')).toBe(false);
 	});
+	it('names a page behind a rate limit without failing', async () => {
+		expect(await crawlUrl('https://example.com/busy', { fetchImpl: async () => new Response('', { status: 429 }) })).toMatchObject({ ok: true, kind: 'rate-limited' });
+	});
 	it('accepts a GitHub sign-in wall only in front of a public repository', async () => {
 		const signIn = (url) => new Response(null, { status: 302, headers: { location: 'https://github.com/login?return_to=' + encodeURIComponent(url) } });
 		const fetchImpl = async (url) => {
