@@ -48,5 +48,5 @@ export async function openTab(server, user, org = 'o1') {
 		cleanups.push(store.subscribe((value) => { seen.value = value; }));
 		return seen;
 	};
-	return { ...client, watch };
+	return { ...client, watch, disconnect: () => connection.close() };
 }

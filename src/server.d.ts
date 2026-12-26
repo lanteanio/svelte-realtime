@@ -105,7 +105,8 @@ export interface SharedRandom {
  * Create a reseedable deterministic generator (re-exported from the adapter's
  * smooth plugin). Reseed from a stable id - a command id, an entity id, a world
  * seed - to get the identical draw sequence on the server, the client, and every
- * replay. The same generator `live.smooth`'s `apply` receives as `ctx.rng`.
+ * replay. The same generator `live.smooth`'s `apply` receives as `ctx.rng`. Who
+ * knows the seed knows every number, so it is not for draws of value.
  */
 export function createSharedRandom(seed?: number): SharedRandom;
 
@@ -4964,7 +4965,9 @@ export interface SmoothConfig {
 	 * The shared simulation step: pure `(state, command, ctx) -> state`.
 	 * Reconciliation replays commands, so one-shot side effects must guard on
 	 * `ctx.firstTime`, and randomness must come from `ctx.rng` (reseeded per
-	 * command id - identical on prediction, replay, and the server).
+	 * command id - identical on prediction, replay, and the server). The page
+	 * knows these numbers before it sends a command, and a changed page can pick
+	 * them. Draw what has value on the server, for example in `onTick`.
 	 * `ctx.key` names the entity whose command is being applied - the
 	 * attribution handle for authoritative side effects (who fired the shot);
 	 * the same value on the authority and on the owner's own prediction (null

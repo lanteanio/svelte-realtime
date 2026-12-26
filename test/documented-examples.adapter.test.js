@@ -2,12 +2,13 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
+import * as smooth from 'svelte-adapter-uws/plugins/smooth';
 import * as serverExports from '../src/server.js';
 import { _generateClientStubs } from '../src/vite/codegen-client.js';
 import { findExample, runExample } from './helpers/doc-example.js';
 import { cleanups, openTab, start, stopAll } from './helpers/example-app.js';
 
-const { __register, __registerAggregate, __registerEffect, live, onError, publish } = serverExports;
+const { __register, __registerAggregate, __registerEffect, _resetSmooth, _setSmoothRuntime, live, onError, publish } = serverExports;
 const modules = { 'svelte-realtime/server': serverExports };
 afterEach(stopAll);
 
@@ -379,6 +380,51 @@ it('undoes in one tab with the history and for everyone with the live functions 
 	const list = late.watch(late.__stream('todos/todos', { merge: 'crud', key: 'id' }));
 	await expect.poll(() => list.value).toEqual([{ id: 1, text: 'One' }]);
 	await expect((await openTab(server, '')).__rpc('todos/removeTodo')(1)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+});
+
+it('draws dice on the server, whatever id and command the page picks', async () => {
+	const { apply } = await runExample(findExample('docs/smoothed-entities.md', 'cmd?.roll'));
+	const draws = [];
+	const { table } = await runExample(findExample('docs/smoothed-entities.md', 'randomInt(1, 7)'), {
+		...modules,
+		'$lib/dice.js': { apply },
+		// Every draw of the test differs from the one before.
+		'node:crypto': { randomInt: () => { draws.push(draws.length % 6 + 1); return draws.at(-1); } }
+	});
+	__register('table/table/__smooth/sync', table.__smoothSync);
+	__register('table/table/__smooth/command', table.__smoothCommand);
+	_setSmoothRuntime(smooth);
+	cleanups.push(() => { _resetSmooth(); _setSmoothRuntime(null); });
+	const server = await start();
+	const join = async (user) => {
+		const tab = await openTab(server, user);
+		const room = () => tab.__rpc('table/table/__smooth/sync')();
+		const own = async () => {
+			const { you, states } = await room();
+			return states.find(({ key }) => key === you).state;
+		};
+		// All send the same id and ask for a six.
+		const roll = (id) => tab.__rpc('table/table/__smooth/command').fireAndForget([{ id, cmd: { roll: true, die: 6 } }]);
+		return { room, own, roll, tab };
+	};
+	const players = [];
+	for (const user of ['u1', 'u2', 'u3', 'u4']) {
+		const player = await join(user);
+		expect(await player.own()).toEqual({ die: 0 });
+		player.roll(47);
+		await expect.poll(player.own).toEqual({ die: players.length + 1 });
+		players.push(player);
+	}
+	players[0].roll(48);
+	players[0].roll(63);
+	await new Promise((resolve) => setTimeout(resolve, 200));
+	expect(await players[0].own()).toEqual({ die: 1 });
+	expect(draws).toEqual([1, 2, 3, 4]);
+
+	// A connection that closes ends the entity. The user finds the number again.
+	players[1].tab.disconnect();
+	await expect.poll(async () => (await players[0].room()).states.length).toBe(3);
+	expect(await (await join('u2')).own()).toEqual({ die: 2 });
 });
 
 it('keeps new rows of other users away with a topic per user, not with pipe.filter', async () => {

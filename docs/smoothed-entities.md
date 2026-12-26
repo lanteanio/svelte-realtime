@@ -139,7 +139,7 @@ Choose one mode per view. The default push mode schedules frames for you and exp
     }
   });
   ```
-- **Side effects in `apply` must guard on `ctx.firstTime`** - reconciliation replays commands, and the flag is true only on a command's first application. Randomness inside `apply` must come from `ctx.rng` (reseeded per command id, identical on prediction, replay, and the server); `Math.random()` there is the documented mistake that turns every random command into a misprediction.
+- **Side effects in `apply` must guard on `ctx.firstTime`** - reconciliation replays commands, and the flag is true only on a command's first application. Randomness inside `apply` must come from `ctx.rng` (reseeded per command id, identical on prediction, replay, and the server); `Math.random()` there is the documented mistake that turns every random command into a misprediction. The page knows the numbers of `ctx.rng` before it sends a command, and a changed page can pick them. Use them for what a player may choose, such as spread or sparks, and [draw everything of value on the server](#draw-dice-and-loot-on-the-server).
 
   `ctx.key` names the entity whose command is being applied - the attribution handle for authoritative side effects (who fired the shot, whose action to log): the server sets it for every application, and the owner's own prediction reports the same key (null until the first sync reply announces the identity).
 - **One-shot events.** Use `ctx.emitEvent(type, data, opts?)` inside `apply` for a muzzle flash, hit or pickup. Listen with `const off = view.onEvent((e) => { if (e.type === 'shot') flash(e.data); })`.
@@ -497,6 +497,44 @@ Server entities appear as remote peers to every client, participate in hit tests
 Everything composes downstream unchanged - interest culls NPCs like players, cells mode routes their updates to cell topics, `hitTest` rewinds them.
 
 An NPC that shoots needs no lag compensation (server aim has zero latency): resolve its attack in `onTick` and `applyTo` the victim.
+
+### Draw dice and loot on the server
+
+The command only asks for a roll. The server draws the number in `onTick`, after the commands of the tick, and keeps it.
+
+```js
+// src/lib/dice.js - imported by the page as well
+export const apply = (state, cmd) => cmd?.roll && state.die === 0 ? { ...state, die: -1 } : state;
+```
+
+```js
+// src/live/table.js
+import { randomInt } from 'node:crypto';
+import { live } from 'svelte-realtime/server';
+import { apply } from '$lib/dice.js';
+
+const MAX_ROLLED = 10000;
+const rolled = new Map();
+
+export const table = live.smooth({
+  topic: 'table',
+  apply,
+  initial: (key) => ({ die: rolled.get(key) ?? 0 }),
+  onTick(world) {
+    for (const { key, state } of world.catalog()) {
+      if (state.die !== -1) continue;
+      const die = randomInt(1, 7);
+      rolled.set(key, die);
+      if (rolled.size > MAX_ROLLED) rolled.delete(rolled.keys().next().value);
+      world.set(key, { ...state, die });
+    }
+  }
+});
+```
+
+- An entity starts from `initial` again when its connection closes. Without the `Map`, reconnecting would give a new roll. A guest gets a new key with every connection, so a result that has to stay needs a signed-in user.
+- The `Map` lives in one process. Draw in a `live()` function and store the result in your database if it has to survive a restart or a move of the room to another server.
+- The page chooses the whole command, not only its id. `apply` cannot tell a command of the page from one that the server sends with `applyTo`: with `{ type: 'damage', amount: 25 }` as in [hit detection](#hit-detection), a changed page can send `amount: -900` and heal itself. Throw in [`wire.command.unpack`](#compact-wire-views) for commands that only the server may send. The server then drops them, and its own `applyTo` still works.
 
 ## Tick scheduling
 
