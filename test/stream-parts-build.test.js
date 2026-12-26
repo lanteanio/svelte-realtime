@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import vm from 'node:vm';
+import { writable } from 'svelte/store';
 import { rolldown } from 'rolldown';
 import { rollup } from 'rollup';
 import { build } from 'vite';
@@ -106,39 +107,82 @@ describe('a page of a live file whose live has other defaults', () => {
 describe('a server with options the page was built without', () => {
 	afterEach(() => { vi.doUnmock('svelte-adapter-uws/client'); vi.restoreAllMocks(); vi.resetModules(); });
 
-	it.each([
-		['another merge kind', { merge: 'latest' }, 'the merge kind latest'],
-		['a merge kind named like a member of every object', { merge: 'constructor' }, 'the merge kind constructor'],
-		['a numbered snapshot', { merge: 'crud', seq: 4, epoch: 7 }, 'numbered events'],
-		['a replayed answer', { merge: 'crud', replay: true, seq: 4 }, 'numbered events'],
-		["the application's own numbers", { merge: 'crud', applicationSeq: true, seq: null }, 'numbered events'],
-		['the options the page knows', { merge: 'crud', seq: 4 }, null]
-	])('says so and shows no rows: %s', async (_name, answer, missing) => {
+	/** A page with rows and no numbers, on a server that answers each request with `answer(request)`. */
+	async function page(/** @type {(request: any) => any} */ answer) {
 		vi.resetModules();
-		const listeners = new Map();
-		const constant = (/** @type {any} */ value) => ({ subscribe(/** @type {any} */ fn) { fn(value); return () => {}; } });
+		const status = writable('open'), listeners = new Map(), requests = /** @type {any[]} */ ([]);
+		const emit = (/** @type {string} */ topic, /** @type {any} */ frame) => { for (const fn of [...listeners.get(topic) ?? []]) fn({ topic, ...frame }); };
 		const send = (/** @type {any} */ frame) => {
-			if (frame.stream) queueMicrotask(() => { for (const fn of listeners.get('__rpc') ?? []) fn({ topic: '__rpc', event: frame.id, data: { ok: true, data: [{ id: 1 }], topic: 'rows', key: 'id', ...answer } }); });
+			if (!frame.stream) return true;
+			requests.push(frame);
+			queueMicrotask(() => emit('__rpc', { event: frame.id, data: { ok: true, topic: 'rows', merge: 'crud', key: 'id', ...answer(frame) } }));
 			return true;
 		};
 		const connection = {
-			status: constant('open'), failure: constant(null), denials: constant(null), revoked: constant(null), send, sendQueued: send, onRequest: () => () => {}, bufferedAmount: 0,
+			status, failure: writable(null), denials: writable(null), revoked: writable(null), send, sendQueued: send, onRequest: () => () => {}, bufferedAmount: 0,
 			on: (/** @type {string} */ topic) => ({ subscribe(/** @type {any} */ fn) { fn(null); listeners.set(topic, (listeners.get(topic) ?? new Set()).add(fn)); return () => listeners.get(topic).delete(fn); } })
 		};
-		vi.doMock('svelte-adapter-uws/client', () => ({ connect: () => connection, on: connection.on, status: connection.status, failure: connection.failure, revoked: connection.revoked, setTopicManaged() {} }));
+		vi.doMock('svelte-adapter-uws/client', () => ({ connect: () => connection, on: connection.on, status, failure: connection.failure, revoked: connection.revoked, setTopicManaged() {} }));
 		const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
 		const client = await import('../src/client.js');
 		const rows = client.__pageStream('a/rows', { merge: 'crud', key: 'id' }, false, { crud: client.__mergeCrud });
 		const stop = rows.subscribe(() => {});
 		await vi.waitFor(() => expect(rows.status.current).not.toBe('loading'));
-		if (missing === null) {
-			expect([rows.current, rows.error.current, errors.mock.calls]).toEqual([[{ id: 1 }], null, []]);
-		} else {
-			expect(rows.error.current.code).toBe('STREAM_ERROR');
-			expect(rows.error.current.message).toContain("Stream 'a/rows' needs " + missing);
-			expect(errors.mock.calls).toEqual([[expect.stringContaining(missing)]]);
-			expect(rows.current).toBeUndefined();
-		}
+		return { rows, errors, requests, stop, emit, async reconnect() { status.set('disconnected'); expect(rows.status.current).toBe('reconnecting'); status.set('open'); await vi.waitFor(() => expect(rows.status.current).toBe('connected')); } };
+	}
+
+	it.each(['latest', 'constructor'])('says so and shows no rows for the merge kind %s', async (merge) => {
+		const { rows, errors, stop } = await page(() => ({ data: [{ id: 1 }], merge }));
+		expect(rows.error.current.code).toBe('STREAM_ERROR');
+		expect(rows.error.current.message).toContain("Stream 'a/rows' needs the merge kind " + merge);
+		expect(errors.mock.calls).toEqual([['[svelte-realtime] ' + rows.error.current.message]]);
+		expect(rows.current).toBeUndefined();
+		stop();
+	});
+
+	it.each([
+		['the options the page knows', { seq: 4 }, 0],
+		['a numbered snapshot', { seq: 4, epoch: 7 }, 1],
+		["the application's own numbers", { seq: null, applicationSeq: true }, 1]
+	])('shows the rows and reports numbered events once: %s', async (_name, answer, reports) => {
+		const { rows, errors, stop, reconnect } = await page(() => ({ data: [{ id: 1 }], ...answer }));
+		await reconnect();
+		expect([rows.current, rows.error.current, rows.status.current]).toEqual([[{ id: 1 }], null, 'connected']);
+		expect(errors.mock.calls).toEqual(Array(reports).fill([expect.stringContaining("Stream 'a/rows' has numbered events now")]));
+		stop();
+	});
+
+	it.each([
+		['replay', { epoch: 7 }],
+		['delta.fromSeq', { applicationSeq: true }]
+	])('keeps an open page going when a deployment adds %s', async (_name, numbers) => {
+		const all = [{ id: 1 }];
+		let deployed = false;
+		const { rows, errors, requests, stop, emit, reconnect } = await page((request) => {
+			if (!deployed) return { data: [...all], seq: 1 };
+			// The buffer holds only the newest event, as if the others had not reached the page.
+			if (request.seq !== undefined) return { replay: true, seq: all.length, ...numbers, data: [{ event: 'created', data: all.at(-1), seq: all.length }] };
+			return { data: [...all], seq: all.length, ...numbers };
+		});
+		const publish = (/** @type {boolean} */ arrives = true) => {
+			const row = { id: all.length + 1 };
+			all.push(row);
+			if (arrives) emit('rows', { event: 'created', data: row, seq: all.length, ...('epoch' in numbers ? numbers : {}) });
+		};
+		deployed = true;
+		publish(false);
+		publish(false);
+		await reconnect();
+		expect(rows.current).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+		publish();
+		await vi.waitFor(() => expect(rows.current).toEqual(all));
+		publish(false);
+		publish();
+		await reconnect();
+		expect([rows.current, rows.error.current]).toEqual([all, null]);
+		expect(all).toHaveLength(6);
+		expect(requests.at(-1).seq).toBeUndefined();
+		expect(errors).toHaveBeenCalledTimes(1);
 		stop();
 	});
 });

@@ -37,6 +37,7 @@ import { threadId, workerData } from 'node:worker_threads';
 import { live } from 'svelte-realtime/server';
 export const worker = live(() => ({ threadId, totalWorkers: workerData?.totalWorkers }));
 export const log = live.stream('log', () => [], { replay: true, delta: { fromSeq: () => [] } });
+export const order = live.idempotent({ keyFrom: () => 'order-1' }, () => 'ran');
 const row = id => ({ topic: 'log', event: 'created', data: { id } });
 export const write = live(async ctx => {
 	ctx.publish('log', 'created', { id: 1 });
@@ -109,6 +110,8 @@ it('delivers the generated counter and every form of publish to the pages of bot
 		for (const peer of [writer, reader]) {
 			expect(await peer.call('counter/counter', true)).toMatchObject({ ok: true, topic: 'count', data: 0 });
 			expect(await peer.call('probe/log', true)).toMatchObject({ ok: true, topic: 'log', data: [] });
+			// Neither worker knows whether the other one has run this order.
+			expect(await peer.call('probe/order')).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
 		}
 
 		// The example stores its count in a module variable. Keep one writer.

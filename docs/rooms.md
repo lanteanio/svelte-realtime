@@ -78,7 +78,7 @@ Derive each store from `boardId` so they all follow the same board when the pare
 
 `cursors: true` adds a `board.cursors(boardId)` stream. See [Multiplayer](multiplayer.md) for sending and drawing cursors and for a roster that names the current user and leaves them out of the list.
 
-With several server instances, [set `platform.redis`](redis.md#share-room-lists-between-instances) so everyone sees the same list.
+With several servers, or several [workers](clustering.md#what-each-worker-keeps-for-itself) of one server, [set `platform.redis`](redis.md#share-room-lists-between-instances) so everyone sees the same list.
 
 ## How the config is read
 
@@ -233,7 +233,7 @@ Assign the Redis client of the extensions or an ioredis client. Each server stor
 
 **Upgrading a cluster.** Servers on 0.6.0-next.93 or older keep plain counts that do not say which server they belong to, so nobody can take them off when such a server stops. Stop all old servers before you start the new version. It ignores their lists and starts each room over with the first person who joins. With old and new servers side by side, neither sees everybody, and people who join on an old server can stay in the lists.
 
-Without `platform.redis`, `rooms()` lists the rooms active on the connected instance.
+Without `platform.redis`, `rooms()` lists the rooms active on the connected [worker](clustering.md#what-each-worker-keeps-for-itself).
 
 ### Per-caller visibility (`enumerable` as a predicate)
 
@@ -295,7 +295,7 @@ const id   = codes.decode('7Qm2xK'); // "7Qm2xK"  -> 42        (or null if malfo
 
 - **Bijective and reversible.** Built on a keyed Feistel network, so the mapping is collision-free with no lookup table, and `decode` recovers the id with your secret - no database round-trip to resolve a code.
 - **Unguessable, not sequential.** Adjacent ids map to unrelated codes, so a code cannot be incremented to reach the next room. Keyed by your `secret`, which is what makes the scrambling unpredictable.
-- **Keep codes stable.** Set the same `secret` on every instance, for example through an environment variable. Codes then survive restarts and resolve across instances. Omitting it generates a random key per process and triggers a development warning. Use that only for local development.
+- **Keep codes stable.** Set the same `secret` on every server, for example through an environment variable. Codes then survive restarts and resolve on every worker and server. Omitting it generates a random key per worker and triggers a development warning. Use that only for local development.
 - **Keep the room `guard`.** A code identifies a room. It grants no permissions. Because `decode` covers the whole code space, check that the decoded id exists in your store and that the caller may join. Use the visibility predicate to hide the room from the lobby as well.
 
 The default `length` of 6 gives `62^6` possible codes (about 56.8 billion). The maximum length is 8.

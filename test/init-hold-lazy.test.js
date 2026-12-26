@@ -1,10 +1,13 @@
 // The server side of the wait: who waits, and when the wait ends.
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { __holdForInit, __registerSetup, __registerStreamPolicy, __registerEffect, live, __register, _prepareHmr, configureAlarm, _activateDerived, _tickCron, __registerCron, _clearCron } from '../src/server.js';
+import { __holdForInit, __holdForServerInit, __registerSetup, __registerStreamPolicy, __registerEffect, live, __register, _prepareHmr, configureAlarm, _activateDerived, _tickCron, __registerCron, _clearCron, handleRpc } from '../src/server.js';
 import { memoryAlarmStore } from './helpers/alarm-store.js';
+import { toArrayBuffer } from './helpers/encode.js';
 import { mockPlatform } from './helpers/mock-platform.js';
+import { mockWs } from './helpers/mock-ws.js';
 import { _loadPolicies, _resolveAllLazy, _resetLazy } from '../src/server/lazy.js';
+import { _lazyQueue } from '../src/server/state.js';
 import { _projectAndRedactOrDrop } from '../src/server/publish-helpers.js';
 
 let loaded;
@@ -55,6 +58,61 @@ it('loads a file with a stream policy when init asks for it, not for a visitor o
 	await running;
 	await call;
 	expect(loaded).toBe(1);
+});
+
+/** Calls a function and returns what it answers. */
+async function ping(platform) {
+	const id = 'call-' + ++pings;
+	handleRpc(mockWs(), toArrayBuffer({ rpc: 'late/ping', id, args: [] }), platform);
+	await vi.advanceTimersByTimeAsync(0);
+	const answer = platform.sent.find(({ topic, event }) => topic === '__rpc' && event === id)?.data;
+	return answer && (answer.ok ? answer.data : answer.code);
+}
+let pings = 0;
+
+it('refuses calls while a long init prepares what the file with the middleware needs', async () => {
+	const platform = mockPlatform();
+	let isReady = false, finish;
+	__register('late/ping', live.public(live(async () => 'pong')));
+	__registerSetup('checks', async () => { if (!isReady) throw new Error('No client'); live.middleware((ctx, next) => next()); return null; }, true);
+	const running = __holdForInit(async () => { await new Promise((done) => { finish = done; }); isReady = true; })();
+	await vi.advanceTimersByTimeAsync(31_000);
+	expect(await ping(platform)).toBe('OVERLOADED');
+	await vi.advanceTimersByTimeAsync(200_000);
+	expect(await ping(platform)).toBe('OVERLOADED');
+	expect(loaded).toBe(0);
+	finish();
+	await running;
+	expect(await ping(platform)).toBe('pong');
+	expect(loaded).toBe(1);
+});
+
+it('loads the file with the middleware after 5 minutes if init never ends', async () => {
+	const platform = mockPlatform();
+	__register('late/ping', live.public(live(async () => 'pong')));
+	__holdForInit(() => new Promise(() => {}))();
+	await vi.advanceTimersByTimeAsync(299_000);
+	expect([await ping(platform), loaded]).toEqual(['OVERLOADED', 0]);
+	await vi.advanceTimersByTimeAsync(1_000);
+	expect([await ping(platform), loaded]).toEqual(['pong', 1]);
+});
+
+it('answers at any time during init when no file needs it', async () => {
+	const platform = mockPlatform();
+	_resetLazy();
+	_lazyQueue.length = 0;
+	__register('late/ping', live.public(live(async () => 'pong')));
+	__registerCron('late/nightly', Object.assign(async () => live.cron('0 0 * * *', 'nightly', async () => 1), { __lazy: true }));
+	let finish;
+	const running = __holdForInit(() => new Promise((done) => { finish = done; }))();
+	try {
+		for (const ms of [0, 31_000, 300_000]) {
+			await vi.advanceTimersByTimeAsync(ms);
+			expect(await ping(platform)).toBe('pong');
+		}
+		finish();
+		await running;
+	} finally { _clearCron(); }
 });
 
 it.each([
@@ -118,6 +176,32 @@ it('waits no longer for an init that failed, never ends or never runs', async ()
 	await vi.advanceTimersByTimeAsync(1_000);
 	await call;
 	expect(loaded).toBe(3);
+});
+
+it.each([['hooks.ws', (hooks) => __holdForInit(hooks, true)], ['hooks.server', (hooks) => __holdForServerInit(hooks)]])('wraps init in a frozen hook set of any kind: %s', async (_, wrap) => {
+	class Hooks {
+		#secret = 'private';
+		init() { return 'inherited init'; }
+		message() { return 'inherited'; }
+		get close() { return this.#secret; }
+	}
+	const symbol = Symbol('hook'), ran = [], open = () => {};
+	const set = Object.freeze(Object.defineProperties(Object.assign(Object.create({ unsubscribe: 'from the prototype' }), { open, init: async () => { ran.push('init'); }, [symbol]: 1 }), {
+		hidden: { value: 'hidden' }, close: { get: () => 'from a getter', enumerable: true }
+	}));
+	const { init, ...rest } = wrap(set);
+	expect(rest).toEqual({ open, close: 'from a getter', [symbol]: 1 });
+	expect(init).not.toBe(set.init);
+	await init();
+	expect(ran).toEqual(['init']);
+	const { hidden, unsubscribe } = wrap(set);
+	expect([hidden, unsubscribe]).toEqual(['hidden', 'from the prototype']);
+	const instance = wrap(Object.freeze(new Hooks()));
+	expect(instance.message()).toBe('inherited');
+	expect(await instance.init()).toBe('inherited init');
+	const own = wrap(live.room({ topic: (ctx, id) => 'board:' + id, init: async () => [] }).hooks);
+	expect(Object.keys(own)).toContain('open');
+	expect(typeof own.init).toBe('function');
 });
 
 it('leaves other files, other hooks and a missing hook alone', async () => {

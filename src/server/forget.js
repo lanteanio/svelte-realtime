@@ -441,7 +441,7 @@ const _descriptors = [
 	{ name: 'idempotency', run: (t, u) => _purgeIdempotencyUser(_tenantKey(t, u)) },
 	// Smooth/game state: the subscriber registry (identity -> ws, whose RTT
 	// tracker - a measured-latency fingerprint - rides the same entry),
-	// cross-instance surrogates, interest state (reported center = a literal
+	// cross-instance surrogates with their entities, interest state (reported center = a literal
 	// user location, LOD memory, send cadence), and the lag-comp movement
 	// ring when the entity key is the identity.
 	{ name: 'smooth', run: (t, u) => _purgeSmoothUser(t, _authenticatedIdentityKey(u)) },

@@ -1002,7 +1002,7 @@ async function load(rec, name, state, limit) {
 
 /** Combine the stored updates of a whole document. Superseded values in them count toward no limit. */
 async function combine(rec, name, updates) {
-	const whole = rec.createAuthority({ gc: rec.limits.gc, maxDocumentBytes: Number.MAX_SAFE_INTEGER, maxUpdateBytes: Number.MAX_SAFE_INTEGER });
+	const whole = rec.createAuthority({ ...rec.limits, maxDocumentBytes: Number.MAX_SAFE_INTEGER, maxUpdateBytes: Number.MAX_SAFE_INTEGER });
 	try {
 		await whole.acquire(name);
 		for (const bytes of updates) {
@@ -1011,6 +1011,19 @@ async function combine(rec, name, updates) {
 		}
 		return whole.diff(name, null);
 	} finally { whole.destroy(); }
+}
+
+/**
+ * What `validate` said about a stored document, under one code, so that the
+ * page and the log know that the content was refused. The error of the
+ * application is its cause.
+ */
+export class RefusedContent extends LiveError {
+	/** @param {LiveError & { params?: any }} error */
+	constructor(error) {
+		super('VALIDATION', error.message, error.params && { params: error.params });
+		this.cause = error;
+	}
 }
 
 /**
@@ -1031,7 +1044,12 @@ export async function validateLoadedDoc(rec, config, name, bytes) {
 		if (!result.ok) throw rec.refusal(result.code, result.limit, result.actual);
 		fill(rec, doc, wholeDocument(rec, scratch, name));
 		if (doc.store.pendingStructs || doc.store.pendingDs) throw missingEdits();
-		checkResult(config.validate(null, doc, { topic: name, source: 'load' }));
+		try { checkResult(config.validate(null, doc, { topic: name, source: 'load' })); }
+		catch (error) {
+			// With these two the application asks for another try.
+			if (!(error instanceof LiveError) || error.code === 'UNAVAILABLE' || error.code === 'OVERLOADED') throw error;
+			throw new RefusedContent(error);
+		}
 		return bytes;
 	} finally {
 		doc.destroy();

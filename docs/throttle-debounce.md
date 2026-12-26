@@ -1,6 +1,6 @@
 # Throttle and debounce
 
-Use `ctx.publishThrottled()` and `ctx.publishDebounced()` to limit outgoing updates. The handler still runs for every request.
+Use `ctx.publishThrottled()` and `ctx.publishDebounced()` to limit outgoing updates. The handler still runs for every request. Every [worker](clustering.md#what-each-worker-keeps-for-itself) has its own timers.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const updatePosition = live(async (ctx, x, y) => {

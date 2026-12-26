@@ -1,6 +1,6 @@
 # Server-initiated push
 
-`live.push({ userId }, event, data, options?)` sends a server-initiated request to a connected user and awaits the reply. Routes through a per-instance userId -> WebSocket registry maintained by a small pair of hooks.
+`live.push({ userId }, event, data, options?)` sends a server-initiated request to a connected user and awaits the reply. Routes through a userId -> WebSocket registry that each worker keeps, maintained by a small pair of hooks. With several [workers](clustering.md#what-each-worker-keeps-for-itself) or servers it needs [cluster routing](#cluster-routing).
 
 > **Authorize each target on the server.** `live.push` and `live.notify` use the exact `userId`, `sessionId` or `topic` you supply. They have no calling connection from which `live.tenant` could infer a tenant.
 >
@@ -260,7 +260,7 @@ export async function close(ws, ctx) {
 }
 ```
 
-Other instances reach only connections passed to `registry.hooks.open`. Keep Realtime's own `open` and `close` as well: without them, `live.revoke` closes nothing, and closed tabs stay in rooms.
+Other instances reach only connections passed to `registry.hooks.open`. If the registry knows no user of a worker for ten seconds although some are connected there, the worker logs [`deployment.workers.unshared`](errors.md#diagnostic-deployment.workers.unshared) with the reason `push-hooks`. An app whose `identify` leaves out guests on purpose can ignore it, because a worker that has only guests at the moment looks the same. Keep Realtime's own `open` and `close` as well: without them, `live.revoke` closes nothing, and closed tabs stay in rooms.
 
 `live.push` looks up user and session targets in this order.
 

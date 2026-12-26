@@ -8,7 +8,7 @@ import { CALL_BORN, _wrapperCount, CALL_HANDLER, CALL_ONE_WAY, CALL_PATH } from 
 import { _canRelayCoalesced, _getBus } from './bus.js';
 import { _IS_DEV } from './env.js';
 import { _ctxHelpersCache, _topicVolatile, _topicInvalidationWatch, _watchedTopics, _lazyWatchers, _topicCoalesce, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
-import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish } from './replay-routing.js';
+import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish, _warnUnstored } from './replay-routing.js';
 import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _transformRow, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED, _hasRedactors, _sendProjected, _sendProjectedBatch, _sendProjectedBatched, _projectEvent, _isPageEvent, _pageOf, _noteTopicPublish, _watchesSilence, _wait } from './publish-helpers.js';
 import { heldPublishes } from './held-publishes.js';
 import { WRAPPED_FOR_REPLAY, _observeWrapperPublish } from './replay-outcome.js';
@@ -403,7 +403,10 @@ export function _publishApplicationEvent(platform, topic, event, data, options, 
 	const replayed = !(options && options.jitterMs > 0) && (logical === undefined
 		? _maybeReplayPublish(platform, topic, event, data, options)
 		: _maybeReplayPublishScoped(platform, topic, event, data, logical, options));
-	if (options?.jitterMs > 0 && _wouldReplayPublish(platform, topic, logical)) options = { ...options, seq: false };
+	if (options?.jitterMs > 0 && _wouldReplayPublish(platform, topic, logical)) {
+		options = { ...options, seq: false };
+		if (_IS_DEV) _warnUnstored(topic, 'jitterMs');
+	}
 	return _afterPublish(topic, event, replayed || _platformPublish(platform, topic, event, data, options));
 }
 
@@ -419,7 +422,7 @@ export function _publishApplicationEvent(platform, topic, event, data, options, 
 export function _publishTransformedAndRedacted(platform, topic, event, data, options) {
 	if (heldPublishes !== null) {
 		_assertPublishNames(topic, event);
-		return _wait(topic, data, copy => _publishTransformedAndRedacted(platform, topic, event, copy, options));
+		return _wait(topic, _publishTransformedAndRedacted, [platform, topic, event, data, options], 3);
 	}
 	const wire = _projectEvent(topic, event, data, false);
 	if (wire === REDACT_DROP) return false;
@@ -580,7 +583,10 @@ export function _getCtxHelpers(platform) {
 		};
 		const _sendPending = () => { if (pending !== null) _flushBatch(); };
 		const _deliverPlain = (sender, topic, event, data, finalOptions, jittered, logical) => {
-			if (jittered && _wouldReplayPublish(platform, topic, logical)) finalOptions = { ...finalOptions, seq: false };
+			if (jittered && _wouldReplayPublish(platform, topic, logical)) {
+				finalOptions = { ...finalOptions, seq: false };
+				if (_IS_DEV) _warnUnstored(topic, 'jitterMs');
+			}
 			if (jittered || !_hasBatched) {
 				if (pending !== null) _flushBatch();
 				let result;
@@ -752,7 +758,7 @@ export function _getCtxHelpers(platform) {
 			let c;
 			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (_hasNativeRelay || _getBus() ? _resolveCoalesce(topic) : null));
 			const transforms = _hasTransforms();
-			if (transforms && heldPublishes !== null) return _wait(topic, data, copy => publish(topic, event, copy, options, sender));
+			if (transforms && heldPublishes !== null) return _wait(topic, publish, [topic, event, data, options, sender], 2);
 			const t = transforms ? _resolveTransform(topic) : null;
 			const r = t?.redact ? t : _hasRedactors() ? _resolveRedactor(topic) : null;
 			if (noCoalesce && !t && !r) {
@@ -776,7 +782,7 @@ export function _getCtxHelpers(platform) {
 			let c;
 			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (_hasNativeRelay || _getBus() ? _resolveCoalesce(topic) : null));
 			const transforms = _hasTransforms();
-			if (transforms && heldPublishes !== null) return _wait(topic, data, copy => publishScoped(topic, event, copy, options, logical, sender));
+			if (transforms && heldPublishes !== null) return _wait(topic, publishScoped, [topic, event, data, options, logical, sender], 2);
 			const t = transforms ? _resolveTransform(topic, logical) : null;
 			const r = t?.redact ? t : _hasRedactors() ? _resolveRedactor(topic) : null;
 			if (noCoalesce && !t && !r) {
@@ -878,7 +884,7 @@ export function _getCtxHelpers(platform) {
 					: (opts !== undefined ? { topic: wireTopic, event, data, options: opts } : { topic: wireTopic, event, data });
 			}
 			if (hasFeatures && heldPublishes !== null) {
-				return void _wait(entries[0].topic, raw, copy => _dispatchBatch(copy, tenantId, surface, useWireBatch, batchOptions));
+				return void _wait(entries[0].topic, _dispatchBatch, [raw, tenantId, surface, useWireBatch, batchOptions], 0);
 			}
 			// Flush any prior microtask-queued ctx.publish calls only after the
 			// entire batch passes validation so a rejected batch has zero side effects.
@@ -1057,10 +1063,12 @@ export function _getCtxHelpers(platform) {
 				: publish(topic, event, data, options, sender),
 			publishThrottled: (...args) => {
 				_checkPublishHelperArgs('publishThrottled', args);
+				if (_IS_DEV && _wouldReplayPublish(platform, args[0], undefined)) _warnUnstored(args[0], 'ctx.publishThrottled');
 				return _throttlePublish(platform, /** @type {string} */ (args[0]), /** @type {string} */ (args[1]), args[2], /** @type {number} */ (args[3]), _flushWaiting);
 			},
 			publishDebounced: (...args) => {
 				_checkPublishHelperArgs('publishDebounced', args);
+				if (_IS_DEV && _wouldReplayPublish(platform, args[0], undefined)) _warnUnstored(args[0], 'ctx.publishDebounced');
 				return _debouncePublish(platform, /** @type {string} */ (args[0]), /** @type {string} */ (args[1]), args[2], /** @type {number} */ (args[3]), _flushWaiting);
 			},
 			throttle: (...args) => {
@@ -1075,6 +1083,7 @@ export function _getCtxHelpers(platform) {
 					);
 				}
 				_checkPublishHelperArgs('throttle', args);
+				if (_IS_DEV && _wouldReplayPublish(platform, args[0], undefined)) _warnUnstored(args[0], 'ctx.publishThrottled');
 				return _throttlePublish(platform, /** @type {string} */ (args[0]), /** @type {string} */ (args[1]), args[2], /** @type {number} */ (args[3]), _flushWaiting);
 			},
 			debounce: (...args) => {
@@ -1089,6 +1098,7 @@ export function _getCtxHelpers(platform) {
 					);
 				}
 				_checkPublishHelperArgs('debounce', args);
+				if (_IS_DEV && _wouldReplayPublish(platform, args[0], undefined)) _warnUnstored(args[0], 'ctx.publishDebounced');
 				return _debouncePublish(platform, /** @type {string} */ (args[0]), /** @type {string} */ (args[1]), args[2], /** @type {number} */ (args[3]), _flushWaiting);
 			},
 			signal: (userId, event, data) => {

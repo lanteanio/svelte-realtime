@@ -35,8 +35,10 @@ export let _lazyGeneration = 0;
 /** @type {Map<any, Promise<any>> | null} Registrations of the active drain that are not done, with their modules. */
 let _activeQueue = null;
 
-/** How long live files wait for the app's init hook, counted from the start. */
+/** How long calls wait for the app's init hook, counted from the start. */
 const _INIT_HOLD_MS = 30_000;
+/** How long work waits that no visitor asks for, such as cron jobs and publishes. */
+const _INIT_LIMIT_MS = 300_000;
 /** After this long the log says that calls wait for it. */
 const _INIT_NOTICE_MS = 5_000;
 /** How long the first call of a development server waits for the first request, with which SvelteKit runs its own init. */
@@ -45,24 +47,35 @@ const _FIRST_REQUEST_MS = 5_000;
 let _initNotice = null;
 /**
  * Pending while the app's init hook has not ended. `steps` is what
- * realtime().init leaves until then.
- * @typedef {{ ended: Promise<void>, release: () => void, timer: any, isRunning: boolean, steps: Array<() => unknown>, finishing: Promise<void> | null }} InitHold
+ * realtime().init leaves until then. When it is late, calls no longer wait, and
+ * at the limit everything goes on.
+ * @typedef {{ calls: PromiseWithResolvers<void>, others: PromiseWithResolvers<void>, timer: any, isRunning: boolean, isLate: boolean, isPastLimit: boolean, wasOvertaken: boolean, steps: Array<() => unknown>, finishing: Promise<void> | null }} InitHold
  */
 /** @type {InitHold | null} */
 let _initHold = null;
-/** What init itself calls must not wait for its end. */
+/** true for what init itself calls, which must not wait for its end. @type {AsyncLocalStorage<true | typeof _BACKGROUND>} */
 const _insideInit = new AsyncLocalStorage();
+/** For what init only starts. */
+const _BACKGROUND = 'background';
 
 /** @returns {InitHold} */
 function _beginHold() {
 	if (_initHold !== null) return _initHold;
-	/** @type {() => void} */
-	let release = () => {};
-	const ended = new Promise((/** @type {(value: void) => void} */ resolve) => { release = resolve; });
 	/** @type {InitHold} */
-	const hold = _initHold = { ended, release, timer: null, isRunning: false, steps: [], finishing: null };
-	// An init that ends later still gets the error of a step.
-	hold.timer = setTimer(() => { _finishInit(hold).catch(() => {}); }, _INIT_HOLD_MS);
+	const hold = _initHold = { calls: Promise.withResolvers(), others: Promise.withResolvers(), timer: null, isRunning: false, isLate: false, isPastLimit: false, wasOvertaken: false, steps: [], finishing: null };
+	hold.timer = setTimer(() => {
+		if (!hold.isRunning) return _endHold(hold);
+		// init may still prepare what these files use, and one that fails now
+		// fails until the restart. So calls are refused until its end.
+		hold.isLate = true;
+		hold.timer = setTimer(() => {
+			hold.isPastLimit = true;
+			hold.others.resolve();
+			_loadPolicies();
+		}, _INIT_LIMIT_MS - _INIT_HOLD_MS);
+		hold.timer?.unref?.();
+		hold.calls.resolve();
+	}, _INIT_HOLD_MS);
 	hold.timer?.unref?.();
 	if (_policyModules.length !== 0) _startHolding();
 	return hold;
@@ -71,6 +84,8 @@ function _beginHold() {
 /** Run what waited for the end of init, then let calls and publishes go on. @param {InitHold} hold */
 function _finishInit(hold) {
 	return hold.finishing ??= (async () => {
+		// The steps see that this has begun.
+		await null;
 		try { for (const step of hold.steps) await _insideInit.run(true, step); }
 		finally { _endHold(hold); }
 	})();
@@ -89,7 +104,8 @@ function _endHold(hold, failure) {
 	// A development server runs init again, and a build stops.
 	if (failure === undefined) _settleHeld();
 	else if (!_policiesOnDemand) _dropHeld(failure);
-	hold.release();
+	hold.calls.resolve();
+	hold.others.resolve();
 }
 
 /**
@@ -152,11 +168,21 @@ function _initOf(hook) {
 	return typeof init === 'function' ? init : null;
 }
 
-/** @param {any} hook @param {Function} init */
+/**
+ * The same hooks with another init. The set can be frozen, like the one of a
+ * room, so it stays as it is, and a proxy may not answer another value for it.
+ * @param {any} hook @param {Function} init
+ */
 function _withInit(hook, init) {
-	return /** @type {any} */ (typeof hook === 'function' ? init : new Proxy(hook, {
-		get: (target, key) => key === 'init' ? init : Reflect.get(target, key)
-	}));
+	if (typeof hook === 'function') return init;
+	const copy = Object.create(hook, { init: { value: init, writable: true, configurable: true } });
+	for (const key of Reflect.ownKeys(hook)) {
+		Object.defineProperty(copy, key, {
+			value: key === 'init' ? init : hook[key],
+			enumerable: Object.prototype.propertyIsEnumerable.call(hook, key), writable: true, configurable: true
+		});
+	}
+	return copy;
 }
 
 /**
@@ -209,8 +235,13 @@ export function __holdForServerInit(hook) {
 
 /** What a call has to wait for before live files may load, or null. */
 function _initPending() {
-	if (_waitsForInit()) return /** @type {InitHold} */ (_initHold).ended;
-	if (_serverInit === null || _insideInit.getStore()) return null;
+	const caller = _insideInit.getStore();
+	if (caller === true) return null;
+	if (_initHold !== null) {
+		if (!_initHold.isLate) return _initHold.calls.promise;
+		if (caller === _BACKGROUND && !_initHold.isPastLimit) return _initHold.others.promise;
+	}
+	if (_serverInit === null) return null;
 	if (_serverInit.timer === null) {
 		_serverInit.timer = setTimer(() => {
 			emitOperationalEvent({
@@ -227,8 +258,16 @@ function _initPending() {
 	return _serverInit.ended;
 }
 
-/** Whether somebody outside of the app's init hook asks while it still runs. */
-function _waitsForInit() { return _initHold !== null && !_insideInit.getStore(); }
+/** Whether a file has yet to load that may use at its top what init prepares: one with a policy, or with a check or limit for every call. */
+const _isInitNeeded = () => _policiesPending || _lazyQueue.some(item => item.type === 'setup');
+
+/**
+ * Whether a visitor has to try again later: init takes long, and such a file
+ * could fail for good if it loads before its end.
+ */
+function _isStarting() {
+	return _initHold !== null && _initHold.isLate && !_initHold.isPastLimit && _initHold.finishing === null && _insideInit.getStore() === undefined && _isInitNeeded();
+}
 
 function _reportInitWait() {
 	emitOperationalEvent({
@@ -242,13 +281,13 @@ function _reportInitWait() {
 
 /**
  * Run what init only starts and does not wait for, such as a poll, so that it
- * waits for the end of init like a visitor.
+ * waits for the end of init, longer than a visitor.
  * @template T
  * @param {() => T} fn
  * @returns {T}
  */
 export function _afterInit(fn) {
-	return _initHold === null ? fn() : _insideInit.run(undefined, fn);
+	return _initHold === null ? fn() : _insideInit.run(_BACKGROUND, fn);
 }
 
 /** After this long a module that has not loaded is reported, and its events are no longer kept. */
@@ -402,7 +441,7 @@ async function _loadLazy(item, active, generation) {
 				source: 'svelte-realtime', dataClass: 'application',
 				component: 'server.lazy', event: 'lazy.registration.failed', severity: 'error',
 				message: realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION,
-					' a live module that calls live.middleware(). Every call is refused, because its check is missing. If the module needs something your init hook prepares, a call loaded it before init had finished. Fix the module, or call live.middleware() in src/hooks.ws.js.'),
+					' a live module that calls live.middleware(). Every call is refused, because its check is missing. If the module needs something your init hook prepares, a call, or a request for a page that imports the module, loaded it before init had finished. Prepare that in init of src/hooks.server. Fix the module, or call live.middleware() in src/hooks.ws.js.'),
 				attributes: { path, error: diagnosticErrorMessage(err) }
 			});
 			printDevStack(err);
@@ -495,15 +534,19 @@ export function _resetPolicies() {
 /** Why a file did not load, and what to do. @param {PolicyModule} module @param {unknown} error */
 function _policyFailure({ name }, error) {
 	return new Error(`[svelte-realtime] ${name ?? 'A live module'} did not load: ${diagnosticErrorMessage(error)}\n` +
-		'  It has or may have a stream with transform, piiRedact or replay, so it loads when init in src/hooks.ws has ended. ' +
-		'If it uses something outside of its functions that your own setup prepares, prepare that in init of src/hooks.server or src/hooks.ws. ' +
-		"The server cannot wait for an init that src/hooks.ws passes on with export * from: write export { init } from.", { cause: error });
+		(_initHold?.wasOvertaken ? '  It loaded 5 minutes after the start, while init in src/hooks.ws was still running. Move what takes that long to init of src/hooks.server. A built server listens once that one has ended.\n' : '') +
+		'  It has or may have a stream with transform, piiRedact or replay, so a built server does not run without it. ' +
+		'If it uses something outside of its functions that your own setup prepares, prepare that in init of src/hooks.server, or in a file that src/hooks.server imports. That is always early enough.\n' +
+		'  init in src/hooks.ws can be too late: a request for a page or an endpoint that imports the live file runs it at once, and if it fails then, it stays broken until the restart. ' +
+		"Other requests wait for that init, but the server cannot wait for an init that src/hooks.ws passes on with export * from: write export { init } from.", { cause: error });
 }
 
 /** @returns {Promise<void> | null} null when nothing is missing; rejects when a required module fails */
 export function _loadPolicies() {
 	if (_policyLoad === null && _policyModules.length !== 0) {
 		const generation = _policyGeneration;
+		const overtaken = _initHold?.isLate && _initHold.finishing === null ? _initHold : null;
+		if (overtaken !== null) overtaken.wasOvertaken = true;
 		const loading = _policyLoad = (async () => {
 			/** @type {PolicyModule[]} */
 			const failed = [];
@@ -566,6 +609,8 @@ export function _loadPolicies() {
 				throw failure;
 			}
 			_holdForPolicies(null);
+			// Loaded before init has ended: what waited for its end starts now.
+			if (overtaken !== null) _finishInit(overtaken).catch(() => {});
 			const then = _onPolicies;
 			_onPolicies = null;
 			try { then?.(); }
@@ -614,9 +659,11 @@ export function _whenPoliciesLoaded(check) {
 export function _policiesSettled() {
 	if (!_isPolicyMissing()) return null;
 	// The event of a call that init makes itself waits, not the call.
-	if (_initHold !== null && _insideInit.getStore()) return null;
+	if (_initHold !== null && _insideInit.getStore() === true) return null;
 	const init = _initPending();
 	if (init !== null) return init.then(() => _policiesSettled() ?? undefined);
+	// What the caller publishes waits.
+	if (_isStarting()) return null;
 	const loading = _loadPolicies();
 	return loading && Promise.race([loading.catch(() => {}), /** @type {Promise<void>} */ (_policyLate)]);
 }
@@ -624,6 +671,7 @@ export function _policiesSettled() {
 /**
  * Resolve all deferred (lazy) cron/derived/effect/aggregate/room-action registrations.
  * Concurrent callers await one drain. A later registration starts a new drain.
+ * @returns {Promise<true | undefined>} true when nothing was loaded, because the server is still starting
  */
 export async function _resolveAllLazy() {
 	if (_hmrReload !== null) {
@@ -633,7 +681,7 @@ export async function _resolveAllLazy() {
 	if (_isLazyResolved()) return;
 	// What a visitor asks for waits for the end of init, before the modules with
 	// policies are asked for: their import would run too early as well.
-	const init = _policiesPending || _lazyQueue.some(item => item.type === 'setup') ? _initPending() : null;
+	const init = _isInitNeeded() ? _initPending() : null;
 	if (init !== null) {
 		if (_initNotice === null && _initHold !== null) {
 			_initNotice = setTimer(_reportInitWait, _INIT_NOTICE_MS);
@@ -642,6 +690,7 @@ export async function _resolveAllLazy() {
 		await init;
 		return _resolveAllLazy();
 	}
+	if (_isStarting()) return true;
 	// A module that fails or hangs keeps publishes refused, and other calls still run.
 	const policies = _policiesSettled();
 	if (policies !== null) {

@@ -1,8 +1,8 @@
 // @ts-check
-import { workerData } from 'node:worker_threads';
 import { _roomStore } from './room-redis.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
+import { _severalIoWorkers } from './worker-sequence.js';
 import { _stripTenantTopic, _isSharedTopic, _stripSharedTopic } from './tenant.js';
 import {
 	_setMembership, _purgeMembership, _transferMembership, _readRoom, _roomHook, _ownerChangeOf, _versioned, _ownerAnnounced,
@@ -310,13 +310,6 @@ export function _resetOwnerClaimsForTests() {
  */
 const _ownerRooms = new Map();
 
-// The local map knows only the members whose sockets this thread holds. With
-// several I/O workers the members of one room are spread over threads, and
-// each thread would name the first member it meets as host. An adapter that
-// does not report the I/O workers on their own reports all its workers.
-const _ioWorkers = Number.isInteger(workerData?.ioWorkers) ? workerData.ioWorkers : workerData?.totalWorkers;
-const _severalIoWorkers = Number.isInteger(_ioWorkers) && _ioWorkers > 1;
-
 /** Reset all owner state (tests only). @internal */
 export function _resetOwnerForTests() {
 	_ownerRooms.clear();
@@ -354,9 +347,10 @@ async function _writeOwner(platform, topic, key, count, hook, announce) {
  */
 export async function _ownerOnJoin(platform, topic, key, hook, announce) {
 	if (_roomStore(platform)) return _writeOwner(platform, topic, key, 1, hook, announce);
-	// Without a store that all workers share, no worker can know the one host
-	// of a room. Nobody becomes host then, so an owner-only action is refused
-	// for everybody instead of running for one member per worker.
+	// The local map knows only the members whose sockets this thread holds, so
+	// without a shared store no worker can know the one host of a room. Nobody
+	// becomes host then, so an owner-only action is refused for everybody
+	// instead of running for one member per worker.
 	if (_severalIoWorkers) {
 		reportDeploymentFault('room-owner-workers', new LiveError('UNAVAILABLE', 'live.room({ owner: true }) needs platform.redis when the server runs several I/O workers (CLUSTER_WORKERS). Each worker would otherwise name a host of its own. Until platform.redis is set no room has a host and ownerOnly actions answer FORBIDDEN.'));
 		return null;

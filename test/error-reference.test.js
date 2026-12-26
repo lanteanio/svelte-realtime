@@ -17,6 +17,9 @@ import {
 	validateGuidance
 } from '../scripts/generate-error-reference.js';
 import { CODE_GUIDANCE, EVENT_GUIDANCE } from '../scripts/error-guidance.js';
+import { parse } from 'acorn';
+import { emitOperationalEvent, setOperationalEventSink } from '../src/shared/diagnostic.js';
+import { UNSHARED_LINK } from '../src/server/deployment-error.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { _lazyQueue } from '../src/server/state.js';
 import { _resetLazy, _resolveAllLazy } from '../src/server/lazy.js';
@@ -57,6 +60,38 @@ describe('runtime error reference', () => {
 		const declared = read('src/server/deployment-error.js').match(/@typedef \{(.+)\} DeploymentFault/)[1].match(/[a-z-]+/g);
 		expect(listed.sort()).toEqual([...reported].sort());
 		expect(declared.sort()).toEqual([...reported].sort());
+	});
+
+	it('keeps the id and the link of every deployment report whole in the log', () => {
+		// The longest name a declaration puts into its message.
+		const text = (node) => {
+			if (node.type === 'Literal') return String(node.value);
+			if (node.type === 'BinaryExpression' && node.operator === '+') return text(node.left) + text(node.right);
+			if (node.type === 'Identifier' || node.type === 'MemberExpression') return 'live.array()';
+			throw new Error('Cannot read a message of type ' + node.type);
+		};
+		const seen = [];
+		const visit = (node) => {
+			if (!node || typeof node !== 'object') return;
+			if (Array.isArray(node)) { for (const entry of node) visit(entry); return; }
+			if (node.type === 'CallExpression' && ['reportDeploymentFault', 'reportUnsharedState'].includes(node.callee.name)) {
+				const [reason, given] = node.arguments;
+				const fault = node.callee.name === 'reportDeploymentFault';
+				seen.push(reason.value);
+				let logged;
+				const restore = setOperationalEventSink((record) => { logged = record.message; });
+				const message = fault
+					? realtimeErrorMessage(REALTIME_ERROR_IDS.DEPLOYMENT_CAPABILITY, ' ' + text(given.arguments[1]))
+					: text(given) + UNSHARED_LINK;
+				try { emitOperationalEvent({ source: 'svelte-realtime', component: 'test', event: 'test', severity: 'warn', message }); } finally { restore(); }
+				expect(logged, reason.value + ' has ' + message.length + ' characters').toBe(message);
+			}
+			for (const key of Object.keys(node)) if (key !== 'loc') visit(node[key]);
+		};
+		for (const { source } of runtimeSources()) {
+			if (/report(DeploymentFault|UnsharedState)\(/.test(source)) visit(parse(source, { ecmaVersion: 'latest', sourceType: 'module' }));
+		}
+		expect(seen).toEqual(expect.arrayContaining(['lock-workers', 'idempotency-workers', 'crdt-workers', 'push-session', 'push-hooks', 'dead-letters']));
 	});
 
 	it('validates the owning registry and rejects unknown ids', () => {

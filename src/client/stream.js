@@ -808,6 +808,10 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 
 	/** @type {any} Last known version for delta sync */
 	let _lastVersion = undefined;
+	// Events of the server so far, and how many of them `_lastVersion` covers. A
+	// version that comes back to an earlier value cannot tell the difference.
+	let _received = 0;
+	let _versionCovers = 0;
 
 	/** @type {string | null} Server-assigned participant key on shared room streams */
 	let _self = null;
@@ -1528,6 +1532,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 				return;
 			}
 			_lastSourceGap = null;
+			_received++;
 			if (_hiddenAt !== null) _hiddenAt = now();
 			if (_hydration !== null) _hydration.remember(envelope);
 			if (!at.loaded) bufferBeforeAnswer(envelope);
@@ -1704,6 +1709,9 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		}
 		return null;
 	}
+
+	// Whether the console already names the numbers this page was built without.
+	let _saidUnnumbered = false;
 
 	// The pending stream answer missed data. Keep the existing displayed value
 	// until the new loader establishes a complete baseline.
@@ -1932,6 +1940,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 			}
 			if (_lastVersion !== undefined) request.version = _lastVersion;
 		}
+		const receivedBefore = _received;
 		const resumeTopic = topic;
 		if (_schemaVersion !== undefined) request.schemaVersion = _schemaVersion;
 		/** @type {import('./subscribe-release.js').SubscribeTicket} */
@@ -1976,18 +1985,20 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 				// Bound and settled before any store update runs app code.
 				_bindTopic(response.topic || null);
 				_subscribeDone(ticket);
-				if (!kinds.other) {
-					// The server was deployed again since this page was built, or the
-					// build read other options than the server has. Going on would show
-					// nothing, or never notice a lost event.
-					const missing = response.merge && !Object.hasOwn(kinds, response.merge) ? 'the merge kind ' + response.merge
-						: _replay === null && (response.replay === true || response.applicationSeq === true || Number.isSafeInteger(response.epoch)) ? 'numbered events' : null;
-					if (missing !== null) {
-						const err = new RpcError('STREAM_ERROR', `Stream '${path}' needs ${missing}, which this page was built without. Reload the page if the server is newer. Otherwise write merge, replay and delta in the call itself, with live from svelte-realtime/server.`);
-						console.error('[svelte-realtime] ' + err.message);
-						_giveUp(err);
-						return;
-					}
+				// The server was deployed again since this page was built, or the
+				// build read other options than the server has. Rows of another
+				// merge kind cannot be shown. Without the numbers everything
+				// works, but an event lost on the way stays lost until the next
+				// full load.
+				if (response.merge && !kinds.other && !Object.hasOwn(kinds, response.merge)) {
+					const err = new RpcError('STREAM_ERROR', `Stream '${path}' needs the merge kind ${response.merge}, which this page was built without. Reload the page if the server is newer. Otherwise write merge, replay and delta in the call itself, with live from svelte-realtime/server.`);
+					console.error('[svelte-realtime] ' + err.message);
+					_giveUp(err);
+					return;
+				}
+				if (_replay === null && !_saidUnnumbered && (response.replay === true || response.applicationSeq === true || Number.isSafeInteger(response.epoch))) {
+					_saidUnnumbered = true;
+					console.error(`[svelte-realtime] Stream '${path}' has numbered events now, but this page was built without them and cannot notice a lost one. Reload the page if the server is newer. Otherwise write merge, replay and delta in the call itself, with live from svelte-realtime/server.`);
 				}
 				// Without early attach the listener installs here; the initial-
 				// emission guard skips any retained frame already in the store,
@@ -2017,8 +2028,10 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 					return;
 				}
 				// The rows on the page are of another topic, and so is what this
-				// answer continues.
-				if (resumeTopic !== null && response.topic !== resumeTopic && (response.replay || response.unchanged || response.delta)) {
+				// answer continues. Or they moved on since their version was read
+				// and the version did not, or it moved back.
+				if ((resumeTopic !== null && response.topic !== resumeTopic && (response.replay || response.unchanged || response.delta))
+					|| (response.unchanged && receivedBefore !== _versionCovers)) {
 					retryFullSubscribe();
 					return;
 				}
@@ -2028,6 +2041,11 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 					const read = _replay.read(response, ticket.request, waiting);
 					if (read === null) { retryFullSubscribe(); return; }
 					({ head, events } = read);
+				} else if (response.replay === true && ticket.request.seq !== undefined) {
+					// Only the numbers could tell whether these events are all
+					// that is missing, so load everything.
+					retryFullSubscribe();
+					return;
 				}
 				// A loader snapshot or a flag seeded without a resume cursor can
 				// establish a lower baseline after a reset. Incremental replies
@@ -2055,6 +2073,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 				// baseline too. Do not retain an older version when none is returned.
 				if (response.version !== undefined || snapshotFromLive || schemaChanged) {
 					_lastVersion = response.version;
+					_versionCovers = receivedBefore;
 				}
 
 				// Install server-provided options BEFORE applying diffs/replay,

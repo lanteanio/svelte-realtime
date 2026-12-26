@@ -113,7 +113,7 @@ Choose one mode per view. The default push mode schedules frames for you and exp
   When the controlling connection closes while another open tab of the same identity is still in the room, the server keeps the entity and its state for up to five seconds and prompts the older tabs each second to resync. The first tab that rejoins takes over from the kept state without peers seeing the entity disappear; if none rejoins in five seconds, the entity is removed.
 - **Entity lifetime and keeping state.** Calling `view.destroy()` (for example when navigating to another page in the same app) leaves the room after five seconds if no new view of the room has joined on that connection in the meantime: peers no longer see the entity, the browser stops receiving frames for that room, `onEmpty` runs once the last participant has left, and returning later starts from `initial`. A remount or quick navigation back within five seconds keeps the entity and its state without peers seeing it disappear.
 
-  An entity also ends when the controlling connection closes and no other open tab of the user takes it over. There is no reconnect grace window as for room presence: after a connection drop or a page reload, peers see the entity disappear and the next join starts from `initial`. `snapshot: true` only restores state when another server takes over the room on a cluster; it does not restore state when a client reconnects or returns after leaving.
+  An entity also ends when the controlling connection closes and no other open tab of the user takes it over. There is no reconnect grace window as for room presence: after a connection drop or a page reload, peers see the entity disappear and the next join starts from `initial`. `snapshot: true` restores state when another server takes over the room on a cluster. The saved state outlasts an empty room by up to 30 seconds by default, so whoever was in it last and returns within that time resumes as well. While others are still in the room, a player who returns starts from `initial`.
 
   To keep state across reconnects, store it in your application (for example in a bounded `Map` updated from `onTick`) and return it synchronously from `initial(key)` (never a Promise). `initial` receives the user's key but not the room or the tenant, so this fits a declaration with one room. With several, a user would start each room where they left the last one:
 
@@ -221,7 +221,7 @@ The option requires an adapter with command drain limits. An older adapter rejec
 
 **Cluster-aware:** install a coordinator on `platform.smooth` implementing the [fenced ownership contract](smooth-cluster.md) (`SmoothCluster`, `ownershipVersion: 1`). One lease owner ticks each topic; other instances forward commands and deliver its relayed frames. Every tenure has a monotonic epoch shared by base and cell topics. Expired owners stop before applying queued commands or emitting local updates, and receivers reject older epochs.
 
-Acquisition failures stay non-authoritative. Upgrade every coordinator together. A coordinator without `ownershipVersion` (boolean leases) runs on the [pre-v1 path](smooth-cluster.md#pre-v1-coordinators) with one warning: a replaced owner is not fenced, and a failed acquisition keeps a working local authority. Single-instance deployments need no coordinator.
+Acquisition failures stay non-authoritative. Upgrade every coordinator together. A coordinator without `ownershipVersion` (boolean leases) runs on the [pre-v1 path](smooth-cluster.md#pre-v1-coordinators) with one warning: a replaced owner is not fenced, and a failed acquisition keeps a working local authority. A server with one worker needs no coordinator. Several worker threads of one server (`CLUSTER_WORKERS` above 1) need it as several servers do: without it every worker runs its own copy of the room, people on different workers do not see each other or see old positions, and each worker logs [`deployment.workers.unshared`](errors.md#diagnostic-deployment.workers.unshared) once.
 
 ## Area of interest
 
@@ -339,6 +339,11 @@ Authorize the base topic and both logical cell topics in the subscription hook, 
 
 - Sync and explicit camera placement wait for all grants. A refusal rolls back new subscriptions.
 - While following a moving entity, the server drops distant cells immediately. It keeps granted cells within the hysteresis margin and retries missing grants on subsequent movement.
+
+A cell topic carries changes only:
+
+- A viewer who comes near does not see an entity that stands still until it changes again. Set `sleepKey`, with a key for everything that rests: the server then sends the resting entities of a cell the viewer enters. `perViewer: true` sends them too.
+- An entity in a cell the viewer has left stays at its last place on the page. Draw only what is inside the camera or the radius of `interest`.
 
 ## Spectators
 
