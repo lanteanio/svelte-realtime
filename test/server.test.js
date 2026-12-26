@@ -13144,7 +13144,7 @@ describe('auto-replay routing', () => {
 			expect(platform.sent[0].data.ok).toBe(mode === 'async');
 			const failure = records.filter(record => record.event === 'replay.publish.incomplete');
 			expect(failure).toHaveLength(1);
-			expect(failure[0].attributes).toEqual({ outcome: 'indeterminate' });
+			expect(failure[0].attributes).toEqual({ outcome: 'indeterminate', reason: 'VALIDATION' });
 			expect(JSON.stringify([records, platform.sent])).not.toContain('private replay detail');
 		} finally { restore(); }
 	});
