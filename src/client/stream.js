@@ -918,7 +918,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 	/** @param {string} name */
 	function _useKind(name) {
 		let kind = _kinds.get(name);
-		if (!kind) _kinds.set(name, kind = (kinds[name] ?? kinds.other)(rows));
+		if (!kind) _kinds.set(name, kind = (Object.hasOwn(kinds, name) ? kinds[name] : kinds.other)(rows));
 		return kind;
 	}
 	let _kind = _useKind(shape.merge);
@@ -1980,7 +1980,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 					// The server was deployed again since this page was built, or the
 					// build read other options than the server has. Going on would show
 					// nothing, or never notice a lost event.
-					const missing = response.merge && !kinds[response.merge] ? 'the merge kind ' + response.merge
+					const missing = response.merge && !Object.hasOwn(kinds, response.merge) ? 'the merge kind ' + response.merge
 						: _replay === null && (response.replay === true || response.applicationSeq === true || Number.isSafeInteger(response.epoch)) ? 'numbered events' : null;
 					if (missing !== null) {
 						const err = new RpcError('STREAM_ERROR', `Stream '${path}' needs ${missing}, which this page was built without. Reload the page if the server is newer. Otherwise write merge, replay and delta in the call itself, with live from svelte-realtime/server.`);

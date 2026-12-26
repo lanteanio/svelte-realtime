@@ -106,6 +106,7 @@ describe('a server with options the page was built without', () => {
 
 	it.each([
 		['another merge kind', { merge: 'latest' }, 'the merge kind latest'],
+		['a merge kind named like a member of every object', { merge: 'constructor' }, 'the merge kind constructor'],
 		['a numbered snapshot', { merge: 'crud', seq: 4, epoch: 7 }, 'numbered events'],
 		['a replayed answer', { merge: 'crud', replay: true, seq: 4 }, 'numbered events'],
 		["the application's own numbers", { merge: 'crud', applicationSeq: true, seq: null }, 'numbered events'],
