@@ -2063,7 +2063,8 @@ export const pushHooks: {
 export interface UploadOptions extends Omit<LiveOptions, 'perRouteConcurrent'> {
 	/**
 	 * Hard cap on total bytes per upload. Bytes received past this point
-	 * abort the upload with `LiveError('PAYLOAD_TOO_LARGE')`.
+	 * abort the upload with `LiveError('PAYLOAD_TOO_LARGE')`. A number above 0
+	 * or `Infinity`; anything else throws at the declaration.
 	 * @default 104857600 (100 MB)
 	 */
 	maxSize?: number;
@@ -2596,6 +2597,7 @@ export namespace live {
 			 * Largest payload in bytes. The call is one WebSocket frame, and one above the
 			 * adapter's `websocket.maxPayloadLength` (1 MiB by default) closes the connection
 			 * before this limit is checked. Use `live.upload` for larger files.
+			 * A number above 0 or `Infinity`; anything else throws at the declaration.
 			 * @default 10485760
 			 */
 			maxSize?: number;
@@ -7843,7 +7845,9 @@ export interface MemoryDeadLetterStore extends DeadLetterStore {
  * (Redis / Postgres) exposing the same interface.
  */
 export function createDeadLetterStore(options?: {
+	/** Events to keep; the oldest goes first. A positive integer, else it throws. Default 1000. */
 	max?: number;
+	/** Lifetime of an event in whole milliseconds, else it throws. 0 (the default) and `Infinity` set no limit. */
 	ttlMs?: number;
 	/**
 	 * Right-to-erasure attribution: extracts the authoring userId from an
