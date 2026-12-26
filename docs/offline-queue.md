@@ -41,6 +41,8 @@ A call made while disconnected returns a promise. It resolves when the call is r
 | A call is older than `maxAge` at replay | It rejects with `STALE`. |
 | `beforeReplay` returns a falsy value | It rejects with `STALE`. |
 | `beforeReplay` throws or returns a promise | It rejects with `STALE` and development builds warn once per replay. The filter must answer synchronously. A thrown error is the rejection's `cause`. |
+| The server refuses it with `UNAUTHENTICATED` and the queue has a `persistKey` | It [waits for the next connection](#when-the-session-has-ended). `onReplayError` is called. |
+| The server refuses it for another reason | It rejects with that error and `onReplayError` is called. [A busy server](#retrying-a-busy-server) is the exception. |
 | The connection [closed for good](error-handling.md#connection-closed-for-good) | The promise rejects. `onReplayError` is not called. |
 
 A call restored after a reload has no promise, so `onReplayError` is its only report. If that callback makes a call while the queue is full, it can push out one more entry. Realtime keeps the callback from emptying the queue this way.
@@ -132,6 +134,34 @@ The wait starts at refusal. Concurrent and batch modes also wait for calls sent 
 If a wait exceeds 30 seconds or would exhaust the remaining budget before it ends, the queue sets that call aside. `onReplayError` reports it and later calls proceed. The row and pending caller stay in place. The saved due time survives a reload.
 
 Further refusals double the backoff up to five minutes. The backoff itself lives in memory. After a reload a repeated refusal can hold the queue again for about 15 seconds before the call is set aside.
+
+## When the session has ended
+
+If the session ends while the page is offline, and your `upgrade` hook lets visitors in without one, the page comes back as a guest. The server then refuses its edits with `UNAUTHENTICATED`. With a `persistKey` such an edit stays queued and stored, its caller goes on waiting, and `onReplayError` tells you to ask for the sign-in:
+
+<!-- doc-code: ambient names="configure,accountKey,askForSignIn" -->
+```js
+configure({
+  offline: {
+    queue: true,
+    persist: true,
+    persistKey: accountKey,
+    onReplayError(call, error) {
+      if (error.code === 'UNAUTHENTICATED') askForSignIn();
+    }
+  }
+});
+```
+
+The edits go out on the next connection:
+
+- With `persist`, a page load after the sign-in sends them.
+- On an open page, call `simulateOffline()` and `resumeOnline()` after the sign-in. If somebody else signed in, call `configure()` with their `persistKey` between the two. The edits then stay stored under the first key. Renewing the connection before that sends them as the new user.
+- `close()` and `connect()` do not help. They keep stored edits back until the next page load and reject the ones in memory.
+
+A guest who reconnects costs one call per function, or up to ten with `replay: 'concurrent'`. Retention, `maxAge`, `beforeReplay` and `clearOffline()` still end the wait.
+
+Without a `persistKey` nothing says whose edit it is, so it rejects. `FORBIDDEN` rejects as well. A guard that throws a plain error answers it to a guest who has an ID, so let it throw `new LiveError('UNAUTHENTICATED')` for guests.
 
 ## When retention runs out
 

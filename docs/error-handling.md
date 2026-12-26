@@ -143,7 +143,9 @@ explicit `connect().close()`, close code `1008`, `4401` or `4403`, a
 Offline mutations depend on [persistence](offline-queue.md#durable-persistence-survive-a-reload).
 A stored mutation can survive a session expiring offline. Its call stays
 pending, `pendingMutations` still counts it and a later page load replays
-it. A mutation without a stored copy rejects with `CONNECTION_CLOSED`.
+it. If the server lets the page in as a guest instead of closing the
+connection, the mutation [waits for the sign-in](offline-queue.md#when-the-session-has-ended).
+There, `close()` and `connect()` do not send it. A mutation without a stored copy rejects with `CONNECTION_CLOSED`.
 This can happen when persistence is off, IndexedDB is unavailable or
 storage is blocked or full.
 
