@@ -50,7 +50,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** No configuration changes.
   - **Compatibility:** Binary functions without a wrapper work as before.
   - **Detail:** [Binary RPC](docs/binary-rpc.md).
-- **Changed: what a page loads.** A production build gives each page only the parts of the client it uses. A page that only calls functions loads about 12 KB of Realtime and its adapter, where `0.6.0-next.93` loaded 19 to 32 KB. One that shows rows loads 32 KB as before. Pages with `mutate()`, undo or a `live.smooth()` view load 6 to 13 KB more than in that version, because these can do more now.
+- **Changed: what a page loads.** A production build gives each page only the parts of the client it uses. A page that only calls functions loads about 12 KB of Realtime and its adapter, where `0.6.0-next.93` loaded 19 to 32 KB and `0.5.12` 6 to 10 KB. One that shows rows loads 30 KB, after 32 KB and 11 KB in these versions. Pages with `mutate()`, undo or a `live.smooth()` view load 4 to 13 KB more than in `0.6.0-next.93`, because these can do more now.
   - **Affects:** Applications built with Vite.
   - **Action:** Write the methods of a stream by their name. One that is put together at runtime, such as `stream['mu' + 'tate']`, throws an error in a build when no other code names it.
   - **Requires:** No configuration changes. The small size of a page of calls needs a `svelte-adapter-uws` newer than `0.6.0-next.99`; with that version it is 17 KB.
@@ -122,13 +122,13 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   | Page | `0.5.12` | `0.6.0-next.93` | now |
   |---|---|---|---|
   | calls a function, the live file has no stream | 5.9 KB | 18.6 KB | 11.9 KB |
-  | calls a function, the live file also has a stream | 10.3 KB | 31.7 KB | 11.9 KB, or 20.2 KB when another page shows the stream |
-  | shows rows | 10.6 KB | 32.0 KB | 32.0 KB, or 33.5 KB when another page only calls functions |
-  | shows rows and changes them with `mutate()` | 10.6 KB | 32.0 KB | 38.2 KB |
-  | uses rows, `replay`, `mutate()`, `loadMore()`, undo and `when()` | 10.7 KB | 32.0 KB | 41.5 KB |
-  | shows a `live.smooth()` view | - | 30.2 KB | 43.1 KB |
+  | calls a function, the live file also has a stream | 10.3 KB | 31.7 KB | 11.9 KB, or 16.4 KB when another page shows the stream |
+  | shows rows | 10.6 KB | 32.0 KB | 30.2 KB, or 32.0 KB when another page only calls functions |
+  | shows rows and changes them with `mutate()` | 10.6 KB | 32.0 KB | 36.2 KB |
+  | uses rows, `replay`, `mutate()`, `loadMore()`, undo and `when()` | 10.7 KB | 32.0 KB | 39.6 KB |
+  | shows a `live.smooth()` view | - | 30.2 KB | 43.2 KB |
 
-  An app with three pages, one that calls, one that shows rows and one that changes them, loads 41.8 KB for all of them.
+  An app with three pages, one that calls, one that shows rows and one that changes them, loads 39.5 KB for all of them.
 - A page that only calls functions opens the connection without the topic code of the adapter's client, and the first page with a stream adds it to the same connection. This needs a `svelte-adapter-uws` newer than `0.6.0-next.99`.
 - In a build, a method name put together at runtime (`stream['mu' + 'tate']`) throws an error that says to write the name, unless another module names the method. A page built before the server changed the merge kind of a stream reports an error that asks for a reload.
 - A page with a `live.smooth()` view takes only the network functions it uses from the adapter's client, which saves 1.4 KB. The table above has the size of such a page.
