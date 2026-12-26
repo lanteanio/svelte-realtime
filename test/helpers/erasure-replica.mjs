@@ -23,7 +23,7 @@ async function place(name, text, change = (code) => code) {
 
 await writeFile(join(folder, 'redis.mjs'), `import { createRedisClient } from ${JSON.stringify(import.meta.resolve('svelte-adapter-uws-extensions/redis'))};
 export const client = createRedisClient({ url: process.env.REDIS_URL, autoShutdown: false });
-export const { redis } = client;`);
+export const redis = client;`);
 // Only the namespace separates this run from others on the same Redis.
 await place('erasure.mjs', 'export const startErasure', (code) => code.replace('accounts_prod', ERASURE_NAMESPACE) + '\nexport { store };');
 await place('hooks.mjs', 'await startErasure();', (code) => AFTER_CRASH ? code.replace('server/erasure.js', 'server/start.js') : code);

@@ -9,13 +9,15 @@ Use a fixed roster of 2 to 128 stable worker names. Include every process that c
 import { createRedisForgetClusterStore, startForgetCluster } from 'svelte-realtime/server';
 import { redis } from '#lib/server/redis.js';
 
-const store = createRedisForgetClusterStore(redis, {
+const store = createRedisForgetClusterStore(redis.redis, {
   namespace: 'accounts_prod',
   workers: ['east_1', 'east_2']
 });
 
 export const startErasure = () => startForgetCluster({ store, worker: process.env.WORKER_SLOT });
 ```
+
+The store calls Redis itself, so it takes the ioredis client. `redis.redis` is that client when `redis` comes from `createRedisClient` of the extensions.
 
 ```js
 // src/hooks.ws.js
