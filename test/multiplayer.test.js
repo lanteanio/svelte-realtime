@@ -4693,7 +4693,7 @@ describe('MultiplayerRoom roster aggregation', () => {
 			r.here().move(sample);
 			r.reportViewport(sample);
 			r.move({ x: NaN, y: 4 });
-			r.move({ x: 1, meta: new Date() });
+			r.move({ x: 1, meta: new Map() });
 			r.move(1, 2, 3);
 			r.reportViewport(0, 0, 1, 2, 3);
 			answer('a');

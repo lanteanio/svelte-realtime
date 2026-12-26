@@ -2274,10 +2274,10 @@ describe('payload size warning', () => {
 // - platform.send() return value ---------------------------------------------
 
 describe('platform.send() return value', () => {
-	it('warns when send returns 0 (dev mode)', async () => {
+	it.each([[2, true], [0, false]])('warns when send returns %i, which means refused and not buffered: %s', async (result, warns) => {
 		const ws = mockWs();
 		const platform = mockPlatform();
-		platform.send = () => 0; // Simulate backpressure/closed
+		platform.send = () => result;
 
 		const handler = live(async () => 'ok');
 		__register('bp/test', handler);
@@ -2288,9 +2288,7 @@ describe('platform.send() return value', () => {
 
 		await new Promise((r) => setTimeout(r, 10));
 
-		expect(warn).toHaveBeenCalledWith(
-			expect.stringContaining('not delivered')
-		);
+		expect(warn.mock.calls.some(([text]) => text.includes('not delivered'))).toBe(warns);
 		warn.mockRestore();
 	});
 });
