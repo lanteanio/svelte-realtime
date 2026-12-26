@@ -274,7 +274,7 @@ export const labels = live.map({
 Opening or syncing a large document, or editing one that tens of thousands of people have written to, takes the server some milliseconds, and nobody else on that worker is served meanwhile. The server therefore does such work in turns:
 
 - After 20 ms of document work it serves everybody else first and then goes on.
-- A connection whose documents have kept the server busy for 200 ms shares a quarter of the time with others like it. Its edits arrive in order and none is lost, but other people can see them later, and edits that wait are applied as one update. It gets the 200 ms back at 1 % of the time.
+- A connection whose documents have kept the server busy for 200 ms shares a quarter of the time with others like it, or gets nearly all of it while the server has nothing else to do. Its edits arrive in order and none is lost, but other people can see them later, and edits that wait are applied as one update. It gets the 200 ms back at 1 % of the time.
 - Up to 2 MiB of edits wait for one connection and 64 MiB for a worker. Further ones are answered with `OVERLOADED`, stay in the editor and arrive with its next sync.
 - `guard` is asked again after a sync has waited.
 

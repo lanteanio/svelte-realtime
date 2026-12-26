@@ -9,6 +9,7 @@ import * as replica from 'svelte-adapter-uws/plugins/crdt/replica';
 import * as codec from 'svelte-adapter-uws/plugins/crdt';
 import { live, realtime, __register, _prepareHmr, _resetCrdt, _setCrdtRuntime } from '../src/server.js';
 import { _purgeCrdtDocs } from '../src/server/crdt.js';
+import { expectDocWork, queueDocWork } from '../src/server/doc-turns.js';
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const busy = (ms) => { for (const end = performance.now() + ms; performance.now() < end;); };
@@ -359,4 +360,65 @@ describe('document work that takes long', () => {
 		Y.applyUpdate(kept, new Uint8Array(Buffer.concat(parts.map((part) => Buffer.from(part, 'base64')))));
 		expect(kept.getArray('list').toArray()).toEqual(one.list.toArray());
 	}, 20_000);
+
+	it('keeps to its limit for all connections together, and still takes a small edit of somebody new', async () => {
+		let applied = 0;
+		const put = (owner, bytes) => queueDocWork(owner, { mount: owner, mountId: 1, bytes: new Uint8Array(bytes), limit: bytes, apply: () => { applied++; return true; }, settle() {} });
+		expectDocWork(1e9);
+		const people = Array.from({ length: 80 }, () => ({}));
+		const taken = people.filter((one) => put(one, 1_000_000));
+		expect(taken).toHaveLength(67);
+		expect(put(taken[0], 100)).toBe(true);
+		expect(put(taken[1], 1_000_000)).toBe(false);
+		expect(put({}, 60_000)).toBe(true);
+		await until(() => applied === 69, 'the edits');
+	});
+
+	it('holds edits that arrive as numbers as bytes while they wait, and refuses what is not bytes', async () => {
+		const path = declare();
+		const one = await editor(path);
+		expect(await one.call(path + '/__doc/sync', 'a', [0], 2)).toMatchObject({ ok: true });
+		await exhaust(one, path);
+		const other = new Y.Doc();
+		other.getArray('list').push(['never']);
+		for (let i = 0; i < 10; i++) one.list.push([i]);
+		one.flush();
+		// Cut to bytes these would be an update that can be applied.
+		one.send(path + '/__doc/update', 'a', Array.from(Y.encodeStateAsUpdate(other), (byte) => byte + 256), 2);
+		one.list.push([10]);
+		one.flush();
+		await until(() => one.notices.length > 0, 'the refusal');
+		await until(async () => (await stored(path)).getArray('list').length === 11, 'the last edit');
+		expect(one.notices).toEqual([['document-refusal', 'MALFORMED_UPDATE']]);
+		expect((await stored(path)).getArray('list').toArray()).toEqual(one.list.toArray());
+
+		expectDocWork(1e9);
+		let applied = false;
+		const edit = { mount: one, mountId: 1, bytes: [0, 7, 255], limit: 10, apply: () => applied = true, settle() {} };
+		expect(queueDocWork({}, edit)).toBe(true);
+		expect(edit.bytes).toBeInstanceOf(Uint8Array);
+		expect(Array.from(edit.bytes)).toEqual([0, 7, 255]);
+		await until(() => applied, 'the edit');
+	});
+
+	it('gives a connection that has to share the time nobody else needs, and only that', async () => {
+		const path = declare();
+		const one = await editor(path), others = [await open(), await open()];
+		await exhaust(one, path);
+		cost.edit = 0;
+		cost.sync = 15;
+		const syncs = async () => {
+			const started = performance.now();
+			const answers = await Promise.all(Array.from({ length: 12 }, () => one.call(path + '/__doc/sync', 'a', [0], 1)));
+			expect(answers.every(({ ok }) => ok)).toBe(true);
+			return performance.now() - started;
+		};
+		// 180 ms of work. With all the pauses it takes 720.
+		expect(await syncs()).toBeLessThan(450);
+		let going = true;
+		const calls = others.map(async (other) => { while (going) await other.call('turns/ping'); });
+		expect(await syncs()).toBeGreaterThan(550);
+		going = false;
+		await Promise.all(calls);
+	});
 });

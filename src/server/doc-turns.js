@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import { monotonicNow, setTimer, clearTimer, setImmediateTimer } from '../shared/runtime.js';
 import { mergeUpdates } from './doc-admission.js';
 import { _isShuttingDown } from './lifecycle.js';
@@ -31,6 +32,9 @@ const USUAL_MS = 0.25;
 /** The pause after a piece of work of those who share, as a multiple of the piece. */
 const REST = 3;
 const MAX_REST_MS = 1000;
+/** So long after the start of a pause it is looked whether anybody else needs the time, and how busy the event loop may be then. */
+const LOOK_MS = 2;
+const IDLE = 0.2;
 /** The pause while a sync that has its turn still waits for its guard or the store. */
 const GUARD_REST_MS = 100;
 /** How long the other work of a connection waits for such a sync. */
@@ -69,6 +73,8 @@ let watching = false;
 let lastEnd = 0;
 /** When those who share may go on, 0 when nobody waits for that. */
 let restUntil = 0;
+/** Nobody else needed the time, so the whole turn is for those who share. */
+let free = false;
 /** @type {any} */
 let timer = null;
 
@@ -115,7 +121,7 @@ export function noteDocWork(owner, started) {
 	const budget = budgets.get(owner) ?? { left: FREE_MS, at: now };
 	budgets.set(owner, budget);
 	budget.left = Math.max(-MAX_DEBT_MS, budget.left - long);
-	if (budget.left <= 0) restUntil = now + Math.min(MAX_REST_MS, took * REST);
+	if (budget.left <= 0) restUntil = free ? 0 : now + Math.min(MAX_REST_MS, took * REST);
 }
 
 /**
@@ -132,6 +138,10 @@ function watch() {
 	watching = true;
 	setImmediateTimer(() => {
 		watching = false;
+		if (free) {
+			free = false;
+			restUntil = Math.max(restUntil, monotonicNow() + Math.min(MAX_REST_MS, worked * REST));
+		}
 		worked = 0;
 		pump();
 	});
@@ -147,13 +157,27 @@ function wait(owner, work) {
 }
 
 /**
+ * An array of numbers takes eight times the memory of its bytes. One that holds
+ * anything else is malformed, and so is the single byte that waits in its place.
+ * @param {Uint8Array | number[]} bytes
+ */
+function pack(bytes) {
+	if (bytes instanceof Uint8Array) return bytes;
+	const packed = Uint8Array.from(bytes);
+	return packed.every((byte, i) => byte === bytes[i]) ? packed : Uint8Array.of(255);
+}
+
+/**
  * Put an edit into the line. False when too much waits already.
  * @param {object} owner @param {WaitingEdit} edit
  */
 export function queueDocWork(owner, edit) {
 	const size = edit.bytes.length + EDIT_OVERHEAD_BYTES;
 	const queued = line.get(owner)?.bytes ?? 0;
-	if (queued > 0 && (queued + size > MAX_BYTES || waitingBytes + size > MAX_TOTAL_BYTES)) return false;
+	if (queued > 0 && queued + size > MAX_BYTES) return false;
+	// A first small edit is always taken, so that others cannot fill the line and lock everybody out.
+	if ((queued > 0 || size > MERGE_BYTES) && waitingBytes + size > MAX_TOTAL_BYTES) return false;
+	edit.bytes = pack(edit.bytes);
 	wait(owner, edit).bytes += size;
 	waitingBytes += size;
 	return true;
@@ -207,7 +231,25 @@ function pump() {
 	}
 	if (more) watch();
 	// Not from the timer itself. It can fire right after the work of the last turn, before anybody else was served.
-	else if (rests && !watching) timer = setTimer(watch, Math.max(1, restUntil - monotonicNow()));
+	else if (rests && !watching) rest();
+}
+
+/** Wait until those who share may go on. That is soon if the event loop has nothing else to do. */
+function rest() {
+	const left = Math.max(1, restUntil - monotonicNow());
+	const before = left > LOOK_MS ? performance.eventLoopUtilization?.() : undefined;
+	timer = setTimer(() => {
+		if (before !== undefined) {
+			const { idle, utilization } = performance.eventLoopUtilization(before);
+			if (idle === 0 || utilization > IDLE) {
+				timer = setTimer(watch, Math.max(1, restUntil - monotonicNow()));
+				return;
+			}
+			free = true;
+			restUntil = 0;
+			pump();
+		} else watch();
+	}, before === undefined ? left : LOOK_MS);
 }
 
 /** @param {object} owner @param {Waiting} own @param {boolean} sharing @returns {boolean} whether a turn was given away */
@@ -246,7 +288,7 @@ function step(owner, own, sharing) {
 		else {
 			let merged;
 			const started = monotonicNow();
-			try { merged = mergeUpdates(edits.map(({ bytes }) => bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes))); }
+			try { merged = mergeUpdates(edits.map(({ bytes }) => /** @type {Uint8Array} */ (bytes))); }
 			catch { /* One of them cannot be read. */ }
 			noteDocWork(owner, started);
 			done = merged !== undefined && merged.length <= first.limit && first.apply(merged, false);
@@ -275,4 +317,5 @@ export function _resetDocTurns() {
 	if (timer !== null) clearTimer(timer);
 	timer = null;
 	waitingBytes = worked = lastEnd = restUntil = 0;
+	free = false;
 }
