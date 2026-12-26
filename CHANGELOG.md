@@ -374,6 +374,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - The first `onConnect` waits until a hidden tab is shown, also when the first connection attempts failed. A reconnect in a hidden tab fires it at once and sends the queued calls. See [connection hooks](docs/connection-hooks.md).
 - A stream that the server refuses for the moment (`OVERLOADED`, `UNAVAILABLE`, `SERVICE_UNAVAILABLE` or `RATE_LIMITED`) [asks again](docs/reconnection.md#when-the-server-refuses-a-subscription) while its view is open. Before, it stayed empty or out of date until the next reconnect: a page with more than 64 streams, a page opened during load shedding or an open breaker, or a reload after a source gap.
 - After a reconnect all streams of a page subscribe again at once, in one frame, instead of each after a random 20 to 100 ms.
+- Queued calls go up when the connection drops during their upload and is back at once. With a stored queue the reconnect could come before the browser had released the lock of that upload, and the calls then waited for the next reconnect or page load.
 - A call of the [offline queue](docs/offline-queue.md#retrying-a-busy-server) that RPC admission refuses is held and sent again. It was dropped.
 - A stream, document or smooth view whose subscribe hook threw or gave an answer that cannot be read is refused with `UNAVAILABLE`. It was `INTERNAL_ERROR: Access denied` or `FORBIDDEN`, as if access had been denied.
 - `RpcError.reason` says why a stream was refused with `OVERLOADED`: `shed` or `topic_limit`.

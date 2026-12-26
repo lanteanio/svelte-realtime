@@ -121,6 +121,9 @@ let _configListenerAttached = false;
 /** The active drain belongs to one queue scope. Older in-flight RPCs settle separately. */
 let _replayingScope = null;
 
+/** Reconnects so far. A drain that is still running then does not start another. */
+let _reconnects = 0;
+
 /**
  * Configure client-side connection hooks, RPC timeout, stream resume
  * grace window, and offline queue.
@@ -274,7 +277,10 @@ export function configure(config) {
 				if (s === 'open') awaitingFirstOpen = false;
 				clientState.isOffline = false;
 				if (notify) _callConnectionHook('onConnect');
-				if (_OFFLINE_BUILD && (notify || recovered)) _drainOfflineQueue();
+				if (_OFFLINE_BUILD && (notify || recovered)) {
+					_reconnects++;
+					_drainOfflineQueue();
+				}
 			} else if (s === 'disconnected' || s === 'failed') {
 				// A failed attempt before any socket came up still waits for the
 				// first visible open.
@@ -320,6 +326,7 @@ async function _drainOfflineQueue() {
 	const scope = _offlineScope();
 	if (_replayingScope === scope) return;
 	_replayingScope = scope;
+	const reconnects = _reconnects;
 	_startOfflineDrain(scope);
 	let again = false, retryIdempotency = false, reachedQueue = false, contendedRetry = false;
 	let verified = true;
@@ -788,6 +795,9 @@ async function _drainOfflineQueue() {
 		if (_replayingScope !== scope) return;
 		_replayingScope = null;
 		_bumpPending();
+		// A reconnect found this drain still running, maybe only waiting for its
+		// last writes or the lock: what is queued goes up now, not at the next one.
+		if (reconnects !== _reconnects && _offlineQueue.length > 0) again = true;
 		// Calls set aside: one that came due while this drain ran goes next, a
 		// later one when it is due, and before the latest backoff ends only if
 		// it would expire by then. A drain that returned before reading the

@@ -3,8 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { openActor, releaseActors } from './helpers.js';
 
 async function drain(page) {
-	await expect(page.getByTestId('pending')).toHaveText('0');
-	await expect(page.getByTestId('uploading')).toHaveText('false');
+	// Together: between two attempts nothing uploads, but a call is pending.
+	await expect.poll(() => page.evaluate(() => {
+		const { pending, uploading } = window.__gapTest.read();
+		return { pending, uploading };
+	})).toEqual({ pending: 0, uploading: false });
 }
 
 test('built offline queue persists across reload and correlates lost, repeated and reordered native replies', async ({ browser }) => {
@@ -54,6 +57,36 @@ test('built offline queue persists across reload and correlates lost, repeated a
 		await expect(reader.page.getByTestId('rows')).toHaveText(JSON.stringify(actual.rows));
 		expect((await reader.page.evaluate(() => window.__gapWire.observations())).length).toBe(4);
 	} finally { await releaseActors(actors); }
+});
+
+test('a reconnect before the browser has released the lock of the cut upload sends the call again', async ({ browser }) => {
+	const room = randomUUID(), owner = await openActor(browser, 'reader', room, 'queue');
+	const { page } = owner;
+	try {
+		await page.evaluate(async () => {
+			const request = navigator.locks.request.bind(navigator.locks);
+			const released = new Promise(resolve => { window.releaseLock = resolve; });
+			navigator.locks.request = async (name, options, run) => {
+				await request(name, options, run);
+				window.uploadEnded = true;
+				await released;
+			};
+			const q = window.__gapTest;
+			await q.pause(); q.queue('cut'); await q.waitPersisted('cut');
+			window.__gapWire.arm({ topic: '__rpc', rpc: 'gaps/queued', mode: 'drop', key: 'cut' });
+			q.resume(); await window.__gapWire.waitFor('dropped', 1);
+			await q.pause();
+		});
+		await page.waitForFunction(() => window.uploadEnded);
+		const requests = await page.evaluate(() => window.__gapWire.sent().length);
+		await page.evaluate(() => window.__gapTest.resume());
+		await page.waitForFunction(count => window.__gapWire.sent().slice(count).some(frame => frame.rpc === 'gaps/items'), requests);
+		await page.evaluate(() => window.releaseLock());
+		await drain(page);
+		const sent = await page.evaluate(() => window.__gapWire.sent().filter(frame => frame.rpc === 'gaps/queued'));
+		expect(sent).toHaveLength(2);
+		expect(sent[1].idempotencyKey).toBe(sent[0].idempotencyKey);
+	} finally { await releaseActors([owner]); }
 });
 
 test('native queue refusal followed by success keeps its upload gap until a clean drain', async ({ browser }) => {
