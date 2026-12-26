@@ -58,7 +58,7 @@ async function waitForPidExit(pid, timeoutMs) {
 }
 
 async function waitForChildExit(proc, timeoutMs) {
-	if (proc.exitCode !== null || proc.signalCode !== null || !isPidAlive(proc.pid)) return true;
+	if (proc.exitCode !== null || proc.signalCode !== null) return true;
 	return new Promise((resolve) => {
 		let settled = false;
 		const finish = (value) => {
@@ -72,8 +72,9 @@ async function waitForChildExit(proc, timeoutMs) {
 	});
 }
 
+/** A process can be gone before Node reports its exit and closes its pipes, so only that report counts. */
 export async function terminateChild(proc, options = {}) {
-	if (!proc?.pid || proc.exitCode !== null || proc.signalCode !== null || !isPidAlive(proc.pid)) return;
+	if (!proc?.pid || proc.exitCode !== null || proc.signalCode !== null) return;
 	const termTimeoutMs = options.termTimeoutMs ?? 5_000;
 	const killTimeoutMs = options.killTimeoutMs ?? 5_000;
 	try { proc.kill('SIGTERM'); } catch {}

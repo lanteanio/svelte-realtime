@@ -36,6 +36,7 @@ import { _derivedScope, _matchesDerivedScope } from './derived-topic.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { hasPlatformCapability, NOTIFY_COALESCED } from './platform-contract.js';
 import { _report } from './reporter.js';
+import { _multiWorker, _relayingPublish } from './worker-sequence.js';
 
 // Seam: the cron leader gate lives in server.js (configureCron). The webhook
 // fan-out in fireWatchers consults it through this getter, injected at init.
@@ -633,6 +634,26 @@ export function _ensureWrap(platform, ws, failClosed = false) {
 	return true;
 }
 
+/** Platforms whose publish methods `_relayUnwrapped` replaced. */
+const _relaying = new WeakSet();
+
+/**
+ * With several workers, let a platform that only `handleRpc` sees publish
+ * without a number. The full wrap comes from `init`, `message` or
+ * `setCronPlatform` and may still be installed on top.
+ * @param {any} platform
+ */
+export function _relayUnwrapped(platform) {
+	if (!_multiWorker || !platform || _activatedPlatforms.has(platform) || !hasPlatformCapability(platform, 'publish')) return;
+	const target = _resolveWrapTarget(platform);
+	if (_activatedPlatforms.has(target) || _relaying.has(target)) return;
+	_relaying.add(target);
+	target.publish = _relayingPublish(target.publish.bind(target));
+	for (const name of ['publishBatched', 'batch']) {
+		if (hasPlatformCapability(target, name)) target[name] = _relayingPublish(target[name].bind(target), true);
+	}
+}
+
 /**
  * Platform owners (or objects) that reached a confirmed strict arm: a base
  * platform, a standalone platform object, or a bus seam. Held here, never
@@ -1127,12 +1148,12 @@ function _wrapPlatformPublish(platform) {
 	// path but already carry the producer's projection.
 	platform[Symbol.for('svelte-realtime.project-notify.v1')] = _projectNotify;
 
-	const originalPublish = platform.publish.bind(platform);
+	const originalPublish = _relayingPublish(platform.publish.bind(platform));
 	const originalPublishBatched = hasPlatformCapability(platform, 'publishBatched')
-		? /** @type {any} */ (platform).publishBatched.bind(platform)
+		? _relayingPublish(/** @type {any} */ (platform).publishBatched.bind(platform), true)
 		: null;
 	const originalBatch = hasPlatformCapability(platform, 'batch')
-		? /** @type {any} */ (platform).batch.bind(platform)
+		? _relayingPublish(/** @type {any} */ (platform).batch.bind(platform), true)
 		: null;
 	// An adapter that has deliverReceived (0.6.0-next.98 and later) publishes
 	// batch entries through its built-in publish; an older one calls

@@ -2,7 +2,7 @@
 import { live } from '../server.js';
 import { monotonicNow, wallEpoch, setTimer, clearTimer, setImmediateTimer } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
-import { reportDeploymentFault } from './deployment-error.js';
+import { reportDeploymentFault, reportUnsharedState } from './deployment-error.js';
 import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic, _subscribeAnswer, _denialCode } from './subscribe-gate.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 import { _setResponseFence } from './response-fence.js';
@@ -7190,6 +7190,9 @@ export const _smoothRegister = function smooth(config) {
 				);
 			}
 			const cluster = ctx.platform && ctx.platform.smooth;
+			if (!cluster) reportUnsharedState('smooth',
+				'Each worker runs its own copy of a live.smooth() room, so people on different workers do not see each other or see old positions. ' +
+				'Set platform.smooth = createSmoothCluster(redis) from svelte-adapter-uws-extensions/redis/smooth, or run one I/O worker.');
 			if (cluster) {
 				// Bind the registry only after initialization succeeds, so a failed
 				// replacement cannot displace a live socket with the same identity.

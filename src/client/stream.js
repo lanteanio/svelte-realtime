@@ -1,530 +1,21 @@
 // @ts-check
 import * as _adapterClient from 'svelte-adapter-uws/client';
 import { MAX_RPC_BATCH_CALLS, STREAM_BATCH_BYTES } from '../shared/rpc-limits.js';
-import { isPlainObject, isValidSourceGapNotice } from '../shared/source-gap.js';
-const _NO_OPTIMISTIC_KEY = /* @__PURE__ */ Symbol('no optimistic key');
-
-// The adapter sends the wire unsubscribe when its final local subscription
-// is released, including managed topics. Keep an adapter ref while a stream
-// or an in-flight subscribe still owns the server membership, so releasing
-// the data listener cannot race a later subscribe answer. The adapter also
-// counts consumers outside this module and owns the single wire release.
-//
-// A release frame must never overtake a subscribe the server is still
-// handling. The server names a request's wire topic (its attach frame) before
-// it answers the subscribe, so an unsubscribe for that topic processed in
-// between would either leave the subscription with nothing left to release it
-// or cut the subscription of a stream about to bind the topic. Until a sent
-// subscribe is named it could be for any topic, so releases wait while one a
-// stream still waits for is outstanding, each for at most one RPC timeout;
-// once named, the stream that sent it holds a ref on the topic, which keeps
-// any other release for it off the wire. A request no stream waits for any
-// more is not waited on: its orphan record releases what it subscribed after
-// its answer. A page request (`loadMore`) subscribes the socket again too,
-// and holds the stream's topic until it is answered.
-/** @type {Map<string, { count: number, listeners: number, release: (() => void) | null }>} managed adapter refs */
-const _managedTopicRefs = new Map();
-
-/** @type {number} Live stream subscribes on the wire whose topic the server has not named yet */
-let _unnamedSubscribes = 0;
-
-/** @type {Array<{ topic: string, at: number }>} releases waiting for `_unnamedSubscribes` to drain, oldest first */
-const _waitingReleases = [];
-
-/** @type {ReturnType<typeof setTimeout> | null} Sends the oldest waiting release once it has waited a full timeout */
-let _waitingTimer = null;
-
-function _managedRefAcquire(t) {
-	const held = _managedTopicRefs.get(t);
-	if (held) { held.count++; return; }
-	_adapterClient.setTopicManaged(t);
-	const release = _conn().on(t).subscribe(() => {});
-	_managedTopicRefs.set(t, { count: 1, listeners: 0, release });
-}
-
-/**
- * A live data listener can hold the adapter membership itself. Transfer the
- * reference after attaching it, and restore an idle listener before the
- * last data listener leaves if an owner still needs the subscription.
- * @param {string} topic
- * @param {(envelope: any) => void} fn
- */
-function _listenToTopic(topic, fn) {
-	const held = _managedTopicRefs.get(topic);
-	const stop = _conn().on(topic).subscribe(fn);
-	// The store can synchronously replay its last value during subscribe.
-	if (!held || _managedTopicRefs.get(topic) !== held) return stop;
-	held.listeners++;
-	if (held.release) {
-		const release = held.release;
-		held.release = null;
-		release();
-	}
-	let active = true;
-	return () => {
-		if (!active) return;
-		active = false;
-		if (--held.listeners === 0 && _managedTopicRefs.get(topic) === held) {
-			held.release = _conn().on(topic).subscribe(() => {});
-		}
-		stop();
-	};
-}
-
-// Releasing the held adapter ref lets the adapter send the unsubscribe once
-// its last consumer leaves. A live unnamed subscribe delays that release.
-function _sendManagedRelease(releasedTopic) {
-	if (_unnamedSubscribes > 0) {
-		// Whichever of those subscribes ends first re-checks the wait and arms
-		// the deadline (each ends within a timeout of being sent).
-		_waitingReleases.push({ topic: releasedTopic, at: monotonicNow() });
-		return;
-	}
-	_releaseManagedRef(releasedTopic);
-}
-
-function _releaseManagedRef(releasedTopic) {
-	const held = _managedTopicRefs.get(releasedTopic);
-	if (!held || --held.count > 0) return;
-	_managedTopicRefs.delete(releasedTopic);
-	held.release?.();
-}
-
-function _armWaitingTimer() {
-	const wait = _waitingReleases[0].at + _getTimeout() - monotonicNow();
-	_waitingTimer = setTimer(() => {
-		_waitingTimer = null;
-		_releaseWaiting();
-	}, wait > 0 ? wait : 0);
-}
-
-/**
- * Send the waiting releases once no live subscribe is unnamed, and any that
- * has waited a full timeout regardless: subscribes that keep overlapping
- * must not hold a release back for good. A release sent at its deadline can
- * still reach the server ahead of a subscribe to its topic sent in the last
- * round-trip before it; that is what bounding the wait costs.
- */
-function _releaseWaiting() {
-	if (_waitingReleases.length === 0) return;
-	let due = _waitingReleases.length;
-	if (_unnamedSubscribes > 0) {
-		const since = monotonicNow() - _getTimeout();
-		due = 0;
-		while (due < _waitingReleases.length && _waitingReleases[due].at <= since) due++;
-	}
-	const out = _waitingReleases.splice(0, due);
-	if (_waitingTimer !== null && (out.length > 0 || _waitingReleases.length === 0)) {
-		clearTimer(_waitingTimer);
-		_waitingTimer = null;
-	}
-	if (_waitingReleases.length > 0 && _waitingTimer === null) _armWaitingTimer();
-	for (const w of out) _releaseManagedRef(w.topic);
-}
-
-/**
- * A stream subscribe request from the moment it is queued until nobody waits
- * for its answer. `state` is 'queued' (in the microtask batch), 'sent', or
- * 'done' (answered, failed, withdrawn before the batch went out, or handed to
- * an orphan record); `topic` is the wire topic once the server names it.
- * @typedef {{ request: any, state: 'queued' | 'sent' | 'done', topic: string | null }} SubscribeTicket
- */
-
-/**
- * The server named a sent request's wire topic.
- * @param {SubscribeTicket} ticket
- * @param {string} namedTopic
- */
-function _subscribeNamed(ticket, namedTopic) {
-	if (ticket.topic !== null) return;
-	ticket.topic = namedTopic;
-	if (ticket.state === 'sent') {
-		_unnamedSubscribes--;
-		_releaseWaiting();
-	}
-}
-
-/**
- * Its stream no longer waits for the request: answered, failed, or handed to
- * an orphan record.
- * @param {SubscribeTicket} ticket
- */
-function _subscribeDone(ticket) {
-	const unnamed = ticket.state === 'sent' && ticket.topic === null;
-	ticket.state = 'done';
-	if (unnamed) {
-		_unnamedSubscribes--;
-		_releaseWaiting();
-	}
-}
-
-/**
- * Keep answering a subscribe (or a `loadMore` page, which subscribes too)
- * whose stream stopped waiting for it: released, timed out, or superseded by
- * a newer subscribe. The server may still subscribe the socket, and nothing
- * else would release that before the socket closes. When the answer arrives,
- * the topic it names is released, and so is the ref the stream handed over
- * with the request; while another local stream holds the topic the release
- * stays off the wire. Without an answer the record gives up one timeout
- * after the socket is up, releasing the topic the attach frame named, if any.
- *
- * A request never named when the socket drops may still be in the adapter's
- * send queue, which goes out on the next open, so on a disconnect such a
- * record lets go of the handed-over ref (a subscription of the dropped
- * socket) and parks until the socket is back. `parked` creates it that way,
- * for a request the disconnect itself rejected. On a connection closed for
- * good ('failed') nothing is kept.
- * @param {string} id
- * @param {SubscribeTicket} ticket
- * @param {string | null} heldTopic - managed ref taken over from the stream
- * @param {boolean} [parked]
- * @param {number} [timeout] - how long to wait for the answer once the socket
- *   is up: the stream's own budget, the RPC timeout when it declares none
- */
-function _orphanSubscribe(id, ticket, heldTopic, parked, timeout) {
-	_subscribeDone(ticket);
-	const prev = pending.get(id);
-	if (prev && prev.timer) clearTimer(prev.timer);
-	/** @param {any} answeredTopic */
-	const release = (answeredTopic) => {
-		if (typeof answeredTopic === 'string') {
-			_managedRefAcquire(answeredTopic);
-			_sendManagedRelease(answeredTopic);
-		}
-		if (heldTopic) _sendManagedRelease(heldTopic);
-	};
-	const record = new PendingEntry(
-		/** @param {any} response */
-		(response) => {
-			release(response && response.topic);
-		},
-		/** @param {any} err */
-		(err) => {
-			if (err && err.code === 'DISCONNECTED' && ticket.topic === null) park();
-			else release(null);
-		},
-		null,
-		false,
-		false,
-		true,
-		/** @param {string | null | undefined} namedTopic */
-		(namedTopic) => {
-			if (namedTopic && ticket.topic === null) ticket.topic = namedTopic;
-		},
-		/** The socket came back up: start waiting for the answer. */
-		() => {
-			if (record.timer === null && pending.get(id) === record) arm();
-		}
-	);
-	const arm = () => {
-		record.timer = setTimer(() => {
-			record.timer = null;
-			if (pending.get(id) === record) pending.delete(id);
-			release(ticket.topic);
-		}, timeout ?? _getTimeout());
-	};
-	const park = () => {
-		record.timer = null;
-		// The handed-over ref named a subscription of the dropped socket; only
-		// the answer to a request still queued can subscribe again.
-		if (heldTopic) _sendManagedRelease(heldTopic);
-		heldTopic = null;
-		// The disconnect loop deleted the entry before rejecting it; re-adding
-		// it while that loop runs would have it rejected again. A connection
-		// closed for good sends nothing more and answers nothing.
-		microtask(() => {
-			if (!clientState.terminated) pending.set(id, record);
-		});
-	};
-	if (parked) {
-		park();
-		return;
-	}
-	if (clientState.terminated) {
-		pending.delete(id);
-		release(null);
-		return;
-	}
-	pending.set(id, record);
-	if (clientState.socketUp) arm();
-}
+import { isValidSourceGapNotice } from '../shared/source-gap.js';
 import { derived, writable } from 'svelte/store';
-import { _withCurrent, _peekCurrent, _hasCurrent, _currentVersion, _fromStore, _sampleCurrent, _notifyCurrent, _untrack } from './current.js';
-import { assert } from '../shared/assert.js';
-import { mergeKeyField, rebuildIndex, dedupeRows, isPage, isStaleRow, limitRows, prepareRows } from '../shared/merge.js';
+import { _withCurrent, _peekCurrent, _hasCurrent, _currentVersion, _fromStore, _notifyCurrent, _untrack } from './current.js';
+import { mergeKeyField, rebuildIndex, dedupeRows, isPage, limitRows, prepareRows } from '../shared/merge.js';
 import { sanitizeRowData, hasReservedKey } from '../shared/safe-assign.js';
 import { now, monotonicNow, randomFloat, setTimer, clearTimer, microtask } from '../client-runtime.js';
 import { createJitterDispatch } from './jitter-dispatch.js';
-import { createManualRollbacks, settleHandle } from './manual-rollback.js';
+import { pageParts } from './stream-page-parts.js';
+import { _managedRefAcquire, _listenToTopic, _sendManagedRelease, _subscribeSent, _subscribeNamed, _subscribeDone, _orphanSubscribe } from './subscribe-release.js';
 import { envelopeWeight, WAITING_WEIGHT_MAX } from './payload-weight.js';
-
-const _MAX_SAFE_RANK = 9007199254740000;
-
-/**
- * Cycle-safe structural equality for unkeyed optimistic event payloads.
- * @param {any} a
- * @param {any} b
- * @param {number} [depth]
- * @returns {boolean}
- */
-function _deepEqual(a, b, depth = 0) {
-	if (a === b) return true;
-	if (a !== a && b !== b) return true;
-	if (a == null || b == null || typeof a !== 'object' || typeof b !== 'object') return false;
-	if (depth > 32) return false;
-	if (Array.isArray(a)) {
-		if (!Array.isArray(b) || a.length !== b.length) return false;
-		for (let i = 0; i < a.length; i++) {
-			if (!_deepEqual(a[i], b[i], depth + 1)) return false;
-		}
-		return true;
-	}
-	if (Array.isArray(b)) return false;
-	if (a instanceof Date || b instanceof Date) {
-		return a instanceof Date && b instanceof Date && Object.is(a.getTime(), b.getTime());
-	}
-	const protoA = Object.getPrototypeOf(a);
-	const protoB = Object.getPrototypeOf(b);
-	if (protoA !== protoB || (protoA !== Object.prototype && protoA !== null)) return false;
-	const keysA = Object.keys(a);
-	const keysB = Object.keys(b);
-	if (keysA.length !== keysB.length) return false;
-	for (let i = 0; i < keysA.length; i++) {
-		const k = keysA[i];
-		if (!Object.prototype.hasOwnProperty.call(b, k) || !_deepEqual(a[k], b[k], depth + 1)) return false;
-	}
-	return true;
-}
-
-/**
- * Order-preserving key-to-position index for CRUD streams.
- * Assigns each inserted row a strictly increasing (append) or decreasing (prepend)
- * integer rank stored in a parallel Float64Array, while `map` stores `key -> rank`.
- * Deleting or evicting rows shifts the flat typed rank array via native memmove
- * (`copyWithin`) without touching `map`, eliminating O(N) hash-table reindexing.
- * Lookups resolve in O(1) when the rank range is contiguous, and O(log N) binary
- * search otherwise.
- */
-class CrudIndex {
-	/** @param {number} [capacity] @param {Map<any, number> | null} [map] */
-	constructor(capacity = 16, map = null) {
-		/** @type {Map<any, number>} */
-		this.map = map ?? new Map();
-		/** @type {Float64Array} */
-		this.ranks = new Float64Array(capacity);
-		this.len = 0;
-		this.minRank = 0;
-		this.maxRank = -1;
-		this.hasDuplicates = false;
-		this.hasMissing = false;
-	}
-
-	get size() {
-		return this.map.size;
-	}
-
-	/** @param {any} k */
-	has(k) {
-		return this.map.has(k);
-	}
-
-	/** @param {any} k @returns {number | undefined} */
-	get(k) {
-		const rank = this.map.get(k);
-		if (rank === undefined) return undefined;
-		const len = this.len;
-		if (len === 0 || rank < this.minRank || rank > this.maxRank) return undefined;
-		if (len === this.maxRank - this.minRank + 1) return rank - this.minRank;
-		const ranks = this.ranks;
-		let lo = 0;
-		let hi = len - 1;
-		while (lo <= hi) {
-			const mid = (lo + hi) >>> 1;
-			const v = ranks[mid];
-			if (v < rank) lo = mid + 1;
-			else if (v > rank) hi = mid - 1;
-			else return mid;
-		}
-		return undefined;
-	}
-
-	clear() {
-		this.map.clear();
-		if (this.ranks.length > 256) this.ranks = new Float64Array(16);
-		this.len = 0;
-		this.minRank = 0;
-		this.maxRank = -1;
-		this.hasDuplicates = false;
-		this.hasMissing = false;
-	}
-
-	_grow() {
-		const next = new Float64Array(this.ranks.length * 2);
-		next.set(this.ranks);
-		this.ranks = next;
-	}
-
-	/** @param {any} rows @param {string} keyField */
-	rebuild(rows, keyField) {
-		this.map.clear();
-		this.hasDuplicates = false;
-		this.hasMissing = false;
-		const n = Array.isArray(rows) ? rows.length : 0;
-		if (this.ranks.length < n) {
-			let cap = 16;
-			while (cap < n) cap *= 2;
-			this.ranks = new Float64Array(cap);
-		}
-		const ranks = this.ranks;
-		for (let i = 0; i < n; i++) {
-			ranks[i] = i;
-			const item = rows[i];
-			if (item != null && typeof item === 'object' && item[keyField] !== undefined) {
-				const k = item[keyField];
-				if (this.map.has(k)) this.hasDuplicates = true;
-				this.map.set(k, i);
-			} else {
-				this.hasMissing = true;
-			}
-		}
-		this.len = n;
-		this.minRank = 0;
-		this.maxRank = n - 1;
-	}
-
-	/** @param {any} k @param {any[]} rows @param {string} keyField */
-	pushKey(k, rows, keyField) {
-		if (this.maxRank >= _MAX_SAFE_RANK) {
-			this.rebuild(rows, keyField);
-			return;
-		}
-		const len = this.len;
-		if (len === this.ranks.length) this._grow();
-		const r = len === 0 ? (this.minRank = 0, this.maxRank = 0) : ++this.maxRank;
-		this.ranks[len] = r;
-		this.len = len + 1;
-		this.map.set(k, r);
-	}
-
-	/** @param {any} k @param {any[]} rows @param {string} keyField */
-	unshiftKey(k, rows, keyField) {
-		if (this.minRank <= -_MAX_SAFE_RANK) {
-			this.rebuild(rows, keyField);
-			return;
-		}
-		const len = this.len;
-		if (len === this.ranks.length) this._grow();
-		const r = len === 0 ? (this.minRank = 0, this.maxRank = 0) : --this.minRank;
-		if (len > 0) this.ranks.copyWithin(1, 0, len);
-		this.ranks[0] = r;
-		this.len = len + 1;
-		this.map.set(k, r);
-	}
-
-	/** @param {number} idx @param {any} k */
-	removeAt(idx, k) {
-		this.map.delete(k);
-		const last = this.len - 1;
-		if (idx < last) this.ranks.copyWithin(idx, idx + 1, this.len);
-		this.len = last;
-		if (last === 0) {
-			this.minRank = 0;
-			this.maxRank = -1;
-		} else {
-			this.minRank = this.ranks[0];
-			this.maxRank = this.ranks[last - 1];
-		}
-	}
-
-	/** @param {number} count */
-	dropFront(count) {
-		const rem = this.len - count;
-		if (rem > 0) {
-			this.ranks.copyWithin(0, count, this.len);
-			this.len = rem;
-			this.minRank = this.ranks[0];
-			this.maxRank = this.ranks[rem - 1];
-		} else {
-			this.len = 0;
-			this.minRank = 0;
-			this.maxRank = -1;
-		}
-	}
-
-	/** @param {number} maxLen */
-	truncate(maxLen) {
-		this.len = maxLen;
-		if (maxLen === 0) {
-			this.minRank = 0;
-			this.maxRank = -1;
-		} else {
-			this.minRank = this.ranks[0];
-			this.maxRank = this.ranks[maxLen - 1];
-		}
-	}
-
-	/** @param {any[]} value @param {number} first @param {number} count */
-	compact(value, first, count) {
-		const ranks = this.ranks;
-		const n = value.length;
-		if (count === 1) {
-			value.splice(first, 1);
-			const last = n - 1;
-			if (first < last) ranks.copyWithin(first, first + 1, n);
-			this.len = last;
-			if (last === 0) {
-				this.minRank = 0;
-				this.maxRank = -1;
-			} else {
-				this.minRank = ranks[0];
-				this.maxRank = ranks[last - 1];
-			}
-			return;
-		}
-		let w = first;
-		for (let i = first + 1; i < n; i++) {
-			const row = value[i];
-			if (row === null) continue;
-			value[w] = row;
-			ranks[w++] = ranks[i];
-		}
-		value.length = w;
-		this.len = w;
-		if (w === 0) {
-			this.minRank = 0;
-			this.maxRank = -1;
-		} else {
-			this.minRank = ranks[0];
-			this.maxRank = ranks[w - 1];
-		}
-	}
-
-	clone() {
-		const copy = new CrudIndex(Math.max(16, this.len), new Map(this.map));
-		if (this.len > 0) copy.ranks.set(this.ranks.subarray(0, this.len));
-		copy.len = this.len;
-		copy.minRank = this.minRank;
-		copy.maxRank = this.maxRank;
-		copy.hasDuplicates = this.hasDuplicates;
-		return copy;
-	}
-
-	/** @param {any} rows @param {string} keyField @returns {Map<any, number>} */
-	toDenseMap(rows, keyField) {
-		const m = new Map();
-		if (Array.isArray(rows)) {
-			for (let i = 0; i < rows.length; i++) {
-				const item = rows[i];
-				if (item != null && item[keyField] !== undefined) m.set(item[keyField], i);
-			}
-		}
-		return m;
-	}
-}
 import { _devtoolsStream, _devtoolsStreamEvent, _devtoolsStreamError } from './devtools-instrument.js';
 import { formatTimeout } from './rpc-error.js';
 import { clientState, RpcError, _isConnectionLoss, _IS_DEV, _useRAF, _nextId, PendingEntry, pending } from './internal-state.js';
 import { _addInFlight, _removeInFlight } from './quiescence.js';
+import { _onTopic } from './adapter-topics.js';
 import { _conn, _closedForGoodNow, _explicitlyClosed, ensureListener, ensureDisconnectListener, ensureDenialsListener, _getTimeout, _getResumeGraceMs, _getResumeMaxCursorAgeMs, _registerTopicErrorSetter, _unregisterTopicErrorSetter } from './connection.js';
 import { _maybeHintPublishRate } from './rpc.js';
 
@@ -573,106 +64,11 @@ export function createReactiveStream(source) {
  */
 let _subscribeBatch = null;
 
-/**
- * Publishers remembered per cursor key, or per presence key and field. Every
- * reconnect of one identity publishes under a fresh publisher id, so a
- * long-lived entry accumulates them; only the most recently active can still
- * have a frame in flight, so the least recently active is forgotten first.
- */
-const _ORDER_MARKS_MAX = 4;
-const _PRESENCE_FIELD_ORDER_MAX = 128;
-
 /** Frames retained between early topic attachment and its subscribe answer. */
 const _PRE_ANSWER_MAX = 1024;
 
-// How long a missing number may take before the stream asks for it. The relay
-// itself gives a frame up after five seconds.
-const _HOLE_WAIT_MS = 150;
-const _HOLE_WAIT_MAX_MS = 2400;
-
-// Compare decoded JSON values for hydration and repeated numbered events.
-// Object member order does not affect the payload. Page data still holds the
-// dates and undefined fields that a stream receives as ISO strings and not at all.
-function sameData(a, b, depth = 0) {
-	if (a === b) return true;
-	if (a instanceof Date) a = a.toJSON();
-	if (b instanceof Date) b = b.toJSON();
-	if (a === b) return true;
-	if (depth > 100 || Array.isArray(a) !== Array.isArray(b)) return false;
-	if (Array.isArray(a)) {
-		if (a.length !== b.length) return false;
-	} else if (!isPlainObject(a) || !isPlainObject(b)) return false;
-	let shared = 0;
-	for (const name of Object.keys(a)) {
-		if (Object.hasOwn(b, name)) {
-			shared++;
-			if (!sameData(a[name], b[name], depth + 1)) return false;
-		} else if (a[name] !== undefined) return false;
-	}
-	const names = Object.keys(b);
-	return names.length === shared || names.every(name => b[name] === undefined || Object.hasOwn(a, name));
-}
 // A burst gets one immediate recovery. Repeated bursts back off, then stop.
 const _PRE_ANSWER_RETRY_DELAYS = [0, 100, 200];
-
-/**
- * Does a replay answer from the buffer continue a resume from `cursor`? Its
- * entries must run on from the cursor without a hole in the same generation,
- * all the way to the returned sequence. A cold flag can seed its full value
- * without a cursor.
- * @param {any} response
- * @param {{seq?: number, epoch?: number}} request
- */
-function _replayContinues(response, { seq, epoch }) {
-	if (seq === undefined) return true;
-	if (!Number.isSafeInteger(epoch) || response.epoch !== epoch || !Array.isArray(response.data)) return false;
-	if (!Number.isSafeInteger(response.seq) || response.seq - seq !== response.data.length) return false;
-	return response.data.every((entry, index) => entry?.seq === seq + index + 1);
-}
-
-/**
- * Does a cursor / presence-field frame carry an ordering token? `_p` names the
- * publishing connection and `_n` counts that connection's publishes.
- * @param {any} data
- */
-function _isOrdered(data) {
-	return typeof data._p === 'string' && typeof data._n === 'number';
-}
-
-/**
- * Would `next` replace `prev` for the same cursor key when applied right after
- * it? Unordered samples always do; ordered ones when the same publisher sent a
- * newer one.
- * @param {any} prev @param {any} next
- */
-function _sameCursorPublisher(prev, next) {
-	const ordered = _isOrdered(prev);
-	if (ordered !== _isOrdered(next)) return false;
-	return !ordered || (prev._p === next._p && next._n > prev._n);
-}
-
-/**
- * Admit an ordered frame unless its publisher has already delivered this
- * sequence or a later one, and record it as that publisher's newest. Frames
- * from different publishers are never ordered against each other: no clock is
- * shared between two connections, or between the replicas behind them, that
- * could decide it, so they apply in arrival order.
- * @param {Map<string, number>} marks
- * @param {any} data
- * @returns {boolean} false when the frame is superseded
- */
-function _admitOrdered(marks, data) {
-	const p = data._p;
-	const seen = marks.get(p);
-	if (seen !== undefined) {
-		if (data._n <= seen) return false;
-		if (marks.size > 1) marks.delete(p);
-	} else if (marks.size >= _ORDER_MARKS_MAX) {
-		marks.delete(marks.keys().next().value);
-	}
-	marks.set(p, data._n);
-	return true;
-}
 
 // Publish at least once per batch in a tab whose animation callbacks stop.
 const _FRAME_PUBLISH_MAX = 1024;
@@ -685,7 +81,7 @@ const _CURSOR_BATCH_MAX = 256;
 const _CURSOR_BATCH_MS = 100;
 
 /** @type {Set<() => void>} */
-const _visibilityWaiters = new Set();
+const _visibilityWaiters = /* @__PURE__ */ new Set();
 /** @type {Document | null} */
 let _visibilityDoc = null;
 
@@ -736,7 +132,7 @@ function _reportFrameError(err) {
 /**
  * Queue a stream subscribe RPC to be sent in a batch within the current microtask.
  * If only one request queues, it's sent as a single frame (no batch overhead).
- * @param {SubscribeTicket} ticket
+ * @param {import('./subscribe-release.js').SubscribeTicket} ticket
  */
 function _batchedSubscribe(ticket) {
 	if (!_subscribeBatch) {
@@ -795,8 +191,7 @@ function _flushSubscribeBatch(deferred) {
 		// subscribe and unsubscribe in one tick, as `get(store)` does), or a
 		// disconnect rejected it. The server never sees it.
 		if (ticket.state !== 'queued') continue;
-		ticket.state = 'sent';
-		_unnamedSubscribes++;
+		_subscribeSent(ticket);
 		requests.push(ticket.request);
 	}
 	if (requests.length === 0) return;
@@ -829,30 +224,51 @@ function _flushSubscribeBatch(deferred) {
 }
 
 /** @type {Map<string, { store: any, refCount: number }>} */
-const _streamCache = new Map();
+const _streamCache = /* @__PURE__ */ new Map();
 
 /** Hard cap on cached stream instances to prevent memory exhaustion */
 const _STREAM_CACHE_MAX = 1000;
 
 /** Overflow dedupe for currently-live stores that couldn't fit in the main cache */
-const _streamOverflow = new Map();
+const _streamOverflow = /* @__PURE__ */ new Map();
 
 /** Set of cache keys with zero refCount, for O(1) eviction instead of full scan */
-const _evictable = new Set();
+const _evictable = /* @__PURE__ */ new Set();
 
 /**
- * Create a reactive stream store for a given path.
- * Used by generated client stubs.
- *
- * When `dynamicArgs` is provided, returns a factory function that creates
- * cached store instances keyed by serialized args.
- *
- * @param {string} path - e.g. 'chat/messages'
- * @param {{ timeout?: number, merge?: 'crud' | 'latest' | 'set' | 'presence' | 'cursor', key?: string, prepend?: boolean, max?: number, pendingDelay?: number }} [options]
- * @param {boolean} [isDynamic] - If true, returns a function that accepts args
- * @returns {import('svelte/store').Readable<any> | ((...args: any[]) => import('svelte/store').Readable<any>)}
+ * The stream of a generated module in a build: it has the parts the page
+ * brought, see stream-page-parts.js.
+ * @param {string} path
+ * @param {any} options
+ * @param {boolean | undefined} isDynamic
+ * @param {import('./stream-page-parts.js').MergeKinds} kinds - The merge kind the live file declares
+ * @internal
  */
-export function __stream(path, options, isDynamic) {
+/* @__NO_SIDE_EFFECTS__ */ export function __pageStream(path, options, isDynamic, kinds) {
+	return _stream(path, options, isDynamic, pageParts, kinds);
+}
+
+/**
+ * @template T
+ * @param {T | null} part
+ * @param {string} method
+ * @returns {T}
+ */
+function _part(part, method) {
+	if (part) return part;
+	throw new Error('[svelte-realtime] .' + method + '() is missing from this bundle, because none of its modules names it. Write the method name in the code that calls it, or in the bundle the stream comes from.');
+}
+
+/**
+ * A stream store, or for a dynamic stream the function that makes and caches
+ * one for each set of arguments. See `__stream` in stream-whole.js.
+ * @param {string} path
+ * @param {any} options
+ * @param {boolean | undefined} isDynamic
+ * @param {import('./stream-page-parts.js').StreamParts} parts
+ * @param {import('./stream-page-parts.js').MergeKinds} kinds
+ */
+export function _stream(path, options, isDynamic, parts, kinds) {
 	if (isDynamic) {
 		// Escape control characters once so a path cannot end inside an argument tag.
 		const prefix = JSON.stringify(path).slice(1, -1);
@@ -875,7 +291,7 @@ export function __stream(path, options, isDynamic) {
 			const overflow = _streamOverflow.get(cacheKey);
 			if (overflow) return overflow.store;
 
-			const store = _createStream(path, options, args);
+			const store = _createStream(path, options, args, undefined, parts, kinds);
 			const rawSubscribe = store.subscribe.bind(store);
 
 			if (_streamCache.size >= _STREAM_CACHE_MAX) {
@@ -945,27 +361,7 @@ export function __stream(path, options, isDynamic) {
 		/** @type {any} */ (dynamicStream).__streamIsDynamic = true;
 		return dynamicStream;
 	}
-	return _createStream(path, options);
-}
-
-/**
- * Test/demo affordance: create a parallel stream store at a chosen
- * client-side `schemaVersion`. Walks the same wire path as a real
- * subscribe - the server sees a normal `subscribe { schemaVersion }`
- * envelope, runs its registered migrate chain forward to the current
- * server version, and returns the migrated payload, which this store
- * renders. Used by `svelte-realtime/testing/client`'s `subscribeAt`; not
- * a production primitive.
- *
- * @internal
- * @param {string} path
- * @param {any} options
- * @param {any[] | undefined} dynamicArgs
- * @param {number | undefined} schemaVersion
- * @returns {import('svelte/store').Readable<any>}
- */
-export function _createStreamAtSchemaVersion(path, options, dynamicArgs, schemaVersion) {
-	return _createStream(path, options, dynamicArgs, schemaVersion);
+	return _createStream(path, options, undefined, undefined, parts, kinds);
 }
 
 /**
@@ -1041,24 +437,35 @@ function _createMappedStore(source, fn) {
  *   the closure-local `_schemaVersion` so the very first subscribe
  *   envelope carries it. Production code never sets this; only the
  *   `subscribeAt` helper from `svelte-realtime/testing/client`.
+ * @param {import('./stream-page-parts.js').StreamParts} parts
+ * @param {import('./stream-page-parts.js').MergeKinds} kinds
  */
-function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
+export function _createStream(path, options, dynamicArgs, initialSchemaVersion, parts, kinds) {
 	// A budget the function declares outlasts the app-wide RPC timeout.
 	const _streamTimeout = () => options?.timeout ?? _getTimeout();
 	const pendingDelay = options?.pendingDelay ?? 100;
 	if (!Number.isInteger(pendingDelay) || pendingDelay < 0 || pendingDelay > 2147483647) {
 		throw new RangeError('[svelte-realtime] pendingDelay must be an integer from 0 to 2147483647');
 	}
-	let merge = options?.merge || 'crud';
-	let key = options?.key || 'id';
-	let prepend = options?.prepend || false;
-	let _configuredMax = options?.max || (merge === 'latest' ? 50 : 0);
-	let max = _configuredMax;
-	/** @type {string | null} the crud field that orders writes to one row */
-	let rowVersion = options?.rowVersion || null;
+	let _configuredMax = options?.max || (options?.merge === 'latest' ? 50 : 0);
+	/**
+	 * How the rows are held; the server can change it. An object of its own,
+	 * because the merge kinds read it for every event. `rowVersion` is the crud
+	 * field that orders writes to one row.
+	 * @type {{ merge: string, key: string, prepend: boolean, max: number, rowVersion: string | null }}
+	 */
+	const shape = { merge: options?.merge || 'crud', key: options?.key || 'id', prepend: options?.prepend || false, max: _configuredMax, rowVersion: options?.rowVersion || null };
+	/**
+	 * Where the stream stands: the first answer is in (`loaded`), the last known
+	 * sequence number for replay and the generation it belongs to. `application`
+	 * is true for a proven application cursor and false until a live position is
+	 * verified. An object of its own for the same reason.
+	 * @type {{ loaded: boolean, seq: number | null, epoch: number | undefined, application: boolean | undefined }}
+	 */
+	const at = { loaded: false, seq: null, epoch: undefined, application: undefined };
 
-	/** @type {any} */
-	let currentValue;
+	/** What the stream shows, and for keyed merge strategies where each key is. @type {{ value: any, index: any }} */
+	const view = { value: undefined, index: null };
 	let sessionEpoch = clientState.closedEpoch;
 	const store = writable(undefined);
 	let currentVersion = 0;
@@ -1174,7 +581,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			&& (_status === 'connected' || _status === 'reconnecting')) {
 			_setReconnecting();
 		} else {
-			_replaced = null;
+			_hydration?.forget();
 			// The status store tells nobody about a second error in a row.
 			if (_status === 'error') _trackInFlight(false);
 			_status = 'error';
@@ -1195,10 +602,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** @type {string | null} */
 	let topic = null;
 
-	/** @type {Array<{ event: string, data: any, seq?: number }>} */
-	let buffer = [];
-	// A negative weight means the pending answer cannot cover an overflow.
-	let bufferWeight = 0;
+	/**
+	 * The frames that arrive before the answer, and how much they hold. A
+	 * negative weight means the pending answer cannot cover an overflow.
+	 * @type {{ frames: Array<{ event: string, data: any, seq?: number }>, weight: number }}
+	 */
+	const early = { frames: [], weight: 0 };
 	let folded = false;
 	// Coalescing must not turn a gap or generation reset into an apparent
 	// continuation, or erase the proof that a numbered run was contiguous.
@@ -1212,75 +621,35 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let consecutive = true;
 	/** @type {number[] | null} Weights of frames we might coalesce. */
 	let frameWeights = null;
-	/** @type {Map<any, number> | null} */
-	let cursorSlots = null;
-	let indexedCursors = 0;
 	let measuring = false;
 
 	function resetBuffer() {
-		buffer = [];
-		bufferWeight = 0;
+		early.frames = [];
+		early.weight = 0;
 		folded = false;
 		firstBufferedSeq = lastBufferedSeq = undefined;
 		bufferedEpoch = undefined;
 		mixedEpochs = false;
 		consecutive = true;
 		frameWeights = null;
-		cursorSlots = null;
-		indexedCursors = 0;
+		for (const kind of _kinds.values()) kind.resetFold?.();
 	}
 
 	function _loseBuffer() {
-		buffer.length = 0;
+		early.frames.length = 0;
 		frameWeights = null;
-		cursorSlots = null;
-		indexedCursors = 0;
-		bufferWeight = -1;
+		for (const kind of _kinds.values()) kind.resetFold?.();
+		early.weight = -1;
 		_resnapshotOwed = true;
-	}
-
-	/**
-	 * Preserve the first insertion position of each cursor key. Index the
-	 * retained prefix once, so a full set of hot keys takes constant work
-	 * per new sample. With row eviction only adjacent samples can combine.
-	 * @param {typeof buffer} batch
-	 * @param {number[]} weights
-	 */
-	function _foldCursorBuffer(batch, weights) {
-		const slots = cursorSlots ??= new Map();
-		let kept = indexedCursors;
-		for (let i = kept; i < batch.length; i++) {
-			const frame = batch[i];
-			const whole = frame.event === 'set' || frame.event === 'refreshed';
-			const key = whole ? undefined : frame.data?.key;
-			const at = key === undefined ? undefined : slots.get(key);
-			const replaces = at !== undefined && frame.event === 'update' &&
-				_sameCursorPublisher(batch[at].data, frame.data);
-			if (buffer !== batch || initialLoaded || bufferWeight < 0) return;
-			if (replaces) {
-				bufferWeight -= weights[at];
-				batch[at] = frame;
-				weights[at] = weights[i];
-			} else {
-				if (whole || max) slots.clear();
-				if (key !== undefined) {
-					if (frame.event === 'update') slots.set(key, kept);
-					else slots.delete(key);
-				}
-				batch[kept] = frame;
-				weights[kept++] = weights[i];
-			}
-		}
-		batch.length = weights.length = indexedCursors = kept;
 	}
 
 	/** @param {{ event: string, data: any, seq?: number, epoch?: number }} envelope */
 	function bufferBeforeAnswer(envelope) {
-		if (bufferWeight < 0) return;
-		const batch = buffer;
+		if (early.weight < 0) return;
+		const batch = early.frames;
 		const i = batch.length;
-		if ((measuring && bufferWeight > WAITING_WEIGHT_MAX) || (i >= _PRE_ANSWER_MAX &&
-			(measuring || !consecutive || mixedEpochs || (merge !== 'set' && merge !== 'latest' && merge !== 'cursor')))) {
+		if ((measuring && early.weight > WAITING_WEIGHT_MAX) || (i >= _PRE_ANSWER_MAX &&
+			(measuring || !consecutive || mixedEpochs || !_kind.fold))) {
 			_loseBuffer();
 			return;
 		}
@@ -1300,29 +669,18 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (seq !== undefined && (!Number.isSafeInteger(seq) || seq < 0)) consecutive = false;
 			lastBufferedSeq = seq;
 			const weight = envelopeWeight(envelope, WAITING_WEIGHT_MAX);
-			if (buffer !== batch || initialLoaded || bufferWeight < 0) return;
-			bufferWeight += weight;
-			if (merge === 'latest' || merge === 'cursor') (frameWeights ??= [])[i] = weight;
+			if (early.frames !== batch || at.loaded || early.weight < 0) return;
+			early.weight += weight;
+			if (_kind.weighs) (frameWeights ??= [])[i] = weight;
 			if (weight > WAITING_WEIGHT_MAX || (folded && (!consecutive || mixedEpochs))) { _loseBuffer(); return; }
-			if (batch.length <= _PRE_ANSWER_MAX && bufferWeight <= WAITING_WEIGHT_MAX) return;
+			if (batch.length <= _PRE_ANSWER_MAX && early.weight <= WAITING_WEIGHT_MAX) return;
 
 			// A pending local edit can observe intermediate confirmations.
-			if (!nested && consecutive && !mixedEpochs && !_optimisticQueue.length && !_manualRollbacks) {
-				if (merge === 'set' && batch.length === i + 1) {
-					bufferWeight = weight;
-					batch.length = 1;
-					batch[0] = envelope;
-				} else if (merge === 'latest' && frameWeights && max > 0 && batch.length > max) {
-					const count = batch.length - max;
-					for (let j = 0; j < count; j++) bufferWeight -= frameWeights[j];
-					frameWeights.splice(0, count);
-					batch.splice(0, count);
-				} else if (merge === 'cursor' && frameWeights) {
-					try { _foldCursorBuffer(batch, frameWeights); }
-					catch { if (buffer === batch && !initialLoaded) _loseBuffer(); return; }
-					if (buffer !== batch || initialLoaded || bufferWeight < 0) return;
-				}
-				if (buffer.length <= _PRE_ANSWER_MAX && bufferWeight <= WAITING_WEIGHT_MAX) {
+			if (!nested && _kind.fold && consecutive && !mixedEpochs && !_edits?.queued && !_edits?.rollbacks) {
+				try { _kind.fold(batch, i, weight, frameWeights); }
+				catch { if (early.frames === batch && !at.loaded) _loseBuffer(); return; }
+				if (early.frames !== batch || at.loaded || early.weight < 0) return;
+				if (early.frames.length <= _PRE_ANSWER_MAX && early.weight <= WAITING_WEIGHT_MAX) {
 					folded = true;
 					return;
 				}
@@ -1331,340 +689,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		} finally { measuring = nested; }
 	}
 
-	// Frames of the replay buffer's numbering that arrived ahead of their turn.
-	// Two publishing replicas reach a client in either order, so the number in
-	// between is usually still on its way through the relay.
-	/** @type {Map<number, {frame: typeof buffer[number], weight: number}> | null} */
-	let held = null;
-	let heldWeight = 0;
-	/** @type {any} */
-	let holeTimer = null;
-	// A relay slower than the wait makes every swap look like a loss. When a
-	// number turns up after the stream asked for it, wait longer next time.
-	let holeWait = _HOLE_WAIT_MS;
-	let askedAfter = Infinity;
-
-	function clearHeld() {
-		if (holeTimer !== null) clearTimer(holeTimer);
-		holeTimer = null;
-		held = null;
-		heldWeight = 0;
-	}
-
-	// A loaded stream that asks again from its cursor on an open socket. Frames
-	// received since it stopped applying them wait in the pre-answer buffer.
-	let resuming = false;
-	let resumeRetries = 0;
-	/** @type {any} */
-	let resumeTimer = null;
-
-	/**
-	 * Ask again from the last number in order. The server sends what the buffer
-	 * still holds after it and falls back to the loader when that is not enough.
-	 */
-	function _resumeFromCursor() {
-		clearHeld();
-		if (!subCount || !clientState.socketUp || _closedForGoodNow() || fetching || _gapTimer !== null || _overflowRetryTimer !== null) return;
-		resuming = true;
-		fetchAndSubscribe();
-	}
-
-	/**
-	 * A busy server can refuse the question. The socket and the view are fine,
-	 * so ask again later.
-	 * @param {any} err
-	 */
-	function _retryResume(err) {
-		if (!resuming || resumeRetries === 3 || !subCount || !clientState.socketUp || _closedForGoodNow() || _gapTimer !== null ||
-			!['UNAVAILABLE', 'OVERLOADED', 'RATE_LIMITED', 'TIMEOUT'].includes(err?.code)) return false;
-		resumeTimer = setTimer(() => {
-			resumeTimer = null;
-			_resumeFromCursor();
-		}, 1000 * (1 << resumeRetries++) + randomFloat() * 1000);
-		return true;
-	}
-
-	function _stopResume() {
-		clearHeld();
-		clearAsking();
-		if (resumeTimer !== null) clearTimer(resumeTimer);
-		resumeTimer = null;
-		resumeRetries = 0;
-		resuming = false;
-	}
-
-	/** Stop asking and go on from the cursor with what arrived meanwhile. */
-	function _endResume() {
-		const waited = resuming && bufferWeight >= 0 && _lastReplayEpoch !== undefined;
-		_stopResume();
-		if (!waited) return;
-		const waiting = buffer;
-		resetBuffer();
-		initialLoaded = true;
-		for (const frame of waiting) {
-			if (_counted(frame, _lastReplayEpoch)) _receiveCounted(frame);
-			else _jitter.dispatch(frame);
-		}
-		clearHeld();
-	}
-
-	/** @param {number | null} last the number in front of the hole */
-	function _awaitHole(last) {
-		holeTimer = setTimer(() => {
-			holeTimer = null;
-			if (held === null) return;
-			// A busy stream closes one hole and opens the next. Only a hole
-			// that stayed open for the whole wait is a lost frame.
-			if (_lastSeq !== last) { _awaitHole(_lastSeq); return; }
-			askedAfter = last ?? Infinity;
-			_resumeFromCursor();
-			// Clients of one server see the same hole at the same moment.
-		}, holeWait * (1 + randomFloat()));
-	}
-
-	/** @param {typeof buffer[number]} frame @param {number} seq @param {number | null} last */
-	function _holdAhead(frame, seq, last) {
-		if (held?.has(seq)) return;
-		const weight = envelopeWeight(frame, WAITING_WEIGHT_MAX);
-		if (held?.size === _PRE_ANSWER_MAX || heldWeight + weight > WAITING_WEIGHT_MAX) {
-			_resumeFromCursor();
-			return;
-		}
-		(held ??= new Map()).set(seq, { frame, weight });
-		heldWeight += weight;
-		if (holeTimer === null) _awaitHole(last);
-	}
-
-	function _releaseHeld() {
-		while (held !== null && _lastSeq !== null) {
-			const next = _lastSeq + 1;
-			const entry = held.get(next);
-			if (!entry) return;
-			held.delete(next);
-			heldWeight -= entry.weight;
-			if (held.size === 0) held = null;
-			_lastSeq = next;
-			_jitter.dispatch(entry.frame);
-		}
-	}
-
-	// A frame published past the replay buffer carries its worker's generation
-	// instead of the buffer's. It is displayed and leaves the cursor alone. The
-	// first one of a generation asks the server once whether the buffer itself
-	// started over: an incremental answer says no, a loader answer replaces the
-	// view. Known ones never ask again. Keyed rows wait for that answer, since
-	// rows of two generations must not meet in one view.
-	/** @type {Set<number> | null} */
-	let otherEpochs = null;
-	/** @type {Set<number> | null} */
-	let askingEpochs = null;
-	/** @type {any} */
-	let askTimer = null;
-
-	function clearAsking() {
-		if (askTimer !== null) clearTimer(askTimer);
-		askTimer = askingEpochs = null;
-	}
-
-	/** @param {number} epoch */
-	function _askEpoch(epoch) {
-		if (otherEpochs?.has(epoch) || askingEpochs?.has(epoch) || askingEpochs?.size === 8) return;
-		(askingEpochs ??= new Set()).add(epoch);
-		if (merge === 'crud') { initialLoaded = false; resuming = true; }
-		askTimer ??= setTimer(() => {
-			askTimer = null;
-			_resumeFromCursor();
-		}, randomFloat() * 150);
-	}
-
-	/** The server named the buffer's generation after these frames arrived. @param {number} current */
-	function _settleEpochs(current) {
-		const asked = askingEpochs;
-		clearAsking();
-		if (asked) for (const epoch of asked) {
-			if (otherEpochs?.size === 8) otherEpochs.delete(otherEpochs.values().next().value);
-			(otherEpochs ??= new Set()).add(epoch);
-		}
-		otherEpochs?.delete(current);
-	}
-
-	/** Receive a live frame of a stream whose cursor counts the replay buffer. @param {any} envelope */
-	function _receiveCounted(envelope) {
-		const { seq, epoch } = envelope;
-		if (epoch !== undefined && epoch !== _lastReplayEpoch) {
-			_askEpoch(epoch);
-			if (!initialLoaded) { bufferBeforeAnswer(envelope); return; }
-		} else if (seq !== undefined) {
-			if (_lastSeq === null || !Number.isSafeInteger(seq) || seq < 0) { _onGapMarker(envelope); return; }
-			// The checked prefix already contains it.
-			if (seq <= _lastSeq) {
-				if (seq > askedAfter) {
-					askedAfter = Infinity;
-					holeWait = Math.min(holeWait * 2, _HOLE_WAIT_MAX_MS);
-				}
-				return;
-			}
-			if (seq !== _lastSeq + 1) { _holdAhead(envelope, seq, _lastSeq); return; }
-			// A subscriber can deliver the next frame while this one is applied.
-			if (held !== null && held.has(seq)) { _releaseHeld(); return; }
-			_lastSeq = seq;
-			_jitter.dispatch(envelope);
-			if (held !== null) _releaseHeld();
-			return;
-		}
-		_jitter.dispatch(envelope);
-	}
-
-	// The application's own numbers can have holes, arrive in either order and
-	// repeat for different events, so only the identical event is a duplicate:
-	// one an answer already carried, or one delivered again after a reconnect.
-	// Recent events are kept for that comparison, bounded by count and weight.
-	/** @type {number | null} */
-	let appHigh = null;
-	/** @type {any[]} */
-	let appRecent = [];
-	/** @type {number[]} */
-	let appWeights = [];
-	let appFirst = 0;
-	let appWeight = 0;
-
-	function resetApplication() {
-		appHigh = null;
-		appRecent = [];
-		appWeights = [];
-		appFirst = appWeight = 0;
-	}
-
-	/** @param {typeof buffer[number]} frame */
-	function _rememberApplication(frame) {
-		const weight = envelopeWeight(frame, WAITING_WEIGHT_MAX);
-		if (!(weight <= WAITING_WEIGHT_MAX)) return;
-		appRecent.push(frame);
-		appWeights.push(weight);
-		appWeight += weight;
-		while (appRecent.length - appFirst > _PRE_ANSWER_MAX || appWeight > WAITING_WEIGHT_MAX) {
-			appWeight -= appWeights[appFirst];
-			appRecent[appFirst++] = undefined;
-		}
-		if (appFirst >= _PRE_ANSWER_MAX) {
-			appRecent = appRecent.slice(appFirst);
-			appWeights = appWeights.slice(appFirst);
-			appFirst = 0;
-		}
-	}
-
-	/**
-	 * Whether to display a numbered application event.
-	 * @param {any} frame
-	 */
-	function _acceptApplication(frame) {
-		const { seq, event, data } = frame;
-		if (!Number.isSafeInteger(seq) || seq < 0) return true;
-		let gone = false;
-		if (appHigh === null || seq > appHigh) {
-			// Nothing tells an unused number from a lost event. Display this
-			// one and take a full snapshot on the next subscribe.
-			if (appHigh !== null && seq !== appHigh + 1) _replayNeedsSnapshot = true;
-			appHigh = seq;
-		} else {
-			const id = merge === 'crud' ? data?.[key] : undefined;
-			for (let i = appFirst; i < appRecent.length; i++) {
-				const prior = appRecent[i];
-				if (prior.seq === seq && prior.event === event && sameData(prior.data, data)) return false;
-				// Its row was deleted under a higher number, so in order this
-				// late event changes nothing that is still there.
-				if (id !== undefined && prior.seq > seq && prior.event === 'deleted' && prior.data?.[key] === id) gone = true;
-			}
-		}
-		_rememberApplication(frame);
-		return !gone;
-	}
-
-	/** @param {any} frame @param {number} epoch */
-	function _counted(frame, epoch) {
-		return (frame.epoch === undefined || frame.epoch === epoch) && Number.isSafeInteger(frame.seq) && frame.seq >= 0;
-	}
-
-	/**
-	 * A replay answer and the frames that arrived before it overlap. Apply each
-	 * event where it arrived, so one of another numbering stays between its
-	 * neighbours. Events that never arrived here come as early as their number
-	 * allows. Leaves the frames after the answer's head in the buffer.
-	 * @param {any[]} events
-	 * @param {number} head
-	 * @param {number} epoch
-	 */
-	function _interleave(events, head, epoch) {
-		const own = new Set();
-		for (const frame of buffer) if (_counted(frame, epoch)) own.add(frame.seq);
-		const merged = [];
-		let next = 0;
-		let i = 0;
-		const unseen = () => { while (next < events.length && !own.has(events[next].seq)) merged.push(events[next++]); };
-		unseen();
-		for (; i < buffer.length; i++) {
-			const frame = buffer[i];
-			if (!_counted(frame, epoch)) { merged.push(frame); continue; }
-			const seq = /** @type {number} */ (frame.seq);
-			if (seq > head) break;
-			while (next < events.length && events[next].seq <= seq) merged.push(events[next++]);
-			unseen();
-		}
-		while (next < events.length) merged.push(events[next++]);
-		buffer = buffer.slice(i);
-		return merged;
-	}
-
-	/**
-	 * Put the early frames of the buffer's numbering in order, drop what the
-	 * answer already covers and hold what arrived ahead of a hole. Frames of
-	 * another numbering keep their place between them.
-	 * @param {number} head
-	 * @param {number} epoch
-	 * @param {boolean} replay
-	 * @returns {number} the last number in order
-	 */
-	function _orderBuffer(head, epoch, replay) {
-		// A fold happened in order and within one numbering.
-		if (folded) {
-			if (!_counted(buffer[0], epoch)) return head;
-			const first = /** @type {number} */ (firstBufferedSeq);
-			const last = /** @type {number} */ (lastBufferedSeq);
-			if (first <= head + 1) {
-				if (replay || last < head) buffer = buffer.filter(frame => /** @type {number} */ (frame.seq) > head);
-				return Math.max(head, last);
-			}
-		}
-		const counted = buffer.filter(frame => _counted(frame, epoch));
-		if (!consecutive) counted.sort((a, b) => /** @type {number} */ (a.seq) - /** @type {number} */ (b.seq));
-		// A loader reads its rows after the head, so apply the live run that
-		// reaches the head once more. A run that ends below it could undo a
-		// deletion in between. A replay contains everything up to its head.
-		let last = head;
-		if (!replay) {
-			for (let i = counted.length - 1; i >= 0; i--) {
-				const seq = /** @type {number} */ (counted[i].seq);
-				if (seq === last) last--;
-				else if (seq < last) break;
-			}
-		}
-		const ordered = [];
-		let next = 0;
-		for (const frame of buffer) {
-			if (!_counted(frame, epoch)) { ordered.push(frame); continue; }
-			const own = counted[next++];
-			const seq = /** @type {number} */ (own.seq);
-			if (seq <= last) continue;
-			if (seq !== last + 1) { _holdAhead(own, seq, Math.max(head, last)); continue; }
-			last = seq;
-			ordered.push(own);
-		}
-		buffer = ordered;
-		return Math.max(head, last);
-	}
-
-	/** @type {boolean} */
-	let initialLoaded = false;
 
 	/** @type {boolean} */
 	let fetching = false;
@@ -1700,7 +724,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 	let subCount = 0;
 	let pendingId = null;
-	/** @type {SubscribeTicket | null} The in-flight subscribe request `pendingId` names */
+	/** @type {import('./subscribe-release.js').SubscribeTicket | null} The in-flight subscribe request `pendingId` names */
 	let _ticket = null;
 
 	/**
@@ -1736,77 +760,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 */
 	let _graceStartAt = null;
 
-	/** @type {number | null} Last known sequence number for replay */
-	let _lastSeq = null;
-	/** @type {number | undefined} Generation paired with the replay sequence */
-	let _lastReplayEpoch;
-	/** @type {boolean | undefined} True for a proven application cursor, false until a live position is verified. */
-	let _applicationSeq;
 	let _channel = false;
 	// A jump in application numbering needs a fresh baseline on resume.
 	let _replayNeedsSnapshot = false;
-
-	/**
-	 * Per-key, per-field publisher marks for presence field updates, so a field
-	 * update its publisher already superseded for the SAME field is ignored
-	 * while updates to other fields still apply. Cleared on leave, set, and
-	 * every snapshot.
-	 * @type {Map<any, Map<string, Map<string, number>>>}
-	 */
-	const _presenceFieldOrder = new Map();
-
-	/**
-	 * Presence keys whose entry a field update created before any join for
-	 * the key arrived. The join lands on such an entry instead of replacing
-	 * it. Cleared on leave, set, refreshed, and every snapshot.
-	 * @type {Set<any>}
-	 */
-	const _presenceSeeded = new Set();
-
-	/**
-	 * Per-key marks for a cursor key's OTHER publishers. The held entry is its
-	 * own publisher's newest sample, so a key needs marks here only once a
-	 * second connection publishes under it (a reconnect, a second tab).
-	 * Cleared on remove, set, and every snapshot.
-	 * @type {Map<any, Map<string, number>>}
-	 */
-	const _cursorOrder = new Map();
-
-	/**
-	 * Admit a cursor sample against the entry held for its key, keeping the
-	 * displaced publisher's mark when a different connection takes over.
-	 * With one connection per peer, the common case, this is one comparison
-	 * against the held entry and no map is touched.
-	 * @param {any} held
-	 * @param {any} data
-	 * @returns {boolean} false when the sample is superseded
-	 */
-	function _admitCursor(held, data) {
-		if (_isOrdered(data)) {
-			if (held._p === data._p && typeof held._n === 'number') return data._n > held._n;
-			const marks = _cursorOrder.get(data.key);
-			if (marks !== undefined) {
-				const seen = marks.get(data._p);
-				if (seen !== undefined) {
-					if (data._n <= seen) return false;
-					// It becomes the held entry, which carries its mark.
-					marks.delete(data._p);
-				}
-			}
-		}
-		if (_isOrdered(held) && held._p !== data._p) {
-			let marks = _cursorOrder.get(data.key);
-			if (marks === undefined) {
-				marks = new Map();
-				_cursorOrder.set(data.key, marks);
-			} else if (marks.size >= _ORDER_MARKS_MAX - 1) {
-				// The held entry is one of the remembered publishers.
-				marks.delete(marks.keys().next().value);
-			}
-			marks.set(held._p, held._n);
-		}
-		return true;
-	}
 
 	/** @type {any} Cursor for pagination (server-provided) */
 	let _cursor = null;
@@ -1838,8 +794,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (changed) cursorControl?.set(++cursorVersion);
 	}
 
-	/** @type {{ generation: number } | null} The loadMore request in flight and the list it was asked for */
-	let _loadingMore = null;
 	let _hydratingPage = false;
 	let _pageGeneration = 0;
 
@@ -1866,77 +820,140 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (_selfSubs) for (const fn of _selfSubs) fn(_self);
 	}
 
-	/** @type {any} Key-to-index lookup for keyed merge strategies */
-	let _index = merge === 'crud' ? new CrudIndex() : new Map();
+	/** What the merge kinds read and change of a stream. */
+	const rows = {
+		shape,
+		early,
+		/** Whether these are still the frames that wait for an answer. @param {any[]} batch */
+		collects: (batch) => early.frames === batch && !at.loaded && early.weight >= 0,
+		ownRows: _ownRows,
+		limitRows: _limitRows,
+		rebuildIndexFn: _rebuildIndexFn,
+		warnMissingKey: _warnMissingKey
+	};
 
-	/**
-	 * Always-on optimistic mutation queue. Each entry holds a pending
-	 * `mutate(asyncOp, change)` call: its change spec, the optimistic
-	 * key (when extractable from an event-shaped change), and a flag
-	 * tracking whether a matching server event has already absorbed it.
-	 *
-	 * When the queue is non-empty, the stream operates in "queue mode":
-	 * server events apply to `_serverValue` (the un-overlaid server state)
-	 * rather than `currentValue`, and `currentValue` is recomputed by
-	 * replaying the queue against `_serverValue` after each batch. When
-	 * the queue drains, `currentValue` becomes equal to `_serverValue`
-	 * and queue mode exits.
-	 *
-	 * @type {Array<{ change: any, optimisticKey: any, touched: Map<any, 'write' | 'remove'> | null | undefined, pendingKeys: Map<any, 'write' | 'remove'> | null | undefined, serverConfirmed: boolean, superseded: boolean, hidden: boolean }>}
-	 */
-	let _optimisticQueue = [];
-	/** @type {ReturnType<typeof createManualRollbacks> | null} */
-	let _manualRollbacks = null;
-	let _manualSnapshot = 0;
-	/** Tells when the app has dropped the function that takes an edit back. @type {FinalizationRegistry<any> | undefined} */
-	let _rollbacks;
-	function _replaceManualSnapshot() {
-		_manualRollbacks?.clear();
-		_manualSnapshot++;
-		_manualRollbacks = null;
+	/** What numbered events read and change of it. Every stream makes both objects, so they have no accessors. */
+	const _numbers = () => ({
+		shape,
+		early,
+		at,
+		/** How the frames that wait for an answer arrived. */
+		arrived: () => ({ folded, consecutive, first: firstBufferedSeq, last: lastBufferedSeq }),
+		resetBuffer,
+		bufferBeforeAnswer,
+		snapshotNext() { _replayNeedsSnapshot = true; },
+		dispatch: (/** @type {any} */ frame) => _jitter.dispatch(frame),
+		gapMarker: _onGapMarker,
+		/** Whether the stream can ask the server right now. */
+		canAsk: () => subCount > 0 && clientState.socketUp && !_closedForGoodNow() && _gapTimer === null,
+		/** Whether a request is out or waits for its turn. */
+		busy: () => fetching || _overflowRetryTimer !== null,
+		fetch: fetchAndSubscribe
+	});
+
+	/** @type {any} */
+	let _core = null;
+	/** What the parts for edits, paging, undo, hydrate() and when() need, made for the first of them. */
+	const core = () => _core ??= {
+		shape,
+		early,
+		at,
+		path,
+		store,
+		view,
+		get version() { return currentVersion; },
+		get edits() { return _edits; },
+		get undo() { return _undo; },
+		get hydration() { return _hydration; },
+		enterSession: _enterSession,
+		get queued() { return _edits !== null && _edits.queued; },
+		get serverValue() { return _edits?.serverValue; },
+		replaceSnapshot() { _edits?.replaceSnapshot(); },
+		newIndex: _newIndex,
+		get frameValue() { return _frameValue; },
+		/** @param {any} value */
+		replaceFrame(value) {
+			_frameValue = value;
+			_kind.dropFrame?.();
+			_rebuildIndexFn(value, view.index);
+		},
+		applyMergeFn: _applyMergeFn,
+		applyMerge: _applyMerge,
+		clearMarks: _clearMarks,
+		resetBuffer,
+		prepareRows: _prepareRows,
+		prepareAndIndex: _prepareAndIndex,
+		limitRows: _limitRows,
+		rebuildIndex: _rebuildIndex,
+		rebuildIndexFn: _rebuildIndexFn,
+		warnMissingKey: _warnMissingKey,
+		applyNow: _applyNow,
+		drainReceivedFrames: _drainReceivedFrames,
+		publish: _publish,
+		recordHistory: _recordHistory,
+		syncHistoryControls: _syncHistoryControls,
+		reportMutateError: _reportMutateError,
+		args: dynamicArgs,
+		timeout: _streamTimeout,
+		waitForAttach: _waitForAttach,
+		setPage: _setPage,
+		replacePage: _replacePage,
+		get hydratingPage() { return _hydratingPage; },
+		get pageGeneration() { return _pageGeneration; },
+		get hasMore() { return _hasMore; },
+		get cursor() { return _cursor; },
+		get subscribers() { return subCount; },
+		get phase() { return _phase; },
+		get heldTopic() { return _managedHeldTopic; },
+		get topic() { return topic; },
+		/** An answer named another topic: these rows are of another list, such as the one of another user. */
+		leaveTopic() {
+			_releaseTopicSubscription();
+			_discardRows();
+		}
+	};
+
+	/** The merge kinds this stream has used: one, unless the server declares another. @type {Map<string, any>} */
+	const _kinds = new Map();
+	/** @param {string} name */
+	function _useKind(name) {
+		let kind = _kinds.get(name);
+		if (!kind) _kinds.set(name, kind = (Object.hasOwn(kinds, name) ? kinds[name] : kinds.other)(rows));
+		return kind;
 	}
-	/** How many queue entries a replay has hidden; see `_replayQueue`. */
-	let _hiddenCount = 0;
+	let _kind = _useKind(shape.merge);
+	/** Numbered events of a stream with `replay` or a log of its own. */
+	const _replay = kinds.replay ? kinds.replay(_numbers()) : null;
+	function _newIndex() {
+		return _kind.newIndex ? _kind.newIndex() : new Map();
+	}
+	/** Forget which publisher wrote what: a snapshot replaced it. */
+	function _clearMarks() {
+		for (const kind of _kinds.values()) kind.clearMarks?.();
+	}
+
+	view.index = _newIndex();
 
 	/**
-	 * Un-overlaid server-side state when queue mode is active; null
-	 * otherwise. Initialized from `currentValue` on the first mutate
-	 * push and cleared when the queue drains.
-	 * @type {any}
+	 * Optimistic edits, created with the first one. While calls are in flight
+	 * (`queued`) an event applies to the server state the part keeps, and the
+	 * display is recomputed from it.
+	 * @type {ReturnType<typeof import('./stream-edits.js').createEdits> | null}
 	 */
-	let _serverValue = null;
+	let _edits = null;
 
-	/**
-	 * Index parallel to `_index`, but for `_serverValue`. Tracks the
-	 * key-to-position mapping used by keyed merge strategies for the
-	 * un-overlaid server state.
-	 * @type {any}
-	 */
-	let _serverIndex = null;
-	/** @type {boolean} Whether authoritative `_serverValue` changed during the current queue session */
-	let _serverChangedInQueue = false;
+	/** Undo and redo, created when the page first asks for them. @type {ReturnType<typeof import('./stream-undo.js').createUndo> | null} */
+	let _undo = null;
+	/** Further pages, created with the first one. @type {ReturnType<typeof import('./stream-paging.js').createPaging> | null} */
+	let _paging = null;
+	/** What hydrate() replaced, created with its first call. @type {ReturnType<typeof import('./stream-hydrate.js').createHydration> | null} */
+	let _hydration = null;
 
-	/** @type {any[]} Undo/redo history stack */
-	let _history = [];
-	/** @type {number} Current position in history (-1 = no history) */
-	let _historyIndex = -1;
-	/** @type {boolean} Whether history tracking is enabled */
-	let _historyEnabled = false;
-	/** @type {boolean} Whether history recording is paused (events still apply, just no snapshots) */
-	let _historyPaused = false;
-	/** @type {number} Maximum history entries */
-	let _historyMax = 50;
-
-	const canUndo = () => _historyEnabled && _historyIndex > 0 && _optimisticQueue.length === 0 && !_staleSession();
-	const canRedo = () => _historyEnabled && _historyIndex < _history.length - 1 && _optimisticQueue.length === 0 && !_staleSession();
+	const canUndo = () => _undo !== null && _undo.canUndo() && !_staleSession();
+	const canRedo = () => _undo !== null && _undo.canRedo() && !_staleSession();
 	function _syncHistoryControls() {
 		undoControl?.set(canUndo());
 		redoControl?.set(canRedo());
-	}
-	/** @param {number} index */
-	function _setHistoryIndex(index) {
-		_historyIndex = index;
-		_syncHistoryControls();
 	}
 
 	/** @type {ReturnType<typeof setTimeout> | null} Reconnect debounce timer */
@@ -1961,15 +978,15 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	function _warnMissingKey() {
 		if (!_IS_DEV || _warnedMissingKey) return;
 		_warnedMissingKey = true;
-		console.warn('[svelte-realtime] stream ' + path + ' ignored a row missing key "' + mergeKeyField(merge, key) + '". Every row in a keyed stream must carry its key.');
+		console.warn('[svelte-realtime] stream ' + path + ' ignored a row missing key "' + mergeKeyField(shape.merge, shape.key) + '". Every row in a keyed stream must carry its key.');
 	}
 
 	function _limitRows(value) {
-		return limitRows(value, merge, max, prepend);
+		return limitRows(value, shape.merge, shape.max, shape.prepend);
 	}
 
 	function _prepareRows(value, sanitized = false) {
-		return prepareRows(value, merge, key, rowVersion, max, prepend, sanitized, _warnMissingKey);
+		return prepareRows(value, shape.merge, shape.key, shape.rowVersion, shape.max, shape.prepend, sanitized, _warnMissingKey);
 	}
 
 	/**
@@ -1981,14 +998,14 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * @param {boolean} [sanitized]
 	 */
 	function _prepareAndIndex(value, index, sanitized = false) {
-		const keyed = merge === 'crud' || merge === 'presence' || merge === 'cursor';
+		const { keyed } = _kind;
 		if (!Array.isArray(value)) {
 			if (!sanitized && keyed) value = sanitizeRowData(value);
 			if (keyed) _rebuildIndexFn(value, index);
 			return value;
 		}
 		if (!keyed) return _limitRows(value);
-		const field = mergeKeyField(merge, key);
+		const field = mergeKeyField(shape.merge, shape.key);
 		if (!sanitized) {
 			for (let i = 0; i < value.length; i++) {
 				const row = value[i];
@@ -1998,24 +1015,14 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				}
 			}
 		}
-		let hasMissing = false;
-		let hasDuplicate = false;
-		if (index instanceof CrudIndex) {
-			index.rebuild(value, key);
-			hasMissing = index.hasMissing;
-			hasDuplicate = index.hasDuplicates;
-		} else {
-			const flags = rebuildIndex(value, index, merge, key);
-			hasMissing = (flags & 1) !== 0;
-			hasDuplicate = (flags & 2) !== 0;
-		}
-		if (hasMissing || hasDuplicate) {
-			if (hasMissing) _warnMissingKey();
-			value = _limitRows(dedupeRows(value, field, merge === 'crud' ? rowVersion : null));
+		const flags = _rebuildIndexFn(value, index);
+		if (flags) {
+			if (flags & 1) _warnMissingKey();
+			value = _limitRows(dedupeRows(value, field, shape.merge === 'crud' ? shape.rowVersion : null));
 			_rebuildIndexFn(value, index);
 			return value;
 		}
-		if (max && value.length > max) {
+		if (shape.max && value.length > shape.max) {
 			value = _limitRows(value);
 			_rebuildIndexFn(value, index);
 		}
@@ -2031,345 +1038,46 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 */
 	function _ownRows(data, index) {
 		const rows = _prepareAndIndex(data, index, true);
-		return rows === data && merge !== 'set' && Array.isArray(rows) ? rows.slice() : rows;
+		return rows === data && shape.merge !== 'set' && Array.isArray(rows) ? rows.slice() : rows;
 	}
 
 	/**
 	 * Rebuild a (value, index) pair using the closure's merge / key.
 	 * @param {any} value
 	 * @param {any} index
+	 * @returns {number} 1 when a row misses its key, plus 2 when a key repeats
 	 */
 	function _rebuildIndexFn(value, index) {
-		if (index instanceof CrudIndex) index.rebuild(value, key);
-		else rebuildIndex(value, index, merge, key);
+		return index.rebuild ? index.rebuild(value, shape.key) : rebuildIndex(value, index, shape.merge, shape.key);
 	}
 
 	/**
-	 * Rebuild the key->index lookup from currentValue.
+	 * Rebuild the key->index lookup from view.value.
 	 * Only meaningful for keyed merge strategies (crud, presence, cursor).
 	 */
 	function _rebuildIndex() {
-		_rebuildIndexFn(currentValue, _index);
+		_rebuildIndexFn(view.value, view.index);
 	}
 
 	/** @param {boolean} [forceRebuild] */
 	function _syncIndexKind(forceRebuild = false) {
-		const wantCrud = merge === 'crud';
-		const swappedIndex = wantCrud !== (_index instanceof CrudIndex);
-		if (swappedIndex) _index = wantCrud ? new CrudIndex() : new Map();
+		_kind = _useKind(shape.merge);
+		const fresh = _newIndex();
+		const swappedIndex = !fresh.rebuild !== !view.index.rebuild;
+		if (swappedIndex) view.index = fresh;
 		if (swappedIndex || forceRebuild) _rebuildIndex();
-		if (_serverIndex !== null) {
-			const swappedServer = wantCrud !== (_serverIndex instanceof CrudIndex);
-			if (swappedServer) _serverIndex = wantCrud ? new CrudIndex() : new Map();
-			if (swappedServer || forceRebuild) _rebuildIndexFn(_serverValue, _serverIndex);
-		}
+		_edits?.syncIndexKind(forceRebuild);
 	}
 
-	/** @param {any} src */
-	function _cloneIndex(src) {
-		if (src instanceof CrudIndex) return src.clone();
-		return new Map(src);
-	}
-
-	/** @param {any} value @param {Map<any, number>} plainMap */
-	function _adoptModelIndex(value, plainMap) {
-		if (merge === 'crud') {
-			const ci = new CrudIndex();
-			ci.rebuild(value, key);
-			return ci;
-		}
-		return plainMap;
-	}
-
-	/** @param {any} value @param {any} index @returns {Map<any, number>} */
-	function _asDenseMap(value, index) {
-		return index instanceof CrudIndex ? index.toDenseMap(value, key) : index;
-	}
-
-	/**
-	 * Apply one loadMore page to a (value, index) pair and return a fresh
-	 * array reference (the index is rebuilt for it in place).
-	 *
-	 * For keyed merge strategies the page is deduped against the index
-	 * first: an entry whose key is already present (typically received
-	 * earlier as a live 'created' event and later re-served by the page
-	 * slice) replaces the existing row in place instead of being
-	 * concatenated. A blind concat would put the same key in the array
-	 * twice, and a keyed {#each} throws each_key_duplicate on duplicates
-	 * and aborts the render before the DOM commit. A page row supersedes
-	 * a plain optimistic row carrying the same key (queue-mode overlays
-	 * are instead protected by the caller routing the page to
-	 * _serverValue and replaying the queue on top). `set` / `latest` keep
-	 * plain concat (no key index exists to dedupe against).
-	 *
-	 * Keyless rows are ignored with a development warning. The configured max
-	 * bounds paged data just as it bounds incoming live data.
-	 *
-	 * @param {any[]} value
-	 * @param {Map<any, number>} index
-	 * @param {any[]} page
-	 * @param {any[] | null} [accepted] Rows accepted against the authoritative view.
-	 * @returns {any[]}
-	 */
-	function _appendPage(value, index, page, accepted = null) {
-		let base = value;
-		let fresh = page;
-		if (merge !== 'set' && merge !== 'latest') {
-			const k = mergeKeyField(merge, key);
-			/** @type {Map<any, number>} key -> position in `fresh`, so a page that repeats a key keeps only its last row */
-			const pagePos = new Map();
-			fresh = [];
-			for (let item of page) {
-				const kv = item != null && typeof item === 'object' ? item[k] : undefined;
-				if (kv === undefined) {
-					_warnMissingKey();
-					continue;
-				}
-				if (hasReservedKey(item)) item = sanitizeRowData(item);
-				const existing = index.get(kv);
-				if (existing !== undefined && merge === 'crud' && isStaleRow(rowVersion, item, base[existing])) continue;
-				if (accepted) accepted.push(item);
-				if (existing !== undefined) {
-					// Copy before the first in-place write: `value` may be an
-					// array the store has already emitted, or - after hydrate() -
-					// the caller's own load() data, which must never be mutated.
-					// Copy-on-first-write keeps the common no-overlap page free
-					// of the extra copy (the concat below already allocates).
-					if (base === value) base = value.slice();
-					base[existing] = item;
-					continue;
-				}
-				const seen = pagePos.get(kv);
-				if (seen !== undefined) {
-					if (merge === 'crud' && rowVersion && isStaleRow(rowVersion, item, fresh[seen])) continue;
-					fresh[seen] = item;
-					continue;
-				}
-				pagePos.set(kv, fresh.length);
-				fresh.push(item);
-			}
-		}
-		// For crud with prepend: true, live events arrive at the front so older
-		// paginated rows attach at the tail. For latest (live appends at the tail)
-		// and set, prepend: true places older pages at the front.
-		const prependsPage = prepend && (merge === 'latest' || merge === 'set');
-		const combined = prependsPage ? fresh.concat(base) : base.concat(fresh);
-		// Expand the active window to cover explicitly paginated history whenever
-		// the merge cap would otherwise discard fetched pages or evict newest items
-		// (latest always has a finite default cap; crud with prepend: true trims
-		// the tail where older pages attach). Resets to _configuredMax on full
-		// snapshot, refreshed, or session reset.
-		if ((merge === 'latest' || (merge === 'crud' && prepend)) && max > 0 && combined.length > max) {
-			max = combined.length;
-		}
-		const next = _limitRows(combined);
-		_rebuildIndexFn(next, index);
-		return next;
-	}
-
-	/**
-	 * Record current state in history after a mutation (if history enabled).
-	 * Called after currentValue has been updated and a new reference created.
-	 */
 	function _recordHistory() {
-		if (!_historyEnabled || _historyPaused || _optimisticQueue.length > 0) return;
-		// Skip history for large arrays (> 200 items) to avoid excessive memory
-		if (Array.isArray(currentValue) && currentValue.length > 200) return;
-		// Discard any redo entries after the current position
-		const hadRedo = _historyIndex < _history.length - 1;
-		if (hadRedo) {
-			_history.length = _historyIndex + 1;
-		}
-		// Snapshot must be a copy since _applyMerge mutates currentValue in place
-		const snapshot = Array.isArray(currentValue) ? currentValue.slice() : currentValue;
-		_history.push(snapshot);
-		if (_history.length > _historyMax) {
-			_history.shift();
-		}
-		// Appending at the tip of an undoable history leaves both controls
-		// unchanged, including when a full stack drops its oldest entry.
-		if (hadRedo || _historyIndex <= 0) _setHistoryIndex(_history.length - 1);
-		else _historyIndex = _history.length - 1;
-	}
-
-	/**
-	 * Apply a cursor sample to the keyed array, keeping publisher order.
-	 * @param {any[]} value
-	 * @param {Map<any, number>} index
-	 * @param {any} data
-	 * @param {boolean} local
-	 */
-	function _writeCursorSample(value, index, data, local) {
-		const idx = index.get(data.key);
-		if (idx === undefined) {
-			index.set(data.key, value.length);
-			value.push(data);
-		} else {
-			if (!local && !_admitCursor(value[idx], data)) return false;
-			value[idx] = data;
-		}
-		return true;
-	}
-
-	/** @typedef {{ first: number, count: number }} DeletedRows */
-
-	/**
-	 * Only an unpublished browser frame can have gaps. Move the surviving
-	 * suffix once before anyone can see the array.
-	 * @param {any[]} value
-	 * @param {CrudIndex} index
-	 * @param {DeletedRows} gaps
-	 */
-	function _compactCrud(value, index, gaps) {
-		index.compact(value, gaps.first, gaps.count);
-		gaps.count = 0;
-	}
-
-	/**
-	 * Release the keys of rows [from, to) that the index still maps to them.
-	 * A surviving duplicate of a released key needs a rebuild afterwards.
-	 * @param {any[]} value
-	 * @param {CrudIndex} index
-	 * @param {number} from
-	 * @param {number} to
-	 */
-	function _releaseEvicted(value, index, from, to) {
-		let mapped = false;
-		for (let i = from; i < to; i++) {
-			const ek = value[i][key];
-			if (index.map.get(ek) === index.ranks[i]) {
-				index.map.delete(ek);
-				mapped = true;
-			}
-		}
-		return mapped && index.hasDuplicates;
-	}
-
-	/**
-	 * Apply one CRUD row event (`created`, `updated`, `deleted`) in place.
-	 * Preserves row order across deletions and caps without O(N) Map reindexing.
-	 * @param {any[]} value
-	 * @param {any} index
-	 * @param {string} event
-	 * @param {any} data
-	 * @param {boolean} local
-	 * @param {DeletedRows | null} gaps
-	 * @returns {boolean}
-	 */
-	function _writeCrudRow(value, index, event, data, local, gaps) {
-		if (data == null || typeof data !== 'object' || data[key] === undefined) {
-			_warnMissingKey();
-			return false;
-		}
-		const k = data[key];
-		const idx = index.get(k);
-		// With a rowVersion, a write that is not newer than the held row
-		// is dropped: replicas can deliver two writes to one row in either
-		// order, and the arrival order is not the order they happened in.
-		// The client's own optimistic changes apply as given.
-		if (rowVersion && !local && idx !== undefined && isStaleRow(rowVersion, data, value[idx], event === 'deleted')) {
-			return false;
-		}
-		if (event === 'created') {
-			if (idx !== undefined) {
-				value[idx] = data;
-			} else if (prepend) {
-				if (gaps?.count) _compactCrud(value, index, gaps);
-				value.unshift(data);
-				if (index instanceof CrudIndex) {
-					index.unshiftKey(k, value, key);
-					if (max && value.length > max) {
-						const rebuild = _releaseEvicted(value, index, max, value.length);
-						value.length = max;
-						index.truncate(max);
-						if (rebuild) index.rebuild(value, key);
-					}
-				} else {
-					for (const [ek, i] of index) index.set(ek, i + 1);
-					index.set(k, 0);
-					if (max && value.length > max) {
-						const hadDuplicates = index.size < value.length;
-						const removed = value.splice(max);
-						for (const item of removed) index.delete(item[key]);
-						if (hadDuplicates) _rebuildIndexFn(value, index);
-					}
-				}
-			} else {
-				value.push(data);
-				if (index instanceof CrudIndex) {
-					index.pushKey(k, value, key);
-					if (max && value.length - (gaps?.count || 0) > max) {
-						if (gaps?.count) _compactCrud(value, index, gaps);
-						const drop = value.length - max;
-						if (drop > 0) {
-							const rebuild = _releaseEvicted(value, index, 0, drop);
-							value.splice(0, drop);
-							index.dropFront(drop);
-							if (rebuild) index.rebuild(value, key);
-						}
-					}
-				} else {
-					index.set(k, value.length - 1);
-					if (max && value.length > max) {
-						const removed = value.splice(0, value.length - max);
-						for (const item of removed) index.delete(item[key]);
-						_rebuildIndexFn(value, index);
-					}
-				}
-			}
-		} else if (event === 'updated') {
-			if (idx !== undefined) value[idx] = data;
-		} else if (event === 'deleted') {
-			if (idx !== undefined) {
-				if (index instanceof CrudIndex) {
-					if (idx === value.length - 1) {
-						value.pop();
-						index.removeAt(idx, k);
-					} else if (gaps) {
-						// A keyed row is never null. Release it now and keep
-						// every other index valid until the frame is published.
-						index.map.delete(k);
-						value[idx] = null;
-						if (!gaps.count || idx < gaps.first) gaps.first = idx;
-						if (++gaps.count === _FRAME_PUBLISH_MAX) _compactCrud(value, index, gaps);
-					} else {
-						value.splice(idx, 1);
-						index.removeAt(idx, k);
-					}
-					if (index.hasDuplicates) {
-						for (let j = value.length - 1; j >= 0; j--) {
-							const row = value[j];
-							if (row != null && row[key] === k) {
-								index.map.set(k, index.ranks[j]);
-								break;
-							}
-						}
-					}
-				} else {
-					const hadDuplicates = index.size < value.length;
-					index.delete(k);
-					value.splice(idx, 1);
-					for (let i = idx; i < value.length; i++) index.set(value[i][key], i);
-					if (hadDuplicates && !index.has(k)) {
-						for (let j = idx - 1; j >= 0; j--) {
-							const row = value[j];
-							if (row != null && row[key] === k) {
-								index.set(k, j);
-								break;
-							}
-						}
-					}
-				}
-			}
-		}
-		return true;
+		_undo?.record();
 	}
 
 	/**
 	 * Pure functional core of `_applyMerge`. Mutates the supplied `value`,
 	 * `index` in place; closure constants
 	 * (`merge`, `key`, `prepend`, `max`) are captured from the enclosing
-	 * stream scope. Does not touch `currentValue`, `_index`, `_lastSeq`,
+	 * stream scope. Does not touch `view.value`, `view.index`, `at.seq`,
 	 * the store, or history - the closure wrapper is
 	 * responsible for those.
 	 *
@@ -2400,321 +1108,40 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	function _applyMergeFn(value, index, envelope, local = false, presenceDelta = null) {
 		const { event } = envelope;
 		// Keyed streams keep user-supplied rows in reactive state.
-		const data = (merge === 'crud' || merge === 'presence' || merge === 'cursor')
-			? sanitizeRowData(envelope.data)
-			: envelope.data;
+		const data = _kind.keyed ? sanitizeRowData(envelope.data) : envelope.data;
 
 		if (event === 'refreshed') {
-			if (!local) max = _configuredMax;
+			if (!local) shape.max = _configuredMax;
 			value = _ownRows(data, index);
-			if (!local) _presenceSeeded.clear();
+			if (!local) for (const kind of _kinds.values()) kind.refreshed?.();
 			return { value, replaced: true, modified: true };
 		}
 
-		if (merge === 'crud') {
-			const rows = Array.isArray(value) ? value : [];
-			if (rows !== value) index.clear();
-			const modified = _writeCrudRow(rows, index, event, data, local, null);
-			return { value: modified ? rows : value, replaced: false, modified };
-		} else if (merge === 'latest') {
-			if (!Array.isArray(value)) value = [];
-			const replaced = max > 0 && value.length >= max;
-			if (replaced) value = value.slice(value.length - max + 1);
-			value.push(data);
-			return { value, replaced, modified: true };
-		} else if (merge === 'presence') {
-			if (event !== 'set' && (data == null || typeof data !== 'object' || data.key === undefined)) {
-				_warnMissingKey();
-				return { value, replaced: false, modified: false };
-			}
-			if (!Array.isArray(value)) { value = []; index.clear(); }
-			if (event === 'join') {
-				// A join keeps the key's publisher marks: a publisher's sequence
-				// runs on across it, so an update that publisher superseded is
-				// still stale once the joined entry has replaced the old one.
-				const idx = index.get(data.key);
-				if (idx !== undefined) {
-					if (_presenceSeeded.has(data.key)) {
-						// Field updates overtook this join on the way here (the
-						// server publishes a member's updates only after its join,
-						// but a relay between instances may reorder them) and
-						// seeded the entry. Their fields are newer than the join,
-						// so they stay on the joined entry.
-						value[idx] = { ...data, ...value[idx] };
-						if (!local) _presenceSeeded.delete(data.key);
-					} else {
-						value[idx] = data;
-					}
-				} else {
-					index.set(data.key, value.length);
-					value.push(data);
-				}
-			} else if (event === 'leave') {
-				if (!local) {
-					_presenceFieldOrder.delete(data.key);
-					_presenceSeeded.delete(data.key);
-				}
-				const idx = index.get(data.key);
-				if (idx !== undefined) {
-					index.delete(data.key);
-					const last = value.length - 1;
-					if (idx < last) {
-						const swapped = value[last];
-						value[idx] = swapped;
-						index.set(swapped.key, idx);
-					}
-					value.length = last;
-				}
-			} else if (event === 'update') {
-				// Field-level delta: shallow-merge the changed fields into the
-				// roster entry, preserving the key and the rest of the payload.
-				// A delta that overtook its join (no entry yet) seeds an entry
-				// without `data`, which the join lands on (see above) and which
-				// the multiplayer room views leave out until then.
-				const member = data.key;
-				const ordered = !local && _isOrdered(data);
-				let order = ordered ? _presenceFieldOrder.get(member) : undefined;
-				// Hold a single change without a temporary patch object. A getter
-				// can deliver another update, so read all fields before copying the row.
-				let pendingField, pendingValue;
-				let fields = null;
-				for (const field of Object.keys(data)) {
-					if (field === 'key' || field === '__proto__' || field === 'constructor' || field === 'prototype') continue;
-					if (ordered) {
-						// A publisher can supersede one field without replacing the others.
-						if (field === '_p' || field === '_n') continue;
-						if (!order) { order = new Map(); _presenceFieldOrder.set(member, order); }
-						let marks = order.get(field);
-						if (!marks) {
-							if (order.size >= _PRESENCE_FIELD_ORDER_MAX) {
-								const oldest = order.keys().next().value;
-								if (oldest !== undefined) order.delete(oldest);
-							}
-							marks = new Map();
-							order.set(field, marks);
-						} else if (order.size > 1) {
-							order.delete(field);
-							order.set(field, marks);
-						}
-						if (!_admitOrdered(marks, data)) continue;
-					}
-					if (pendingField !== undefined) (fields ??= { key: member })[pendingField] = pendingValue;
-					pendingField = field;
-					pendingValue = data[field];
-				}
-				if (pendingField === undefined && ordered) return { value, replaced: false, modified: false };
-				const idx = index.get(member);
-				const direct = fields === null && idx !== undefined && !presenceDelta;
-				fields ??= direct ? { ...value[idx], key: member } : { key: member };
-				if (pendingField !== undefined) fields[pendingField] = pendingValue;
-				if (presenceDelta) presenceDelta.data = idx === undefined ? { ...fields } : fields;
-				if (idx !== undefined) {
-					value[idx] = direct ? fields : { ...value[idx], ...fields };
-				} else {
-					index.set(member, value.length);
-					value.push(fields);
-					if (!local) _presenceSeeded.add(member);
-				}
-			} else if (event === 'set') {
-				if (!local) {
-					_presenceFieldOrder.clear();
-					_presenceSeeded.clear();
-				}
-				value = _ownRows(data, index);
-				return { value, replaced: true, modified: true };
-			}
-			const limited = max && value.length > max ? _limitRows(value) : value;
-			if (limited !== value) {
-				_rebuildIndexFn(limited, index);
-				return { value: limited, replaced: true, modified: true };
-			}
-			return { value, replaced: false, modified: true };
-		} else if (merge === 'cursor') {
-			if (event !== 'set' && (data == null || typeof data !== 'object' || data.key === undefined)) {
-				_warnMissingKey();
-				return { value, replaced: false, modified: false };
-			}
-			if (!Array.isArray(value)) { value = []; index.clear(); }
-			if (event === 'update') {
-				if (!_writeCursorSample(value, index, data, local)) return { value, replaced: false, modified: false };
-			} else if (event === 'remove') {
-				if (!local) _cursorOrder.delete(data.key);
-				const idx = index.get(data.key);
-				if (idx !== undefined) {
-					index.delete(data.key);
-					const last = value.length - 1;
-					if (idx < last) {
-						const swapped = value[last];
-						value[idx] = swapped;
-						index.set(swapped.key, idx);
-					}
-					value.length = last;
-				}
-			} else if (event === 'set') {
-				if (!local) _cursorOrder.clear();
-				value = _ownRows(data, index);
-				return { value, replaced: true, modified: true };
-			}
-			const limited = max && value.length > max ? _limitRows(value) : value;
-			if (limited !== value) {
-				_rebuildIndexFn(limited, index);
-				return { value: limited, replaced: true, modified: true };
-			}
-			return { value, replaced: false, modified: true };
-		} else if (merge === 'set') {
-			if (data === value) return { value, replaced: true, modified: false };
-			value = data;
-			return { value, replaced: true, modified: true };
-		}
-		return { value, replaced: false, modified: false };
-	}
-
-	function _trackManualMerge(envelope, manual, frame, materialize = false) {
-		let rollback = _manualRollbacks;
-		let corrected;
-		let stale = false;
-		const keyed = merge === 'crud' || merge === 'presence' || merge === 'cursor';
-		const keyField = keyed ? mergeKeyField(merge, key) : key;
-		if (manual) {
-			if (manual.cancelled || manual.snapshot !== _manualSnapshot) return null;
-			if (!rollback) {
-				const queued = _optimisticQueue.length > 0;
-				const baseVal = queued ? _serverValue : currentValue;
-				const created = createManualRollbacks(
-					baseVal,
-					_asDenseMap(baseVal, queued ? _serverIndex : _index),
-					keyField, merge === 'crud' && prepend, merge, max,
-					{
-						rowVersion,
-						onEmpty: () => { if (_manualRollbacks === created) _manualRollbacks = null; }
-					}
-				);
-				rollback = created;
-				_manualRollbacks = rollback;
-			}
-			const isWhole = envelope.event === 'refreshed' || ((merge === 'presence' || merge === 'cursor') && envelope.event === 'set');
-			const sanitized = keyed ? sanitizeRowData(envelope.data) : envelope.data;
-			const data = isWhole ? _prepareRows(sanitized, true) : sanitized;
-			const change = { event: envelope.event, data };
-			const rowKey = keyed && !isWhole && data != null && typeof data === 'object' ? data[keyField] : undefined;
-			manual.owner = rollback;
-			manual.entry = rollback.add(change, rowKey, manual, rowKey !== undefined && (_serverIndex ?? _index).has(rowKey));
-			if (!rollback.active) { rollback.clear(); _manualRollbacks = null; }
-		} else if (rollback) {
-			if (envelope.event === 'refreshed' || merge === 'set' || ((merge === 'presence' || merge === 'cursor') && envelope.event === 'set')) {
-				if (materialize) {
-					const { value, index } = rollback.base;
-					corrected = { value: _applyMergeFn(value, index, envelope).value, index: new Map(index) };
-				}
-				rollback.clear();
-				_manualRollbacks = null;
-			} else {
-				const rowKey = keyed && envelope.data != null && typeof envelope.data === 'object' ? envelope.data[keyField] : undefined;
-				const base = rollback.base;
-				const rosterWrite = (merge === 'presence' || merge === 'cursor') && !_serverIndex && !materialize &&
-					rowKey !== undefined && (envelope.event === 'update' || (merge === 'presence' && envelope.event === 'join'));
-				const slot = rosterWrite ? _index.get(rowKey) : undefined;
-				if (rosterWrite && rollback.canPatchRoster(rowKey, slot)) {
-					// Admit publisher marks once. The server and visible slots may
-					// differ because optimistic insertions have their own ranks.
-					const result = _applyMergeFn(base.value, base.index, envelope);
-					if (!result.modified) return null;
-					base.value = result.value;
-					const row = base.value[base.index.get(rowKey)];
-					const visible = frame ? _frameValue : currentValue;
-					if (slot === undefined) {
-						rollback.row(envelope.event, rowKey);
-						_index.set(rowKey, visible.length);
-						visible.push(row);
-					} else visible[slot] = row;
-					return true;
-				}
-				// A server update can confirm a row introduced by a local create,
-				// but must not re-insert a server row the bounded window evicted.
-				const confirmed = merge === 'crud' && rowKey !== undefined && envelope.event === 'updated' &&
-					!base.index.has(rowKey) && rollback.hasLocalCreate(rowKey);
-				const change = confirmed ? { event: 'created', data: envelope.data } : envelope;
-				// A confirmation that only updates a retained row cannot reorder
-				// the window. Check before confirm() consumes the pending edits.
-				const changesWindow = merge === 'crud' && max > 0 &&
-					(change.event !== 'updated' || rollback.hasLocalCreate(rowKey));
-				const first = rowKey !== undefined ? base.value?.[0]?.[keyField] : undefined;
-				const last = rowKey !== undefined ? base.value?.at?.(-1)?.[keyField] : undefined;
-				const presenceDelta = rollback.hasWhole && merge === 'presence' && change.event === 'update' ? {} : null;
-				const result = _applyMergeFn(base.value, base.index, change, false, presenceDelta);
-				base.value = result.value;
-				const keyedWrite = rowKey !== undefined && (
-					(merge === 'crud' && (change.event === 'created' || change.event === 'updated' || change.event === 'deleted')) ||
-					(merge === 'presence' && (change.event === 'join' || change.event === 'update' || change.event === 'leave')) ||
-					(merge === 'cursor' && (change.event === 'update' || change.event === 'remove'))
-				);
-				const isInsertLike = change.event === 'created' || change.event === 'join' ||
-					(merge === 'presence' && change.event === 'update') ||
-					(merge === 'cursor' && change.event === 'update');
-				const evictedCandidate = merge === 'crud' && prepend ? last : first;
-				const wasEvicted = result.modified && keyedWrite && isInsertLike &&
-					evictedCandidate !== undefined && evictedCandidate !== rowKey && !base.index.has(evictedCandidate);
-				if (result.modified && keyedWrite) {
-					const row = rollback.hasWhole && !base.index.has(rowKey) ? sanitizeRowData(change.data) : undefined;
-					rollback.row(change.event, rowKey, last, wasEvicted ? evictedCandidate : undefined, row, presenceDelta?.data);
-				}
-				if (merge === 'latest') {
-					rollback.append(1);
-				} else if (merge === 'presence' || merge === 'cursor') {
-					if (!result.modified) stale = true;
-					else {
-						if (keyedWrite) rollback.confirm(rowKey);
-						corrected = rollback.display();
-					}
-				} else if (keyedWrite && result.modified && rollback.confirm(rowKey)) {
-					const visibleIndex = (_serverIndex ?? _index).get(rowKey);
-					const visible = _serverIndex ? _serverValue : frame ? _frameValue : currentValue;
-					const visibleRow = visibleIndex === undefined ? undefined : visible[visibleIndex];
-					// On capped crud windows, confirming a local create can differ in
-					// order or eviction from merging onto the capped visible copy; also
-					// rebuild if the optimistic edit removed the row or supplied a
-					// version that would conceal a real server write.
-					if (changesWindow || (visibleIndex === undefined && envelope.event === 'updated') ||
-						(rowVersion && visibleRow && isStaleRow(rowVersion, envelope.data, visibleRow, envelope.event === 'deleted'))) {
-						corrected = rollback.display();
-					}
-				} else if (merge === 'crud' && !result.modified) {
-					stale = true;
-				}
-				if (!stale && !corrected && (
-					((materialize || rollback.hasWhole) && result.modified) ||
-					(wasEvicted && (_serverIndex ?? _index).has(evictedCandidate))
-				)) {
-					corrected = rollback.display();
-				}
-				if (!rollback.active || !rollback.hasLive) { rollback.clear(); _manualRollbacks = null; }
-			}
-		}
-		return stale ? null : corrected;
+		return _kind.merge(value, index, event, data, local, presenceDelta);
 	}
 
 	/**
 	 * Apply a merge event to the stream's authoritative state. In the
-	 * steady-state hot path (queue empty), mutates currentValue / _index
+	 * steady-state hot path (queue empty), mutates view.value / view.index
 	 * directly. In queue mode (a `mutate(asyncOp, change)`
 	 * is in flight), routes to `_serverValue` / `_serverIndex` and runs
 	 * the optimistic-absorption check so a server event matching a
 	 * queue entry's key is recognised and the entry is graduated. Tracks
-	 * `_lastSeq`. Does NOT call store.set or _recordHistory;
+	 * `at.seq`. Does NOT call store.set or _recordHistory;
 	 * callers handle the publish.
 	 *
 	 * @param {{ event: string, data: any, seq?: number }} envelope
 	 * @param {boolean} [frame] - merge into the pending browser display
 	 * @param {any} [manual] - the rollback state for an immediate local edit
 	 * @returns {boolean | null} null when neither the value nor queue changed;
-	 *   true if currentValue was replaced with a fresh
+	 *   true if view.value was replaced with a fresh
 	 *   reference (caller can skip the defensive `.slice()` before
 	 *   publish). False when queue display may have changed - recompute
 	 *   the display via `_recomputeDisplay()` instead.
 	 */
 	function _applyMerge(envelope, frame = false, manual = null) {
-		if (envelope.seq !== undefined && _lastReplayEpoch === undefined && (_lastSeq === null || envelope.seq > _lastSeq)) {
-			_lastSeq = envelope.seq;
+		if (envelope.seq !== undefined && at.epoch === undefined && (at.seq === null || envelope.seq > at.seq)) {
+			at.seq = envelope.seq;
 		}
 		if (!manual && envelope.event === 'refreshed') {
 			const page = isPage(envelope.data) ? envelope.data : null;
@@ -2722,417 +1149,21 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			else _replacePage(page);
 			if (page) envelope = { event: 'refreshed', data: page.data };
 		}
-		if (manual || _manualRollbacks) {
-			const corrected = _trackManualMerge(envelope, manual, frame);
-			if (corrected === null || corrected === true) return corrected;
-			if (corrected) {
-				if (_optimisticQueue.length > 0) {
-					_serverValue = corrected.value;
-					_serverIndex = _adoptModelIndex(corrected.value, corrected.index);
-					_serverChangedInQueue = true;
-					_absorbCheck(envelope);
-					return false;
-				}
-				if (frame) {
-					_frameValue = corrected.value;
-					_latestHead = 0;
-					_frameDeletes.count = 0;
-					_rebuildIndexFn(_frameValue, _index);
-				} else {
-					currentValue = corrected.value;
-					_rebuildIndex();
-				}
-				return true;
-			}
-		}
-		if (_optimisticQueue.length > 0) {
-			// optimistic.queue invariant: when queue is non-empty the un-overlaid
-			// server state pair (_serverValue, _serverIndex) must be set. Both
-			// are paired across mutate-push and _drainQueue. The index marks it:
-			// the value itself is null for a `set` stream that holds null.
-			assert(_serverIndex !== null, 'realtime/optimistic.queue.serverValue-iff-nonempty', { queueLen: _optimisticQueue.length, hasServerIndex: _serverIndex !== null });
-			const result = _applyMergeFn(_serverValue, _serverIndex, envelope, !!manual, manual?.entry?.change);
-			_serverValue = result.value;
-			if (!result.modified && (merge === 'crud' || merge === 'set')) {
-				// An unchanged server set wins at settlement without confirming
-				// an in-flight write. Stale CRUD rows carry no such decision.
-				if (!manual && merge === 'set') {
-					for (const entry of _optimisticQueue) entry.superseded = true;
-				}
-				return null;
-			}
-			if (result.modified) _serverChangedInQueue = true;
-			if (!manual) _absorbCheck(envelope);
-			return false;
+		if (_edits !== null) {
+			const applied = _edits.apply(envelope, frame, manual);
+			if (applied !== undefined) return applied;
 		}
 		if (frame && Array.isArray(_frameValue)) {
-			if (merge === 'crud' && envelope.event !== 'refreshed') {
-				// Optimistic snapshots need dense arrays. Starting a local edit
-				// drains any earlier frame before taking a snapshot.
-				const gaps = _manualRollbacks ? null : _frameDeletes;
-				return _writeCrudRow(_frameValue, _index, envelope.event, sanitizeRowData(envelope.data), false, gaps) ? false : null;
-			}
-			if (merge === 'latest' && envelope.event !== 'refreshed' && max > 0) {
-				if (_frameValue.length + 1 <= max) {
-					_frameValue.push(envelope.data);
-					return false;
-				}
-				if (_frameValue.length === max) {
-					// Only the pending display sees this ring. Each replacement
-					// immediately releases the oldest data without copying max rows.
-					_frameValue[_latestHead] = envelope.data;
-					if (++_latestHead === max) _latestHead = 0;
-					return false;
-				}
-			}
-			if (merge === 'cursor' && !max && envelope.event === 'update') {
-				const data = sanitizeRowData(envelope.data);
-				if (data == null || typeof data !== 'object' || data.key === undefined) { _warnMissingKey(); return null; }
-				return _writeCursorSample(_frameValue, _index, data, false) ? false : null;
-			}
+			const staged = _kind.frame?.(_frameValue, view.index, envelope, _edits?.rollbacks);
+			if (staged !== undefined) return staged;
 		}
-		const result = _applyMergeFn(frame ? _frameValue : currentValue, _index, envelope, !!manual, manual?.entry?.change);
+		const result = _applyMergeFn(frame ? _frameValue : view.value, view.index, envelope, !!manual, manual?.entry?.change);
 		if (frame) {
-			if (result.replaced) _frameDeletes.count = 0;
-			_latestHead = 0;
+			_kind.dropFrame?.();
 			_frameValue = result.value;
-		} else currentValue = result.value;
+		} else view.value = result.value;
 		if (!result.modified) return null;
 		return result.replaced;
-	}
-
-	/**
-	 * Classify an event name into its confirmation polarity for the current merge.
-	 * @param {string} m
-	 * @param {string} event
-	 * @returns {'write' | 'remove' | 'join' | 'update' | null}
-	 */
-	function _eventPolarity(m, event) {
-		if (m === 'crud') {
-			if (event === 'created' || event === 'updated') return 'write';
-			if (event === 'deleted') return 'remove';
-			return null;
-		}
-		if (m === 'presence') {
-			if (event === 'join') return 'join';
-			if (event === 'update') return 'update';
-			if (event === 'leave') return 'remove';
-			return null;
-		}
-		if (m === 'cursor') {
-			if (event === 'update') return 'write';
-			if (event === 'remove') return 'remove';
-			return null;
-		}
-		return null;
-	}
-
-	/**
-	 * Whether a server event polarity can confirm a pending optimistic polarity.
-	 * Opposite polarities (e.g. a server `updated` during an optimistic `deleted`,
-	 * or a server `deleted` during an optimistic `created`) never confirm.
-	 * @param {string} m
-	 * @param {'write' | 'remove' | 'join' | 'update' | null} entryKind
-	 * @param {'write' | 'remove' | 'join' | 'update' | null} serverKind
-	 * @returns {boolean}
-	 */
-	function _polarityConfirms(m, entryKind, serverKind) {
-		if (entryKind === null || serverKind === null) return false;
-		if (m === 'presence') {
-			if (entryKind === 'remove') return serverKind === 'remove';
-			if (entryKind === 'join') return serverKind === 'join';
-			// Both presence `update` events and function-mutator writes confirm on join/update.
-			return serverKind === 'update' || serverKind === 'join';
-		}
-		return entryKind === serverKind;
-	}
-
-	/**
-	 * Mark queue entries reached by an incoming server event as `superseded`
-	 * (preventing settle-time graduation over newer server state) and confirm
-	 * at most ONE earliest unconfirmed matching entry in FIFO order as
-	 * `serverConfirmed` when event polarity matches.
-	 *
-	 * Opposite polarities (e.g. server `updated`/`created` vs optimistic
-	 * `deleted`, or server `deleted` vs optimistic `created`) never confirm,
-	 * keeping the optimistic overlay active until its own confirmation or settle.
-	 * Overlapping same-key mutations confirm one-by-one in queue order so later
-	 * in-flight writes do not snap backwards on an earlier write's confirmation.
-	 *
-	 * @param {{ event: string, data: any }} envelope
-	 */
-	function _absorbCheck(envelope) {
-		if (_optimisticQueue.length === 0 || envelope.event === 'refreshed') return;
-		const data = envelope.data;
-		const keyed = merge === 'crud' || merge === 'presence' || merge === 'cursor';
-		if (!keyed) {
-			let confirmed = false;
-			for (const entry of _optimisticQueue) {
-				entry.superseded = true;
-				if (!confirmed && !entry.serverConfirmed && !entry.hidden) {
-					if (typeof entry.change === 'function' ||
-						(entry.change?.event === envelope.event && _deepEqual(entry.change.data, data))) {
-						entry.serverConfirmed = true;
-						confirmed = true;
-					}
-				}
-			}
-			return;
-		}
-		const k = mergeKeyField(merge, key);
-		const dataKey = k && data && typeof data === 'object' ? data[k] : undefined;
-		if (dataKey === undefined) return;
-		const serverKind = _eventPolarity(merge, envelope.event);
-		let keyClaimed = false;
-		for (const entry of _optimisticQueue) {
-			if (entry.optimisticKey === dataKey) {
-				entry.superseded = true;
-				if (!keyClaimed && !entry.serverConfirmed && !entry.hidden) {
-					keyClaimed = true;
-					const entryKind = _eventPolarity(merge, entry.change.event);
-					if (_polarityConfirms(merge, entryKind, serverKind)) {
-						entry.serverConfirmed = true;
-					}
-				}
-			} else if (entry.optimisticKey === _NO_OPTIMISTIC_KEY) {
-				if (typeof entry.change === 'function') {
-					if (!entry.touched || entry.touched.has(dataKey)) {
-						entry.superseded = true;
-						if (!keyClaimed && !entry.serverConfirmed && !entry.hidden) {
-							if (!entry.touched) {
-								keyClaimed = true;
-							} else if (entry.pendingKeys && entry.pendingKeys.has(dataKey)) {
-								keyClaimed = true;
-								const entryKind = entry.pendingKeys.get(dataKey);
-								if (_polarityConfirms(merge, entryKind, serverKind)) {
-									entry.pendingKeys.delete(dataKey);
-									if (entry.pendingKeys.size === 0) entry.serverConfirmed = true;
-								}
-							}
-						}
-					}
-				} else {
-					const ev = entry.change?.event;
-					const isWhole = ev === 'refreshed' || ((merge === 'presence' || merge === 'cursor') && ev === 'set');
-					if (isWhole) {
-						entry.superseded = true;
-						if (!keyClaimed && !entry.serverConfirmed && !entry.hidden) keyClaimed = true;
-					}
-				}
-			}
-		}
-	}
-
-	/**
-	 * The keys a function change added/modified (`'write'`) or removed (`'remove'`)
-	 * going from `before` to `after` in a keyed merge, or null when that cannot be told.
-	 *
-	 * @param {any} before
-	 * @param {any} after
-	 * @returns {Map<any, 'write' | 'remove'> | null}
-	 */
-	function _diffKeys(before, after) {
-		if (!Array.isArray(after)) return null;
-		const k = mergeKeyField(merge, key);
-		const rows = new Map();
-		if (Array.isArray(before)) for (const row of before) if (row && typeof row === 'object' && row[k] !== undefined) rows.set(row[k], row);
-		/** @type {Map<any, 'write' | 'remove'>} */
-		const touched = new Map();
-		for (const row of after) {
-			if (!row || typeof row !== 'object' || row[k] === undefined) continue;
-			if (rows.get(row[k]) !== row) touched.set(row[k], 'write');
-			rows.delete(row[k]);
-		}
-		for (const removed of rows.keys()) touched.set(removed, 'remove');
-		return touched;
-	}
-
-	/**
-	 * For keys in `touched` that are no longer in `pendingKeys` (already
-	 * confirmed by the server), keep their state from `before` instead of
-	 * letting a partial replay of a multi-row function mutator double-apply
-	 * or overwrite newer server state on those rows.
-	 * @param {any} before
-	 * @param {any} after
-	 * @param {Map<any, 'write' | 'remove'>} touched
-	 * @param {Map<any, 'write' | 'remove'>} pendingKeys
-	 * @param {string} field
-	 */
-	function _keepConfirmedKeys(before, after, touched, pendingKeys, field) {
-		if (!Array.isArray(before) || !Array.isArray(after)) return after;
-		/** @type {Map<any, any>} */
-		const beforeByKey = new Map();
-		for (let i = 0; i < before.length; i++) {
-			const row = before[i];
-			if (row != null && typeof row === 'object' && row[field] !== undefined) {
-				beforeByKey.set(row[field], row);
-			}
-		}
-		/** @type {any[]} */
-		const merged = [];
-		/** @type {Set<any>} */
-		const placed = new Set();
-		for (let i = 0; i < after.length; i++) {
-			const row = after[i];
-			const kv = row != null && typeof row === 'object' ? row[field] : undefined;
-			if (kv !== undefined && touched.has(kv) && !pendingKeys.has(kv)) {
-				placed.add(kv);
-				if (beforeByKey.has(kv)) merged.push(beforeByKey.get(kv));
-			} else {
-				if (kv !== undefined) placed.add(kv);
-				merged.push(row);
-			}
-		}
-		for (let i = 0; i < before.length; i++) {
-			const row = before[i];
-			const kv = row != null && typeof row === 'object' ? row[field] : undefined;
-			if (kv !== undefined && touched.has(kv) && !pendingKeys.has(kv) && !placed.has(kv)) {
-				merged.splice(Math.min(i, merged.length), 0, row);
-			}
-		}
-		return _limitRows(merged);
-	}
-
-	/**
-	 * Apply one queue entry's change to a (value, index) working pair.
-	 * Returns the new value reference (may be the same as the input
-	 * when mutated in place). Used by both `_replayQueue` (replay
-	 * onto a copy of `_serverValue`) and the success-graduate path
-	 * (apply directly onto `_serverValue` / `_serverIndex`).
-	 *
-	 * For function-shaped changes, the function receives a draft (a
-	 * shallow copy for arrays / objects) and may either mutate it in
-	 * place (returning undefined) or return a new value. The index is
-	 * rebuilt from the resulting value.
-	 *
-	 * For event-shaped changes, the change is applied via
-	 * `_applyMergeFn` - same merge semantics that server events use.
-	 *
-	 * @param {any} value
-	 * @param {Map<any, number>} index
-	 * @param {any} change
-	 * @param {boolean} [local] - replaying over a copy for display: see
-	 *   `_applyMergeFn`. A graduation writes the server state and keeps the
-	 *   publisher marks in step with it, like a server event.
-	 * @returns {any}
-	 */
-	function _applyChange(value, index, change, local = false) {
-		if (typeof change === 'function') {
-			const draft = Array.isArray(value)
-				? value.slice()
-				: (value && typeof value === 'object' ? { ...value } : value);
-			const result = change(draft);
-			return _prepareAndIndex(result === undefined ? draft : result, index);
-		}
-		const r = _applyMergeFn(value, index, change, local);
-		return r.value;
-	}
-
-	/**
-	 * Add the change of a mutate() that has succeeded to the server state, which
-	 * the page shows when no other one runs.
-	 * @param {any} change
-	 */
-	function _commitChange(change) {
-		const manual = _manualRollbacks, queued = _serverIndex !== null;
-		let model;
-		if (!manual) {
-			if (queued) {
-				_serverValue = _applyChange(_serverValue, /** @type {Map<any, number>} */ (_serverIndex), change);
-				_serverChangedInQueue = true;
-			} else currentValue = _applyChange(currentValue, _index, change);
-			return;
-		}
-		if (typeof change !== 'function') {
-			// The tracker owns the baseline. Admitting the event
-			// again against its display consumes publisher marks twice.
-			model = _trackManualMerge(change, null, false, true);
-			if (!model) return;
-		} else {
-			const base = manual.base;
-			const prior = base.value;
-			base.value = _applyChange(prior, base.index, change);
-			const replaced = merge === 'set' || !Array.isArray(base.value);
-			if (!replaced && merge === 'latest') {
-				manual.append(Math.max(0, (base.value?.length ?? 0) - (prior?.length ?? 0)));
-			} else if (!replaced) {
-				manual.reindex(prior);
-				for (const changed of (_diffKeys(prior, base.value)?.keys() ?? [])) manual.confirm(changed);
-			}
-			model = replaced ? { value: base.value, index: new Map(base.index) } : manual.display();
-			if (replaced || !manual.active || !manual.hasLive) _replaceManualSnapshot();
-		}
-		if (queued) {
-			_serverValue = model.value;
-			_serverIndex = _adoptModelIndex(model.value, model.index);
-			_serverChangedInQueue = true;
-		} else {
-			currentValue = model.value;
-			_rebuildIndex();
-		}
-	}
-
-	/**
-	 * Replay the in-flight queue against a fresh copy of `_serverValue`,
-	 * skipping `serverConfirmed` and `hidden` entries. Returns the resulting
-	 * (value, index) pair. Caller writes them into `currentValue` / `_index`.
-	 *
-	 * A change that throws is reported once and hidden from later replays; it
-	 * stays queued until its own call settles, and the replay goes on without
-	 * it, so a queued change that no longer fits the data fails neither the
-	 * event that changed the data nor another mutate. Only `own`, the entry a
-	 * mutate is adding, throws out of here: that mutate rejects with no call
-	 * made. A function change throws on its draft, before the index is
-	 * rebuilt, so the value and index replayed so far stay intact; rows it
-	 * edited in place before throwing are shared with the server state and
-	 * stay changed.
-	 *
-	 * @param {any} [own]
-	 * @returns {{ value: any, index: Map<any, number> }}
-	 */
-	function _replayQueue(own = null) {
-		let value = Array.isArray(_serverValue) ? _serverValue.slice() : _serverValue;
-		const index = _cloneIndex(_serverIndex);
-		const keyed = merge === 'crud' || merge === 'presence' || merge === 'cursor';
-		const field = keyed ? mergeKeyField(merge, key) : '';
-		for (const entry of _optimisticQueue) {
-			if (entry.serverConfirmed || entry.hidden) continue;
-			const before = value;
-			try {
-				value = _applyChange(value, index, entry.change, true);
-			} catch (err) {
-				if (entry === own) throw err;
-				entry.hidden = true;
-				_hiddenCount++;
-				_reportMutateError('an optimistic change threw when replayed, so it is not shown', err);
-				continue;
-			}
-			// A function change's keys, read off its first application: it runs
-			// on a copy, so `before` still holds the rows it started from.
-			if (entry.touched === undefined && keyed && typeof entry.change === 'function') {
-				entry.touched = _diffKeys(before, value);
-				entry.pendingKeys = entry.touched && entry.touched.size > 0 ? new Map(entry.touched) : null;
-			} else if (keyed && typeof entry.change === 'function' && entry.touched && entry.pendingKeys && entry.pendingKeys.size < entry.touched.size) {
-				value = _keepConfirmedKeys(before, value, entry.touched, entry.pendingKeys, field);
-				_rebuildIndexFn(value, index);
-			}
-		}
-		return { value, index };
-	}
-
-	/**
-	 * Replay the queue and write the result into `currentValue` / `_index`,
-	 * then publish to the store and record history. Called whenever queue
-	 * state changes during queue mode (mutate add, mutate settle, server
-	 * event arrives).
-	 *
-	 * @param {boolean} [reporting] - a mutate's own publish: see `_publish`.
-	 */
-	function _recomputeDisplay(reporting = false) {
-		const replayed = _replayQueue();
-		currentValue = replayed.value;
-		_index = replayed.index;
-		_publish(reporting);
 	}
 
 	/**
@@ -3145,53 +1176,22 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	/**
-	 * Publish `currentValue` and record history. A mutate whose call is out
+	 * Publish `view.value` and record history. A mutate whose call is out
 	 * publishes `reporting`: a store subscriber that throws is reported
 	 * instead of failing a call the server may commit. Only the publish is
 	 * guarded; the state written before it is complete.
 	 * @param {boolean} reporting
 	 */
 	function _publish(reporting) {
-		if (!reporting) store.set(currentValue);
+		if (!reporting) store.set(view.value);
 		else {
 			try {
-				store.set(currentValue);
+				store.set(view.value);
 			} catch (err) {
 				_reportMutateError('a stream subscriber threw', err);
 			}
 		}
 		_recordHistory();
-	}
-
-	/**
-	 * Exit queue mode. Promotes `_serverValue` to `currentValue`, clears
-	 * the parallel server-state slots, publishes to the store, and
-	 * records history. Called when the queue empties after a mutate
-	 * settles.
-	 *
-	 * @param {boolean} [reporting] - a mutate's own publish: see `_publish`.
-	 */
-	function _drainQueue(reporting = false) {
-		// drain-precondition invariant: _drainQueue is the queue-mode exit
-		// path; callers must only invoke it with an empty queue.
-		assert(_optimisticQueue.length === 0, 'realtime/optimistic.queue.drain-precondition', { queueLen: _optimisticQueue.length });
-		currentValue = _serverValue;
-		if (_serverIndex) _index = _serverIndex;
-		else _index.clear();
-		_serverValue = null;
-		_serverIndex = null;
-		const changed = _serverChangedInQueue;
-		_serverChangedInQueue = false;
-		if (changed) _recordHistory();
-		_syncHistoryControls();
-		if (!reporting) store.set(currentValue);
-		else {
-			try {
-				store.set(currentValue);
-			} catch (err) {
-				_reportMutateError('a stream subscriber threw', err);
-			}
-		}
 	}
 
 	// Merge into the next display as messages arrive. The store and its
@@ -3200,9 +1200,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** @type {any} Last replacement's page, null for a plain snapshot. */
 	let _framePage;
 	let _frameCount = 0;
-	let _latestHead = 0;
-	/** @type {DeletedRows} */
-	const _frameDeletes = { first: 0, count: 0 };
 	/** @type {{ event: string, data: any }[] | null} */ let _cursorFrames = null;
 	let _cursorNext = 0;
 	let _cursorDeadline = 0;
@@ -3285,21 +1282,19 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	function _publishFrame(reporting) {
 		_foldCursorFrames();
 		if (!_takeFrame()) return;
-		if (_optimisticQueue.length > 0) _recomputeDisplay(reporting);
+		if (_edits?.queued) _edits.recompute(reporting);
 		else _publish(reporting);
 	}
 
 	/** Make the rows of the frame the current ones. @returns {boolean} whether anything has changed */
 	function _takeFrame() {
 		const changed = _frameChanged;
-		if (changed && _optimisticQueue.length === 0) {
-			if (_frameDeletes.count && Array.isArray(_frameValue)) _compactCrud(_frameValue, _index, _frameDeletes);
-			currentValue = _latestHead === 0 ? _frameValue : _frameValue.slice(_latestHead).concat(_frameValue.slice(0, _latestHead));
+		if (changed && !_edits?.queued) {
+			view.value = _kind.publish ? _kind.publish(_frameValue, view.index) : _frameValue;
 		}
 		_frameValue = undefined;
 		_frameCount = 0;
-		_latestHead = 0;
-		_frameDeletes.count = 0;
+		_kind.dropFrame?.();
 		_frameChanged = false;
 		_drainQueued = false;
 		if (_framePage !== undefined) {
@@ -3334,10 +1329,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	function _beginFrame() {
-		if (_frameCount === 0 && _optimisticQueue.length === 0) {
+		if (_frameCount === 0 && !_edits?.queued) {
 			// Array merge strategies mutate their working array. Copy the
 			// published array once, before the first merge in this batch.
-			_frameValue = merge !== 'set' && Array.isArray(currentValue) ? currentValue.slice() : currentValue;
+			_frameValue = shape.merge !== 'set' && Array.isArray(view.value) ? view.value.slice() : view.value;
 		}
 	}
 
@@ -3355,7 +1350,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 	/** @param {{ event: string, data: any }} envelope */
 	function _stageFrame(envelope) {
-		if (merge === 'cursor' && !_cursorDirect) {
+		if (shape.merge === 'cursor' && !_cursorDirect) {
 			_cursorFrames = [envelope];
 			_cursorDeadline = monotonicNow() + _CURSOR_BATCH_MS;
 		} else {
@@ -3376,9 +1371,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * before taking a resume cursor. A forced full snapshot keeps its reset.
 	 */
 	function _applyReceivedFrames() {
-		const snapshotAsked = _lastSeq === null;
+		const snapshotAsked = at.seq === null;
 		_drainReceivedFrames();
-		if (snapshotAsked) _lastSeq = null;
+		if (snapshotAsked) at.seq = null;
 	}
 
 	/** Apply the jitter queue after earlier received frames and before a local change. */
@@ -3396,28 +1391,28 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * @param {any} [manual] - the rollback state for an immediate local edit
 	 */
 	function _applyNow(envelope, manual = null) {
-		const shown = currentValue;
+		const shown = view.value;
 		// A getter in the data can make another edit, which continues on the copy.
 		const isNested = _edited !== null && shown === _edited;
 		// The page can keep the array it was given, so an edit takes a copy. These
 		// events make a new array anyway.
-		const copy = !isNested && _optimisticQueue.length === 0 && Array.isArray(shown) && merge !== 'set' && envelope.event !== 'refreshed'
-			&& !(merge === 'latest' && max > 0 && shown.length >= max) ? shown.slice() : null;
-		if (copy) currentValue = _edited = copy;
+		const copy = !isNested && !_edits?.queued && Array.isArray(shown) && shape.merge !== 'set' && envelope.event !== 'refreshed'
+			&& !(shape.merge === 'latest' && shape.max > 0 && shown.length >= shape.max) ? shown.slice() : null;
+		if (copy) view.value = _edited = copy;
 		let changed = false;
 		try { changed = _applyMerge(envelope, false, manual) !== null; }
 		finally {
 			if (copy) {
 				_edited = null;
-				if (!changed && currentValue === copy) currentValue = shown;
+				if (!changed && view.value === copy) view.value = shown;
 			}
 		}
 		if (!changed) return;
-		if (isNested && Array.isArray(currentValue)) currentValue = currentValue.slice();
-		if (_optimisticQueue.length > 0) {
-			_recomputeDisplay();
+		if (isNested && Array.isArray(view.value)) view.value = view.value.slice();
+		if (_edits?.queued) {
+			_edits.recompute();
 		} else {
-			store.set(currentValue);
+			store.set(view.value);
 			_recordHistory();
 		}
 	}
@@ -3439,7 +1434,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_dropResumeCursors();
 		if (topicUnsub) { topicUnsub(); topicUnsub = null; }
 		_jitter.clear();
-		initialLoaded = false;
+		at.loaded = false;
 		fetching = false;
 		resetBuffer();
 		fetchAndSubscribe();
@@ -3490,7 +1485,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	function applyHeld(envelope) {
 		// Expiry already delivers a burst in one loop. Merge it directly
 		// unless older samples are waiting in their normal arrival queue.
-		if (_useRAF && merge === 'cursor' && _cursorFrames === null) _cursorDirect = true;
+		if (_useRAF && shape.merge === 'cursor' && _cursorFrames === null) _cursorDirect = true;
 		receive(envelope);
 	}
 	const _jitter = createJitterDispatch(receive, applyHeld);
@@ -3534,10 +1529,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			}
 			_lastSourceGap = null;
 			if (_hiddenAt !== null) _hiddenAt = now();
-			if (_replaced !== null) _rememberChange(envelope);
-			if (!initialLoaded) bufferBeforeAnswer(envelope);
-			else if (_lastReplayEpoch !== undefined) _receiveCounted(envelope);
-			else if (_applicationSeq === undefined || envelope.seq === undefined || _acceptApplication(envelope)) _jitter.dispatch(envelope);
+			if (_hydration !== null) _hydration.remember(envelope);
+			if (!at.loaded) bufferBeforeAnswer(envelope);
+			else if ((at.epoch === undefined && at.application === undefined) || !_replay?.receive(envelope)) _jitter.dispatch(envelope);
 		});
 		initial = false;
 	}
@@ -3556,7 +1550,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	function _onGapMarker(envelope, backoff = 0) {
 		// Freeze only numbered views. Channels have no replacement snapshot
 		// and must still deliver events during a delayed resubscribe.
-		if (_lastReplayEpoch !== undefined || _applicationSeq !== undefined) initialLoaded = false;
+		if (at.epoch !== undefined || at.application !== undefined) at.loaded = false;
 		_dropResumeCursors();
 		_resnapshotOwed = true;
 		const targeted = envelope.event === 'gap' && envelope.data?.jitterMs > 0;
@@ -3575,7 +1569,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// full snapshot; while the socket is down the reconnect will.
 			if (!_resnapshotOwed || subCount === 0 || !clientState.socketUp || _closedForGoodNow()) return;
 			if (_overflowRetryTimer !== null) return;
-			if (bufferWeight < 0) {
+			if (early.weight < 0) {
 				if (fetching) return;
 				if (duringBackoff) retryFullSubscribe();
 				else _recoverAnswerOverflow();
@@ -3584,7 +1578,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// A later source notice can invalidate this in-flight snapshot.
 			// Keep the topic listener attached while its answer is pending.
 			_jitter.clear();
-			initialLoaded = false;
+			at.loaded = false;
 			fetching = false;
 			resetBuffer();
 			fetchAndSubscribe();
@@ -3603,7 +1597,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (!topic) return;
 		_gapTopic = topic;
 		let initial = true;
-		_gapUnsub = _conn().on('__replay:' + topic).subscribe((envelope) => {
+		_gapUnsub = _onTopic('__replay:' + topic).subscribe((envelope) => {
 			// The store hands a new subscriber the last event it saw, which may
 			// be a marker an earlier listener already acted on.
 			if (initial || !envelope) return;
@@ -3614,7 +1608,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	function _stopGapListener() {
-		_stopResume();
+		_replay?.stop();
 		_snapshotRetries = 0;
 		if (_gapUnsub) { _gapUnsub(); _gapUnsub = null; }
 		_gapTopic = null;
@@ -3635,7 +1629,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// the application never explicitly closed the connection.
 			_discardRows();
 			// Another topic is another list, such as the one of another user.
-			_replaced = null;
+			_hydration?.forget();
 		}
 		topic = nextTopic || null;
 		if (!topic) { _stopGapListener(); return; }
@@ -3693,7 +1687,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * Stop waiting for the in-flight subscribe. A request the batch has not
 	 * sent is withdrawn; one already sent is returned for the caller to hand to
 	 * an orphan record, since the server may still subscribe the socket.
-	 * @returns {{ id: string, ticket: SubscribeTicket } | null}
+	 * @returns {{ id: string, ticket: import('./subscribe-release.js').SubscribeTicket } | null}
 	 */
 	function _dropRequest() {
 		const id = pendingId;
@@ -3710,6 +1704,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		}
 		return null;
 	}
+
+	// Whether the console already names the numbers this page was built without.
+	let _saidUnnumbered = false;
 
 	// The pending stream answer missed data. Keep the existing displayed value
 	// until the new loader establishes a complete baseline.
@@ -3730,97 +1727,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	const _SLOW_RETRIES = 4;
 	const _REFUSED_CODES = ['OVERLOADED', 'UNAVAILABLE', 'RATE_LIMITED', 'SERVICE_UNAVAILABLE'];
 	const _FALLBACK_RETRY_CODES = ['SERVICE_UNAVAILABLE', 'INTERNAL_ERROR', 'INTERNAL', 'LOCK_EXECUTION_TIMEOUT', 'UNAVAILABLE', 'OVERLOADED', 'RATE_LIMITED', 'TIMEOUT'];
-
-	/**
-	 * What hydrate() took from the page while the stream was live. `.load()`
-	 * returns the fallback of an open breaker like any other value, and only
-	 * the marked answer to the reload tells what `given` was. `later` holds what
-	 * the page got since: events of the server, local edits with their handle and
-	 * changes of a finished mutate(). The last `waiting` of them are events that
-	 * wait for the answer. `undo` is the last step before, `running`
-	 * says of each mutate() at that time whether its change was hidden.
-	 * @type {{ given: any, value: any, hasMore: boolean, cursor: any, later: { change: any, manual: any, committed: boolean }[], waiting: number, weight: number, undo: any, running: Map<any, boolean> } | null}
-	 */
-	let _replaced = null;
-
-	/** @param {any} given @param {any} value @param {{ change: any, handle: any }[]} edits local ones that `value` lacks */
-	function _rememberReplaced(given, value, edits) {
-		// Live events write into the array on the page.
-		if (Array.isArray(given)) given = given.slice();
-		// The rows before still count when nothing took their place, or only what
-		// the page was given, with its changes or as page data once more.
-		if (_replaced && (value === undefined || sameData(_replaced.given, given) || sameData(value, given))) _replaced.given = given;
-		else if (value !== undefined && bufferWeight >= 0 && (edits.length > 0 || !sameData(value, given))) {
-			// A load that is in flight has not put its events into the rows yet.
-			_replaced = { given, value, hasMore: _hasMore, cursor: _cursor, later: [], waiting: 0, weight: 0, undo: _history[_historyIndex], running: new Map(_optimisticQueue.map(entry => [entry, entry.hidden])) };
-			for (const { change, handle } of edits) _rememberChange(change, handle);
-			for (const event of buffer) _rememberChange(event);
-		}
-	}
-
-	/**
-	 * Something for the rows that may come back, within the limits of `buffer`.
-	 * With a part of it lost they would be out of date and do not come back. The
-	 * page has a local change at once, but not the events that wait for an answer:
-	 * those come after it and can confirm it, also when another request took over.
-	 * @param {any} change @param {any} [manual] @param {boolean} [committed]
-	 */
-	function _rememberChange(change, manual = null, committed = false) {
-		const page = _replaced;
-		if (page === null) return;
-		// The page appends live events to the rows of a replacement.
-		const { data } = change;
-		if (Array.isArray(data)) change = { ...change, data: data.slice() };
-		else if (isPage(data) && Array.isArray(data.data)) change = { ...change, data: { ...data, data: data.data.slice() } };
-		const local = manual !== null || committed;
-		if (initialLoaded) page.waiting = 0;
-		else if (!local) page.waiting++;
-		page.later.splice(page.later.length - (local ? page.waiting : 0), 0, { change, manual, committed });
-		page.weight += typeof change === 'function' ? 64 : envelopeWeight(change, WAITING_WEIGHT_MAX);
-		if (page.later.length > _PRE_ANSWER_MAX || page.weight > WAITING_WEIGHT_MAX) _replaced = null;
-	}
-
-	/** Put the rows back if hydrate() was given this fallback. @param {any} fallback */
-	function _restoreReplaced(fallback) {
-		if (!_replaced) return;
-		const { given, hasMore, cursor, later, undo, running } = _replaced;
-		let { value } = _replaced;
-		_replaced = null;
-		// The `data` of a page is missing on a fallback that is not one.
-		if (given !== undefined && !sameData(given, _prepareRows(fallback))) return;
-		// The page has shown this array.
-		if (Array.isArray(value)) value = value.slice();
-		if (_optimisticQueue.length > 0) {
-			_serverValue = _prepareAndIndex(value, /** @type {Map<any, number>} */ (_serverIndex));
-			_serverChangedInQueue = true;
-			// What a change does was read off the rows that stood in for these.
-			for (const entry of _optimisticQueue) {
-				if (!running.get(entry)) entry.hidden = false;
-				if (!running.has(entry)) entry.touched = entry.pendingKeys = undefined;
-			}
-			_replayQueue();
-		} else currentValue = _prepareAndIndex(value, _index);
-		_presenceFieldOrder.clear();
-		_presenceSeeded.clear();
-		_cursorOrder.clear();
-		_replaceManualSnapshot();
-		_replacePage({ hasMore, cursor });
-		const step = _history.lastIndexOf(undo);
-		_history.length = step + 1;
-		_setHistoryIndex(step);
-		for (const { change, manual, committed } of later) {
-			if (committed) {
-				// One that throws here either did so before or misses a row.
-				try { _commitChange(change); } catch {}
-				continue;
-			}
-			// The handle can still take the edit back.
-			if (manual) { manual.snapshot = _manualSnapshot; manual.owner = manual.entry = null; }
-			_applyMerge(change, false, manual);
-			if (manual?.discarded) manual.owner?.finalize(manual.entry);
-		}
-		resetBuffer();
-	}
 
 	function _cancelFallbackRetry() {
 		if (_fallbackTimer === null) return;
@@ -3865,11 +1771,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (wait === 0) return false;
 		// An answer proves the socket: the next one can subscribe at once.
 		if (!unanswered) _reconnectAttempts = 0;
-		if (reload && topicUnsub && currentValue !== undefined) {
+		if (reload && topicUnsub && view.value !== undefined) {
 			// The socket still receives this topic: go on showing its events on
 			// the rows of the page, which stay out of date until the reload.
-			if (bufferWeight < 0) resetBuffer();
-			initialLoaded = true;
+			if (early.weight < 0) resetBuffer();
+			at.loaded = true;
 			_drainBuffer();
 			_resnapshotOwed = true;
 		}
@@ -3890,11 +1796,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		}
 		// A gap notice received meanwhile has its own timer for a full load.
 		if (_resnapshotOwed && _gapTimer !== null) return true;
-		if (bufferWeight < 0) {
+		if (early.weight < 0) {
 			_recoverAnswerOverflow();
 			return true;
 		}
-		initialLoaded = true;
+		at.loaded = true;
 		_drainBuffer();
 		_finishSubscribe();
 		_scheduleFallbackRetry(1500, err.retryAfter);
@@ -3903,12 +1809,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 	/** Apply the events that arrived while an answer without a value was due. */
 	function _drainBuffer() {
-		if (buffer.length === 0) return;
+		if (early.frames.length === 0) return;
 		// The page has them now, so a later local change comes after them.
-		if (_replaced !== null) _replaced.waiting = 0;
-		_applyBatch(buffer.filter(evt => _applicationSeq === undefined || evt.seq === undefined || _acceptApplication(evt)));
-		if (_optimisticQueue.length > 0) _recomputeDisplay();
-		else store.set(currentValue);
+		_hydration?.applied();
+		_applyBatch(early.frames.filter(evt => !_replay?.repeats(evt)));
+		if (_edits?.queued) _edits.recompute();
+		else store.set(view.value);
 		resetBuffer();
 	}
 
@@ -3934,12 +1840,17 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			}, delay + Math.floor(delay * randomFloat()));
 			return;
 		}
+		_giveUp(new RpcError('OVERLOADED', `Stream '${path}' could not keep up during subscribe`));
+		_scheduleFallbackRetry(4000);
+	}
+
+	/** Leave the topic and show why. @param {RpcError} err */
+	function _giveUp(err) {
 		_dropResumeCursors();
 		if (topic) _unregisterTopicErrorSetter(topic, _setError);
 		_releaseTopicSubscription();
 		_jitter.clear();
-		_setError(new RpcError('OVERLOADED', `Stream '${path}' could not keep up during subscribe`));
-		_scheduleFallbackRetry(4000);
+		_setError(err);
 	}
 
 	function _finishSubscribe() {
@@ -3969,7 +1880,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	function fetchAndSubscribe() {
 		if (fetching) return;
 		_cancelFallbackRetry();
-		clearHeld();
+		_replay?.clearHeld();
 		ensureListener();
 		ensureDisconnectListener();
 		// Also while a close() made inside another store's update is still on
@@ -3987,9 +1898,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		// answer, and an answer need not carry them again (a channel resends
 		// nothing): apply them now, so a resume starts after them.
 		_applyReceivedFrames();
-		initialLoaded = false;
-		if (!resuming || bufferWeight < 0) resetBuffer();
-		const waiting = buffer.length;
+		at.loaded = false;
+		if (!_replay?.resuming || early.weight < 0) resetBuffer();
+		const waiting = early.frames.length;
 		_attachInstalledListener = false;
 		_attachAcquiredRef = false;
 
@@ -4017,16 +1928,16 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		const request = { rpc: path, id, args: dynamicArgs || [], stream: true, attach: true };
 		const snapshotFromLive = _replayNeedsSnapshot;
 		if (!snapshotFromLive) {
-			if (_lastSeq !== null) {
-				request.seq = _lastSeq;
-				if (_lastReplayEpoch !== undefined) request.epoch = _lastReplayEpoch;
-				if (_applicationSeq !== undefined) request.applicationSeq = _applicationSeq;
+			if (at.seq !== null) {
+				request.seq = at.seq;
+				if (at.epoch !== undefined) request.epoch = at.epoch;
+				if (at.application !== undefined) request.applicationSeq = at.application;
 			}
 			if (_lastVersion !== undefined) request.version = _lastVersion;
 		}
 		const resumeTopic = topic;
 		if (_schemaVersion !== undefined) request.schemaVersion = _schemaVersion;
-		/** @type {SubscribeTicket} */
+		/** @type {import('./subscribe-release.js').SubscribeTicket} */
 		const ticket = { request, state: 'queued', topic: null };
 		_ticket = ticket;
 
@@ -4047,15 +1958,15 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (handedRef) _sendManagedRelease(handedRef);
 			}
 			if (now() - _startTime > Math.max(90000, timeout * 3)) {
-				_stopResume();
+				_replay?.stop();
 				_setError(new RpcError('DISCONNECTED', 'Connection interrupted (device sleep)'));
 				return;
 			}
 			const late = new RpcError('TIMEOUT', `Stream '${path}' timed out after ${formatTimeout(timeout)}`);
 			if (_continueFallback(late)) return;
-			if (!_retryResume(late)) {
-				if (resumeRetries === 3) _fallbackRetries = _SLOW_RETRIES;
-				_stopResume();
+			if (!_replay?.retry(late)) {
+				if (_replay?.exhausted) _fallbackRetries = _SLOW_RETRIES;
+				_replay?.stop();
 				if (!_retryRefused(late, request.seq === undefined && request.version === undefined)) _setError(late);
 			}
 		}, timeout);
@@ -4068,90 +1979,65 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// Bound and settled before any store update runs app code.
 				_bindTopic(response.topic || null);
 				_subscribeDone(ticket);
+				// The server was deployed again since this page was built, or the
+				// build read other options than the server has. Rows of another
+				// merge kind cannot be shown. Without the numbers everything
+				// works, but an event lost on the way stays lost until the next
+				// full load.
+				if (response.merge && !kinds.other && !Object.hasOwn(kinds, response.merge)) {
+					const err = new RpcError('STREAM_ERROR', `Stream '${path}' needs the merge kind ${response.merge}, which this page was built without. Reload the page if the server is newer. Otherwise write merge, replay and delta in the call itself, with live from svelte-realtime/server.`);
+					console.error('[svelte-realtime] ' + err.message);
+					_giveUp(err);
+					return;
+				}
+				if (_replay === null && !_saidUnnumbered && (response.replay === true || response.applicationSeq === true || Number.isSafeInteger(response.epoch))) {
+					_saidUnnumbered = true;
+					console.error(`[svelte-realtime] Stream '${path}' has numbered events now, but this page was built without them and cannot notice a lost one. Reload the page if the server is newer. Otherwise write merge, replay and delta in the call itself, with live from svelte-realtime/server.`);
+				}
 				// Without early attach the listener installs here; the initial-
 				// emission guard skips any retained frame already in the store,
 				// including a cached source-gap notice from before this full load.
 				_subscribeLive(request.seq === undefined && request.version === undefined);
 				_attachInstalledListener = false;
 				_attachAcquiredRef = false;
-				const applicationAnswer = response.applicationSeq === true;
-				const replayAnswer = !applicationAnswer && response.replay === true && response.fromSeq !== true;
 				// Early attachment only knows the local declaration. If the
 				// server needs more history, retry under its actual settings.
 				if (folded) {
-					const changedMerge = response.merge && response.merge !== merge;
+					const changedMerge = response.merge && response.merge !== shape.merge;
 					const changedLimit = response.max !== undefined &&
-						((merge === 'latest' && response.max > max) || (merge === 'cursor' && response.max !== max));
+						((shape.merge === 'latest' && response.max > shape.max) || (shape.merge === 'cursor' && response.max !== shape.max));
 					if (changedMerge || changedLimit) {
-						if (changedMerge) { merge = response.merge; _syncIndexKind(true); }
-						_configuredMax = response.max ?? (merge === 'latest' ? 50 : 0);
-						max = _configuredMax;
+						if (changedMerge) { shape.merge = response.merge; _syncIndexKind(true); }
+						_configuredMax = response.max ?? (shape.merge === 'latest' ? 50 : 0);
+						shape.max = _configuredMax;
 						_loseBuffer();
 					}
-					// Only frames after the requested cursor can overlap its replay.
-					if (replayAnswer && request.seq !== undefined && bufferWeight >= 0 && _counted(buffer[0], response.epoch) &&
-						/** @type {number} */ (firstBufferedSeq) <= request.seq) _loseBuffer();
+					if (_replay?.overlaps(response, request)) _loseBuffer();
 				}
-				if (bufferWeight < 0) { _recoverAnswerOverflow(); return; }
+				if (early.weight < 0) { _recoverAnswerOverflow(); return; }
 				// A gap or hydrate() can invalidate this answer before the
 				// replacement request leaves.
 				if (_resnapshotOwed) {
 					if (_gapTimer === null) retryFullSubscribe();
 					return;
 				}
-				// A buffer replay that cannot fill the gap is not applied: the
-				// stream subscribes again without a cursor and takes the full
-				// snapshot. A `delta.fromSeq` answer carries the application's own
-				// numbering and is applied as given.
-				const changedTopic = resumeTopic !== null && response.topic !== resumeTopic;
-				if ((changedTopic && (response.replay || response.unchanged || response.delta)) ||
-					(replayAnswer && !_replayContinues(response, ticket.request))) {
+				// The rows on the page are of another topic, and so is what this
+				// answer continues.
+				if (resumeTopic !== null && response.topic !== resumeTopic && (response.replay || response.unchanged || response.delta)) {
 					retryFullSubscribe();
 					return;
 				}
 				let head = response.seq;
-				const counted = Number.isSafeInteger(response.epoch) && Number.isSafeInteger(head);
-				const prevReplayEpoch = _lastReplayEpoch;
-				/** @type {Set<number> | null} */
-				let earlyEpochs = null;
-				/** @type {typeof buffer | null} */
-				let holdForeign = null;
 				let events = response.data;
-				// The loader ran after the request and saw everything before it.
-				if (waiting && response.replay !== true) {
-					if (!folded) buffer.splice(0, waiting);
-					else if (!counted || !_counted(buffer[0], response.epoch)) resetBuffer();
-				}
-				if (counted && buffer.length) {
-					// Folding keeps only the end of a run. If the run itself began
-					// after a hole, nothing here can fill it.
-					if (folded && _counted(buffer[0], response.epoch) && /** @type {number} */ (firstBufferedSeq) > head + 1) {
-						retryFullSubscribe();
-						return;
-					}
-				}
-				if (counted) {
-					if (prevReplayEpoch !== undefined && prevReplayEpoch !== response.epoch) {
-						clearAsking();
-						otherEpochs = null;
-					}
-					_settleEpochs(response.epoch);
-				} else {
-					clearAsking();
-				}
-				if (counted && buffer.length) {
-					if ((response.merge || merge) === 'crud') {
-						const split = buffer.findIndex(frame => frame.epoch !== undefined && frame.epoch !== response.epoch && !otherEpochs?.has(frame.epoch));
-						if (split !== -1) {
-							holdForeign = buffer.slice(split);
-							buffer.length = split;
-						}
-					}
-					for (const { epoch } of buffer) {
-						if (epoch !== undefined && epoch !== response.epoch) (earlyEpochs ??= new Set()).add(epoch);
-					}
-					if (earlyEpochs && replayAnswer && !folded && Array.isArray(events)) events = _interleave(events, head, response.epoch);
-					if (buffer.length) head = _orderBuffer(head, response.epoch, replayAnswer);
+				if (_replay !== null) {
+					const read = _replay.read(response, ticket.request, waiting);
+					if (read === null) { retryFullSubscribe(); return; }
+					({ head, events } = read);
+				} else if (response.replay === true && ticket.request.seq !== undefined) {
+					// Only the numbers could tell whether these events are all
+					// that is missing, so load everything.
+					retryFullSubscribe();
+					return;
 				}
 				// A loader snapshot or a flag seeded without a resume cursor can
 				// establish a lower baseline after a reset. Incremental replies
@@ -4160,23 +2046,20 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// schema must retire those cursors and the old delta version too.
 				const schemaChanged = request.schemaVersion !== undefined && response.schemaVersion !== undefined
 					&& request.schemaVersion !== response.schemaVersion;
-				if (response.delta !== true && !response.unchanged) _applicationSeq = response.applicationSeq;
+				if (response.delta !== true && !response.unchanged) at.application = _replay ? response.applicationSeq : undefined;
 				const replacesCursor = response.replay !== true || ticket.request.seq === undefined;
-				if (head !== undefined && (replacesCursor || _lastSeq === null || head > _lastSeq)) {
-					_lastSeq = head;
-					_lastReplayEpoch = Number.isSafeInteger(response.epoch) ? response.epoch : undefined;
+				if (head !== undefined && (replacesCursor || at.seq === null || head > at.seq)) {
+					at.seq = head;
+					at.epoch = _replay && Number.isSafeInteger(response.epoch) ? response.epoch : undefined;
 					_replayNeedsSnapshot = false;
-				} else if (schemaChanged || ((response.replay === false || _replayNeedsSnapshot) && _lastReplayEpoch !== undefined)) {
+				} else if (schemaChanged || ((response.replay === false || _replayNeedsSnapshot) && at.epoch !== undefined)) {
 					// The loader could not establish a new replay head.
-					_lastSeq = null;
-					_lastReplayEpoch = undefined;
+					at.seq = null;
+					at.epoch = undefined;
 					_replayNeedsSnapshot = false;
 				}
 
-				if (!response.unchanged && response.delta !== true) {
-					if (!(applicationAnswer && response.replay === true)) resetApplication();
-					if (_applicationSeq !== undefined) appHigh = _lastSeq;
-				}
+				if (!response.unchanged && response.delta !== true) _replay?.baseline(response);
 				_channel = response.channel === true;
 				// A full reply after tentative live events replaces its version
 				// baseline too. Do not retain an older version when none is returned.
@@ -4186,36 +2069,36 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 				// Install server-provided options BEFORE applying diffs/replay,
 				// so _applyMerge uses the correct merge strategy and key field.
-				const prevMerge = merge;
-				const prevKey = key;
-				if (response.merge) merge = response.merge;
-				if (response.key) key = response.key;
-				if (merge !== prevMerge || key !== prevKey) _syncIndexKind(true);
-				if (response.prepend !== undefined) prepend = response.prepend;
-				if (response.degradedRetry === true) _restoreReplaced(response.data);
-				else _replaced = null;
+				const prevMerge = shape.merge;
+				const prevKey = shape.key;
+				if (response.merge) shape.merge = response.merge;
+				if (response.key) shape.key = response.key;
+				if (shape.merge !== prevMerge || shape.key !== prevKey) _syncIndexKind(true);
+				if (response.prepend !== undefined) shape.prepend = response.prepend;
+				if (response.degradedRetry === true) _hydration?.restore(response.data);
+				else _hydration?.forget();
 				const keepsValue = (response.channel || response.degraded)
-					&& (_optimisticQueue.length > 0 ? _serverValue : currentValue) !== undefined;
+					&& (_edits?.queued ? _edits.serverValue : view.value) !== undefined;
 				const incrementalReply = response.unchanged === true || keepsValue
 					|| ((response.delta === true || response.replay === true) && Array.isArray(response.data));
 				if (response.max !== undefined) {
 					_configuredMax = response.max;
-					if (incrementalReply && (merge === 'latest' || (merge === 'crud' && prepend))) {
-						max = Math.max(max, _configuredMax);
+					if (incrementalReply && (shape.merge === 'latest' || (shape.merge === 'crud' && shape.prepend))) {
+						shape.max = Math.max(shape.max, _configuredMax);
 					} else {
-						max = _configuredMax;
+						shape.max = _configuredMax;
 					}
-					_manualRollbacks?.setMax?.(max);
+					_edits?.rollbacks?.setMax?.(shape.max);
 				}
-				if (response.rowVersion) rowVersion = response.rowVersion;
+				if (response.rowVersion) shape.rowVersion = response.rowVersion;
 				if (response.self !== undefined) _setSelf(response.self);
 
 				// Handle unchanged response (delta sync - nothing changed)
 				if (response.unchanged === true) {
-					initialLoaded = true;
+					at.loaded = true;
 					// Drain anything buffered between listener attach and now
 					_drainBuffer();
-					if (initialLoaded) { resuming = false; resumeRetries = 0; }
+					if (at.loaded) _replay?.loaded();
 					_finishSubscribe();
 					_endFallback();
 					return;
@@ -4225,7 +2108,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// them confirms matching optimistic handles, so retain those facts
 				// if an app callback delivers a later burst during settlement.
 				const incremental = (response.delta === true || response.replay === true) && Array.isArray(response.data);
-				const oldServer = _serverValue;
+				const oldServer = _edits?.serverValue;
 				let replacedRows = false;
 
 				if (response.delta === true && Array.isArray(response.data)) {
@@ -4233,11 +2116,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					// A displayed optimistic create need not exist on the server yet.
 					_applyBatch((function* () {
 						for (const item of response.data) {
-							yield { event: item._deleted ? 'deleted' : (_serverIndex ?? _index).has(item[key]) ? 'updated' : 'created', data: item };
+							yield { event: item._deleted ? 'deleted' : (_edits?.serverIndex ?? view.index).has(item[shape.key]) ? 'updated' : 'created', data: item };
 						}
 					})());
 				} else if (response.replay === true && Array.isArray(response.data)) {
-					if (applicationAnswer) for (const evt of events) if (evt.seq !== undefined) _rememberApplication(evt);
+					if (_replay) for (const evt of events) _replay.remember(response, evt);
 					_applyBatch(events);
 				} else if (keepsValue) {
 					// Channels have no loader and answer with an empty placeholder, and
@@ -4253,32 +2136,28 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					// through this response.
 				} else {
 					replacedRows = true;
-					max = _configuredMax;
-					if (_optimisticQueue.length > 0) {
-						_serverValue = _prepareAndIndex(response.data, /** @type {Map<any, number>} */ (_serverIndex));
-						_serverChangedInQueue = true;
+					shape.max = _configuredMax;
+					if (_edits?.queued) {
+						_edits.replaceServer(response.data);
 					} else {
-						currentValue = _prepareAndIndex(response.data, _index);
+						view.value = _prepareAndIndex(response.data, view.index);
 					}
-					_presenceFieldOrder.clear();
-					_presenceSeeded.clear();
-					_cursorOrder.clear();
+					_clearMarks();
 				}
 
-				if (_optimisticQueue.length > 0) {
-					const displayed = _replayQueue().value;
-					if (bufferWeight < 0 && !incremental) {
-						_serverValue = oldServer;
-						_rebuildIndexFn(_serverValue, /** @type {Map<any, number>} */ (_serverIndex));
+				if (_edits?.queued) {
+					const displayed = _edits.replay();
+					if (early.weight < 0 && !incremental) {
+						_edits.restoreServer(oldServer);
 						_recoverAnswerOverflow();
 						return;
 					}
-					currentValue = displayed;
+					view.value = displayed;
 					_rebuildIndex();
 				} else if (!replacedRows) {
 					_rebuildIndex();
 				}
-				if (replacedRows) _replaceManualSnapshot();
+				if (replacedRows) _edits?.replaceSnapshot();
 
 				if (response.delta === true || response.replay === true) {
 					// A gap-fill does not replace the retained pagination position.
@@ -4290,49 +2169,30 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				}
 				if (response.schemaVersion !== undefined) _schemaVersion = response.schemaVersion;
 
-				const overflowed = bufferWeight < 0;
-				if (!overflowed) initialLoaded = true;
-				if (Array.isArray(currentValue)) currentValue = currentValue.slice();
-				store.set(currentValue);
+				const overflowed = early.weight < 0;
+				if (!overflowed) at.loaded = true;
+				if (Array.isArray(view.value)) view.value = view.value.slice();
+				store.set(view.value);
 				_recordHistory();
-				if (overflowed || bufferWeight < 0) {
+				if (overflowed || early.weight < 0) {
 					if (!fetching) _recoverAnswerOverflow();
 					return;
 				}
 
 				// A buffer without checked generations only names its head. Its early
 				// frames all apply, except those a replayed value already includes.
-				if (buffer.length > 0) {
-					let included = null;
-					let replacedTo = -1;
-					if (!applicationAnswer && !counted && (merge === 'latest' || merge === 'set') && response.replay === true && response.fromSeq !== true && Array.isArray(response.data)) {
-						included = new Set();
-						for (const evt of response.data) {
-							if (Number.isSafeInteger(evt.seq) && evt.seq >= 0) {
-								included.add(evt.seq);
-								if (merge === 'set' && evt.seq > replacedTo) replacedTo = evt.seq;
-							}
-						}
-					}
-					_applyBatch(buffer.filter(evt => {
-						if (_applicationSeq !== undefined && evt.seq !== undefined && !_acceptApplication(evt)) return false;
-						return !included?.has(evt.seq) && !(replacedTo >= 0 && Number.isSafeInteger(evt.seq) && evt.seq <= replacedTo);
-					}));
-					if (_optimisticQueue.length > 0) _recomputeDisplay();
+				if (early.frames.length > 0) {
+					const included = _replay?.included(response);
+					_applyBatch(early.frames.filter(evt => !_replay?.repeats(evt) && !included?.(evt)));
+					if (_edits?.queued) _edits.recompute();
 					else {
-						store.set(currentValue);
+						store.set(view.value);
 						_recordHistory();
 					}
 				}
 				resetBuffer();
-				if (initialLoaded) { resuming = false; resumeRetries = 0; }
-				if (holdForeign !== null && initialLoaded && subCount > 0) {
-					for (const frame of holdForeign) {
-						if (frame.epoch !== undefined && frame.epoch !== response.epoch) _askEpoch(frame.epoch);
-						bufferBeforeAnswer(frame);
-					}
-				}
-				if (earlyEpochs && initialLoaded && subCount > 0) for (const epoch of earlyEpochs) _askEpoch(epoch);
+				if (at.loaded) _replay?.loaded();
+				if (at.loaded && subCount > 0) _replay?.askForeign(response.epoch);
 				_finishSubscribe();
 				if (response.degradedRetry === true) {
 					_fallbackPending = true;
@@ -4360,9 +2220,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// The stream's own status listener may have shown the close already.
 				// A server can answer a subscribe with CONNECTION_CLOSED too, on a
 				// socket that stays open.
-				if (_retryResume(err)) return;
-				if (resumeRetries === 3) _fallbackRetries = _SLOW_RETRIES;
-				_stopResume();
+				if (_replay?.retry(err)) return;
+				if (_replay?.exhausted) _fallbackRetries = _SLOW_RETRIES;
+				_replay?.stop();
 				const retryable = _hydratingPage ? err?.code !== 'FORBIDDEN' && err?.code !== 'UNAUTHENTICATED' : err?.code === 'UNAVAILABLE';
 				if (retrySnapshot && retryable && _snapshotRetries > 0 && subCount > 0 &&
 					clientState.socketUp && !_closedForGoodNow() && _gapTimer === null) {
@@ -4381,8 +2241,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			/**
 			 * Early attach: the server named the wire topic after subscribing the
 			 * socket and before running the loader. Bind it and install the live
-			 * listener now, while `initialLoaded` is still false, so every frame
-			 * the snapshot read cannot see lands in `buffer` instead of being
+			 * listener now, while `at.loaded` is still false, so every frame
+			 * the snapshot read cannot see lands in `early` instead of being
 			 * dropped for want of a store. The response then replays the buffer
 			 * over the snapshot as it always has.
 			 * @param {string | null | undefined} attachTopic
@@ -4419,7 +2279,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/**
 	 * Tear down WS-level subscription handles, transient flags, and any
 	 * in-flight subscribe request. Leaves the in-memory data model
-	 * (currentValue, _index, _history, _lastSeq, _lastVersion, _cursor,
+	 * (view.value, view.index, _history, at.seq, _lastVersion, _cursor,
 	 * _hasMore, _schemaVersion, topic) intact so that a subscribe() call
 	 * landing during the resume-grace window can reattach listeners,
 	 * call fetchAndSubscribe() with the retained seq and version, and
@@ -4467,22 +2327,15 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_frameValue = undefined;
 		_framePage = undefined;
 		_frameCount = 0;
-		_latestHead = 0;
-		_frameDeletes.count = 0;
-		if (_frameChanged && _optimisticQueue.length === 0) _rebuildIndex();
+		_kind.dropFrame?.();
+		if (_frameChanged && !_edits?.queued) _rebuildIndex();
 		_frameChanged = false;
 		_drainQueued = false;
 	}
 
 	function _discardRows(keepClose = false) {
 		_discardScheduledFrames();
-		if (_optimisticQueue.length) {
-			_optimisticQueue.length = 0;
-			_optimisticQueue = [];
-		}
-		_serverValue = null;
-		_serverIndex = null;
-		_serverChangedInQueue = false;
+		_edits?.discard();
 		_resetSession(keepClose);
 	}
 
@@ -4509,7 +2362,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/**
 	 * Drop only the replay/delta cursors so the next fetchAndSubscribe() omits
 	 * `seq`/`version` and the server answers with a full rehydrate instead of a
-	 * gap-fill. Unlike _resetSession this keeps currentValue and the display
+	 * gap-fill. Unlike _resetSession this keeps view.value and the display
 	 * model intact, so a too-stale reconnect refreshes in place with no blank
 	 * flash - the full `data` reply replaces the value when it lands.
 	 */
@@ -4519,11 +2372,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	function _dropCursors() {
-		_stopResume();
-		resetApplication();
-		_lastSeq = null;
-		_applicationSeq = undefined;
-		_lastReplayEpoch = undefined;
+		_replay?.stop();
+		_replay?.resetApplication();
+		at.seq = null;
+		at.application = undefined;
+		at.epoch = undefined;
 		_replayNeedsSnapshot = false;
 		_lastVersion = undefined;
 	}
@@ -4536,36 +2389,29 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 */
 	function _resetSession(keepClose = false) {
 		_endFallback();
-		_replaced = null;
-		_stopResume();
-		holeWait = _HOLE_WAIT_MS;
-		askedAfter = Infinity;
-		otherEpochs = null;
-		resetApplication();
-		_replaceManualSnapshot();
+		_hydration?.forget();
+		_replay?.reset();
+		_edits?.replaceSnapshot();
 		_lastSourceGap = null;
 		if (topic) _unregisterTopicErrorSetter(topic, _setError);
 		topic = null;
-		initialLoaded = false;
+		at.loaded = false;
 		resetBuffer();
-		currentValue = undefined;
-		_index.clear();
-		_presenceFieldOrder.clear();
-		_presenceSeeded.clear();
-		_cursorOrder.clear();
-		_history = [];
-		_historyIndex = -1;
+		view.value = undefined;
+		view.index.clear();
+		_clearMarks();
+		_undo?.reset();
 		_reconnectAttempts = 0;
 		_resnapshotOwed = false;
-		_lastSeq = null;
-		_applicationSeq = undefined;
-		_lastReplayEpoch = undefined;
+		at.seq = null;
+		at.application = undefined;
+		at.epoch = undefined;
 		_replayNeedsSnapshot = false;
 		_lastVersion = undefined;
 		_schemaVersion = initialSchemaVersion;
-		_loadingMore = null;
+		_paging?.reset();
 		_hydratingPage = false;
-		max = _configuredMax;
+		shape.max = _configuredMax;
 		_downAt = null;
 		_graceStartAt = null;
 		// A store subscriber can synchronously ask for a page or undo.
@@ -4590,7 +2436,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		// just above - a phase reporting a failure with no error to show
 		// would outlive it for as long as the store is cached.
 		if (!keepClose && _phase === 'failed') _setPhase(subCount ? 'attaching' : 'detached');
-		_devtoolsStream(path, null, 0, merge);
+		_devtoolsStream(path, null, 0, shape.merge);
 	}
 
 	/**
@@ -4665,7 +2511,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// A tab hidden over an open socket ('suspended') is up: the socket
 			// still carries this stream's subscription and frames.
 			if (s !== 'open' && s !== 'suspended') {
-				_endResume();
+				_replay?.end();
 				_cancelFallbackRetry();
 				_cancelOverflowRetry();
 				_cancelReconnect();
@@ -4716,7 +2562,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// rejected its queued request, or it timed out waiting for the
 				// socket) or the socket dropped since (it loaded over a socket that
 				// opened behind a hidden tab and lost that subscription).
-				if (attaching || fetching || (initialLoaded && !droppedBeforeOpen)) return;
+				if (attaching || fetching || (at.loaded && !droppedBeforeOpen)) return;
 			}
 			if (subCount > 0) {
 				_overflowRetries = _fallbackRetries = 0;
@@ -4729,7 +2575,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						topicUnsub();
 						topicUnsub = null;
 					}
-					initialLoaded = false;
+					at.loaded = false;
 					fetching = false;
 					resetBuffer();
 					// Cursor time-check: if the connection was down longer than a
@@ -4814,6 +2660,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			});
 		});
 	}
+
+	/** @param {string} method */
+	const _history = (method) => _undo ??= _part(parts.undo, method)(core());
 
 	const stream = _withCurrent({
 		// Stamped metadata so test-affordances like `subscribeAt`
@@ -4900,7 +2749,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					if (_listenerDown && _status === 'connected') _setReconnecting();
 				} else if (_inGracePeriod) {
 					// Resume during the grace window: WS handles were released but
-					// session state (currentValue, _lastSeq, _lastVersion, _cursor)
+					// session state (view.value, at.seq, _lastVersion, _cursor)
 					// is intact. Re-attach lifecycle listeners and call
 					// fetchAndSubscribe() sends the retained seq and version on the
 					// subscribe envelope. A gap can use the application log or the loader.
@@ -4933,11 +2782,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					}
 					_attachLifecycleListeners(_agingSince);
 					fetchAndSubscribe();
-					_devtoolsStream(path, topic, subCount, merge);
+					_devtoolsStream(path, topic, subCount, shape.merge);
 				} else {
 					// First subscriber - start the stream
 					fetchAndSubscribe();
-					_devtoolsStream(path, topic, subCount, merge);
+					_devtoolsStream(path, topic, subCount, shape.merge);
 					_attachLifecycleListeners();
 				}
 			}
@@ -4989,7 +2838,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 								// subscribe() lands before the timer fires, it resumes
 								// from the retained seq via fetchAndSubscribe. The retained
 								// state takes what was received before the release.
-								_endResume();
+								_replay?.end();
 								_applyReceivedFrames();
 								_releaseSubscription();
 								_inGracePeriod = true;
@@ -5015,258 +2864,35 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		/**
 		 * Apply an optimistic update to the store immediately.
 		 * Returns a rollback function that undoes the change.
-		 *
 		 * @param {string} event - 'created', 'updated', 'deleted' (crud); 'set' (set); 'push' (latest)
 		 * @param {any} data - The data to apply
 		 * @returns {() => void} Rollback function
 		 */
 		optimistic(event, data) {
-			_enterSession();
-			_drainReceivedFrames();
-			_devtoolsStreamEvent(path, event, data);
-			const manual = { snapshot: _manualSnapshot, cancelled: false, owner: null, entry: null, discarded: false };
-			_rememberChange({ event, data }, manual);
-			_applyNow({ event, data }, manual);
-			const rollback = () => {
-				if (manual.cancelled) return;
-				_drainReceivedFrames();
-				manual.cancelled = true;
-				const owner = manual.owner;
-				let model;
-				if (owner && owner === _manualRollbacks && owner.remove(manual.entry)) {
-					model = owner.display();
-				}
-				manual.owner = null;
-				manual.entry = null;
-				if (!model) return;
-				if (!owner.active || !owner.hasLive) { owner.clear(); _manualRollbacks = null; }
-				if (_optimisticQueue.length > 0) {
-					_serverValue = model.value;
-					_serverIndex = _adoptModelIndex(model.value, model.index);
-					_serverChangedInQueue = true;
-					_recomputeDisplay();
-				} else {
-					currentValue = model.value;
-					_rebuildIndex();
-					store.set(currentValue);
-				}
-			};
-			// The handle stays the same when its edit moves to another tracker.
-			if (typeof FinalizationRegistry === 'function') (_rollbacks ??= new FinalizationRegistry(settleHandle)).register(rollback, manual);
-			return rollback;
+			return (_edits ??= _part(parts.edits, 'optimistic')(core())).optimistic(event, data);
 		},
 
 		/**
 		 * Apply an optimistic update + run an async operation with auto-rollback.
-		 * The asyncOp is called first, so the request it sends is on the wire
-		 * before any subscriber sees the change; the optimistic change then
-		 * applies synchronously, before `mutate` returns. If the asyncOp
-		 * throws synchronously, nothing is shown. If the asyncOp resolves, returns its result and leaves the change
-		 * baked in (the server's confirming event will reconcile via the
-		 * merge strategy). If the asyncOp rejects (or throws), the optimistic
-		 * change is rolled back and the rejection propagates to the caller.
-		 *
-		 * Two patterns for the optimistic change:
-		 *
-		 * 1. Event-based (uses the stream's merge strategy):
-		 *    `{ event: 'created', data: { id, title: 'X' } }`, with the id
-		 *    made once before the call and sent in the RPC arguments
-		 *
-		 * 2. Free-form mutator (bypasses merge strategy; full control):
-		 *    `(current) => current.filter(t => t.id !== 'foo')`
-		 *    The mutator receives a copy of the current value. It can mutate
-		 *    and return undefined, OR return a new value. Both styles work.
-		 *
-		 * Replay-safety: pending mutations are tracked in an in-flight
-		 * queue and the displayed value is recomputed by replaying the
-		 * queue against the un-overlaid server state after every server
-		 * event and every settle. Concurrent failures roll back cleanly:
-		 * if mutate A and mutate B are both in flight and both fail, the
-		 * displayed state returns to the latest server state with no
-		 * phantom traces of either A or B. Server events with a key
-		 * matching a queue entry's optimistic key absorb the entry, so
-		 * the typical "client generates UUID, server confirms with same
-		 * id" flow does not flicker.
-		 *
-		 * Free-form mutators receive a shallow copy of the current value
-		 * (slice for arrays, object spread otherwise). Top-level shape
-		 * changes (push, pop, filter, splice) participate in replay
-		 * cleanly; in-place mutations of individual items
-		 * (e.g. `draft[0].name = 'x'`) are NOT isolated - the draft and
-		 * the prior items share references. Replace rows rather than edit
-		 * them in place: an in-place edit also changes the server state the
-		 * change replays over, and is not undone when the call fails or the
-		 * change throws. To change an item field, replace the whole item:
-		 * `draft[i] = { ...draft[i], name: 'x' }`.
-		 *
+		 * See `mutate` in stream-edits.js.
 		 * @template T
 		 * @param {() => Promise<T> | T} asyncOp Function returning a promise (or value).
 		 * @param {{ event: string, data: any } | ((current: any) => any)} optimisticChange
 		 * @returns {Promise<T>}
 		 */
-		async mutate(asyncOp, optimisticChange) {
-			_enterSession();
-			if (typeof asyncOp !== 'function') {
-				throw new Error('[svelte-realtime] mutate(asyncOp, optimisticChange): asyncOp must be a function');
-			}
-			if (optimisticChange == null) {
-				throw new Error('[svelte-realtime] mutate(asyncOp, optimisticChange): optimisticChange is required (use { event, data } or (current) => newValue)');
-			}
-			const isFunction = typeof optimisticChange === 'function';
-			const isEvent = !isFunction
-				&& typeof optimisticChange === 'object'
-				&& typeof optimisticChange.event === 'string';
-			if (!isFunction && !isEvent) {
-				throw new Error('[svelte-realtime] mutate: optimisticChange must be { event, data } or a function (current) => newValue');
-			}
-
-			// Draining can notify a subscriber that starts another mutation. Check
-			// capacity after those callbacks so each admitted call owns its slot.
-			_drainReceivedFrames();
-			if (_optimisticQueue.length >= clientState.maxOptimisticQueueDepth) {
-				throw new Error(
-					'[svelte-realtime] mutate(): in-flight optimistic queue depth ' +
-					_optimisticQueue.length + ' exceeds MAX_OPTIMISTIC_QUEUE_DEPTH=' +
-					clientState.maxOptimisticQueueDepth + '. ' +
-					'Either the server is unresponsive (mutates are not settling) or ' +
-					'the call site is firing mutates faster than the server can confirm. ' +
-					'Throttle the call site, or check WS health.'
-				);
-			}
-
-			let optimisticKey = _NO_OPTIMISTIC_KEY;
-			if (isEvent) {
-				const k = mergeKeyField(merge, key);
-				if (k && optimisticChange.data != null && typeof optimisticChange.data === 'object' && optimisticChange.data[k] !== undefined) {
-					optimisticKey = optimisticChange.data[k];
-				}
-			}
-
-			if (_optimisticQueue.length === 0) {
-				// Default to [] for array-merge types when the loader has not
-				// resolved yet (currentValue still undefined). Without this,
-				// an early-click optimistic change that does e.g.
-				// `(current) => [...current, item]` throws synchronously on
-				// `[...undefined]`, the mutate rejects, and the user sees
-				// nothing land. The eventual loader response replaces
-				// currentValue cleanly via the response path, and the still-
-				// in-flight optimistic entry replays against the new
-				// _serverValue when the server's confirming event arrives.
-				const isArrayMerge = merge === 'crud' || merge === 'presence' || merge === 'cursor' || merge === 'latest';
-				const baseline = currentValue === undefined && isArrayMerge ? [] : currentValue;
-				_serverValue = Array.isArray(baseline) ? baseline.slice() : baseline;
-				_serverIndex = _cloneIndex(_index);
-				_serverChangedInQueue = false;
-			}
-			const entry = {
-				change: optimisticChange,
-				optimisticKey,
-				touched: /** @type {Map<any, 'write' | 'remove'> | null | undefined} */ (undefined),
-				pendingKeys: /** @type {Map<any, 'write' | 'remove'> | null | undefined} */ (undefined),
-				serverConfirmed: false,
-				superseded: false,
-				hidden: false
-			};
-			const queue = _optimisticQueue;
-			const enteredQueue = queue.length === 0;
-			_optimisticQueue.push(entry);
-			const _discard = () => {
-				const idx = _optimisticQueue.indexOf(entry);
-				if (idx < 0) return;
-				_optimisticQueue.splice(idx, 1);
-				if (_optimisticQueue.length === 0) {
-					_serverValue = null;
-					_serverIndex = null;
-					_serverChangedInQueue = false;
-					_syncHistoryControls();
-				}
-			};
-
-			// Run the change before the operation starts, and the operation
-			// before the change shows. A change that throws rejects with no call
-			// sent; an operation that throws synchronously rejects with nothing
-			// shown; a subscriber that sends in reaction to the optimistic value
-			// puts its frame on the wire after the frame that caused it.
-			let replayed;
-			let op;
-			const hiddenBefore = _hiddenCount;
-			try {
-				replayed = _replayQueue(entry);
-				op = asyncOp();
-			} catch (err) {
-				_discard();
-				// An entry this replay hid still shows what it last produced.
-				if (_hiddenCount !== hiddenBefore && _optimisticQueue.length > 0) _recomputeDisplay(true);
-				throw err;
-			}
-			if (queue !== _optimisticQueue) return op;
-			currentValue = replayed.value;
-			_index = replayed.index;
-			if (enteredQueue) _syncHistoryControls();
-			// The call is out: from here the operation decides how mutate settles.
-			_publish(true);
-
-			/** @param {boolean} success */
-			const settle = (success) => {
-				// The server publishes a committed change before it answers the
-				// call, so its own event can still be waiting for jitter or a
-				// render. Apply it first so it can confirm this entry.
-				_drainReceivedFrames();
-				// A session change discards outstanding edits. Their operations
-				// still settle, but cannot update another account's baseline.
-				assert(entry.change != null && typeof entry.serverConfirmed === 'boolean', 'realtime/optimistic.queue.entry.shape', { hasChange: entry.change != null, serverConfirmedType: typeof entry.serverConfirmed });
-				const idx = _optimisticQueue.indexOf(entry);
-				if (idx < 0) return;
-				_optimisticQueue.splice(idx, 1);
-				// A change hidden after it threw on a replay is not applied either.
-				const applies = success && !entry.serverConfirmed && !entry.superseded;
-				// It can throw on the page data and still fit the rows before.
-				if (applies && !(entry.hidden && _replaced?.running.get(entry))) _rememberChange(entry.change, null, true);
-				if (applies && !entry.hidden) {
-					// A function change that throws on the server state is left
-					// out of it: the stream shows what the server sent until its
-					// events carry the committed change. It throws on its draft,
-					// before the index is rebuilt, so neither slot is touched;
-					// rows it changed in place before throwing are shared with the
-					// server state and stay changed.
-					try {
-						_commitChange(entry.change);
-					} catch (err) {
-						_reportMutateError('the optimistic change threw when applied to the server state, so it is not shown until the server publishes it', err);
-					}
-				}
-				if (_optimisticQueue.length === 0) _drainQueue(true);
-				else _recomputeDisplay(true);
-			};
-
-			let value;
-			try {
-				value = await op;
-			} catch (err) {
-				settle(false);
-				throw err;
-			}
-			settle(true);
-			return value;
+		mutate(asyncOp, optimisticChange) {
+			return (_edits ??= _part(parts.edits, 'mutate')(core())).mutate(asyncOp, optimisticChange);
 		},
 
 		/**
-		 * Stream-side counterpart to `rpc.createOptimistic`. Equivalent to
-		 * `rpc.createOptimistic(this, callArgs, change)`, but reads more
-		 * naturally when the test or call site is stream-focused and the
-		 * RPC is the variable being passed in.
-		 *
-		 * @param {{ createOptimistic: Function }} rpc - RPC stub from
-		 *   `$live/<module>` (or returned by `__rpc()`).
-		 * @param {any[]} callArgs - Arguments to forward to the RPC.
+		 * Stream-side counterpart to `rpc.createOptimistic`.
+		 * @param {{ createOptimistic: Function }} rpc
+		 * @param {any[]} callArgs
 		 * @param {((current: any, args: any[]) => any) | { event: string, data: any }} change
 		 * @returns {Promise<any>}
 		 */
 		createOptimistic(rpc, callArgs, change) {
-			if (!rpc || typeof rpc.createOptimistic !== 'function') {
-				throw new Error('[svelte-realtime] store.createOptimistic: first argument must be an RPC stub with a .createOptimistic method (use the Vite-generated $live/* exports or __rpc()-built callables)');
-			}
-			return rpc.createOptimistic(this, callArgs, change);
+			return (_edits ??= _part(parts.edits, 'createOptimistic')(core())).createOptimistic(this, rpc, callArgs, change);
 		},
 
 		/**
@@ -5276,171 +2902,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @param {...any} extraArgs - Additional arguments passed to the server initFn
 		 * @returns {Promise<boolean>} Whether more pages are available after this load
 		 */
-		async loadMore(...extraArgs) {
-			_enterSession();
-			if (_hydratingPage && subCount > 0) await _waitForAttach();
-			if (_loadingMore?.generation === _pageGeneration || !_hasMore || _cursor == null) return false;
-			if (clientState.terminated) {
-				throw new RpcError('CONNECTION_CLOSED', 'Connection permanently closed');
-			}
-			ensureListener();
-			const conn = _conn();
-			let retries = 0;
-			/** @returns {Promise<boolean>} */
-			const request = () => new Promise((resolve, reject) => {
-				const id = _nextId();
-				const pageTopic = topic;
-				const mine = _loadingMore = { generation: _pageGeneration };
-				// The server subscribes the socket again for a page (the request
-				// takes the stream path), so the page holds the stream's topic
-				// until it is answered: a release in between stays off the wire.
-				// A page the stream stops waiting for goes to an orphan record.
-				const heldTopic = _managedHeldTopic;
-				if (heldTopic) _managedRefAcquire(heldTopic);
-				/** @type {SubscribeTicket} */
-				const ticket = { request: null, state: 'done', topic: null };
-				const _startTime = now();
-				const timeout = _streamTimeout();
-				const timer = setTimer(() => {
-					_orphanSubscribe(id, ticket, heldTopic, false, timeout);
-					if (_loadingMore === mine) _loadingMore = null;
-					if (now() - _startTime > Math.max(90000, timeout * 3)) {
-						reject(new RpcError('DISCONNECTED', 'Connection interrupted (device sleep)'));
-						return;
-					}
-					reject(new RpcError('TIMEOUT', `loadMore '${path}' timed out after ${formatTimeout(timeout)}`));
-				}, timeout);
-
-				// A cursor can expire on the server when the list is replaced.
-				// Its refusal is as stale as a successful answer for the old page.
-				function currentPage() {
-					_drainReceivedFrames();
-					if (_loadingMore !== mine) { resolve(false); return false; }
-					if (mine.generation === _pageGeneration) { _loadingMore = null; return true; }
-					// The snapshot with the new cursor can still be on its way.
-					const attached = subCount > 0 && _phase === 'attaching' ? _waitForAttach() : Promise.resolve();
-					resolve(attached.then(() => {
-						if (_loadingMore !== mine || !_hasMore || _cursor == null) return false;
-						if (retries++ === 3) throw new RpcError('OVERLOADED', `Stream '${path}' changed repeatedly during loadMore`);
-						return request();
-					}));
-					return false;
-				}
-
-				pending.set(id, new PendingEntry(
-					(response) => {
-						// The topic the page subscribed: released unless a stream
-						// still holds it (a page asked for after the stream let go
-						// of its topic would otherwise keep the socket subscribed).
-						if (typeof response.topic === 'string') {
-							_managedRefAcquire(response.topic);
-							_sendManagedRelease(response.topic);
-						}
-						if (heldTopic) _sendManagedRelease(heldTopic);
-						if (!currentPage()) return;
-						if (pageTopic && response.topic && response.topic !== pageTopic) {
-							// A page can answer during the grace period, before a
-							// fresh subscription has had a chance to change the topic.
-							if (topic === pageTopic) {
-								_releaseTopicSubscription();
-								_discardRows();
-							}
-							resolve(false);
-							return;
-						}
-						const page = response.data;
-						const manual = _manualRollbacks;
-						let model;
-						if (manual && response.data !== undefined) {
-							const base = manual.base;
-							if (Array.isArray(response.data) && Array.isArray(base.value)) {
-								const prior = base.value;
-								const accepted = merge !== 'latest' && merge !== 'set' ? [] : null;
-								base.value = _appendPage(prior, base.index, page, accepted);
-								manual.setMax?.(max);
-								if (merge === 'latest' && !prepend) manual.append(response.data.length);
-								if (accepted) {
-									const k = mergeKeyField(merge, key);
-									manual.reindex(prior, accepted);
-									for (const row of accepted) manual.confirm(row[k]);
-								}
-								if (merge !== 'set') model = manual.display();
-								if (!manual.active || !manual.hasLive) _replaceManualSnapshot();
-							} else _replaceManualSnapshot();
-						}
-						_setPage(response.hasMore ?? false, response.cursor ?? null);
-
-						// Queue mode: currentValue is a display overlay recomputed
-						// from _serverValue on every queue transition, so a page
-						// concatenated into currentValue would vanish on the next
-						// _recomputeDisplay. Apply the page to the un-overlaid
-						// server state and recompute the display instead.
-						if (_optimisticQueue.length > 0) {
-							if (model) {
-								_serverValue = model.value;
-								_serverIndex = _adoptModelIndex(model.value, model.index);
-								_serverChangedInQueue = true;
-							} else if (Array.isArray(response.data) && Array.isArray(_serverValue)) {
-								_serverValue = _appendPage(_serverValue, /** @type {Map<any, number>} */ (_serverIndex), page);
-								_serverChangedInQueue = true;
-							} else if (response.data !== undefined) {
-								_serverValue = _prepareAndIndex(response.data, /** @type {Map<any, number>} */ (_serverIndex));
-								_serverChangedInQueue = true;
-							}
-							// A page row must NOT absorb an in-flight queue entry with
-							// the same key. A live event means "this change just
-							// committed"; a page row only means "this is the row as of
-							// the page query", which routinely PREDATES the in-flight
-							// mutation. Absorbing it would mark the entry
-							// serverConfirmed, so the replay would skip it and settle
-							// would never graduate it onto _serverValue - silently
-							// discarding a mutation the server accepted. Replaying the
-							// queue on top of the page is already duplicate-free: a
-							// keyed change whose key is in the index replaces the row
-							// rather than appending a second one.
-							_recomputeDisplay();
-							resolve(_hasMore);
-							return;
-						}
-
-						if (model) {
-							currentValue = model.value;
-							_rebuildIndex();
-						} else if (Array.isArray(response.data) && Array.isArray(currentValue)) {
-							currentValue = _appendPage(currentValue, _index, page);
-						} else if (response.data !== undefined) {
-							currentValue = _prepareAndIndex(response.data, _index);
-						}
-
-						store.set(currentValue);
-						resolve(_hasMore);
-					},
-					(err) => {
-						// A disconnect may have left the request in the adapter's
-						// send queue, which goes out on the next open.
-						if (err && err.code === 'DISCONNECTED') _orphanSubscribe(id, ticket, heldTopic, true, _streamTimeout());
-						else if (heldTopic) _sendManagedRelease(heldTopic);
-						if (err?.code !== 'DISCONNECTED' && err?.code !== 'CONNECTION_CLOSED' && !currentPage()) return;
-						if (_loadingMore === mine) _loadingMore = null;
-						reject(err instanceof RpcError ? err : new RpcError('LOAD_MORE_ERROR', err?.message || 'Load more failed'));
-					},
-					timer,
-					false,
-					false,
-					true,
-					null,
-					null
-				));
-
-				conn.sendQueued({
-					rpc: path,
-					id,
-					args: [...(dynamicArgs || []), ...extraArgs],
-					stream: true,
-					cursor: _cursor
-				});
-			});
-			return request();
+		loadMore(...extraArgs) {
+			return (_paging ??= _part(parts.paging, 'loadMore')(core())).loadMore(extraArgs);
 		},
 
 		/**
@@ -5468,6 +2931,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @returns {{ subscribe: Function, optimistic: Function, hydrate: Function }}
 		 */
 		hydrate(initialData) {
+			const hydration = _hydration ??= _part(parts.hydrate, 'hydrate')(core());
 			// close() can run inside another store notification, before the
 			// adapter delivers its terminal status to the client listener.
 			_switchSession(clientState.closedEpoch + (!clientState.terminated && _closedForGoodNow() ? 1 : 0));
@@ -5478,9 +2942,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// downstream as a confusing TypeError. Warn early with the stream
 			// path and merge name so the fix is obvious. Stripped in production.
 			if (_IS_DEV) {
-				if (initialData != null && merge !== 'set' && !Array.isArray(initialData)) {
+				if (initialData != null && shape.merge !== 'set' && !Array.isArray(initialData)) {
 					console.warn(
-						`[svelte-realtime] hydrate('${path}') merge='${merge}' expects an array, got ` +
+						`[svelte-realtime] hydrate('${path}') merge='${shape.merge}' expects an array, got ` +
 						(typeof initialData === 'object' ? initialData.constructor?.name || 'object' : typeof initialData) +
 						'.\n  See: https://svti.me/merge'
 					);
@@ -5491,18 +2955,18 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_untrack(() => {
 				_drainReceivedFrames();
 				// An optimistic delete can hide a row the server has already sent.
-				const baseline = _manualRollbacks ? _manualRollbacks.base.value
-					: _optimisticQueue.length ? _serverValue : currentValue;
-				const edits = _manualRollbacks ? _manualRollbacks.pending() : [];
-				_replaceManualSnapshot();
+				const baseline = _edits?.rollbacks ? _edits.rollbacks.base.value
+					: _edits?.queued ? _edits.serverValue : view.value;
+				const edits = _edits?.rollbacks?.pending() ?? [];
+				_edits?.replaceSnapshot();
 				// Edits and events change the array on the page. The app keeps its own.
 				const rows = _prepareRows(Array.isArray(initialData) ? initialData.slice() : initialData);
 				// A gap clears the cursors before its replacement loader answers or fails.
-				const hasBaseline = initialLoaded || _lastSeq !== null || _lastVersion !== undefined
-					|| _hasMore || _cursor != null || _loadingMore !== null
-					|| ((fetching || _resnapshotOwed || topicUnsub) && currentValue !== undefined);
-				const reload = _inGracePeriod || (!_channel && hasBaseline && !sameData(baseline, rows));
-				if (reload || _replaced !== null) _rememberReplaced(rows, baseline, edits);
+				const hasBaseline = at.loaded || at.seq !== null || _lastVersion !== undefined
+					|| _hasMore || _cursor != null || _paging?.loading
+					|| ((fetching || _resnapshotOwed || topicUnsub) && view.value !== undefined);
+				const reload = _inGracePeriod || (!_channel && hasBaseline && !hydration.same(baseline, rows));
+				hydration.replace(rows, baseline, edits, reload);
 				if (reload) {
 					// Page data carries no replay position. A full load in flight
 					// already covers the change, but a pending resume cannot.
@@ -5520,18 +2984,15 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						_setPhase('attaching');
 					}
 				}
-				if (_optimisticQueue.length > 0) {
-					// The queue drain promotes _serverValue. Preserve the hydrated
+				if (_edits?.queued) {
+					// The queue drain promotes the server state. Preserve the hydrated
 					// rows under the optimistic changes until then.
-					_serverValue = rows;
-					_rebuildIndexFn(_serverValue, /** @type {Map<any, number>} */ (_serverIndex));
-					_serverChangedInQueue = true;
-					currentValue = _replayQueue().value;
+					view.value = _edits.hydrate(rows);
 				} else {
-					currentValue = rows;
+					view.value = rows;
 				}
 				_rebuildIndex();
-				store.set(currentValue);
+				store.set(view.value);
 			});
 			return this;
 		},
@@ -5542,16 +3003,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @param {number} [maxSize] - Maximum history entries (default 50)
 		 */
 		enableHistory(maxSize) {
-			_enterSession();
-			_historyEnabled = true;
-			if (maxSize !== undefined) _historyMax = maxSize;
-			// Record authoritative baseline (never a transient optimistic overlay)
-			const baseline = _optimisticQueue.length > 0 ? _serverValue : currentValue;
-			if (_history.length === 0 && baseline !== undefined) {
-				const snapshot = Array.isArray(baseline) ? [...baseline] : baseline;
-				_history.push(snapshot);
-				_setHistoryIndex(0);
-			}
+			_history('enableHistory').enableHistory(maxSize);
 		},
 
 		/**
@@ -5559,28 +3011,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * from another user. Changes only this tab, sends nothing to the server.
 		 */
 		undo() {
-			_enterSession();
-			_drainReceivedFrames();
-			if (_optimisticQueue.length > 0) return;
-			if (!_historyEnabled) {
-				_historyEnabled = true;
-				// Record baseline snapshot (same as enableHistory)
-				if (_history.length === 0 && currentValue !== undefined) {
-					const snapshot = Array.isArray(currentValue) ? [...currentValue] : currentValue;
-					_history.push(snapshot);
-					_setHistoryIndex(0);
-				}
-				return;
-			}
-			if (_historyIndex <= 0) return;
-			_setHistoryIndex(_historyIndex - 1);
-			_replaceManualSnapshot();
-			_replaced = null;
-			currentValue = Array.isArray(_history[_historyIndex])
-				? [..._history[_historyIndex]]
-				: _history[_historyIndex];
-			_rebuildIndex();
-			store.set(currentValue);
+			_history('undo').undo();
 		},
 
 		/**
@@ -5588,28 +3019,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * sends nothing to the server.
 		 */
 		redo() {
-			_enterSession();
-			_drainReceivedFrames();
-			if (_optimisticQueue.length > 0) return;
-			if (!_historyEnabled) {
-				_historyEnabled = true;
-				// Record baseline snapshot (same as enableHistory)
-				if (_history.length === 0 && currentValue !== undefined) {
-					const snapshot = Array.isArray(currentValue) ? [...currentValue] : currentValue;
-					_history.push(snapshot);
-					_setHistoryIndex(0);
-				}
-				return;
-			}
-			if (_historyIndex >= _history.length - 1) return;
-			_setHistoryIndex(_historyIndex + 1);
-			_replaceManualSnapshot();
-			_replaced = null;
-			currentValue = Array.isArray(_history[_historyIndex])
-				? [..._history[_historyIndex]]
-				: _history[_historyIndex];
-			_rebuildIndex();
-			store.set(currentValue);
+			_history('redo').redo();
 		},
 
 		/**
@@ -5633,7 +3043,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * but no snapshots are saved to the undo stack.
 		 */
 		pauseHistory() {
-			_historyPaused = true;
+			_history('pauseHistory').pauseHistory();
 		},
 
 		/**
@@ -5642,9 +3052,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * the state at resume-time rather than before the pause.
 		 */
 		resumeHistory() {
-			if (!_historyPaused) return;
-			_historyPaused = false;
-			_recordHistory();
+			_history('resumeHistory').resumeHistory();
 		},
 
 		/** Compatible alias of this store; `.current` is available directly. */
@@ -5702,118 +3110,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @returns {{ subscribe: Function }}
 		 */
 		when(condition) {
-			const self = this;
-			let innerUnsub = null;
-			// Determine condition type
-			const isStore = Boolean(condition && typeof condition === 'object' && typeof condition.subscribe === 'function');
-			const isFn = typeof condition === 'function';
-			let currentVal = (!isStore && !isFn && condition) ? currentValue : undefined;
-			let valVersion = -1;
-			let staleVersion = -2;
-			/** @type {Set<{ fn: (v: any) => void }>} */
-			const subs = new Set();
-			let subCount = 0;
-			let active = false;
-			let activating = false;
-			/** @type {(() => void) | null} */
-			let conditionUnsub = null;
-
-			function readCondition() {
-				if (isStore) return Boolean(_sampleCurrent(condition));
-				if (isFn) return Boolean(condition());
-				return Boolean(condition);
-			}
-
-			function activate() {
-				if (innerUnsub || activating) return;
-				activating = true;
-				active = true;
-				try {
-					const unsub = self.subscribe((v) => {
-						currentVal = v;
-						valVersion = Object.is(v, currentValue) ? currentVersion : staleVersion--;
-						for (const entry of subs) entry.fn(currentVal);
-					});
-					if (!active) unsub();
-					else innerUnsub = unsub;
-				} catch (err) {
-					active = false;
-					valVersion = -1;
-					throw err;
-				} finally {
-					activating = false;
-				}
-			}
-
-			function deactivate(keepValue = false) {
-				if (!innerUnsub && currentVal === undefined && valVersion === -1) return;
-				active = false;
-				const unsub = innerUnsub;
-				innerUnsub = null;
-				valVersion = -1;
-				unsub?.();
-				if (keepValue) return;
-				currentVal = undefined;
-				for (const entry of subs) entry.fn(currentVal);
-			}
-
-			function handleCondition(value) {
-				if (value && subCount > 0) {
-					activate();
-				} else if (!value) {
-					deactivate();
-				}
-			}
-
-			return _withCurrent({
-				subscribe(fn) {
-					const entry = { fn };
-					let unsubscribed = false;
-					const started = subCount === 0;
-					subCount++;
-					try {
-						if (started) {
-							if (isStore) {
-								conditionUnsub = condition.subscribe((v) => handleCondition(v));
-							} else if (isFn) {
-								// Poll the getter on subscribe. For true reactivity with
-								// Svelte 5 $state, users should wrap in $derived or pass a store.
-								handleCondition(condition());
-							} else if (condition) {
-								activate();
-							}
-						}
-						subs.add(entry);
-						fn(currentVal);
-					} catch (err) {
-						unsubscribed = true;
-						subs.delete(entry);
-						if (--subCount === 0) {
-							deactivate(true);
-							const cUnsub = conditionUnsub;
-							conditionUnsub = null;
-							cUnsub?.();
-						}
-						throw err;
-					}
-
-					return () => {
-						if (unsubscribed) return;
-						unsubscribed = true;
-						subs.delete(entry);
-						if (--subCount === 0) {
-							deactivate(true);
-							const cUnsub = conditionUnsub;
-							conditionUnsub = null;
-							cUnsub?.();
-						}
-					};
-				}
-			},
-			() => subCount > 0 ? currentVal : (readCondition() ? _peekCurrent(self) : undefined),
-			() => subCount > 0 ? (active ? valVersion : -1) : (readCondition() ? _currentVersion(self) : -1)
-			);
+			return _part(parts.when, 'when')(core(), this, condition);
 		}
-	}, () => _staleSession() ? undefined : currentValue, () => _staleSession() ? -1 : currentVersion);
+	}, () => _staleSession() ? undefined : view.value, () => _staleSession() ? -1 : currentVersion);
 	return stream;
 }

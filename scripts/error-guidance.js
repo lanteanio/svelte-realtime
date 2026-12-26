@@ -218,7 +218,7 @@ export const CODE_GUIDANCE = Object.freeze({
 	MALFORMED_UPDATE: Object.freeze({
 		cause: 'The CRDT authority could not decode a document update or persisted snapshot.',
 		consequence: 'The authority keeps accepted state and refuses the bytes. RPC callers receive MALFORMED_UPDATE.',
-		automaticRecovery: 'The mounted writer discards the refused replica and reloads accepted state.',
+		automaticRecovery: 'The mounted writer discards the refused replica and reloads accepted state. A damaged stored document stays closed: the view asks again after `resync()` or a reconnect.',
 		nextAction: 'Check the document producer or restore a valid snapshot when a cold load fails.'
 	}),
 	PAYLOAD_TOO_LARGE: Object.freeze({
@@ -312,10 +312,10 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Inspect the raw reply frame in the browser network panel and check the server version. Make sure every error reply includes a code, by throwing a LiveError in handlers.'
 	}),
 	UPDATE_TOO_COMPLEX: Object.freeze({
-		cause: 'One client update changes so many separate places in long arrays of plain values that Yjs would copy more than 134,217,728 of them, for example deleting every other one of 20,000 numbers. `svelte-adapter-uws` releases after `0.6.0-next.99` have this limit.',
+		cause: 'One client update changes so many separate places in long arrays of plain values that Yjs would copy more than 268,435,456 of them, for example deleting every other one of 30,000 numbers. Or a stored document takes Yjs too long to build. `svelte-adapter-uws` releases after `0.6.0-next.99` have these limits.',
 		consequence: 'The authority refuses the update and leaves accepted state intact. RPC callers receive UPDATE_TOO_COMPLEX with `limit` and `actual` in `params`. A mounted writer receives the refusal in `lastRefusal`.',
-		automaticRecovery: 'The mounted writer discards the refused local replica and reloads accepted state so subsequent edits build on accepted clocks. If the update only arrived before its predecessor, the writer keeps its changes, syncs and sends them again.',
-		nextAction: 'Split such a change into several transactions while connected, or keep the records in a map keyed by id. Edits made while disconnected or before the first sync upload together, up to maxUpdateBytes in one update, whatever their transactions.'
+		automaticRecovery: 'The mounted writer discards the refused local replica and reloads accepted state so subsequent edits build on accepted clocks. If the update only arrived before its predecessor, the writer keeps its changes, syncs and sends them again. A stored document stays closed: the view asks again after `resync()` or a reconnect.',
+		nextAction: 'For a stored document raise `maxSamePositionInserts` of the declaration. For an edit split such a change into several transactions while connected, or keep the records in a map keyed by id. Edits made while disconnected or before the first sync upload together, up to maxUpdateBytes in one update, whatever their transactions.'
 	}),
 	UPDATE_TOO_LARGE: Object.freeze({
 		cause: 'One edit cannot be sent in parts that fit: a single value in it exceeds the document update budget or the adapter WebSocket payload limit, or the document has no room for the edit. With svelte-adapter-uws up to 0.6.0-next.99, edits also exceed the limit together.',
@@ -728,10 +728,16 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'Configure `realtime({ aggregateGenerationStore: store })` with the same namespace and backing store on every worker before aggregate use, as described in `docs/aggregate-generations.md`.'
 	}),
 	'deployment.capability.missing': Object.freeze({
-		cause: 'The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, shared-platform, shared-replay-store, push-topic-platform, crdt-plugin, crdt-document-budget, crdt-admission-store, smooth-plugin, smooth-command-drain, smooth-cluster-ownership, room-owner-workers or lock-workers.',
-		consequence: 'The operation returns its typed error (INTERNAL, UNAVAILABLE for clustered document validation without admissionStore, VALIDATION for a shared stream with replay whose store has no forgetTenantId, or VALIDATION for live.push({ topic }) without requestTopic; fire-and-forget live.notify({ topic }) resolves without delivering). With room-owner-workers no room has a host and ownerOnly actions answer FORBIDDEN. With lock-workers, live.lock calls answer UNAVAILABLE. Requests with the same configuration fault share one operator report in this runtime.',
+		cause: 'The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, shared-platform, shared-replay-store, push-topic-platform, crdt-plugin, crdt-document-budget, crdt-same-position-inserts, crdt-admission-store, smooth-plugin, smooth-command-drain, smooth-cluster-ownership, room-owner-workers, lock-workers, idempotency-workers or crdt-workers.',
+		consequence: 'The operation returns its typed error (INTERNAL, UNAVAILABLE for clustered document validation without admissionStore, VALIDATION for a shared stream with replay whose store has no forgetTenantId, or VALIDATION for live.push({ topic }) without requestTopic; fire-and-forget live.notify({ topic }) resolves without delivering). With room-owner-workers no room has a host and ownerOnly actions answer FORBIDDEN. With lock-workers, live.lock calls answer UNAVAILABLE. With idempotency-workers, live.idempotent calls with a key do. With crdt-workers no document opens, and the page gets UNAVAILABLE. Requests with the same configuration fault share one operator report in this runtime.',
 		automaticRecovery: 'After fixing the configuration, retry the operation. Restart the server when changing an installed dependency or a cached authority factory.',
-		nextAction: 'Read the capability and version requirement in the message and update the named component, or initialize the server platform before publishing or pushing. For room-owner-workers, set platform.redis or run one I/O worker. For lock-workers, pass the lock option as described in `docs/concurrency.md`, or run one worker.'
+		nextAction: 'Read the capability and version requirement in the message and update the named component, or initialize the server platform before publishing or pushing. For room-owner-workers, set platform.redis or run one I/O worker. For lock-workers, pass the lock option as described in `docs/concurrency.md`, or run one worker. For idempotency-workers, pass the store option as described in `docs/idempotency.md`, or run one I/O worker. For crdt-workers, set platform.crdt as described in `docs/shared-documents.md`, or run one I/O worker.'
+	}),
+	'deployment.workers.unshared': Object.freeze({
+		cause: 'With `CLUSTER_WORKERS` above 1, a feature was used that keeps its state in the memory of one worker, without the option that shares it. The `reason` attribute names it: push-user, push-session, push-topic and push-hooks (`live.push` and `live.notify`), room-lists, alarms, smooth or dead-letters. With push-hooks a connection registry is set, but its hooks are not called or its `identify` finds no user. A compute worker reports push and dead-letters with a single I/O worker too, because it has no connections and a list of its own.',
+		consequence: 'The feature goes on with what this worker knows. A push or notify reaches only connections of this worker, a room list starts with the people and rooms of this worker and can lose somebody who is still there, an alarm can only be moved or cancelled on the worker that set it and runs once for each worker that set it, undelivered webhooks are listed and replayed only on the worker that sent them, and a `live.smooth` room runs once in every worker, so people on different workers do not see each other or see old positions.',
+		automaticRecovery: 'None. Each worker reports each reason once, when the feature is first used, dead-letters when it is configured.',
+		nextAction: 'Set the option that the message names, or run one I/O worker. The guide on [several workers](clustering.md#what-each-worker-keeps-for-itself) lists every feature with its option.'
 	}),
 	'rpc.module.load-failed': Object.freeze({
 		cause: 'Loading the live module behind a called path threw, for example a syntax error saved in development or a module whose top level throws. A path whose handler is already loaded serves the call directly and never reaches this event.',
@@ -882,6 +888,18 @@ export const EVENT_GUIDANCE = Object.freeze({
 		consequence: 'Nothing runs for the frame and the client gets no answer, the same as for a refused fire-and-forget call. The event is emitted at most once a minute per reason per process; `refused` counts the frames refused for that reason since its previous event.',
 		automaticRecovery: 'None needed. The shipped client binds only command handlers with the declared room arguments and sends its JSON sync before its first binary command, so it never meets these refusals; later frames are judged one by one.',
 		nextAction: 'For `connection` or `options`, check that `open` and `message` come from the same realtime configuration. Pass the fixed `createMessage(options)` as its `message` option for binary commands, or keep the generated view on JSON. Reconnect after a development hook reload. For `platform`, check the configured platform transform.'
+	}),
+	'publish.order.unrelayed': Object.freeze({
+		cause: 'With `CLUSTER_WORKERS` above 1, a stream with `merge: \'set\'`, or with `merge: \'crud\'` and no `rowVersion`, was declared. A `live.flag` is a `set` stream. Events of two workers can reach a page in another order than they were published, and in these streams the last one stays. A bus alone does not change that.',
+		consequence: 'If two workers change the same value at the same moment, some pages keep the older one until they load the stream again. Nothing is wrong while each value changes in one place at a time.',
+		automaticRecovery: 'None. Each worker reports this once, for the first such stream. The next event for the value or a reconnect puts the page right.',
+		nextAction: 'Set `rowVersion` to a number that only grows, make a value a row of a `crud` stream with one entry, and publish each save as `created`. The guide on [several workers](clustering.md#two-workers-at-the-same-moment) shows it and says what to do about deletes. Nothing is to be done if only one worker changes each value, or if the stream is a flag and the workers have a bus and share a replay store.'
+	}),
+	'publish.sequence.unrelayed': Object.freeze({
+		cause: 'With `CLUSTER_WORKERS` above 1, an application published with `{ seq: number }` or `{ seq: true }`, or a replay store is set, and there is no `realtime({ bus })` or the workers do not share the store. Several workers publish at the same time, and the relay between them keeps no common order.',
+		consequence: 'Every page gets every event, without its number. A page that was offline loads its stream again. It does not ask the replay store or `delta.fromSeq` for what it missed.',
+		automaticRecovery: 'None needed for the data. Each worker reports this once.',
+		nextAction: 'Pass a Redis bus to `realtime({ bus })` and set `platform.replay` to a store in Redis or PostgreSQL. `{ seq: true }` asks for the counter of one worker, which nobody else shares, so publish with a number of your own instead. An application that sends each event to every worker by itself passes `{ seq, relay: false }` there. If loading the stream again is fine, remove the number or the store.'
 	}),
 	'publish.deferred.failed': Object.freeze({
 		cause: 'A publish failed in a step that runs after its call has returned: the microtask that sends the events of `ctx.publish`, the timer of `ctx.publishThrottled` or `ctx.publishDebounced`, the end of a `ctx.batch(fn)` collector, or an `onCommit` hook. Names that no frame can carry are refused inside the call, so this usually means that the data has no JSON form (a BigInt, circular reference, function, symbol or throwing `toJSON`), that the platform or a bus refused the events, or that an `onCommit` hook threw.',

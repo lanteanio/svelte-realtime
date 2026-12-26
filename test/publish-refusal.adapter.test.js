@@ -570,7 +570,9 @@ describe('two-worker cluster mode', () => {
 			expect(res.badTopic).toMatchObject({ ok: false, code: 'INVALID_TOPIC' });
 			expect(res.badTopic.error).not.toContain('4"2');
 			expect(res.badEvent).toMatchObject({ ok: true, data: 'INVALID_EVENT' });
-			expect(res.badData).toMatchObject({ ok: false, code: 'VALIDATION' });
+			expect(res.badData).toMatchObject({ ok: true, data: 'sent' });
+			expect(res.feedEvents.map((e) => e.event)).toContain('good');
+			expect(res.deferredLanes).toContain('microtask');
 			expect(res.debounceBadTopic).toMatchObject({ ok: false, code: 'INVALID_TOPIC' });
 			expect(res.debounceBadData).toMatchObject({ ok: true, data: 'sent' });
 			expect(res.throttleTrailing).toMatchObject({ ok: true, data: 'sent' });

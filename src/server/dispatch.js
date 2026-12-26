@@ -23,7 +23,7 @@ import { _IS_DEV } from './env.js';
 import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './validate.js';
 import { state, registry, guards, cronRegistry, _pendingSubscribeHooks, _closedWs, _topicWsCounts } from './state.js';
 import { _getBus } from './bus.js';
-import { _ensureWrap, _armWireSubscribe, _prepareDynamicDerivedSources } from './reactive.js';
+import { _ensureWrap, _relayUnwrapped, _armWireSubscribe, _prepareDynamicDerivedSources } from './reactive.js';
 import { reserveDerivedSources } from './watcher-sources.js';
 import { _endStreamAdmissions } from './stream-admission.js';
 import { _contextFailure, _getCtxHelpers, _buildCtx, _startCall, _endCall } from './ctx.js';
@@ -33,7 +33,7 @@ import { _shouldShed } from './admission.js';
 import { _getIdentityKey, _getSurfaceIdentityKey, _getAuthenticatedId } from './identity.js';
 import { _bindAlarmCtx } from './alarm.js';
 import { topicFamily, beginTopicAdmission, endTopicAdmission } from './topic-reservations.js';
-import { _reserveReplayTopic, _sharedReplayRefusal } from './replay-routing.js';
+import { _countsEvents, _reserveReplayTopic, _sharedReplayRefusal } from './replay-routing.js';
 import { _checkProjectionOwner, _reserveRedactTopic, _resolveRedactor, _transformRow, _projectBusWrapper, _projectWrapper } from './publish-helpers.js';
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
 import { _stripAnyTenantTopic, _resolveSurfaceTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
@@ -48,7 +48,7 @@ import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authori
 import { RPC_ROUTE, _RPC_DISCONNECTED, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc, _QUEUE_FULL, _CONNECTION_QUEUE_FULL, _STARTING, _CLOSED_WAITING } from './rpc-admission.js';
 import { _roughSize } from './early-events.js';
 import { _lazyGeneration } from './lazy.js';
-import { _checkOptionNames } from './option-names.js';
+import { _checkOptionNames, _limitOption } from './option-names.js';
 
 const textDecoder = new TextDecoder();
 
@@ -1019,6 +1019,15 @@ function _refusePlainCall(fn, path, ctx) {
 }
 
 /**
+ * Refuse a depth that every comparison is false with, such as 'deep'. What
+ * limits goes on to work, and NaN or 0 goes on to mean the default.
+ * @param {string} option @param {any} depth
+ */
+function _checkDepth(option, depth) {
+	if (typeof depth !== 'number' && depth && Number.isNaN(Number(depth))) _limitOption(option, depth, 'a number of levels above 0, such as 64,');
+}
+
+/**
  * Check whether a raw WebSocket message is an RPC request and handle it.
  *
  * @param {any} ws
@@ -1028,11 +1037,13 @@ function _refusePlainCall(fn, path, ctx) {
  * @returns {boolean} true if the message was an RPC request
  */
 export function handleRpc(ws, data, platform, options) {
+	if (options) _checkDepth('handleRpc: maxEnvelopeDepth', options.maxEnvelopeDepth);
 	// An app's own message hook may route frames here without realtime's
 	// `init`, `open` or `message` hook; arm wire-subscribe authorization until
 	// the platform or socket has a confirmed answer, and close with 1011 when
 	// strict mode cannot be confirmed.
 	if (!_armWireSubscribe(platform, ws, true)) return false;
+	_relayUnwrapped(platform);
 	return _handleRpc(ws, data, _projectBusWrapper(platform), options);
 }
 
@@ -2217,7 +2228,11 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	const deltaOpts = /** @type {any} */ (fn).__delta;
 	const transform = /** @type {any} */ (fn).__streamTransform;
 	const clientVersion = msg.version;
-	const replay = replayOpts ? platform.replay : undefined;
+	const sharedFlag = /** @type {any} */ (fn).__isFlag;
+	// Where numbers get lost between workers a store can still hold the value
+	// of a flag, but a cursor into it would skip events.
+	const counts = !replayOpts || !platform.replay || _countsEvents(platform);
+	const replay = replayOpts && (counts || sharedFlag) ? platform.replay : undefined;
 	const hasLog = typeof deltaOpts?.fromSeq === 'function';
 	const applicationReplay = !!replayOpts && hasLog;
 	const logCursor = hasLog && !olderSchema && clientEpoch === undefined && Number.isSafeInteger(clientSeq) && clientSeq >= 0;
@@ -2226,6 +2241,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// complete caller-numbered read can promote that tentative cursor.
 	const tentative = logCursor && applicationReplay && msg.applicationSeq === false;
 	const resumesFromBuffer = !!(replay && typeof clientSeq === 'number');
+	// A flag starts its page with the last event of the store, or without numbers with its value.
+	const seeds = counts && !resumesFromBuffer;
 	// A backend without atomic reads can still use an independent application
 	// version. A generation-bound cursor always requires a checked read.
 	const needsReplayCheck = (applicationReplay && (logResume || tentative)) || clientEpoch !== undefined || (resumesFromBuffer && typeof replay.read === 'function');
@@ -2257,7 +2274,6 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		} catch {}
 	}
 
-	const sharedFlag = /** @type {any} */ (fn).__isFlag;
 	const replayReply = (data, cursor, incremental) => {
 		armReloads();
 		return { id, ok: true, data, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, ...cursor, replay: incremental, ...(roomSelf !== undefined && { self: roomSelf }) };
@@ -2291,11 +2307,11 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			// Read before the loader so a publish during the load cannot move the
 			// returned cursor beyond the snapshot. An out-of-range cursor requests
 			// just the head when there is no incremental read or flag to seed.
-			const checkedResume = !snapshot && resumesFromBuffer && Number.isSafeInteger(clientEpoch) && Number.isSafeInteger(clientSeq) && clientSeq >= 0;
+			const checkedResume = counts && !snapshot && resumesFromBuffer && Number.isSafeInteger(clientEpoch) && Number.isSafeInteger(clientSeq) && clientSeq >= 0;
 			let read = await replay.read(topic, checkedResume ? clientSeq : sharedFlag ? 0 : Number.MAX_SAFE_INTEGER, checkedResume ? clientEpoch : undefined);
 			_assertRegistrationRevision(registrationRevision);
 			if (_hasReplayHead(read)) {
-				head = { seq: read.seq, epoch: read.epoch };
+				if (counts) head = { seq: read.seq, epoch: read.epoch };
 				if (checkedResume && _continuesReplay(read, clientSeq, clientEpoch)) return replayReply(read.events, head, true);
 			}
 			// A flag's last set is the shared source of truth. If its cursor is
@@ -2306,10 +2322,10 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 					_assertRegistrationRevision(registrationRevision);
 				}
 				if (_hasReplayHead(read)) {
-					head = { seq: read.seq, epoch: read.epoch };
+					if (counts) head = { seq: read.seq, epoch: read.epoch };
 					const newest = Array.isArray(read.events) ? read.events.at(-1) : null;
 					if (newest?.event === 'set' && newest.seq === read.seq) {
-						return replayReply(resumesFromBuffer ? newest.data : [newest], head, !resumesFromBuffer);
+						return replayReply(seeds ? [newest] : newest.data, head, seeds);
 					}
 				}
 			}
@@ -2320,13 +2336,13 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			// Flags can still take a full value from the shared buffer.
 			const seq = await replay.seq(topic);
 			_assertRegistrationRevision(registrationRevision);
-			head = { seq };
+			if (counts) head = { seq };
 			if (sharedFlag) {
 				const events = await replay.since(topic, 0);
 				_assertRegistrationRevision(registrationRevision);
 				const newest = events?.at(-1);
 				if (newest?.event === 'set' && newest.seq === seq) {
-					return replayReply(resumesFromBuffer ? newest.data : [newest], head, !resumesFromBuffer);
+					return replayReply(seeds ? [newest] : newest.data, head, seeds);
 				}
 			}
 		} catch {}
@@ -3511,7 +3527,8 @@ export function createMessage(options) {
 	if (!options) return message;
 
 	const { platform: transformPlatform, beforeExecute, onError, onJsonMessage, onUnhandled } = options;
-	const maxJsonDepth = (options && /** @type {any} */ (options).maxJsonDepth) || _DEFAULT_MAX_ENVELOPE_DEPTH;
+	_checkDepth('createMessage: maxJsonDepth', options.maxJsonDepth);
+	const maxJsonDepth = options.maxJsonDepth || _DEFAULT_MAX_ENVELOPE_DEPTH;
 
 	/** @type {any} */
 	const rpcOpts = {};

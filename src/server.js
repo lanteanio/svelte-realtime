@@ -77,7 +77,7 @@ import {
 	_openDerived
 } from './server/state.js';
 import { _IS_DEV } from './server/env.js';
-import { _checkOptionNames } from './server/option-names.js';
+import { _checkOptionNames, _limitOption } from './server/option-names.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from './error-registry.js';
 import { _installTenantSubscribeGate, _createSubscribeHooks, _forgetGuardedTopic } from './server/subscribe-gate.js';
 import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _setMemberFields, _closeCursorPublishers, _releaseCursorPublisherTopic } from './server/presence.js';
@@ -88,6 +88,7 @@ import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore, _dropGenerationWait, _dropGenerationWaits } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
 import { createTopicInference } from './server/topic-inference.js';
+import { ORDERED, _reportUnorderedStream } from './server/worker-sequence.js';
 import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _enableOwnerReplay, _inspectReplayOwners, _noteReplayStream, _checkReplayFamilies, _installReplayFamilies, _forgetUnresolvedReplay } from './server/replay-routing.js';
 import { _configureTopicMetadata, topicFamily } from './server/topic-reservations.js';
 import { _createTopicOwner, _addTopicOwner, _removeTopicOwner, _clearTopicOwners, _retireTopicOwners, _finishTopicOwners, _restoreTopicOwners, _ownerCoverage } from './server/topic-owners.js';
@@ -101,7 +102,7 @@ import { installRevoke, configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_R
 	_resumeRevocationChannels, _deregisterRevocationConnection, _resetRevocationRegistry } from './server/revoke.js';
 export { configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_REASONS, _resetRevocationRegistry };
 import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-admission.js';
-import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
+import { _resetIdempotencyStore, _resetLock, installIdempotency, workerIdempotencyStore } from './server/idempotency.js';
 import { installPush, pushHooks, _openPushConnection, _resetPushRegistry } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig, _closeRateLimitGuest } from './server/rate-limit.js';
 import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _exportOf, _handlerOf, _hasNestedStream, _isOwnLayer, _made, _markLayer, _nthName, _routeLimit, _routeWrapperOf, _setExport, _setRouteWrapper, _shownRouteWrapper, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
@@ -184,7 +185,7 @@ export { _resetUploadAutoDiscovery };
 export { _armSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning };
 export { _crdtLoadError, _setCrdtRuntime, _resetCrdt };
 export { pushHooks, _resetPushRegistry };
-export { _resetIdempotencyStore, _resetLock };
+export { _resetIdempotencyStore, _resetLock, workerIdempotencyStore };
 export { _getAuthenticatedId, _resetUnusableIdWarning };
 export { _resetAdmission };
 export { WRAPPED_FOR_REPLAY, _resetReplayRouting };
@@ -2725,8 +2726,9 @@ live.stream = function stream(topic, initFn, options) {
 			throw new Error(`[svelte-realtime] live.stream topic function must not be async - topic resolution is synchronous\n  See: https://svti.me/streams`);
 		}
 	}
-	const { scope: scopeOpt, merge = 'crud', replay, onSubscribe, onUnsubscribe, filter, access, delta, version, migrate, coalesceBy, classOfService, args: argsSchema, transform, transformTopic, piiRedact, volatile: volatileOpt, staleAfterMs, onError: streamOnError, invalidateOn, perRouteConcurrent, ...rest } = options || {};
+	const { scope: scopeOpt, merge = 'crud', replay, onSubscribe, onUnsubscribe, filter, access, delta, version, migrate, coalesceBy, classOfService, args: argsSchema, transform, transformTopic, piiRedact, volatile: volatileOpt, staleAfterMs, onError: streamOnError, invalidateOn, perRouteConcurrent, [ORDERED]: ordered, ...rest } = options || {};
 	_assertMergeStrategy(merge, 'live.stream');
+	if (!ordered) _reportUnorderedStream(merge, rest);
 	const scope = _validateScope(scopeOpt);
 	const isShared = scope === 'shared';
 	if (isShared && typeof topic !== 'function') _assertLogicalSharedTopic(topic);
@@ -3081,6 +3083,8 @@ live.channel = function channel(topic, options) {
 	return initFn;
 };
 
+const _BYTES = 'a number of bytes above 0, such as 10 * 1024 * 1024,';
+
 /**
  * Mark a function as a binary RPC handler.
  * The first argument after ctx is the raw ArrayBuffer.
@@ -3094,11 +3098,12 @@ live.binary = function binary(fn, options) {
 	_assertRpcWrapperTarget('live.binary()', fn);
 	if (/** @type {any} */ (fn)?.__isUpload === true) throw new LiveError('VALIDATION', '[svelte-realtime] live.binary() cannot wrap live.upload(); export the upload itself\n  See: https://svti.me/uploads');
 	validateFunctionTimeout(options?.timeout);
+	const maxSize = _limitOption('live.binary: maxSize', options?.maxSize, _BYTES);
 	fn = _handlerExport(fn);
 	_markRoute(fn, { timeout: options?.timeout, perRouteConcurrent: options?.perRouteConcurrent }, 'live.binary');
 	/** @type {any} */ (fn).__isLive = true;
 	/** @type {any} */ (fn).__isBinary = true;
-	if (options?.maxSize) /** @type {any} */ (fn).__maxBinarySize = options.maxSize;
+	if (maxSize !== undefined) /** @type {any} */ (fn).__maxBinarySize = maxSize;
 	return fn;
 };
 
@@ -3125,6 +3130,8 @@ live.upload = function upload(fn, options) {
 	_checkOptionNames('live.upload', options);
 	_assertRpcWrapperTarget('live.upload()', fn);
 	validateFunctionTimeout(options?.timeout);
+	const maxSize = _limitOption('live.upload: maxSize', options?.maxSize, _BYTES);
+	const maxConcurrentPerSession = _limitOption('live.upload: maxConcurrentPerSession', options?.maxConcurrentPerSession, 'a positive integer', true);
 	fn = _handlerExport(fn);
 	// Uploads always answer, even when the callback also serves a volatile RPC.
 	delete /** @type {any} */ (fn).__volatileRpc;
@@ -3162,8 +3169,8 @@ live.upload = function upload(fn, options) {
 	}
 	state.uploadEndpoints = true;
 	/** @type {any} */ (fn).__uploadOptions = {
-		maxSize: options?.maxSize ?? 104857600,
-		maxConcurrentPerSession: options?.maxConcurrentPerSession ?? 4,
+		maxSize: maxSize ?? 104857600,
+		maxConcurrentPerSession: maxConcurrentPerSession ?? 4,
 		maxConcurrentPerUser: options?.maxConcurrentPerUser ?? 16,
 		maxConcurrentPerTenant: options?.maxConcurrentPerTenant ?? 100,
 		maxConcurrentTotal: options?.maxConcurrentTotal ?? 1000,

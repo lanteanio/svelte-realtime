@@ -1,7 +1,5 @@
 // @ts-check
 import { RpcError } from './rpc-error.js';
-import { readable } from 'svelte/store';
-import { _withCurrent } from './current.js';
 import { randomFloat } from '../client-runtime.js';
 
 /**
@@ -41,9 +39,6 @@ export const clientState = {
 	uploadLegacy: false,
 	maxOptimisticQueueDepth: 1_000
 };
-
-/** @type {import('svelte/store').Readable<undefined>} */
-export const empty = /* @__PURE__ */ _withCurrent(/* @__PURE__ */ readable(undefined), () => undefined);
 
 const _textEncoder = /* @__PURE__ */ new TextEncoder();
 

@@ -139,14 +139,14 @@ export const shape = live.smooth({ topic: (ctx, id) => 'shape:' + id, apply, ini
 		const plugin = createPlugin();
 		const code = plugin.load('\0live:board', { ssr: false });
 
-		expect(code).toContain("import { createSmoothView } from 'svelte-realtime/smooth'");
+		expect(code).toContain("import { createSmoothView as $createSmoothView } from 'svelte-realtime/smooth'");
 		expect(code).toContain('_command: __rpc("board/shape/__smooth/command")');
 		expect(code).toContain('_sync: __rpc("board/shape/__smooth/sync")');
 		expect(code).toContain('_center: __rpc("board/shape/__smooth/center")');
 		expect(code).toContain('_shoot: __rpc("board/shape/__smooth/shoot")');
 		expect(code).toContain('_action: __rpc("board/shape/__smooth/action")');
 		expect(code).toContain('const target = { path: "board/shape/__smooth/command", room: args.slice(0, -1) }');
-		expect(code).toContain('createSmoothView(smoothAdapter, smoothNetwork, shape, target, status, __events');
+		expect(code).toContain('$createSmoothView($smoothAdapter, $smoothNetwork, shape, target, $smoothStatus, __events');
 	});
 
 	it('generates mixed __rpc and __stream stubs', () => {
@@ -159,12 +159,19 @@ export const items = live.stream('items', async (ctx) => [], { merge: 'crud', ke
 		});
 
 		const plugin = createPlugin();
-		const code = plugin.load('\0live:items', { ssr: false });
+		const served = plugin.load('\0live:items', { ssr: false });
+		expect(served).toContain('export const addItem = __rpc("items/addItem")');
+		expect(served).toContain('export const items = __stream("items/items"');
 
-		expect(code).toContain('__rpc');
-		expect(code).toContain('__stream');
-		expect(code).toContain('export const addItem = __rpc("items/addItem")');
+		// A build puts the functions in a module of their own.
+		plugin.configResolved({ root: testRoot, build: {}, command: 'build' });
+		const { code, moduleSideEffects } = plugin.load('\0live:items', { ssr: false });
+		expect(moduleSideEffects).toBe(false);
+		expect(code).toContain('export { addItem } from "$live/items?calls";');
 		expect(code).toContain('export const items = __stream("items/items"');
+		expect(code).not.toContain('__rpc("items/addItem")');
+		expect(plugin.resolveId('$live/items?calls', '\0live:items', { ssr: false })).toBe('\0live:items?calls');
+		expect(plugin.load('\0live:items?calls', { ssr: false }).code).toBe("import { __rpc } from 'svelte-realtime/client';\nexport const addItem = __rpc(\"items/addItem\");\n");
 	});
 
 	it('handles nested directories', () => {

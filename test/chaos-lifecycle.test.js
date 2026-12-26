@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { readFileSync } from 'node:fs';
@@ -119,6 +120,16 @@ describe('chaos lifecycle', () => {
 			await terminateChild(owned.child);
 		}
 	}, 10_000);
+
+	it('waits for the exit report of a child that is already gone', async () => {
+		const { pid } = spawnSync(process.execPath, ['-e', '']);
+		expect(isPidAlive(pid)).toBe(false);
+		let reported = false;
+		const child = Object.assign(new EventEmitter(), { pid, exitCode: null, signalCode: null, kill: () => false });
+		setTimeout(() => { reported = true; child.emit('exit', 0); }, 50);
+		await terminateChild(child);
+		expect(reported).toBe(true);
+	});
 
 	it('keeps the recovery fault step free of raw PID signaling', () => {
 		expect(recoverySource).not.toContain('process.kill(');

@@ -233,8 +233,14 @@ export function _isMemoryDeadLetterStore(store) {
 }
 
 export function createDeadLetterStore(options = {}) {
-	const max = Number.isInteger(options.max) && options.max > 0 ? options.max : 1000;
-	const ttlMs = Number.isInteger(options.ttlMs) && options.ttlMs > 0 ? options.ttlMs : 0;
+	const max = options.max ?? 1000;
+	if (!Number.isInteger(max) || max <= 0) {
+		throw new Error('dead-letter: max must be a positive integer, the number of events to keep');
+	}
+	const ttlMs = options.ttlMs === Infinity ? 0 : options.ttlMs ?? 0;
+	if (!Number.isInteger(ttlMs) || ttlMs < 0) {
+		throw new Error('dead-letter: ttlMs must be a whole number of milliseconds, such as 24 * 60 * 60 * 1000, or 0 to keep events without a time limit');
+	}
 	if (options.forgetUserId !== undefined && typeof options.forgetUserId !== 'function') {
 		throw new Error('dead-letter: forgetUserId must be a function ({ topic, event, data }) => userId');
 	}

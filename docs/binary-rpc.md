@@ -15,6 +15,8 @@ export const uploadAvatar = live.binary(live.scoped(live.access.owner(), async (
 
 The server chooses where the file goes, and the name from the browser is only a label. A path built from that name could contain `../` or hit another file.
 
+`maxSize` is a number of bytes above 0 or `Infinity`. Anything else, such as `'512KB'` or the `NaN` that a missing environment variable gives, throws when the file loads.
+
 A binary call travels as one WebSocket frame. The adapter checks the whole frame, including its header, against `websocket.maxPayloadLength` (1 MiB by default) before the RPC runs. A larger frame closes the connection: the call and every other pending call reject with `DISCONNECTED`, and `maxSize` never gets to answer. For larger files use [uploads](uploads.md), or raise `maxPayloadLength` above your `maxSize`.
 
 ```svelte

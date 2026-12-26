@@ -4774,6 +4774,44 @@ describe('__stream() reconnect cursor time-check', () => {
 		unsub();
 	});
 
+	it.each(['after', 'before'])('loads the stream again once an event without a number arrived %s the answer', async (when) => {
+		// The event is not in front of the cursor, so an answer from there has it again.
+		configure({ resumeMaxCursorAgeMs: 60000 });
+		const topic = 'uncounted-' + when;
+		const store = __stream(topic + '/feed', { merge: 'latest', max: 10 });
+		let rows;
+		const unsub = store.subscribe((v) => { rows = v; });
+		const lastSent = () => sendQueuedFn.mock.calls[sendQueuedFn.mock.calls.length - 1][0];
+		const answer = { ok: true, topic, merge: 'latest', max: 10, applicationSeq: true };
+		const bounce = async () => {
+			simulateStatus('disconnected');
+			simulateStatus('open');
+			await new Promise((r) => setTimeout(r, 250));
+		};
+
+		await flush();
+		simulateRpcResponse(lastSent().id, { ...answer, data: [{ n: 1 }], seq: null });
+		simulateTopicMessage(topic, { event: 'created', data: { n: 2 }, seq: 2 });
+		await bounce();
+		expect(lastSent()).toMatchObject({ seq: 2, applicationSeq: true });
+		const uncounted = () => simulateTopicMessage(topic, { event: 'created', data: { n: 4 } });
+		if (when === 'before') {
+			simulateRpcResponse(lastSent().id, { attach: true, topic });
+			uncounted();
+		}
+		simulateRpcResponse(lastSent().id, { ...answer, data: [{ event: 'created', data: { n: 3 }, seq: 3 }], seq: 3, replay: true, fromSeq: true });
+		if (when === 'after') uncounted();
+		await flush();
+		expect(rows).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }, { n: 4 }]);
+
+		await bounce();
+		expect(lastSent().seq).toBeUndefined();
+		simulateRpcResponse(lastSent().id, { ...answer, data: [{ n: 1 }, { n: 2 }, { n: 3 }, { n: 4 }], seq: null });
+		await flush();
+		expect(rows).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }, { n: 4 }]);
+		unsub();
+	});
+
 	it('keeps the replay cursor for a brief bounce within resumeMaxCursorAgeMs', async () => {
 		// An ordinary socket bounce still gap-fills from the retained seq - the
 		// default 60s bound comfortably covers it.
@@ -12153,6 +12191,21 @@ describe('__stream() crud rowVersion', () => {
 		expect(ctx.last()).toEqual([{ id: 'a', rev: 3, value: 3 }]);
 		simulateTopicMessage('rv-rows', { event: 'updated', data: { id: 'a', rev: 4, value: 4 } });
 		expect(ctx.last()).toEqual([{ id: 'a', rev: 4, value: 4 }]);
+		ctx.unsub();
+	});
+
+	it('keeps the newest of two saves of a new row when both are created', async () => {
+		const ctx = await setup('rv/new', 'rv-new', []);
+		simulateTopicMessage('rv-new', { event: 'created', data: { id: 'a', rev: 2, value: 2 } });
+		simulateTopicMessage('rv-new', { event: 'created', data: { id: 'a', rev: 1, value: 1 } });
+		expect(ctx.last()).toEqual([{ id: 'a', rev: 2, value: 2 }]);
+		// A mark as deleted that arrives first is not undone by the row.
+		simulateTopicMessage('rv-new', { event: 'created', data: { id: 'b', rev: 2, deleted: true } });
+		simulateTopicMessage('rv-new', { event: 'created', data: { id: 'b', rev: 1 } });
+		expect(ctx.last()).toEqual([{ id: 'a', rev: 2, value: 2 }, { id: 'b', rev: 2, deleted: true }]);
+		// An update of a row the page does not have is ignored.
+		simulateTopicMessage('rv-new', { event: 'updated', data: { id: 'c', rev: 2 } });
+		expect(ctx.last()).toHaveLength(2);
 		ctx.unsub();
 	});
 

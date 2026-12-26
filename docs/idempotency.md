@@ -70,7 +70,7 @@ The in-process store shares 10,000 slots between running calls and cached result
 
 At a store, tenant or reserve limit, or with nothing replaceable, a new key gets `IDEMPOTENCY_CAPACITY` before execution. Cached results stay. See the [capacity model](capacity.md) for `retryAfter` and eviction rules.
 
-For multiple instances, pass `store: createIdempotencyStore(redis)` from `svelte-adapter-uws-extensions/redis/idempotency` or use `svelte-adapter-uws-extensions/postgres/idempotency`.
+For [several workers or servers](#several-workers-or-servers), pass `store: createIdempotencyStore(redis)` from `svelte-adapter-uws-extensions/redis/idempotency` or use `svelte-adapter-uws-extensions/postgres/idempotency`.
 
 The durable stores have two limits that the in-process store does not have, so a development setup does not show them.
 
@@ -80,6 +80,15 @@ The durable stores have two limits that the in-process store does not have, so a
 Store keys now start with `rpc2:`. They separate the tenant, RPC path, caller and request key without NUL bytes, so PostgreSQL can store them as text. Anonymous calls, authenticated calls and application-defined `keyFrom` values use separate namespaces. Treat the full stored key as opaque.
 
 **Upgrading from 0.5 or from `0.6.0-next.93` and earlier causes a one-time cold miss per durable key.** Rolling back does the same. Old records expire on their normal schedule. During a rolling deploy, old and new workers cannot reuse each other's results. A retry routed to the other version can repeat the effect. Drain outstanding retries before switching workers or enforce uniqueness at the point where the effect commits.
+
+## Several workers or servers
+
+The default store knows only the calls of one worker thread. With `CLUSTER_WORKERS` above 1, a retry can reach another worker and would run the handler again. A `live.idempotent` without the `store` option therefore refuses calls with a key there: they answer `UNAVAILABLE` and the handler does not run. A call without a key still runs. Each worker reports [`REALTIME-ERR-DEPLOYMENT-CAPABILITY`](errors.md#realtime-err-deployment-capability) once, when it loads the file, with the reason `idempotency-workers`. Choose one:
+
+- `store: createIdempotencyStore(redis)`, or the PostgreSQL store, shares the results between all workers and servers.
+- `store: workerIdempotencyStore` from `svelte-realtime/server` is the default store by name. It keeps the results in each worker, for work that may run once in each.
+
+Several servers with one worker each are not recognized: there a retry that reaches another server runs the handler again. Where that must not happen, such as with a payment, also put a unique index on the key.
 
 ## Concurrent requests and isolation
 

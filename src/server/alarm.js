@@ -23,6 +23,7 @@ import { _getCtxHelpers, _buildPersistedCtx } from './ctx.js';
 import { _outsideLocks } from './lock-signal.js';
 import { CALL_PATH } from './registration.js';
 import { LiveError } from './live-error.js';
+import { reportUnsharedState } from './deployment-error.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { _bgClock, _bgCount, _bgDone, _bgInflight } from './background-metrics.js';
@@ -361,6 +362,9 @@ function _setAlarm(wireTopic, at, onAlarm, meta = null, misfireMs = undefined) {
 	if (!store) {
 		try { _armAlarm(wireTopic, at, onAlarm, meta, misfireMs, null, null); }
 		catch (error) { return Promise.reject(error); }
+		reportUnsharedState('alarms',
+			'An alarm of ctx.setAlarm() is known only to the worker that set it, so setAlarm or deleteAlarm on another worker neither moves nor cancels it, and a room whose alarm is set on two workers runs onAlarm twice. ' +
+			'Call configureAlarm({ store }) with createAlarmStore from svelte-adapter-uws-extensions/redis/alarm-store or /postgres/alarm-store, or run one I/O worker.');
 		return _alarmAcknowledged;
 	}
 	const epoch = _alarmEpoch;

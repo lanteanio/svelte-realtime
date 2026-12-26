@@ -323,6 +323,23 @@ describe('a server that leaves the roster of a cluster erasure', () => {
 		expect(commit).not.toHaveBeenCalled();
 	});
 
+	it('writes nothing for an erased document that nobody had open and that waited for the lease of another worker', async () => {
+		const held = storage();
+		const crdt = lease([false]);
+		await typed({ persist: held.persist }, { crdt });
+		configureForget({ store: { purgeUser: async () => 0 } });
+		const store = roster();
+		const cluster = await join(store);
+		sockets.pop().close();
+		await expect.poll(() => crdt.acquirePersistDetailed.mock.calls.length).toBe(1);
+		await expect.poll(store.open(['page'])).toBe('completed');
+		crdt.acquirePersistDetailed.mockImplementation(async () => ({ acquired: true, fresh: false }));
+		await sleep(1500);
+		expect(crdt.acquirePersistDetailed).toHaveBeenCalledTimes(1);
+		expect(held.stores).toBe(0);
+		await cluster.close();
+	});
+
 	it('confirms an erasure only when a save that was running has ended, and deletes the copy again', async () => {
 		const held = storage(300);
 		await typed({ persist: held.persist, debounceWait: 0, debounceMaxWait: 0 });

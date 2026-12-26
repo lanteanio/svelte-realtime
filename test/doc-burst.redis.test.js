@@ -1,69 +1,9 @@
-import { fork } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { afterEach, expect, it } from 'vitest';
-import * as Y from 'yjs';
+import { expect, it } from 'vitest';
+import { call, decode, start } from './helpers/document-servers.js';
 
 // Two processes, each with its own server, client and Redis connections.
 const url = process.env.REDIS_URL;
-const script = new URL('./helpers/document-worker.mjs', import.meta.url);
-const workers = [];
-const names = [];
-
-function receive(worker) {
-	return new Promise((resolve, reject) => {
-		const exit = code => reject(new Error('Worker exited before answering with code ' + code));
-		worker.once('exit', exit);
-		once(worker, 'message', { signal: AbortSignal.timeout(60000) }).then(([message]) => {
-			worker.off('exit', exit);
-			if (message.error) reject(new Error(message.error));
-			else resolve(message.result);
-		}, reject);
-	});
-}
-
-function call(worker, action, args) {
-	const answer = receive(worker);
-	worker.send({ action, ...args });
-	return answer;
-}
-
-async function start(options, name = 'doc_' + randomBytes(8).toString('hex')) {
-	if (!names.includes(name)) names.push(name);
-	const worker = fork(script, [name, JSON.stringify(options)], { execArgv: [] });
-	workers.push(worker);
-	expect(await receive(worker)).toBe('ready');
-	return { name, worker };
-}
-
-async function stop(worker) {
-	if (worker.exitCode !== null || worker.signalCode) return;
-	const exited = once(worker, 'exit');
-	const kill = setTimeout(() => worker.kill(), 5000);
-	if (worker.connected) worker.send({ action: 'stop' });
-	await exited;
-	clearTimeout(kill);
-}
-
-afterEach(async () => {
-	await Promise.all(workers.splice(0).map(stop));
-	const { default: Redis } = await import('ioredis');
-	const redis = new Redis(url);
-	try {
-		for (const name of names.splice(0)) {
-			const keys = await redis.keys(name + ':*');
-			if (keys.length) await redis.del(keys);
-		}
-	} finally { redis.disconnect(); }
-});
-
-function decode(...updates) {
-	const doc = new Y.Doc();
-	for (const bytes of updates) Y.applyUpdate(doc, Uint8Array.from(bytes));
-	const value = doc.getMap('root').toJSON();
-	doc.destroy();
-	return value;
-}
 
 const entries = (prefix, count) => Object.fromEntries(Array.from({ length: count }, (_, i) => [prefix + i, i]));
 
