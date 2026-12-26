@@ -1185,8 +1185,8 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Severity: warn
 - Delivered to: operational event sink
 - Message patterns: <code>&lt;message&gt; See https://github.com/lanteanio/svelte-realtime/blob/main/docs/clustering.md#what-each-worker-keeps-for-itself</code>
-- Cause: With `CLUSTER_WORKERS` above 1, a feature was used that keeps its state in the memory of one worker, without the option that shares it. The `reason` attribute names it: push-user, push-session and push-topic (`live.push` and `live.notify`), room-lists or alarms. A compute worker reports the push reasons with a single I/O worker too, because it has no connections.
-- Consequence: The feature goes on with what this worker knows. A push or notify reaches only connections of this worker, a room lists only the people and rooms of this worker and an alarm can only be moved or cancelled on the worker that set it.
+- Cause: With `CLUSTER_WORKERS` above 1, a feature was used that keeps its state in the memory of one worker, without the option that shares it. The `reason` attribute names it: push-user, push-session and push-topic (`live.push` and `live.notify`), room-lists, alarms or smooth. A compute worker reports the push reasons with a single I/O worker too, because it has no connections.
+- Consequence: The feature goes on with what this worker knows. A push or notify reaches only connections of this worker, a room lists only the people and rooms of this worker, an alarm can only be moved or cancelled on the worker that set it, and a `live.smooth` room runs once in every worker, so people on different workers do not see each other or see old positions.
 - Automatic recovery: None. Each worker reports each reason once, when the feature is first used.
 - Next action: Set the option that the message names, or run one I/O worker. The guide on [several workers](clustering.md#what-each-worker-keeps-for-itself) lists every feature with its option.
 - Owning sources: [src/server/deployment-error.js](../src/server/deployment-error.js)

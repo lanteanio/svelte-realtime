@@ -221,7 +221,7 @@ The option requires an adapter with command drain limits. An older adapter rejec
 
 **Cluster-aware:** install a coordinator on `platform.smooth` implementing the [fenced ownership contract](smooth-cluster.md) (`SmoothCluster`, `ownershipVersion: 1`). One lease owner ticks each topic; other instances forward commands and deliver its relayed frames. Every tenure has a monotonic epoch shared by base and cell topics. Expired owners stop before applying queued commands or emitting local updates, and receivers reject older epochs.
 
-Acquisition failures stay non-authoritative. Upgrade every coordinator together. A coordinator without `ownershipVersion` (boolean leases) runs on the [pre-v1 path](smooth-cluster.md#pre-v1-coordinators) with one warning: a replaced owner is not fenced, and a failed acquisition keeps a working local authority. Single-instance deployments need no coordinator.
+Acquisition failures stay non-authoritative. Upgrade every coordinator together. A coordinator without `ownershipVersion` (boolean leases) runs on the [pre-v1 path](smooth-cluster.md#pre-v1-coordinators) with one warning: a replaced owner is not fenced, and a failed acquisition keeps a working local authority. A server with one worker needs no coordinator. Several worker threads of one server (`CLUSTER_WORKERS` above 1) need it as several servers do: without it every worker runs its own copy of the room, people on different workers do not see each other or see old positions, and each worker logs [`deployment.workers.unshared`](errors.md#diagnostic-deployment.workers.unshared) once.
 
 ## Area of interest
 

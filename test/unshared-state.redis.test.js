@@ -26,6 +26,7 @@ it.skipIf(!process.env.REDIS_URL)('shares calls, documents, lists and connection
 	expect(await a.call('ann', 'ask/push', [{ sessionId: 's-bob' }])).toMatchObject({ data: 'delivered' });
 	await a.call('ann', 'ask/push', [{ topic: 'nowhere' }]);
 	for (const [worker, user] of [[a, 'ann'], [b, 'bob']]) {
+		expect(await worker.call(user, 'pond/pond/__smooth/sync')).toMatchObject({ ok: true });
 		expect(await worker.call(user, 'alarms/list', [], { stream: true })).toMatchObject({ ok: true });
 		expect(await worker.call(user, 'open/__data', ['1'], { stream: true })).toMatchObject({ ok: true });
 		expect(await worker.reports()).toEqual({ atLoad: [], reports: [] });

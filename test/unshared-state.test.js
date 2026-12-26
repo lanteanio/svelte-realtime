@@ -10,6 +10,7 @@ async function useAll(worker, user) {
 	await worker.call(user, 'lobby/__data', [], { stream: true });
 	await worker.call(user, 'open/__data', ['1'], { stream: true });
 	await worker.call(user, 'alarms/list', [], { stream: true });
+	await worker.call(user, 'pond/pond/__smooth/sync');
 	await worker.call(user, 'ask/push', [{ userId: 'nobody' }]);
 	await worker.call(user, 'ask/push', [{ sessionId: 's-nobody' }]);
 	await worker.call(user, 'ask/push', [{ topic: 'nowhere' }]);
@@ -19,6 +20,7 @@ async function useAll(worker, user) {
 const OPTIONS = {
 	'room-lists': 'platform.redis = createRedisClient(',
 	alarms: 'configureAlarm({ store })',
+	smooth: 'platform.smooth = createSmoothCluster(redis)',
 	'push-user': 'live.configurePush({ remoteRegistry })',
 	'push-session': 'live.configurePush({ remoteRegistry })',
 	'push-topic': 'platform.topicBroadcast = createTopicBroadcast(redis)'

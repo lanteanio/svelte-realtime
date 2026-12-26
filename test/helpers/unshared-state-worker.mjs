@@ -23,6 +23,7 @@ async function connectRedis() {
 	const { createCrdtCluster } = await import('svelte-adapter-uws-extensions/redis/crdt');
 	const { createIdempotencyStore } = await import('svelte-adapter-uws-extensions/redis/idempotency');
 	const { createConnectionRegistry } = await import('svelte-adapter-uws-extensions/redis/registry');
+	const { createSmoothCluster } = await import('svelte-adapter-uws-extensions/redis/smooth');
 	const { createTopicBroadcast } = await import('svelte-adapter-uws-extensions/redis/topic-broadcast');
 	const redis = createRedisClient({ url, keyPrefix, autoShutdown: false });
 	const registry = createConnectionRegistry(redis, { identify: (ws) => ws.getUserData().user_id, sessionIdentify: (ws) => ws.getUserData().session_id });
@@ -30,7 +31,7 @@ async function connectRedis() {
 	configureAlarm({ store: createAlarmStore(redis) });
 	return {
 		registry, store: createIdempotencyStore(redis),
-		platform: { redis, crdt: createCrdtCluster(redis), topicBroadcast: createTopicBroadcast(redis) }
+		platform: { redis, crdt: createCrdtCluster(redis), smooth: createSmoothCluster(redis), topicBroadcast: createTopicBroadcast(redis) }
 	};
 }
 
@@ -56,6 +57,9 @@ __register('lobby/__presence', lobby.__presenceStream, 'lobby');
 const open = live.room({ topic: (_ctx, id) => 'open:' + id, topicArgs: 1, init: async () => [], enumerable: true });
 open.__setEnumId('open/room');
 __register('open/__data', open.__dataStream, 'open');
+
+const pond = live.smooth({ topic: 'pond', tickMs: 16, initial: { x: 1 }, apply: (state) => state });
+__register('pond/pond/__smooth/sync', pond.__smoothSync, 'pond');
 
 const answer = (call) => call.then(() => 'delivered', (error) => error.code);
 __register('ask/push', live((_ctx, target) => answer(live.push(target, 'question', 1, { timeoutMs: 2000 }))), 'ask');

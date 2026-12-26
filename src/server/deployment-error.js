@@ -5,7 +5,7 @@ import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _severalIoWorkers } from './worker-sequence.js';
 
 /** @typedef {'crdt-plugin' | 'crdt-document-budget' | 'crdt-admission-store' | 'smooth-plugin' | 'smooth-command-drain' | 'smooth-cluster-ownership' | 'tenant-platform' | 'shared-platform' | 'shared-replay-store' | 'push-topic-platform' | 'room-owner-workers' | 'lock-workers' | 'idempotency-workers' | 'crdt-workers'} DeploymentFault */
-/** @typedef {'push-user' | 'push-session' | 'push-topic' | 'room-lists' | 'alarms'} UnsharedState */
+/** @typedef {'push-user' | 'push-session' | 'push-topic' | 'room-lists' | 'alarms' | 'smooth'} UnsharedState */
 
 // A compute worker holds no connection, so it finds none in its own memory
 // even when a single I/O worker holds them all.

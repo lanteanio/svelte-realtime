@@ -41,6 +41,7 @@ Which worker a visitor reaches is chance, and a visitor who reconnects can reach
 | [`live.push` and `live.notify`](push.md#cluster-routing) to a user or a session | Reach only connections of the same worker. For anybody else a push answers `NOT_FOUND` and a notify is dropped | `live.configurePush({ remoteRegistry })` |
 | `live.push` and `live.notify` to a topic | Reach only subscribers on the same worker | `platform.topicBroadcast = createTopicBroadcast(redis)` |
 | Members and lobby of a [room](rooms.md) | A page sees the people and counts of its own worker | [`platform.redis`](redis.md#share-room-lists-between-instances) |
+| [`live.smooth`](smoothed-entities.md#coordinate-workers) | Each worker runs its own copy of the room, with its own ticks, bots and scores | `platform.smooth = createSmoothCluster(redis)` |
 | [`ctx.setAlarm`](room-alarms.md#keep-alarms-across-restarts) | Another worker can neither move nor cancel the alarm | `configureAlarm({ store })` |
 
 **Counts or runs per worker, without a message:**
