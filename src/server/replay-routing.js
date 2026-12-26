@@ -238,9 +238,27 @@ export function _inspectReplayOwners(platform) {
 		for (const streams of [_sharedReplayStreams, registry.values()]) for (const fn of streams) if (_sharesReplay(fn)) throw _refuseSharedReplay();
 	}
 	if (typeof replay?.publish === 'function' && !_countsEvents(platform)) _reportUnrelayedSequence();
+	_reportSilentBuffer(replay);
 	if (!_hasNameRules || typeof replay?.publish !== 'function' || platform[WRAPPED_FOR_REPLAY]) return;
 	_observeReplayBuffer(replay);
 	_noteUnknownOwners();
+}
+
+let _silentBufferReported = false;
+
+/**
+ * An event that a shared store refuses takes no number. If the store does not
+ * have the pages load again, some stay wrong and nobody notices.
+ * @param {any} replay
+ */
+function _reportSilentBuffer(replay) {
+	if (_silentBufferReported || !_hasAnyReplay || typeof replay?.publish !== 'function' || replay.tellsLostEvents === true || !_isSharedReplay(replay)) return;
+	_silentBufferReported = true;
+	emitOperationalEvent({
+		source: 'svelte-realtime', component: 'server.replay', event: 'replay.buffer.silent',
+		severity: 'warn', dataClass: 'operational',
+		message: 'This replay buffer does not tell pages about an event it could not store. After an outage of the store, a page that was offline can keep old rows. Update svelte-adapter-uws-extensions together with svelte-realtime.'
+	});
 }
 
 function _noteUnknownOwners() {
@@ -739,6 +757,7 @@ export function _resetReplayRouting() {
 export function _forgetUnresolvedReplay() {
 	_unresolvedFactories.clear();
 	_unresolvedReported.clear();
+	_silentBufferReported = false;
 	_notedStreams = new WeakSet();
 	_sharedReplayStreams.clear();
 }

@@ -344,6 +344,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'For sequence refusals, Realtime delivers the event live and routes sparse or incomplete resumes to `delta.fromSeq`. An event that the buffer surely did not store and did not send also goes out live, without a number. After such an event, a lost reply or a partial delivery, the Redis and PostgreSQL stores have the pages of the topic load their stream again as soon as they accept writes. Realtime never repeats the write.',
 		nextAction: 'For `REPLAY_SEQ_NOT_INCREASING`, concurrent writers are expected to route gaps through `delta.fromSeq`; for `REPLAY_SEQ_MODE`, retire or replace legacy counter-numbered replay buffers when convenient. For `REPLAY_SERIALIZATION_FAILED`, make the row smaller or raise `maxDataBytes` of the store. For other outcomes, inspect the backing store, repair retention for `retention-failed`, or reconcile the application event before retrying an `indeterminate` result.'
 	}),
+	'replay.buffer.silent': Object.freeze({
+		cause: 'The app has a `replay` stream, a flag or a room, and its shared replay store does not say `tellsLostEvents: true`. The Redis and PostgreSQL stores do after `svelte-adapter-uws-extensions` 0.6.0-next.66.',
+		consequence: 'An event that the store refuses still goes out live. A page that is offline at that moment is told on its return that it missed nothing, and keeps old rows until the next change. After a write whose reply was lost, open pages can miss the event as well.',
+		automaticRecovery: 'None. Reported once per process at startup.',
+		nextAction: 'Update `svelte-adapter-uws-extensions` together with `svelte-realtime`. In a buffer of your own, call `sourceGap(platform, topic, { source: \'replay\' })` and refuse older cursors after a lost event, then set `tellsLostEvents: true` on it.'
+	}),
 	'replay.factory.unresolved': Object.freeze({
 		cause: 'The topic function of a replay stream does not show all its topics: they begin with an argument, a variable or a `ctx` value, a helper builds them from `ctx` or an object, or a client subscribed with a value that contains `:` or `/`.',
 		consequence: 'A worker without a subscriber for a topic delivers its events live but can leave them out of the replay buffer. A client that reconnects can miss those events.',

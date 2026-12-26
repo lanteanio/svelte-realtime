@@ -275,7 +275,9 @@ What the pages see when the buffer fails depends on what it could confirm:
 | `indeterminate`, `fanout-failed`, or the buffer rejects with another error | Does not send the event a second time |
 | `degraded`, `retention-failed` | Nothing, the buffer has sent the event or tells the pages |
 
-The buffer of the event does the rest. The Redis and PostgreSQL stores of `svelte-adapter-uws-extensions` send a [gap notice](#external-change-source-gaps) for the topic [as soon as they accept writes again](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/docs/replay-publish-outcomes.md#when-an-event-is-lost), and every open page loads its stream again. A page that was offline loads in full when it returns, because the topic has a new epoch. If the server ends before that, nobody is told. For a buffer of your own, call `sourceGap(platform, topic, { source: 'replay' })` once it can store again.
+The buffer of the event does the rest. The Redis and PostgreSQL stores of `svelte-adapter-uws-extensions` send a [gap notice](#external-change-source-gaps) for the topic [as soon as they accept writes again](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/docs/replay-publish-outcomes.md#when-an-event-is-lost), and every open page loads its stream again. A page that was offline loads in full when it returns, because the topic has a new epoch. If the server ends before that, nobody is told.
+
+This needs `svelte-adapter-uws-extensions` after `0.6.0-next.66`. With an older one the event still goes out live, but a page that was offline is told that it missed nothing. The server then says once at startup [`replay.buffer.silent`](errors.md#diagnostic-replay.buffer.silent). It says the same about a shared buffer of your own. Call `sourceGap(platform, topic, { source: 'replay' })` when that one can store again, let it refuse the cursors from before, and set `tellsLostEvents: true` on it.
 
 An event larger than `maxDataBytes` of the store, 256 KiB by default, is such an event on a healthy database. Raise the limit if your rows are that large, because every page loads the stream again for each one, at most every ten seconds.
 
