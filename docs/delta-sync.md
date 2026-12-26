@@ -279,7 +279,7 @@ The buffer of the event does the rest. The Redis and PostgreSQL stores of `svelt
 
 This needs `svelte-adapter-uws-extensions` after `0.6.0-next.66`. With an older one the event still goes out live, but a page that was offline is told that it missed nothing. The server then says once at startup [`replay.buffer.silent`](errors.md#diagnostic-replay.buffer.silent). It says the same about a shared buffer of your own. Call `sourceGap(platform, topic, { source: 'replay' })` when that one can store again, let it refuse the cursors from before, and set `tellsLostEvents: true` on it.
 
-An event larger than `maxDataBytes` of the store, 256 KiB by default, is such an event on a healthy database. Raise the limit if your rows are that large, because every page loads the stream again for each one, at most every ten seconds.
+An event larger than `maxDataBytes` of the store, 256 KiB by default, is such an event on a healthy database. Raise the limit if your rows are that large, because every page then loads the stream again. A server process asks for that at most once in ten seconds, so with several of them a page can load a few times in that span.
 
 [Effects, aggregates and outbound webhooks](effects.md) do not run again for an event that reached nobody.
 
