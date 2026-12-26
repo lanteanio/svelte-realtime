@@ -12,7 +12,7 @@ import { _pageOf, _projectEvent, REDACT_DROP, UNSEQUENCED } from './publish-help
 import { _setBus } from './bus.js';
 import { CALL_PATH } from './registration.js';
 import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
-import { _afterInit, _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloading, _loadPolicies } from './lazy.js';
+import { _afterInit, _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloading, _startPolicies, _untilInitEnds } from './lazy.js';
 import { isPage } from '../shared/merge.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure, printDevStack } from './runtime-failure.js';
@@ -234,7 +234,8 @@ export function setCronPlatform(platform) {
 	_captureCronPlatform(platform);
 	if (!platform) return;
 	_startTopicBroadcast(platform);
-	return _loadPolicies() ?? undefined;
+	if (_untilInitEnds(_startPolicies)) return;
+	return _startPolicies() ?? undefined;
 }
 
 /** @param {import('svelte-adapter-uws').Platform} platform */

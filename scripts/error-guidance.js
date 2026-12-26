@@ -372,7 +372,7 @@ export const EVENT_GUIDANCE = Object.freeze({
 		cause: 'Clients connected while the application `init` was still waiting, before Realtime `init` enabled strict subscription checks.',
 		consequence: 'The adapter may have accepted subscriptions sent in that interval without the strict check.',
 		automaticRecovery: 'Realtime asks the adapter to reconnect the clients that hold a topic no stream call accounts for. They return under the strict policy. The others stay connected.',
-		nextAction: 'Call `hooks.init(ctx)` before awaiting other setup, or export `open` from the same hook set.'
+		nextAction: 'Call `hooks.init(ctx)` before awaiting other setup, or export `open` from the same hook set. Live files that use what the setup prepares load once all of `init` has ended.'
 	}),
 	'alarm.due.failed': Object.freeze({
 		cause: 'The alarm store threw or rejected while listing due alarms.',
@@ -446,9 +446,9 @@ export const EVENT_GUIDANCE = Object.freeze({
 	'lazy.registration.failed': registryGuidance(REALTIME_ERROR_IDS.LAZY_REGISTRATION),
 	'reactive.chain.stopped': registryGuidance(REALTIME_ERROR_IDS.REACTIVE_CHAIN_STOPPED),
 	'lazy.init.waiting': Object.freeze({
-		cause: 'In a build, a call or a `.load()` has waited 5 seconds for the end of the `init` hook in `src/hooks.ws`. Live files with `piiRedact`, `live.middleware()`, `live.rateLimits()` or `live.admission()` load after it, because they may use what it prepares. `init` is slow, or it awaits a request to its own server, which waits for `init` in turn.',
+		cause: 'A call or a `.load()` has waited 5 seconds for the end of `init` in `src/hooks.ws`. Live files with `transform`, `piiRedact`, `replay`, `live.middleware()`, `live.rateLimits()` or `live.admission()` load after it, because they may use what it prepares. `init` is slow, or it awaits a request to its own server, which waits for `init` in turn. In `vite dev` a call can also wait for `init` in `src/hooks.server`, which SvelteKit runs with the first request.',
 		consequence: 'Calls, streams and pages that use `.load()` get no answer meanwhile.',
-		automaticRecovery: 'They go on when `init` ends, at the latest 30 seconds after the start.',
+		automaticRecovery: 'They go on when `init` ends, at the latest 30 seconds after the start. For `init` in `src/hooks.server` a call waits 5 seconds.',
 		nextAction: 'Do not await a request to the own server in `init`; start it there without `await` instead. Give slow connections in `init` a timeout.'
 	}),
 	'lazy.registration.stalled': Object.freeze({

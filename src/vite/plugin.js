@@ -9,7 +9,7 @@ import { _writeTypeDeclarations } from './codegen-types.js';
 import { _checkHooksFile, _buildTopicsRegistry, _generateRegistry, _resolveFile } from './codegen-registry.js';
 import { _callNames, _generateSsrStubs, _starExportNames } from './codegen-ssr.js';
 import { _findInCode } from './scanner.js';
-import { _holdInit } from './hooks-exports.js';
+import { _hasServerInit, _holdInit } from './hooks-exports.js';
 import { _moduleExports, _liveSource } from './extract-options.js';
 import { _generateServerCalls, _serverVariant, KIT_SERVER, SERVER_VARIANTS } from './codegen-server-calls.js';
 import { _generateClientStubs } from './codegen-client.js';
@@ -685,13 +685,18 @@ export default function svelteRealtime(options) {
 			const inRoot = _respellUnder(rootNorm, clean, '/');
 			if (!inRoot) return guarded;
 			const hooksPath = inRoot.slice(rootNorm.endsWith('/') ? rootNorm.length : rootNorm.length + 1);
-			if (!/^src\/hooks\.ws\.(?:js|ts|mjs)$/.test(hooksPath)) return guarded;
-			if (!isDev) {
-				const held = _holdInit(guarded?.code ?? code, clean);
+			// SvelteKit runs this init with the first request in development. Live
+			// files that use what it prepares wait for it.
+			if (isDev && !testing && /^src\/hooks\.server(?:\/index)?\.(?:js|ts)$/.test(hooksPath)) {
+				const held = _holdInit(guarded?.code ?? code, clean, false, '__holdForServerInit');
 				return held === null ? guarded : { code: held, map: null };
 			}
+			if (!/^src\/hooks\.ws\.(?:js|ts|mjs)$/.test(hooksPath)) return guarded;
+			const held = _holdInit(guarded?.code ?? code, clean, isDev);
+			if (!isDev) return held === null ? guarded : { code: held, map: null };
 			if (code.includes(REGISTRY_PUBLIC_ID)) return guarded;
-			return { code: `import '${REGISTRY_PUBLIC_ID}';\n` + (guarded?.code ?? code), map: null };
+			const expected = !testing && _hasServerInit(root) ? "import { __expectServerInit as $expectServerInit } from 'svelte-realtime/server'; $expectServerInit(); " : '';
+			return { code: `import '${REGISTRY_PUBLIC_ID}'; ` + expected + '\n' + (held ?? guarded?.code ?? code), map: null };
 		},
 
 		config(config, { command, isPreview }) {

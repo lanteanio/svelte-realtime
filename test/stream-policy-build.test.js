@@ -26,7 +26,7 @@ describe('which live modules a build loads at startup', () => {
 	const policies = files => {
 		const code = _generateRegistry(project(files).dir, 'src/live');
 		expect(code).not.toContain('import * as');
-		return Object.fromEntries(Array.from(code.matchAll(/__registerStreamPolicy\(\(\) => import\("[^"]+\/(\w+)\.js"\), (\w+)\);/g), ([, name, required]) => [name, required === 'true']));
+		return Object.fromEntries(Array.from(code.matchAll(/__registerStreamPolicy\(\(\) => import\("[^"]+\/(\w+)\.js"\), (\w+), "src\/live\/\w+\.js"\);/g), ([, name, required]) => [name, required === 'true']));
 	};
 	const SECRET = "live.stream('a', () => [], { piiRedact: true })", REPLAY = "live.stream('b', () => [], { replay: true })", CHANNEL = "live.channel('c')";
 	it.each([
@@ -298,7 +298,7 @@ describe('a built server nobody has called yet', () => {
 			const { platform } = await createTestServer({});
 			platform.replay = replay;
 			const hooks = realtime();
-			const outcome = await Promise.resolve(hooks.init({ platform })).then(() => 'started', error => error.message);
+			const outcome = await Promise.resolve(hooks.init({ platform })).then(() => 'started', error => error.message.split('\\n')[0]);
 			let sent;
 			for (let i = 0; i < 3; i++) {
 				try { publish('fine', 'created', row); sent = true; } catch (error) { sent = error.code; }
@@ -312,7 +312,7 @@ describe('a built server nobody has called yet', () => {
 			expect((stdout + stderr).match(/event=lazy\.registration\.failed/g)).toHaveLength(1);
 			return JSON.parse(stdout.trim().split('\n').at(-1));
 		};
-		expect(await outcome('piiRedact')).toEqual(['Broken module', 'UNAVAILABLE']);
+		expect(await outcome('piiRedact')).toEqual(['[svelte-realtime] src/live/broken.js did not load: Broken module', 'UNAVAILABLE']);
 		expect(await outcome('replay')).toEqual(['started', true]);
 	}, 60000);
 });

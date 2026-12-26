@@ -99,39 +99,71 @@ function exportsRoom(file, name) {
 }
 
 /**
+ * Whether src/hooks.server exports an init that `_holdInit` finds.
+ * @param {string} root
+ */
+export function _hasServerInit(root) {
+	for (const name of ['hooks.server.js', 'hooks.server.ts', 'hooks.server/index.js', 'hooks.server/index.ts']) {
+		const file = resolve(root, 'src', name);
+		let code;
+		try { code = readFileSync(file, 'utf8'); } catch { continue; }
+		return _holdInit(code, file, false, '__holdForServerInit') !== null;
+	}
+	return false;
+}
+
+/**
  * Let the server know when the exported init hook has ended (see __holdForInit
- * in src/server/lazy.js).
+ * and __holdForServerInit in src/server/lazy.js).
  * @param {string} code
  * @param {string} file
- * @returns {string | null} null when the hook is not declared in this file
+ * @param {boolean} [development]
+ * @param {string} [helper]
+ * @returns {string | null} null when the file does not name such an export
  */
-export function _holdInit(code, file) {
+export function _holdInit(code, file, development = false, helper = '__holdForInit') {
 	const body = parseModule(code, file);
-	if (!body || code.includes('__holdForInit')) return null;
+	if (!body || code.includes(helper)) return null;
+	const tail = development ? ', true)' : ')';
 	/** @type {any[]} */
 	const declarations = body.map(statement => (statement.type === 'ExportNamedDeclaration' && statement.declaration) || statement);
-	let local;
+	let local, source;
+	/** @type {any} */
+	let passed;
 	for (const statement of body) {
-		if (statement.type !== 'ExportNamedDeclaration' || statement.source) continue;
+		if (statement.type !== 'ExportNamedDeclaration' || statement.exportKind === 'type') continue;
 		const names = new Set();
 		if (statement.declaration?.type === 'FunctionDeclaration') collectBindings(statement.declaration.id, names);
 		else if (statement.declaration?.type === 'VariableDeclaration') for (const { id } of statement.declaration.declarations) collectBindings(id, names);
 		if (names.has('init')) local = 'init';
 		for (const specifier of statement.specifiers) {
-			if (specifier.type === 'ExportSpecifier' && (specifier.exported.type === 'Identifier' ? specifier.exported.name : specifier.exported.value) === 'init') local = specifier.local.name;
+			if (specifier.type === 'ExportSpecifier' && (specifier.exported.type === 'Identifier' ? specifier.exported.name : specifier.exported.value) === 'init') {
+				passed = specifier;
+				source = statement.source;
+				local = specifier.local.name ?? specifier.local.value;
+			}
 		}
 	}
 	if (local === undefined) return null;
-	const head = "import { __holdForInit as $holdForInit } from 'svelte-realtime/server'; ";
+	const head = `import { ${helper} as $holdForInit } from 'svelte-realtime/server'; `;
+	if (source || body.some(statement => statement.type === 'ImportDeclaration' && statement.specifiers.some(({ local: { name } }) => name === local))) {
+		// The hook of another file. Its export goes, and the wrapped one takes the name.
+		const rest = code.slice(passed.end);
+		const comma = /^\s*,/.exec(rest)?.[0] ?? '';
+		const kept = code.slice(0, passed.start) + comma.replace(',', ' ') + rest.slice(comma.length);
+		const hook = source ? '$init' : local;
+		return head + (source ? `import { ${/^[\w$]+$/.test(local) ? local : JSON.stringify(local)} as $init } from ${JSON.stringify(source.value)}; ` : '') + kept +
+			`\nconst $heldInit = $holdForInit(${hook}${tail};\nexport { $heldInit as init };\n`;
+	}
 	for (const declaration of declarations) {
-		if (declaration.type === 'FunctionDeclaration' && declaration.id?.name === local) return head + code + `\n${local} = $holdForInit(${local});\n`;
+		if (declaration.type === 'FunctionDeclaration' && declaration.id?.name === local) return head + code + `\n${local} = $holdForInit(${local}${tail};\n`;
 		if (declaration.type !== 'VariableDeclaration') continue;
 		for (const { id, init } of declaration.declarations) {
 			const found = id.type === 'Identifier' ? id.name === local
 				: id.type === 'ObjectPattern' && id.properties.some((/** @type {any} */ property) => property.type === 'ObjectProperty' && !property.computed && property.key.name === 'init'
 					&& (property.value.type === 'AssignmentPattern' ? property.value.left : property.value).name === local);
 			// The wrapped text stays on its lines, so the source map stays right.
-			if (found && init) return head + code.slice(0, init.start) + '$holdForInit((' + code.slice(init.start, init.end) + '))' + code.slice(init.end);
+			if (found && init) return head + code.slice(0, init.start) + '$holdForInit((' + code.slice(init.start, init.end) + ')' + tail + code.slice(init.end);
 		}
 	}
 	return null;

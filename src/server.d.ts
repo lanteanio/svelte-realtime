@@ -7109,16 +7109,30 @@ export function __registerSetup(path: string, loader: Function, middleware: bool
 /**
  * Wrap the exported `init` hook, or an object that has it, so that live modules
  * which load before the first call wait for its end. Called by the
- * Vite-transformed `src/hooks.ws` file of a build.
+ * Vite-transformed `src/hooks.ws` file.
  * @internal
  */
-export function __holdForInit<T>(hook: T): T;
+export function __holdForInit<T>(hook: T, development?: boolean): T;
+
+/**
+ * Let live modules wait for SvelteKit's own `init` in development, where it runs
+ * with the first request. Called by the Vite-transformed `src/hooks.server` file.
+ * @internal
+ */
+export function __holdForServerInit<T>(hook: T): T;
+
+/**
+ * Say that `src/hooks.server` has an `init`. Called by the Vite-transformed
+ * `src/hooks.ws` file in development.
+ * @internal
+ */
+export function __expectServerInit(): void;
 
 /**
  * Load a live module at startup because it declares stream policies. Called by the Vite-generated registry module.
  * @internal
  */
-export function __registerStreamPolicy(loader: () => unknown, required: boolean): void;
+export function __registerStreamPolicy(loader: () => unknown, required: boolean, file?: string, modulePath?: string): void;
 
 /**
  * Activate derived stream listeners after platform is available.

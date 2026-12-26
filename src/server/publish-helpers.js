@@ -18,6 +18,7 @@ import { createTopicReservations, topicFamily } from './topic-reservations.js';
 import { _report } from './reporter.js';
 import { _hasRedactingOwners, _ownerCovers, _ownerRedaction } from './topic-owners.js';
 import { _observeWrapperPublish } from './replay-outcome.js';
+import { heldPublishes, _holdPublish } from './held-publishes.js';
 
 /** Framework frames do not use an adapter worker's local sequence counter. */
 export const UNSEQUENCED = Object.freeze({ seq: false });
@@ -291,12 +292,24 @@ function _hasPolicy(topic) {
 }
 
 /**
+ * A database row whose policies are not known yet. The bridge hands it on to
+ * the platform, which keeps it until they are.
+ */
+export class HeldRow {
+	/** @param {any} row */
+	constructor(row) { this.row = row; }
+	/** Only a bus that relays before the platform publishes gets here. */
+	toJSON() { throw _policiesMissing(); }
+}
+
+/**
  * The row a NOTIFY bridge is about to publish or deliver, or null. If the
  * bridge does not tell the event, a page is told from a row that has columns
  * of these names by its members: a page has rows and controls, nothing else.
  * @param {string} topic @param {any} row @param {string} [event]
  */
 export function _projectNotify(topic, row, event) {
+	if (heldPublishes !== null) return { data: new HeldRow(row) };
 	if (event === undefined) event = isPage(row) && _isArray(row.data) && Object.keys(row).every(key => key === 'data' || key === 'hasMore' || key === 'cursor') ? 'refreshed' : '';
 	const data = _projectEvent(topic, event, row);
 	if (data === REDACT_DROP) return null;
@@ -541,6 +554,7 @@ export function _projectBusWrapper(platform) {
 const _projectingTopic = (scope) => _withEntry((/** @type {string} */ name) => {
 	const target = scope(name), scoped = Object.create(target);
 	const send = (/** @type {string} */ event, /** @type {any} */ data, /** @type {(wire: any) => any} */ pass) => {
+		if (heldPublishes !== null && _carriesRow(name, event, data)) return _wait(name, data, copy => send(event, copy, pass));
 		const wire = _projectDirect(name, event, data);
 		if (wire === REDACT_DROP) return false;
 		return _handOver([{ topic: name, event, data: wire }], () => pass(wire));
@@ -561,6 +575,9 @@ export function _projecting(send, last = false) {
 	const { name } = send;
 	const publish = { [name]: (/** @type {string} */ topic, /** @type {string} */ event, /** @type {any} */ data, /** @type {any} */ options) => {
 		if (_hasTransforms() || _hasRedactors()) {
+			if (heldPublishes !== null && _carriesRow(topic, event, data)) {
+				return _wait(topic, data instanceof HeldRow ? data.row : data, copy => publish(topic, event, copy, options));
+			}
 			const wire = _projectDirect(topic, event, data);
 			if (wire === REDACT_DROP) return false;
 			if (last && _open !== null) return _apart(() => send(topic, event, wire, options));
@@ -579,7 +596,9 @@ export function _projecting(send, last = false) {
 export function _projectingBatch(send, last = false, receives = false) {
 	const { name } = send;
 	const publish = { [name]: (/** @type {any} */ messages, /** @type {any} */ options) => {
-		const list = receives && _isReceivedBatch(messages) ? messages : _projectDirectBatch(messages);
+		const received = receives && _isReceivedBatch(messages);
+		if (heldPublishes !== null && !received && _carriesRows(messages)) return _wait(messages[0]?.topic, messages, copy => publish(copy, options));
+		const list = received ? messages : _projectDirectBatch(messages);
 		return last && _open !== null ? _apart(() => send(list, options)) : send(list, options);
 	} }[name];
 	return _withEntry(publish, send);
@@ -595,6 +614,10 @@ export function _projectingList(send, last = false) {
 		(last && _open !== null ? _apart(() => send(list, options)) : send(list, options));
 	const { name } = send;
 	const publish = { [name]: (/** @type {any} */ messages, /** @type {any} */ options) => {
+		if (heldPublishes !== null && _carriesRows(messages)) {
+			_wait(messages[0]?.topic, messages, copy => publish(copy, options));
+			return messages.map(() => true);
+		}
 		/** @type {number[]} */
 		const kept = [];
 		const list = _projectDirectBatch(messages, kept);
@@ -716,25 +739,43 @@ let heldTransforms = null;
 let hasProjectionDeclarations = false;
 /** Starts loading the modules that declare stream policies, while any is missing. @type {(() => void) | null} */
 let missingPolicies = null;
+let isPolicyBroken = false;
 
-/** @param {(() => void) | null} load */
-export function _holdForPolicies(load) {
+/** @param {(() => void) | null} load @param {boolean} [isBroken] - one has failed */
+export function _holdForPolicies(load, isBroken = false) {
 	missingPolicies = load;
+	isPolicyBroken = isBroken;
 	_refreshProjectionCache();
+}
+
+/** @param {any} messages */
+const _carriesRows = (messages) => _isArray(messages) && messages.some((entry) => entry != null && _carriesRow(entry.topic, entry.event, entry.data));
+
+/** Hold a publish, and load what it waits for if nothing else does. @type {typeof _holdPublish} */
+export function _wait(topic, data, send) {
+	_holdPublish(topic, data, send);
+	missingPolicies?.();
+	return true;
 }
 
 /** Without every policy, nobody can tell whether a name needs a redactor or a transform. */
 function _assertPoliciesLoaded() {
 	if (missingPolicies === null) return;
 	missingPolicies();
-	throw new LiveError('UNAVAILABLE', 'The live modules that declare stream policies are not loaded yet. Await realtime().init(ctx), or setCronPlatform(platform) without realtime(), before publishing.');
+	throw _policiesMissing();
+}
+
+function _policiesMissing() {
+	return new LiveError('UNAVAILABLE', isPolicyBroken
+		? 'A live module that may redact or transform did not load, so nothing can be published. The server log names it.'
+		: 'The live modules that declare stream policies are not loaded yet. Await realtime().init(ctx), or setCronPlatform(platform) without realtime(), before publishing.');
 }
 
 // Recompute on declaration changes so ordinary publishing needs only the
 // active map and this flag, including while a dev reload is pending.
 export function _refreshProjectionCache() {
 	_transformMatches.clear();
-	hasProjectionDeclarations = !!(_declaredTransform.size || _declaredTransformPatterns.size || heldTransforms || missingPolicies);
+	hasProjectionDeclarations = !!(_declaredTransform.size || _declaredTransformPatterns.size || heldTransforms || missingPolicies || heldPublishes);
 }
 
 export function _holdTransforms(snapshot) {
@@ -1097,6 +1138,7 @@ export function _flushDeferredPublishes() {
 export function _throttlePublish(platform, topic, event, data, ms, before) {
 	_assertPublishNames(topic, event);
 	_assertDelay('publishThrottled', ms);
+	if (heldPublishes !== null) return void _wait(topic, data, copy => _throttlePublish(platform, topic, event, copy, ms, before));
 	_assertPoliciesLoaded();
 	const key = _deferredKey(topic, event, data);
 	// Uniform PII redaction: redact ONCE here (after the dedup key is taken from
@@ -1166,6 +1208,7 @@ function _sendAndWait(entry) {
 export function _debouncePublish(platform, topic, event, data, ms, before) {
 	_assertPublishNames(topic, event);
 	_assertDelay('publishDebounced', ms);
+	if (heldPublishes !== null) return void _wait(topic, data, copy => _debouncePublish(platform, topic, event, copy, ms, before));
 	_assertPoliciesLoaded();
 	const key = _deferredKey(topic, event, data);
 	// Uniform PII redaction (see _throttlePublish): redact once, fail-closed.

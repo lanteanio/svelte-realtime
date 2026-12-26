@@ -102,7 +102,22 @@ A helper that checks its arguments or chooses between names shows no form. Realt
 
 One new name can take about 130 calls of each such helper. Realtime keeps the answers for up to 30,000 names. Keep topic functions free of side effects; publishing inside one fails while Realtime asks it. Set a captured variable, as in `region + ':' + id`, before the first publish.
 
-A build loads every module with a stream policy inside `realtime().init`. Until it resolves, publishing throws `UNAVAILABLE`. Await `hooks.init(ctx)`, or [`setCronPlatform(platform)`](cron.md#wiring-the-platform) without `realtime()`, before your own setup publishes. Prepare what such a module uses outside of its functions, such as a database client, before you call it: the module runs there. The server already answers HTTP requests while it starts, so send it traffic only once its readiness check passes. `live.webhook()` handlers wait by themselves. After 10 seconds the server names the modules it still waits for, and goes on without those that neither redact nor transform. If you register streams by hand, import their modules before the first publish.
+### When modules with a policy load
+
+The server loads every module with a stream policy when it starts, once all of your `init` in `src/hooks.ws` has ended. So such a module can use at its top what your own setup prepares, for example a database client. Prepare it in `init` of `src/hooks.server` or of `src/hooks.ws`; there it may come before, beside or after `hooks.init(ctx)`:
+
+```js
+export async function init(ctx) {
+  await hooks.init(ctx);
+  await connectDatabase();
+}
+```
+
+What the server publishes meanwhile waits and then goes out in the same order, with every policy applied: up to 10,000 publishes or 64 MB, and past that `UNAVAILABLE`. Calls and `live.webhook()` handlers wait too, for at most 30 seconds from the start. HTTP requests are answered already, so send the server traffic only once its readiness check passes. A module that cannot load and may redact or transform fails the start, and the error names the file. After 10 seconds the server names the modules it still waits for, and goes on without those that neither redact nor transform.
+
+Export `init` from `src/hooks.ws` by name, also as `export { init } from './boot.js'`. The server cannot tell when an `init` ends that arrives through `export * from` or from a hooks file at another path. The modules then load inside `hooks.init(ctx)`, or `setCronPlatform(platform)` without `realtime()`: prepare what they use before you call it, and await it before you publish. If you register streams by hand, import their modules before the first publish.
+
+In `vite dev`, SvelteKit runs `init` of `src/hooks.server` with the first request. A call from a page that was still open waits for that, for at most 5 seconds. A module that fails to load does not stop the development server: publishing throws `UNAVAILABLE` until you save the repaired file.
 
 **Warning at declaration.** A name that starts with a variable, such as `id + ':' + kind` or `ctx.user.org + ':' + room`, could be any topic. Development builds warn, because only names a local subscriber has resolved are redacted. Earlier publishes are raw, even on one worker. Put a literal namespace in front, or declare a [shared namespace policy](delta-sync.md#shared-policies-for-high-cardinality-topics). Use [tenant scoping](multi-tenancy.md) to keep a trusted tenant separate. A client-supplied tenant argument can be spoofed.
 

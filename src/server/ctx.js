@@ -10,7 +10,8 @@ import { _canRelayCoalesced, _getBus } from './bus.js';
 import { _IS_DEV } from './env.js';
 import { _ctxHelpersCache, _topicVolatile, _topicInvalidationWatch, _watchedTopics, _lazyWatchers, _topicCoalesce, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish } from './replay-routing.js';
-import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _transformRow, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED, _hasRedactors, _sendProjected, _sendProjectedBatch, _sendProjectedBatched, _projectEvent, _isPageEvent, _pageOf, _noteTopicPublish, _watchesSilence } from './publish-helpers.js';
+import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _transformRow, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED, _hasRedactors, _sendProjected, _sendProjectedBatch, _sendProjectedBatched, _projectEvent, _isPageEvent, _pageOf, _noteTopicPublish, _watchesSilence, _wait } from './publish-helpers.js';
+import { heldPublishes } from './held-publishes.js';
 import { WRAPPED_FOR_REPLAY, _observeWrapperPublish } from './replay-outcome.js';
 import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendRemaining } from './publish-guard.js';
 import { _reactiveHops, _runAtHop, _wireCopy, mayBeWatched } from './reactive-hops.js';
@@ -419,6 +420,10 @@ export function _publishApplicationEvent(platform, topic, event, data, options, 
  * @param {any} [options]
  */
 export function _publishTransformedAndRedacted(platform, topic, event, data, options) {
+	if (heldPublishes !== null) {
+		_assertPublishNames(topic, event);
+		return _wait(topic, data, copy => _publishTransformedAndRedacted(platform, topic, event, copy, options));
+	}
 	const wire = _projectEvent(topic, event, data, false);
 	if (wire === REDACT_DROP) return false;
 	return _publishApplicationEvent(platform, topic, event, wire, options);
@@ -749,7 +754,9 @@ export function _getCtxHelpers(platform) {
 			_noteTopicPublish(topic);
 			let c;
 			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (_hasNativeRelay || _getBus() ? _resolveCoalesce(topic) : null));
-			const t = _hasTransforms() ? _resolveTransform(topic) : null;
+			const transforms = _hasTransforms();
+			if (transforms && heldPublishes !== null) return _wait(topic, data, copy => publish(topic, event, copy, options, sender));
+			const t = transforms ? _resolveTransform(topic) : null;
 			const r = t?.redact ? t : _hasRedactors() ? _resolveRedactor(topic) : null;
 			if (noCoalesce && !t && !r) {
 				const res = _plainPublish(sender, topic, event, data, finalOptions, first);
@@ -771,7 +778,9 @@ export function _getCtxHelpers(platform) {
 			_noteTopicPublish(topic);
 			let c;
 			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (_hasNativeRelay || _getBus() ? _resolveCoalesce(topic) : null));
-			const t = _hasTransforms() ? _resolveTransform(topic, logical) : null;
+			const transforms = _hasTransforms();
+			if (transforms && heldPublishes !== null) return _wait(topic, data, copy => publishScoped(topic, event, copy, options, logical, sender));
+			const t = transforms ? _resolveTransform(topic, logical) : null;
 			const r = t?.redact ? t : _hasRedactors() ? _resolveRedactor(topic) : null;
 			if (noCoalesce && !t && !r) {
 				const res = _plainPublishScoped(sender, topic, event, data, finalOptions, logical);
@@ -870,6 +879,9 @@ export function _getCtxHelpers(platform) {
 				entries[i] = coalesceKey !== undefined
 					? (opts !== undefined ? { topic: wireTopic, event, data, coalesceKey, options: opts } : { topic: wireTopic, event, data, coalesceKey })
 					: (opts !== undefined ? { topic: wireTopic, event, data, options: opts } : { topic: wireTopic, event, data });
+			}
+			if (hasFeatures && heldPublishes !== null) {
+				return void _wait(entries[0].topic, raw, copy => _dispatchBatch(copy, tenantId, surface, useWireBatch, batchOptions));
 			}
 			// Flush any prior microtask-queued ctx.publish calls only after the
 			// entire batch passes validation so a rejected batch has zero side effects.

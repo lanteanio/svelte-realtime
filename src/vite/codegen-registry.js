@@ -271,9 +271,8 @@ function policyPlan(source, scan, development) {
 	const unknown = { load: 'dynamic', required: true };
 	const initializers = _exportInitializers(source);
 	// HMR loads the edited file separately and restores the previous
-	// handlers on failure. Importing a broken save at registry top level
-	// would also break hooks.ws for every new connection. Keep the eager
-	// fallback for builds.
+	// handlers on failure. A save that cannot be read must not stop every
+	// other file from publishing. A build needs all of them.
 	if (!initializers) return development ? null : unknown;
 	for (const [name, init] of initializers) {
 		if (!names.delete(name)) continue;
@@ -409,32 +408,26 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 	});
 	_forgetParsed();
 	const dynamic = modules.some(mod => mod.plan?.load === 'dynamic');
-	const imports = [];
 	for (const { filePath, rel, scan, source, plan } of modules) {
 		const normalizedPath = filePath.split(sep).join(posix.sep);
 		const _importPath = JSON.stringify(normalizedPath);
 		const policy = plan !== null && (dynamic || plan.load !== 'owner');
-		// Development evaluates the module with the registry. A build loads it in
-		// realtime().init, after the server init of the app.
-		const eager = policy && development ? '__streamModule' + imports.length : null;
-		if (eager) imports.push(`const ${eager} = __present(${_importPath}) ? await import(${_importPath}) : null;`);
-		else if (policy) {
-			hooks.add('__registerStreamPolicy');
-			lines.push(`__registerStreamPolicy(() => import(${_importPath}), ${plan.required});`);
-		}
 		/** @param {string} name */
-		const _lazy = (name) => eager ? `__L(() => ${eager}.${name})` : `__L(() => import(${_importPath}).then(m => m.${name}))`;
-		/** @param {string} name */
-		const _handler = (name) => eager ? `${eager}.${name}` : _lazy(name);
+		const _lazy = (name) => `__L(() => import(${_importPath}).then(m => m.${name}))`;
 		// A cached development registry can run before Vite clears its SSR
 		// graph, after an unlink has already completed. Omit only absent files;
 		// a present module whose import fails must still fail as a load error.
 		if (development) lines.push(`if (__present(${_importPath})) {`);
+		// It loads once init of the app has ended, because it may use what init prepares.
+		if (policy) {
+			hooks.add('__registerStreamPolicy');
+			lines.push(`__registerStreamPolicy(() => import(${_importPath}), ${plan.required}, ${JSON.stringify(`${dir}/${relative(liveDir, filePath).replace(/\\/g, '/')}`)}${development ? ', ' + JSON.stringify(rel) : ''});`);
+		}
 
 		// What such a file sets up counts for every call, so it loads before the
 		// first one. If a file with middleware fails to load, calls are refused.
 		// A mention in a comment only loads the file earlier.
-		const setup = eager ? [] : _findInCode(SETUP_CALL_RE, source);
+		const setup = _findInCode(SETUP_CALL_RE, source);
 		if (setup.length > 0) {
 			const middleware = setup.some(({ text, code }) => code && /\bmiddleware\b/.test(text));
 			register('__registerSetup', rel, `__L(() => import(${_importPath}).then(() => null)), ${middleware}`);
@@ -453,7 +446,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 				if (!/^\w+$/.test(name)) continue;
 				if (registered.has(name)) continue;
 				registered.add(name);
-				register('__register', rel + '/' + name, _handler(name));
+				register('__register', rel + '/' + name, _lazy(name));
 			}
 		}
 
@@ -462,7 +455,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		while ((match = STREAM_EXPORT_RE.exec(scan)) !== null) {
 			const name = match[1];
 			if (!/^\w+$/.test(name)) continue;
-			register('__register', rel + '/' + name, _handler(name));
+			register('__register', rel + '/' + name, _lazy(name));
 
 			// Check for duplicate stream topics
 			const topicPattern = new RegExp(
@@ -650,7 +643,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 			if (!/^\w+$/.test(name)) continue;
 			if (!registered.has(name)) {
 				registered.add(name);
-				register('__register', rel + '/' + name, _handler(name));
+				register('__register', rel + '/' + name, _lazy(name));
 			}
 			const channelTopicPattern = new RegExp(
 				`export\\s+const\\s+${name}\\s*=\\s*live\\.channel\\s*\\(\\s*['"\`]([^'"\`]+)['"\`]`
@@ -727,8 +720,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		// without it. A build leaves out modules nobody can call.
 		if (development || lines.slice(firstLine).some(line => /^__register(?:RoomActions)?\(/.test(line))) {
 			hooks.add('__registerGuard');
-			const load = eager ? `() => __G(${eager})` : `() => import(${_importPath}).then(__G)`;
-			lines.splice(firstLine, 0, `__registerGuard(${JSON.stringify(rel)}, __L(${load}));`);
+			lines.splice(firstLine, 0, `__registerGuard(${JSON.stringify(rel)}, __L(() => import(${_importPath}).then(__G)));`);
 		}
 		if (development) lines.push('}');
 	}
@@ -741,7 +733,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		if (hooks.has('__registerGuard')) header.push("const __G = module => '_guard' in module ? (typeof module._guard === 'function' ? module._guard : null) : undefined;");
 		header.push('');
 	}
-	if (!development) return [...header, ...imports, ...lines].join('\n') + '\n';
+	if (!development) return [...header, ...lines].join('\n') + '\n';
 
 	// A runnable SSR environment clears every evaluated module on a route
 	// reload, even when the registry is not an affected entry point. Rebind
@@ -751,7 +743,6 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		"import { _prepareHmr, _restoreHmr } from 'svelte-realtime/server';",
 		...header,
 		"const __present = file => { try { __statSync(file); return true; } catch (error) { if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return false; throw error; } };",
-		...imports,
 		'const __registerAll = () => {', ...lines, '};',
 		'__registerAll();',
 		"if (import.meta.hot) import.meta.hot.on('vite:beforeFullReload', () => { const previous = _prepareHmr(); try { __registerAll(); } catch (error) { _restoreHmr(previous); throw error; } });"

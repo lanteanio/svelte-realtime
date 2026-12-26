@@ -152,7 +152,7 @@ export function _publishRefusal(err, topic, event, data) {
 
 /**
  * Report a publish that failed after its call had returned.
- * @param {'microtask' | 'throttle' | 'debounce' | 'batch' | 'onCommit'} lane
+ * @param {'microtask' | 'throttle' | 'debounce' | 'batch' | 'onCommit' | 'startup'} lane
  * @param {unknown} topic
  * @param {unknown} error
  * @param {number} [failed] events of the same step that failed

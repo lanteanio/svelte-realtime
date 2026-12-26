@@ -191,7 +191,7 @@ the connection already holds.
 
 ## Arm strict mode before accepting connections
 
-Export `init` from `realtime()` or a room's `.hooks`. Startup fails when the adapter cannot confirm strict support. A worker can already accept connections while a custom `init` awaits setup. Call `await hooks.init(ctx)` before any other await, or export `open` from the same hook set.
+Export `init` from `realtime()` or a room's `.hooks`. Startup fails when the adapter cannot confirm strict support. A worker can already accept connections while a custom `init` awaits setup. Call `await hooks.init(ctx)` before any other await, or export `open` from the same hook set. Your own setup may follow it: [live files with a stream policy](redaction.md#when-modules-with-a-policy-load) wait for the end of your `init`.
 
 If `init` runs with clients already connected and neither `init`, `open`, nor `subscribe` had enabled strict mode yet, Realtime reports `wire-subscribe.late-init` once for that worker. It also asks the adapter to reconnect the clients that hold a topic no stream call accounts for. Supported adapters send a reconnect notice and close the connections with code `1001`. Clients can then reconnect under the new policy. A topic your own code granted with `platform.subscribe` counts as unaccounted, because the adapter does not record who made a subscription. Clients without any such topic stay connected.
 

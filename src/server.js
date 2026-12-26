@@ -117,8 +117,8 @@ import { _validateLaneTimeout } from './server/work-lane.js';
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtCurrentConfigs, _saveDocsOnShutdown, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothDropForReload, _smoothRestoreForReload, _smoothLiteralTopics, installSmooth } from './server/smooth.js';
 import { _reportEarlyLost } from './server/early-events.js';
-import { _queueLazy, _queuePolicy, _loadPolicies, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload as _beginReload, _isHmrReloading, _loadForEvents, _waitForHmrReload, __holdForInit } from './server/lazy.js';
-export { __holdForInit };
+import { _queueLazy, _queuePolicy, _startPolicies, _startReloadedPolicies, _untilInitEnds, _whenPoliciesLoaded, _snapshotPolicies, _resetPolicies, _loadPolicies, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload as _beginReload, _isHmrReloading, _loadForEvents, _waitForHmrReload, __holdForInit, __holdForServerInit, __expectServerInit } from './server/lazy.js';
+export { __holdForInit, __holdForServerInit, __expectServerInit };
 export { _isHmrReloading };
 export function _beginHmrReload(timeoutMs) {
 	const finish = _beginReload(timeoutMs);
@@ -6047,7 +6047,8 @@ export function _activateDerived(platform) {
 	_captureAggregateCoordinator(platform, true);
 	_assertAggregateGenerationConfiguration();
 	_assertPrivacySecretConfigured();
-	_loadPolicies();
+	const load = () => { _startPolicies(); };
+	if (!_untilInitEnds(load)) load();
 }
 
 // Re-run each config assertion independently once the lazy queue has drained,
@@ -6089,7 +6090,7 @@ function _assertPrivacySecretConfigured() {
 	);
 }
 
-installLazy({ registerCron: __registerCron, register: __register, registerDerived: __registerDerived, registerEffect: __registerEffect, registerWebhookOut: __registerWebhookOut, registerAggregate: __registerAggregate, deliverEarly: _deliverEarly, refuseCalls: _refuseCalls });
+installLazy({ registerCron: __registerCron, register: __register, registerDerived: __registerDerived, registerEffect: __registerEffect, registerWebhookOut: __registerWebhookOut, registerAggregate: __registerAggregate, deliverEarly: _deliverEarly, refuseCalls: _refuseCalls, ensureWrap: _ensureWrap });
 
 /**
  * Register room actions lazily. Called by the Vite-generated registry module
@@ -6117,9 +6118,20 @@ export function __registerSetup(path, loader, middleware) {
  * the Vite-generated registry module.
  * @param {() => unknown} loader
  * @param {boolean} required - whether the module may redact or project
+ * @param {string} [file] - for messages
+ * @param {string} [modulePath] - in development, where it loads on demand and an edit can repair it
  */
-export function __registerStreamPolicy(loader, required) {
-	_queuePolicy(loader, required);
+export function __registerStreamPolicy(loader, required, file, modulePath) {
+	_queuePolicy(modulePath === undefined ? loader : async () => {
+		await loader();
+		// After a reload the module can come from Vite's cache. It does not run
+		// again then, so its streams have to declare their policies here.
+		const prefix = modulePath + '/';
+		for (const [path, entry] of registry) {
+			// admin/users/list belongs to admin/users, not to admin.
+			if (/** @type {any} */ (entry).__lazy && path.startsWith(prefix) && /^\w+(?:\/__|$)/.test(path.slice(prefix.length))) await _resolveRegistryEntry(path, true);
+		}
+	}, required, file, modulePath !== undefined);
 }
 
 let _hmrGeneration = 0;
@@ -6134,6 +6146,7 @@ export function _prepareHmr() {
 	state.registrationRevision++;
 	const snap = {
 		lazyQueue: _snapshotLazyQueue(),
+		policies: _snapshotPolicies(),
 		refusesCalls: _globalMiddleware[0] === _refuseEveryCall,
 		hasDynamicDerived: _hasDynamicDerived,
 		generation: ++_hmrGeneration,
@@ -6197,6 +6210,7 @@ export function _prepareHmr() {
 
 	// Clear lazy queue and reset lazy init state
 	_lazyQueue.length = 0;
+	_resetPolicies();
 	_resetLazy(_openDerived.size > 0);
 	// A reload can fix a module that failed before, so its next failure reports.
 	_clearLoadFailureReports();
@@ -6263,6 +6277,8 @@ export async function _rehydrateHmrStreams(snap) {
 			await _resolveRegistryEntry(path, true);
 		}
 	}
+	// Every policy was known before the edit. One that is lost now restores it.
+	if (snap.policies?.length === 0) await _startReloadedPolicies();
 }
 
 /**
@@ -6276,6 +6292,7 @@ export function _restoreHmr(snap) {
 	if (snap.generation !== undefined && snap.generation !== _hmrGeneration) return;
 	_prepareHmr();
 	for (const entry of snap.lazyQueue || []) _queueLazy(entry);
+	for (const { load, required, name } of snap.policies || []) _queuePolicy(load, required, name, true);
 	if (snap.refusesCalls) _refuseCalls();
 	_hasDynamicDerived = snap.hasDynamicDerived || false;
 	_declaredCoalesce.clear();
@@ -7108,19 +7125,25 @@ export function realtime(config) {
 				_activateDerived(ctx.platform);
 				_activateLifecyclePlatform(ctx.platform, lifecycleGen);
 				activateRevocation();
-				const policies = _loadPolicies(), revoked = _resumeRevocationChannels(ctx.platform);
-				const ready = policies ? Promise.all([policies, revoked]) : revoked;
+				const revoked = _resumeRevocationChannels(ctx.platform);
 				const failed = (error) => {
 					if (deliveryPolicy !== null) abandonDeliveryAuthorization(ctx.platform);
 					throw error;
 				};
 				const activate = () => {
-					try { _inspectReplayOwners(ctx.platform); } catch (error) { failed(error); }
+					try { _whenPoliciesLoaded(() => _inspectReplayOwners(ctx.platform)); } catch (error) { failed(error); }
 					return typeof bus?.activate === 'function' ? startSubscriber(ctx.platform) : undefined;
 				};
-				const started = ready ? ready.then(activate, failed) : activate();
-				if (started) return started.then(() => _startTopicBroadcast(ctx.platform));
-				_startTopicBroadcast(ctx.platform);
+				const start = () => {
+					const policies = _startPolicies();
+					const ready = policies ? Promise.all([policies, revoked]) : revoked;
+					const started = ready ? ready.then(activate, failed) : activate();
+					if (started) return started.then(() => _startTopicBroadcast(ctx.platform));
+					_startTopicBroadcast(ctx.platform);
+				};
+				// The live files with stream policies may use at their top what the
+				// app's own init still prepares, after this call or beside it.
+				return _untilInitEnds(start) ? revoked : start();
 			} catch (error) {
 				if (deliveryPolicy !== null) abandonDeliveryAuthorization(ctx.platform);
 				throw error;

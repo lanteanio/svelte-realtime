@@ -21,7 +21,8 @@ import { _createLane, _laneSubmit, _workRound, _isAwaited, _needsFrame, _unframe
 import { _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
 import { LiveError } from './live-error.js';
 import { _resolveTenant, _resolveSurfaceTopic, _isTenancyEnabled } from './tenant.js';
-import { _pageOf, _projectAndRedactOrDrop, _projectEvent, REDACT_DROP, _platformPublish, _platformTopics, _noteTopicPublish, _projecting, _projectingBatch, _projectingList, _projectNotify, _noteDelivered, UNSEQUENCED, _watchesSilence } from './publish-helpers.js';
+import { _pageOf, _projectAndRedactOrDrop, _projectEvent, REDACT_DROP, _platformPublish, _platformTopics, _noteTopicPublish, _projecting, _projectingBatch, _projectingList, _projectNotify, _noteDelivered, UNSEQUENCED, _watchesSilence, _wait, HeldRow } from './publish-helpers.js';
+import { heldPublishes } from './held-publishes.js';
 import { _maybeReplayPublish } from './replay-routing.js';
 import { _gateAggregate, _cohortAdd } from './differential-privacy.js';
 import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advanceAggregateGeneration, _advanceLocalAggregateGeneration, _captureAggregateCoordinator, _missingAggregateGenerationStore } from './aggregate-generation.js';
@@ -1511,6 +1512,10 @@ function _wrapPlatformPublish(platform) {
 	// replacing it here holds whichever of bus activation and this wrap ran first.
 	if (originalDeliverReceived) {
 		/** @type {any} */ (platform).deliverReceived = function derivedDeliverReceived(topic, event, data, opts) {
+			if (heldPublishes !== null && data instanceof HeldRow) return _wait(topic, data.row, row => {
+				const wire = _projectEvent(topic, event, row);
+				return wire !== REDACT_DROP && derivedDeliverReceived(topic, event, wire, opts);
+			});
 			if (event === SOURCE_GAP_EVENT && mayBeWatched(topic)) opts = captureGap(topic, data, opts);
 			_noteTopicPublish(topic);
 			_noteDelivered();

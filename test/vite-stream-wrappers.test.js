@@ -366,7 +366,7 @@ describe('codegen for wrapped streams', () => {
 		setup({ 'factory.ts': header + decl + '\n' });
 		const plugin = createPlugin();
 		const registry = code(plugin.load('\0live:__registry', { ssr: true }));
-		expect(registry).toMatch(/__registerStreamPolicy\(\(\) => import\("[^"]+\/factory\.ts"\), true\);/);
+		expect(registry).toMatch(/__registerStreamPolicy\(\(\) => import\("[^"]+\/factory\.ts"\), true, "src\/live\/factory\.ts"\);/);
 		expect(registry).not.toContain('import * as');
 	});
 

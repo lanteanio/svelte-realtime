@@ -31,7 +31,7 @@ export const count = live.public(async () => rows().length);
 	'src/routes/+page.server.js': "import { plain } from '$live/other';\nexport const load = async ({ platform }) => ({ rows: await plain.load(platform) });\n",
 	'src/routes/+page.svelte': '<script>let { data } = $props();</script>{data.rows.length} rows'
 };
-// This one has no stream policy. A file with one runs inside realtime().init.
+// This one has no stream policy, and waits for the end of init all the same.
 const LIMITS = `import { live } from 'svelte-realtime/server';
 const rows = globalThis.db.rows;
 live.rateLimits({ default: { points: 100, window: 1000 } });
@@ -125,14 +125,18 @@ it.each([
 	['export const { open, init, ...rest } = realtime();', 'export const { open, init, ...rest } = $holdForInit((realtime()));'],
 	['const { init: start } = realtime();\nexport { start as init };', 'const { init: start } = $holdForInit((realtime()));'],
 	['function boot() {}\nexport { boot as init };', '\nboot = $holdForInit(boot);\n'],
-	["export { init } from './boot.js';", null],
-	["import { init } from './boot.js';\nexport { init };", null],
+	["export { open, init, close } from './boot.js';", "import { init as $init } from \"./boot.js\"; export { open,   close } from './boot.js';\nconst $heldInit = $holdForInit($init);\nexport { $heldInit as init };"],
+	["export { boot as init } from './boot.js';", 'import { boot as $init } from "./boot.js"; export {  } from'],
+	["export { default as init } from './boot.js';", 'import { default as $init } from "./boot.js"; export {  } from'],
+	["import { boot } from './boot.js';\nexport { boot as init, other };\nconst other = 1;", 'export {   other };\nconst other = 1;\nconst $heldInit = $holdForInit(boot);\nexport { $heldInit as init };'],
+	["export * from './boot.js';", null],
+	["export type { init } from './boot.js';", null],
 	['const init = 1;\nexport const { open } = realtime();', null]
 ])('finds the exported init hook: %s', (code, expected) => {
-	const held = _holdInit(code, 'hooks.ws.js');
+	const held = _holdInit(code, 'hooks.ws.ts');
 	if (expected === null) expect(held).toBeNull();
 	else {
 		expect(held).toContain(expected);
-		expect(_holdInit(held, 'hooks.ws.js')).toBeNull();
+		expect(_holdInit(held, 'hooks.ws.ts')).toBeNull();
 	}
 });
