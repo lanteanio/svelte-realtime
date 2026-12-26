@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { __register, _prepareHmr, live, LiveError, realtime } from '../src/server.js';
 import { inFlightCount } from '../src/server/lifecycle.js';
+import { _refuseLater } from '../src/server/refused-answers.js';
 import { fillSocket, heldLine } from './helpers/held-line.js';
 
 const poll = (fn, timeout = 5000) => expect.poll(fn, { interval: 5, timeout });
@@ -196,5 +197,21 @@ describe('a connection that takes no more', () => {
 		await poll(() => store.current?.length).toBe(1);
 		expect(loads).toBe(1);
 		expect(store.error.current).toBe(null);
+	});
+
+	it('asks for room with one small answer a turn, however many wait', async () => {
+		let room = false;
+		const frames = [];
+		const platform = { send(_ws, _topic, _event, data) { frames.push(data.batch.map((a) => a.id)); return room ? 1 : 2; } };
+		const full = {};
+		for (let id = 0; id < 200; id++) _refuseLater(full, platform, { id, ok: false, code: 'OVERLOADED' });
+		await poll(() => frames.length).toBeGreaterThan(3);
+		expect(new Set(frames.map(String))).toEqual(new Set(['0']));
+		room = true;
+		const before = frames.length;
+		await poll(() => frames.length).toBe(before + 2);
+		expect(frames.slice(before)).toEqual([[0], Array.from({ length: 199 }, (_, i) => i + 1)]);
+		await sleep(120);
+		expect(frames).toHaveLength(before + 2);
 	});
 });

@@ -33,8 +33,11 @@ function sendWaiting() {
 			continue;
 		}
 		try {
-			// The adapter answers 2 when it refuses a frame.
-			if (entry.platform.send(ws, '__rpc', '__batch', { batch: entry.answers }) !== 2) waiting.delete(ws);
+			// One answer asks for room, so a page that never reads costs one small
+			// frame a turn, however many wait. The adapter answers 2 for a refusal.
+			if (entry.platform.send(ws, '__rpc', '__batch', { batch: [entry.answers[0]] }) === 2) continue;
+			entry.answers.shift();
+			if (entry.answers.length === 0 || entry.platform.send(ws, '__rpc', '__batch', { batch: entry.answers }) !== 2) waiting.delete(ws);
 		} catch {
 			waiting.delete(ws);
 		}
