@@ -6,8 +6,9 @@ import { _acceptsIngressRpcBinding, _executeIngressRpc, _runDocGuard } from './d
 import { registry, state, _closedWs as _crdtClosedWs } from './state.js';
 import { _validPathRe } from './validate.js';
 import { monotonicNow, wallEpoch, randomBytes as runtimeRandomBytes, setTimer, clearTimer } from '../shared/runtime.js';
-import { cameTooEarly, closeDocAdmissions, decideDocEdit, issueDocWrite, loadYjs, queueDocEdit, RefusedContent, refreshDoc, renewDocAdmissions, validateLoadedDoc } from './doc-admission.js';
+import { cameTooEarly, closeDocAdmissions, decideDocEdit, issueDocWrite, loadYjs, queueDocEdit, RefusedContent, refreshDoc, renewDocAdmissions, reportDocFailure, validateLoadedDoc } from './doc-admission.js';
 import { erasureDone, isBeforeErasure, isErasing, lastErasure, learnDocErasure, markDocsErased, sharesDocErasures, syncTime, _resetDocErasures, distrustFor } from './doc-erasure.js';
+import { docMustWait, docTurn, docTurnsFull, docWorkWaits, expectDocWork, noteDocWork, queueDocWork, _resetDocTurns } from './doc-turns.js';
 import { CALL_ONE_WAY, ON_CALL_REFUSED } from './registration.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
@@ -500,7 +501,7 @@ function _readRelayKey(relayKey) {
 	return [relayKey.slice(end + 1), Number(relayKey.slice(1, end))];
 }
 
-/** @type {Map<string, { key: string, count: number }>} */
+/** `loadedAt` is when the stored bytes were there. @type {Map<string, { key: string, count: number, loadedAt: number }>} */
 const _crdtLoadingTopics = new Map();
 
 /** @param {string} declarationKey @param {string} name @param {string | null} tenantId */
@@ -545,6 +546,7 @@ export function _resetCrdt() {
 	_crdtSyncSnapshots = new WeakMap();
 	_crdtAdmissions = new WeakMap();
 	_resetDocErasures();
+	_resetDocTurns();
 }
 
 function releaseGeneration(rec, name, generation) {
@@ -733,8 +735,13 @@ export function _drainCrdtOnClose(ws, code) {
 		};
 		const deciding = ACCESS_CLOSE_CODES.has(code) ? [] :
 			[...held.mounts].map((mountId) => _docEditsDecided({ ws, platform: rec.platform }, rec, name, held, mountId)).filter(Boolean);
-		if (deciding.length === 0) release();
-		else void Promise.all(deciding).then(release, release);
+		if (deciding.length === 0 && !docWorkWaits(ws)) release();
+		else void (async () => {
+			await Promise.allSettled(deciding);
+			// What waits for its turn was allowed before the connection closed.
+			const endTurn = docWorkWaits(ws) ? await docTurn(ws) : null;
+			try { release(); } finally { endTurn?.(); }
+		})();
 	}
 }
 
@@ -959,7 +966,7 @@ async function _saveDocs(timeout) {
 	return { waiting, unsaved };
 }
 
-const _hasQueuedEdits = () => [..._crdtDecls.values()].some(rec => [...rec.admissions.values()].some(state => state.running || state.edits.length > 0));
+const _hasQueuedEdits = () => docWorkWaits() || [..._crdtDecls.values()].some(rec => [...rec.admissions.values()].some(state => state.running || state.edits.length > 0));
 /** @param {number} ms */
 const _pause = (ms) => new Promise(resolve => { setTimer(resolve, ms); });
 
@@ -1236,6 +1243,74 @@ function _queueDocUpdate(ctx, rec, name, bytes, mountId, owner, held) {
 
 /** Close codes for somebody who may not be here, or no longer: a policy violation, 401, 403. */
 const ACCESS_CLOSE_CODES = new Set([1008, 4401, 4403]);
+/**
+ * Apply an edit to the document and send it to everybody else. That is one
+ * synchronous unit: an update that arrives later sees this one's state.
+ * @param {any} ctx @param {any} rec @param {string} name @param {any} mountId
+ * @param {any} held what the connection holds of the document
+ * @param {Uint8Array | number[]} bytes
+ * @param {boolean} alone whether this is a single edit. Of several together a refusal names none.
+ * @returns {boolean} false when edits were refused together
+ */
+function _applyDocEdit(ctx, rec, name, mountId, held, bytes, alone) {
+	// A mount replaces its replica after a refusal. What it sent before it
+	// heard of that builds on the refused edit: its inserts could never be
+	// applied, but its deletes would.
+	const refused = held?.refused?.get(mountId);
+	if (refused) _refuseDocUpdate(ctx, rec, name, mountId, refused);
+	const started = monotonicNow();
+	try {
+		const admitted = rec.authority.admitUpdate(name, bytes, { source: 'client' });
+		if (!admitted.ok) {
+			const error = _docRefusalError(admitted.code, admitted.limit, admitted.actual);
+			if (admitted.code === 'UNLOADED' || admitted.code === 'DESTROYED') {
+				_notifyDocRefusal(ctx.ws, ctx.platform, rec, name, mountId, error, true);
+				throw error;
+			}
+			if (!alone) return false;
+			// A document has only so much room for edits that wait for an earlier
+			// one. The editor keeps its replica, syncs and sends all of it in
+			// order. What it still sends before that is looked at as well, because
+			// the upload is not marked as such.
+			if (admitted.code === 'UPDATE_TOO_COMPLEX' && held?.mounts.has(mountId) && cameTooEarly(rec, name, bytes)) {
+				const told = held.resyncing?.has(mountId);
+				const asked = held.early?.get(mountId) ?? 0;
+				if (told || asked < MAX_EARLY_EDITS) {
+					if (!told) (held.early ??= new Map()).set(mountId, asked + 1);
+					_notifyDocRefusal(ctx.ws, ctx.platform, rec, name, mountId, error, true);
+					throw error;
+				}
+			}
+			_refuseDocUpdate(ctx, rec, name, mountId, error);
+		}
+		held?.early?.delete(mountId);
+		if (!admitted.applied) return true;
+		const out = admitted.bytes;
+		if (rec.platform !== ctx.platform) {
+			rec.platform = ctx.platform;
+			rec.caps = getPlatformCapabilities(_platformSource(ctx));
+		}
+		// The authority can change an update, for example to include edits that
+		// waited for it. The sender does not have those either.
+		_publishUpdate(rec, name, out, _sameBytes(out, bytes) ? ctx.ws : undefined);
+		// Clustered: relay the applied bytes so every other instance's replica
+		// converges and its local subscribers see the edit. Only client-
+		// originated updates relay (the inbound relay handler never re-relays),
+		// so there is no loop; peers echo-suppress our own instance id.
+		const crdt = ctx.platform && ctx.platform.crdt;
+		if (crdt && typeof crdt.relayUpdate === 'function') {
+			crdt.relayUpdate(_relayKey(rec, name), name, _clusterBytes(crdt, out));
+		}
+		return true;
+	} finally { noteDocWork(ctx.ws, started); }
+}
+
+/** Wait for the turn of a sync. The client repeats one that is refused. @param {any} ws */
+function _syncTurn(ws) {
+	if (docTurnsFull(ws)) throw new LiveError('OVERLOADED', 'Document admission queue is full');
+	return docTurn(ws);
+}
+
 /** How long a sync or a close waits for the guard of an edit before it. */
 const GUARD_WAIT_MS = 10_000;
 
@@ -1457,12 +1532,19 @@ export function _crdtRegister(kind, config) {
 			// replicas (which hold edits that exist nowhere else yet).
 			rec.authority = rt.createCrdtAuthority({
 				persist: {
-					load: (topic, info) => {
+					load: async (topic, info) => {
 						const p = rec.current.persist;
 						if (!p || typeof p.load !== 'function') return null;
 						const current = rec.current;
-						const data = p.load(topic, info);
-						return current.validate ? Promise.resolve(data).then(bytes => validateLoadedDoc(rec, current, topic, bytes)) : data;
+						const data = await p.load(topic, info);
+						// The authority builds the document next. Many that open at once
+						// are built one after the other, with others served in between.
+						const builder = {};
+						if (docMustWait(builder)) (await docTurn(builder))();
+						expectDocWork(data?.length ?? 0);
+						const loading = _crdtLoadingTopics.get(topic);
+						if (loading) loading.loadedAt = monotonicNow();
+						return current.validate ? validateLoadedDoc(rec, current, topic, data) : data;
 					},
 					store: async (topic, bytes, options) => {
 						const p = rec.current.persist;
@@ -1585,6 +1667,7 @@ export function _crdtRegister(kind, config) {
 			partReq = { token: rawPart.token, part: rawPart.part };
 		}
 		const ws = ctx.ws;
+		if (partReq !== null && ws && docMustWait(ws)) (await _syncTurn(ws))();
 		const admission = { config: cfg, tenantId: ctx.tenantId ?? null, mountId, args: roomArgs, closed: false };
 		let admissions;
 		if (ws) {
@@ -1655,6 +1738,7 @@ export function _crdtRegister(kind, config) {
 				if (entry && (!held || entry.generation !== held.generation)) _clearSyncSnapshot(entry);
 				throw new LiveError('UNAVAILABLE', 'Document sync snapshot expired; retry sync');
 			}
+			const started = monotonicNow();
 			const start = entry.firstPartSize + (partReq.part - 1) * entry.partSize;
 			const end = Math.min(entry.bytes.length, start + entry.partSize);
 			const slice = entry.bytes.subarray(start, end);
@@ -1667,12 +1751,9 @@ export function _crdtRegister(kind, config) {
 				entry.part = partReq.part;
 				_renewSyncSnapshot(entry);
 			}
-			return {
-				part: partReq.part,
-				parts,
-				access,
-				diff: _base64Bytes(slice)
-			};
+			const diff = _base64Bytes(slice);
+			noteDocWork(ctx.ws, started);
+			return { part: partReq.part, parts, access, diff };
 		}
 		const blank = !stateVector?.length || (stateVector.length === 1 && stateVector[0] === 0);
 		if (isErasing(name) || (sharesDocErasures() && _mayHaveMissedErasure(ws, name, mountId, blank))) {
@@ -1733,6 +1814,10 @@ export function _crdtRegister(kind, config) {
 			throw new LiveError('UNAVAILABLE', 'Document declaration changed; retry sync');
 		}
 		let acquired = false;
+		/** @type {(() => void) | null} */
+		let endTurn = null;
+		/** Whether the document was loaded for this sync. Its answer then belongs to that work. */
+		let built = false;
 		const claim = ctx.ws ? _claimCrdtSync(ctx.ws, wsKey, mountId, cfg) : null;
 		const generation = rec.generations.get(name) ?? { refs: 0, erasure: lastErasure(name), slots: new Set() };
 		generation.refs++;
@@ -1747,11 +1832,15 @@ export function _crdtRegister(kind, config) {
 				assertCurrent();
 			}
 			if (!alreadyHeld) {
+				if (ctx.ws && docMustWait(ctx.ws)) {
+					endTurn = await _syncTurn(ctx.ws);
+					assertCurrent();
+				}
 				// The adapter only exposes loaded replicas through has(). Hold
 				// the name across acquire until the load succeeds or fails.
 				let loading = _crdtLoadingTopics.get(name);
 				if (!loading) {
-					loading = { key: declKey, count: 0 };
+					loading = { key: declKey, count: 0, loadedAt: Infinity };
 					_crdtLoadingTopics.set(name, loading);
 				}
 				loading.count++;
@@ -1763,6 +1852,11 @@ export function _crdtRegister(kind, config) {
 					if (cfg.validate && err instanceof LiveError) throw err;
 					throw new Error('Document load failed', { cause: err });
 				} finally {
+					if (ctx.ws && loading.loadedAt !== Infinity) {
+						noteDocWork(ctx.ws, loading.loadedAt);
+						loading.loadedAt = Infinity;
+						built = true;
+					}
 					if (--loading.count === 0 && _crdtLoadingTopics.get(name) === loading) _crdtLoadingTopics.delete(name);
 				}
 			}
@@ -1815,18 +1909,24 @@ export function _crdtRegister(kind, config) {
 			assertCurrent();
 			// Loading and asynchronous subscription may outlive a role change.
 			// Resolve current read access at the final document admission boundary.
-			if (guard) {
-				try {
-					access = rt.normalizeCrdtAccess(await _runDocGuard(guard, ctx, roomArgs));
-					if (!access.read) {
-						const authed = _getAuthenticatedId(ctx) !== null;
-						throw new LiveError(authed ? 'FORBIDDEN' : 'UNAUTHENTICATED', authed ? 'document read denied' : 'Authentication required');
+			// So the guard is asked again after the wait for a turn.
+			for (;;) {
+				if (guard) {
+					try {
+						access = rt.normalizeCrdtAccess(await _runDocGuard(guard, ctx, roomArgs));
+						if (!access.read) {
+							const authed = _getAuthenticatedId(ctx) !== null;
+							throw new LiveError(authed ? 'FORBIDDEN' : 'UNAUTHENTICATED', authed ? 'document read denied' : 'Authentication required');
+						}
+					} catch (error) {
+						observeSyncRefusal(ctx, name);
+						throw error;
 					}
-				} catch (error) {
-					observeSyncRefusal(ctx, name);
-					throw error;
+					if (!access.write) observeSyncRefusal(ctx, name);
+					assertCurrent();
 				}
-				if (!access.write) observeSyncRefusal(ctx, name);
+				if (!ctx.ws || built || endTurn !== null || !docMustWait(ctx.ws)) break;
+				endTurn = await _syncTurn(ctx.ws);
 				assertCurrent();
 			}
 			// Liveness re-check after the awaits: if the socket closed while the
@@ -1835,6 +1935,7 @@ export function _crdtRegister(kind, config) {
 			if (ctx.ws && _crdtClosedWs.has(ctx.ws)) {
 				throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during document sync');
 			}
+			const started = monotonicNow();
 			const clientVector = Array.isArray(stateVector) || stateVector instanceof Uint8Array ? stateVector : null;
 			// `pieces` is there for a document that takes long to build from one
 			// update. An adapter without answerSync cannot tell.
@@ -1844,6 +1945,7 @@ export function _crdtRegister(kind, config) {
 			const sv = rec.authority.stateVector(name);
 			const diffBytes = diff === null ? _emptyBytes : (diff instanceof Uint8Array ? diff : Uint8Array.from(diff));
 			const svB64 = _base64Bytes(sv);
+			if (ctx.ws) noteDocWork(ctx.ws, started);
 			const frameBytes = caps.maxPayloadLength ? ctx.platform.maxPayloadLength : undefined;
 			const maxFrameBytes = Number.isSafeInteger(frameBytes) && frameBytes > 0 ? frameBytes : DEFAULT_DOC_FRAME_BYTES;
 			const baseReply = {
@@ -2003,6 +2105,7 @@ export function _crdtRegister(kind, config) {
 				diff: _base64Bytes(diffBytes)
 			};
 		} finally {
+			endTurn?.();
 			try {
 				if (acquired && rec.generations.get(name) === generation) { acquired = false; rec.authority.release(name); }
 			} finally {
@@ -2133,57 +2236,31 @@ export function _crdtRegister(kind, config) {
 			decideDocEdit(rec, name, edit, true);
 			return edit.decision;
 		}
-		// Apply + fan-out is one synchronous unit from here (no awaits): an
-		// update arriving in the next task sees this one's applied state.
 		_assertCrdtLiteralTopic(declKey, name, ctx.tenantId);
 		if (bytes.length > rec.maxUpdateBytes) {
 			_refuseDocUpdate(ctx, rec, name, mountId, _docRefusalError('UPDATE_TOO_LARGE', rec.maxUpdateBytes, bytes.length));
 		}
-		// A mount replaces its replica after a refusal. What it sent before it
-		// heard of that builds on the refused edit: its inserts could never be
-		// applied, but its deletes would.
-		const refused = held?.refused?.get(mountId);
-		if (refused) _refuseDocUpdate(ctx, rec, name, mountId, refused);
-		const admitted = rec.authority.admitUpdate(name, bytes, { source: 'client' });
-		if (!admitted.ok) {
-			const error = _docRefusalError(admitted.code, admitted.limit, admitted.actual);
-			if (admitted.code === 'UNLOADED' || admitted.code === 'DESTROYED') {
-				_notifyDocRefusal(ctx.ws, ctx.platform, rec, name, mountId, error, true);
-				throw error;
+		if (!docMustWait(ctx.ws)) {
+			_applyDocEdit(ctx, rec, name, mountId, held, bytes, true);
+			return;
+		}
+		// Nobody reads the result of a one-way call, so a burst never waits for call permits.
+		const waiter = ctx[CALL_ONE_WAY] ? null : Promise.withResolvers();
+		if (!queueDocWork(ctx.ws, {
+			mount: access, mountId, bytes, limit: rec.maxUpdateBytes,
+			// The document can be erased while the edit waits.
+			apply: (part, alone) => rec.generations.get(name) !== access.generation || _applyDocEdit(ctx, rec, name, mountId, held, part, alone),
+			settle(error) {
+				if (waiter) error === null ? waiter.resolve(undefined) : waiter.reject(error);
+				// A refusal was sent to the mount.
+				else if (error !== null && !(error instanceof LiveError)) reportDocFailure(rec.current, error, name, 'store');
 			}
-			// A document has only so much room for edits that wait for an earlier
-			// one. The editor keeps its replica, syncs and sends all of it in
-			// order. What it still sends before that is looked at as well, because
-			// the upload is not marked as such.
-			if (admitted.code === 'UPDATE_TOO_COMPLEX' && held?.mounts.has(mountId) && cameTooEarly(rec, name, bytes)) {
-				const told = held.resyncing?.has(mountId);
-				const asked = held.early?.get(mountId) ?? 0;
-				if (told || asked < MAX_EARLY_EDITS) {
-					if (!told) (held.early ??= new Map()).set(mountId, asked + 1);
-					_notifyDocRefusal(ctx.ws, ctx.platform, rec, name, mountId, error, true);
-					throw error;
-				}
-			}
-			_refuseDocUpdate(ctx, rec, name, mountId, error);
+		})) {
+			const full = new LiveError('OVERLOADED', 'Document admission queue is full');
+			_notifyDocRefusal(ctx.ws, ctx.platform, rec, name, mountId, full, true);
+			throw full;
 		}
-		held?.early?.delete(mountId);
-		if (!admitted.applied) return;
-		const out = admitted.bytes;
-		if (rec.platform !== ctx.platform) {
-			rec.platform = ctx.platform;
-			rec.caps = getPlatformCapabilities(_platformSource(ctx));
-		}
-		// The authority can change an update, for example to include edits that
-		// waited for it. The sender does not have those either.
-		_publishUpdate(rec, name, out, _sameBytes(out, bytes) ? ctx.ws : undefined);
-		// Clustered: relay the applied bytes so every other instance's replica
-		// converges and its local subscribers see the edit. Only client-
-		// originated updates relay (the inbound relay handler never re-relays),
-		// so there is no loop; peers echo-suppress our own instance id.
-		const crdt = ctx.platform && ctx.platform.crdt;
-		if (crdt && typeof crdt.relayUpdate === 'function') {
-			crdt.relayUpdate(_relayKey(rec, name), name, _clusterBytes(crdt, out));
-		}
+		return waiter?.promise;
 	}
 
 	// Admission refused a one-way update before it ran. The mount has to hear
@@ -2225,8 +2302,13 @@ export function _crdtRegister(kind, config) {
 		}
 		// What the page sent before it closed the view is decided first.
 		const deciding = _docEditsDecided(ctx, rec, name, held, mountId);
-		if (!deciding) return letGo();
-		const closed = deciding.then(() => { if (docs.get(key) === held) letGo(); });
+		if (!deciding && !docWorkWaits(ctx.ws)) return letGo();
+		const closed = (async () => {
+			await deciding;
+			const endTurn = docWorkWaits(ctx.ws) ? await docTurn(ctx.ws) : null;
+			if (docs.get(key) === held) letGo();
+			endTurn?.();
+		})();
 		held.closing = Promise.allSettled([held.closing, closed]);
 		await closed;
 
@@ -2239,7 +2321,9 @@ export function _crdtRegister(kind, config) {
 			// Other stores on this connection still mount the document: keep the
 			// subscription, the authorization, and the reference.
 			if (held.mounts.size > 0) return;
+			const started = monotonicNow();
 			_crdtRelease(rec, ctx.ws, name);
+			noteDocWork(ctx.ws, started);
 			if (!_hasCrdtSyncOwner(ctx.ws, key, _crdtCurrentConfigs.get(declKey))) _unsubscribeCrdtTopic(ctx, rec, name);
 		}
 	});
