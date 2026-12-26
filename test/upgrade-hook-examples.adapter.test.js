@@ -1,8 +1,8 @@
 // Runs every `upgrade` hook printed in the guides and in the type comments on
 // a real server. A hook that asks a session lookup has to turn away a visitor
 // the lookup does not know, whether the lookup answers null, undefined or a
-// promise. Returning the answer of the lookup accepts such a visitor without a
-// user, and testing a promise accepts everybody.
+// promise. Testing a promise accepts everybody, and svelte-adapter-uws up to
+// 0.6.0-next.99 accepts the answer null or undefined as well.
 
 import { readFileSync } from 'node:fs';
 import { get } from 'node:http';

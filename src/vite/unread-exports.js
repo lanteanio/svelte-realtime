@@ -1,6 +1,6 @@
 // @ts-check
 import { readFileSync } from 'node:fs';
-import { _exportedValues, _unreadExports } from './extract-options.js';
+import { _moduleExports, _unreadExports } from './extract-options.js';
 
 /** @typedef {import('./extract-options.js').PossibleValue} PossibleValue */
 
@@ -47,7 +47,7 @@ export function _reportUnreadExports(source, file, resolve) {
 			if (!path || !/\.[cm]?[jt]sx?$/.test(path) || seen.has(path + '\0' + value.name)) return null;
 			seen.add(path + '\0' + value.name);
 			exported = modules.get(path);
-			if (!exported) modules.set(path, exported = _exportedValues(readFileSync(path, 'utf8')));
+			if (!exported) modules.set(path, exported = _moduleExports(readFileSync(path, 'utf8')).values);
 		} catch { return null; }
 		for (const next of exported(value.name)) {
 			const kind = await kindOf(next, path, seen);

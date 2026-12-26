@@ -46,7 +46,8 @@ export function _serverVariant(importer, srcDir, liveDir) {
  * So does one without a request, because SvelteKit loads the modules of a page
  * outside of it, and a module may make the call at its top. Under Vitest there
  * is no SvelteKit around the call, so it is refused unless a component renders:
- * a test should fail with the reason and not run into its timeout.
+ * a test should fail with the reason and not run into its timeout. A function
+ * that the test mocked under the path of the file is handed out as it is.
  * @param {{ major: number, minor: number } | null} kit - the installed SvelteKit, or null when it has no KIT_SERVER
  */
 export function _generateServerCalls(kit) {
@@ -78,6 +79,18 @@ const rendering = (from, request) => {
 const pageOf = (request) => {
   try { return request.event.route.id || 'a page'; } catch { return 'or loaded a page'; }
 };
+
+// Under Vitest only: what a test put in the place of a live function, by a mock
+// of its file or a spy on it. Every live function has a mark such as __isLive,
+// and an automatic mock keeps it. Reading fails while the file still runs.
+const mocked = (read) => {
+  try {
+    const value = read();
+    return value && (value._isMockFunction || !Object.keys(value).some((key) => key.startsWith('__is'))) ? value : undefined;
+  } catch { return undefined; }
+};
+
+export const mockOr = (read, call) => mocked(read) ?? Object.assign((...args) => (mocked(read) ?? call)(...args), call);
 
 export const refuse = (path, from) => {
   const call = () => {

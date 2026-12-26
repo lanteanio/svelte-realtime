@@ -16,7 +16,8 @@
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "4.0.4",
-    "vite": "5.4.21"
+    "vite": "5.4.21",
+    "vitest": "2.1.9"
   },
   "overrides": {
     "cookie": "^0.7.2",

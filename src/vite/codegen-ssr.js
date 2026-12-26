@@ -5,21 +5,26 @@ import { SERVER_CALLS_PUBLIC_ID } from './constants.js';
 import { _readCached } from './source-cache.js';
 import { _NOOP_RPC } from './codegen-client.js';
 import { _isDynamicExport } from './extract-types.js';
-import { _exportNames, _extractAggregateWindows, _extractRoomInfo, _extractMultiplayerInfo, _liveSource } from './extract-options.js';
+import { _moduleExports, _extractAggregateWindows, _extractRoomInfo, _extractMultiplayerInfo, _liveSource } from './extract-options.js';
 import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, DYNAMIC_STREAM_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, DYNAMIC_DERIVED_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, DYNAMIC_CHANNEL_RE, RATE_LIMIT_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, LOCK_EXPORT_RE, PUBLIC_EXPORT_RE, PUBLIC_COMMENT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE, RPC_EXPORT_PATTERNS } from './patterns.js';
 
 /**
  * Stand-ins for the exports that are callable stubs in the browser (see
- * codegen-server-calls.js). A named export wins over the star export.
+ * codegen-server-calls.js). A named export wins over the star export. Under
+ * Vitest each one can look at the export itself, which a test may have mocked.
  * @param {string[]} names
  * @param {(name: string) => string} pathOf
  * @param {string} from
+ * @param {string} file - as a string literal
  */
-function _refusedCalls(names, pathOf, from) {
+function _refusedCalls(names, pathOf, from, file) {
 	if (names.length === 0) return '';
+	const refused = (/** @type {string} */ name) => `$refuse(${pathOf(name)}, ${JSON.stringify(from)})`;
+	const testing = from === 'test';
 	return [
-		`import { refuse as $refuse } from ${JSON.stringify(SERVER_CALLS_PUBLIC_ID)};`,
-		...names.map(name => `const ${name}$ = $refuse(${pathOf(name)}, ${JSON.stringify(from)}); export { ${name}$ as ${name} };`)
+		`import { refuse as $refuse${testing ? ', mockOr as $mockOr' : ''} } from ${JSON.stringify(SERVER_CALLS_PUBLIC_ID)};`,
+		...(testing ? [`import * as $file from ${file};`] : []),
+		...names.map(name => `const ${name}$ = ${testing ? `$mockOr(() => $file.${name}, ${refused(name)})` : refused(name)}; export { ${name}$ as ${name} };`)
 	].join('\n') + '\n';
 }
 
@@ -34,25 +39,27 @@ export function _callNames(scan) {
 }
 
 /**
- * Every name a module exports, also those it passes on with `export *`. A
- * module that cannot be found or read adds none.
- * @param {string} source
- * @param {string} path
+ * The names that a module passes on with `export *`. A module that cannot be
+ * found or read adds none.
+ * @param {string[]} stars - what it exports that way
+ * @param {string} importer
  * @param {(from: string, importer: string) => Promise<string | null>} resolve
  * @param {Set<string>} [seen] - modules already read, so a cycle ends
  * @returns {Promise<string[]>}
  */
-export async function _allExportNames(source, path, resolve, seen = new Set([path])) {
-	const { names, stars } = _exportNames(source);
+export async function _starExportNames(stars, importer, resolve, seen = new Set([importer])) {
+	/** @type {string[]} */
+	const found = [];
 	for (const star of stars) {
 		try {
-			const next = await resolve(star, path);
-			if (!next || seen.has(next) || !/\.[cm]?[jt]sx?$/.test(next)) continue;
-			seen.add(next);
-			names.push(...await _allExportNames(readFileSync(next, 'utf8'), next, resolve, seen));
+			const path = await resolve(star, importer);
+			if (!path || seen.has(path) || !/\.[cm]?[jt]sx?$/.test(path)) continue;
+			seen.add(path);
+			const exported = _moduleExports(readFileSync(path, 'utf8'));
+			found.push(...exported.names, ...await _starExportNames(exported.stars, path, resolve, seen));
 		} catch { /* the import itself reports it */ }
 	}
-	return names;
+	return found;
 }
 
 /**
@@ -63,7 +70,7 @@ export async function _allExportNames(source, path, resolve, seen = new Set([pat
  * @param {string} modulePath
  * @param {string} [dir] - the live directory, for messages
  * @param {string} [from] - who imports the module: 'component', 'server', 'live' for another live file, 'test' under Vitest or '' when unknown
- * @param {string[]} [names] - every name the file exports, given in vite dev
+ * @param {string[] | null} [names] - every name the file exports, for vite dev and Vitest, or null when Rollup builds
  * @returns {string}
  */
 export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', from = '', names = []) {
@@ -181,28 +188,25 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', from =
 	const safeModulePath = (name) => JSON.stringify(modulePath + '/' + name);
 
 	const calls = _callNames(scan);
-	const refused = _refusedCalls(calls, safeModulePath, from);
+	const generated = [...storeNames, ...[...windowedAggregates, ...rooms, ...multiplayers, ...docs].map(({ name }) => name), ...smooths];
+	// A file that the live file imports can import it back, and then this module
+	// runs before the live file has finished. vite dev copies the names of a star
+	// export once, so a constant that is not there yet would stay undefined. A
+	// named export reads the value when it is used. A build links the names, but
+	// for `import * as` Rollup before 4.68.1 reads all of them at once as well. It
+	// writes getters for a module that uses such an object of itself, and it never
+	// leaves out what a try block uses.
+	const own = [...new Set(names)].filter(name => !generated.includes(name) && !calls.includes(name));
+	const code = `export * from ${safePath};\n`
+		+ (own.length > 0 ? `export { ${own.join(', ')} } from ${safePath};\n` : '')
+		+ (names ? '' : `import * as $all from ${JSON.stringify('$live/' + modulePath + (from && '?' + from))}; try { $all; } catch {}\n`)
+		+ _refusedCalls(calls, safeModulePath, from, safePath);
+	if (generated.length === 0) return code;
 	// Only the calls depend on the importer. What is generated comes from one
 	// module, so a stream is the same object in a route, a component and a helper.
-	if (from !== '' && from !== 'test') {
-		const generated = [...storeNames, ...[...windowedAggregates, ...rooms, ...multiplayers, ...docs].map(({ name }) => name), ...smooths];
-		// When two live files import each other, this module can run before the file
-		// has finished. vite dev copies the names of a star export once, so a constant
-		// that is not there yet would stay undefined. A named export reads the value
-		// when it is used. A build links the names and needs no list.
-		const own = [...new Set(names)].filter(name => !generated.includes(name) && !calls.includes(name));
-		return `export * from ${safePath};\n`
-			+ (own.length > 0 ? `export { ${own.join(', ')} } from ${safePath};\n` : '')
-			+ (generated.length > 0 ? `export { ${generated.join(', ')} } from ${JSON.stringify('$live/' + modulePath)};\n` : '')
-			+ refused;
-	}
+	if (from !== '' && from !== 'test') return code + `export { ${generated.join(', ')} } from ${JSON.stringify('$live/' + modulePath)};\n`;
 
-	// If no store-like / room / multiplayer / smooth / doc / windowed-aggregate exports, simple re-export
-	if (storeNames.length === 0 && rooms.length === 0 && multiplayers.length === 0 && smooths.length === 0 && docs.length === 0 && windowedAggregates.length === 0) {
-		return `export * from ${safePath};\n` + refused;
-	}
-
-	// Re-export non-stream exports, wrap store-like exports in readable() for SSR $ prefix support
+	// Wrap store-like exports in readable() for SSR $ prefix support
 	const lines = [
 		`import { readable as svelteReadable } from 'svelte/store';`,
 		`const ssrSnapshot = Symbol.for('svelte-realtime.ssr-snapshot');`,
@@ -216,8 +220,7 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', from =
 		// readables cannot be passed to subscribeAt.
 		`const stream = (path, value) => Object.assign(readable(value), { __streamPath: path, pending: readable(false), hydrate: data => stream(path, data) });`,
 		`const factory = path => Object.assign(() => stream(path), { __streamPath: path, [ssrSnapshot]: true });`,
-		`import { __directCall } from 'svelte-realtime/server';`,
-		`export * from ${safePath};`
+		`import { __directCall } from 'svelte-realtime/server';`
 	];
 
 	for (const name of storeNames) {
@@ -365,5 +368,5 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', from =
 		lines.push(`export { _${name} as ${name} };`);
 	}
 
-	return lines.join('\n') + '\n' + refused;
+	return code + lines.join('\n') + '\n';
 }
