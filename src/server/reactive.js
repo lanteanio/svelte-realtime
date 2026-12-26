@@ -1508,14 +1508,17 @@ function _wrapPlatformPublish(platform) {
 		return result;
 	}
 
+	/** @param {Function} deliver @param {string} topic @param {any} event @param {any} row @param {any} opts */
+	function deliverRow(deliver, topic, event, row, opts) {
+		const data = _projectEvent(topic, event, row);
+		return data !== REDACT_DROP && deliver(topic, event, data, opts);
+	}
+
 	// The bus reads deliverReceived from the platform at each delivery, so
 	// replacing it here holds whichever of bus activation and this wrap ran first.
 	if (originalDeliverReceived) {
 		/** @type {any} */ (platform).deliverReceived = function derivedDeliverReceived(topic, event, data, opts) {
-			if (heldPublishes !== null && data instanceof HeldRow) return _wait(topic, data.row, row => {
-				const wire = _projectEvent(topic, event, row);
-				return wire !== REDACT_DROP && derivedDeliverReceived(topic, event, wire, opts);
-			});
+			if (heldPublishes !== null && data instanceof HeldRow) return _wait(topic, deliverRow, [derivedDeliverReceived, topic, event, data.row, opts], 3);
 			if (event === SOURCE_GAP_EVENT && mayBeWatched(topic)) opts = captureGap(topic, data, opts);
 			_noteTopicPublish(topic);
 			_noteDelivered();
