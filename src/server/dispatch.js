@@ -48,7 +48,7 @@ import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authori
 import { RPC_ROUTE, _RPC_DISCONNECTED, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc, _QUEUE_FULL, _CONNECTION_QUEUE_FULL, _CLOSED_WAITING } from './rpc-admission.js';
 import { _roughSize } from './early-events.js';
 import { _lazyGeneration } from './lazy.js';
-import { _checkOptionNames } from './option-names.js';
+import { _checkOptionNames, _limitOption } from './option-names.js';
 
 const textDecoder = new TextDecoder();
 
@@ -1018,6 +1018,19 @@ function _refusePlainCall(fn, path, ctx) {
 	return _maskedPathReply(ctx.user);
 }
 
+const _LEVELS = 'a number of levels above 0, such as 64,';
+
+/**
+ * The options of one `handleRpc` call. There is no declaration to check them
+ * at, so a depth that is no number is looked at here.
+ * @param {any} options
+ */
+function _rpcOptions(options) {
+	const depth = options.maxEnvelopeDepth;
+	if (depth === undefined || (typeof depth === 'number' && depth > 0)) return options;
+	return Object.create(options, { maxEnvelopeDepth: { value: _limitOption('handleRpc: maxEnvelopeDepth', depth, _LEVELS) } });
+}
+
 /**
  * Check whether a raw WebSocket message is an RPC request and handle it.
  *
@@ -1028,6 +1041,7 @@ function _refusePlainCall(fn, path, ctx) {
  * @returns {boolean} true if the message was an RPC request
  */
 export function handleRpc(ws, data, platform, options) {
+	if (options) options = _rpcOptions(options);
 	// An app's own message hook may route frames here without realtime's
 	// `init`, `open` or `message` hook; arm wire-subscribe authorization until
 	// the platform or socket has a confirmed answer, and close with 1011 when
@@ -3515,7 +3529,7 @@ export function createMessage(options) {
 	if (!options) return message;
 
 	const { platform: transformPlatform, beforeExecute, onError, onJsonMessage, onUnhandled } = options;
-	const maxJsonDepth = (options && /** @type {any} */ (options).maxJsonDepth) || _DEFAULT_MAX_ENVELOPE_DEPTH;
+	const maxJsonDepth = _limitOption('createMessage: maxJsonDepth', options.maxJsonDepth, _LEVELS) ?? _DEFAULT_MAX_ENVELOPE_DEPTH;
 
 	/** @type {any} */
 	const rpcOpts = {};

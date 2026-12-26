@@ -1487,6 +1487,9 @@ export interface HandleRpcOptions {
 	 * - it bounds the bytes `JSON.parse` ever sees. This is a second
 	 * line of defense for the post-parse shape.
 	 *
+	 * A number above 0 or `Infinity`. With anything else, such as `NaN` or
+	 * `'deep'`, every `handleRpc` call throws.
+	 *
 	 * @default 64
 	 */
 	maxEnvelopeDepth?: number;
@@ -1573,7 +1576,8 @@ export interface CreateMessageOptions {
 	/**
 	 * Maximum nesting depth allowed in a parsed `onJsonMessage` envelope.
 	 * Frames deeper than this fall through to `onUnhandled` unparsed.
-	 * Mirrors `handleRpc`'s `maxEnvelopeDepth` semantics; same default.
+	 * Mirrors `handleRpc`'s `maxEnvelopeDepth` semantics; same default. A wrong
+	 * value throws in `createMessage()`.
 	 *
 	 * @default 64
 	 */
