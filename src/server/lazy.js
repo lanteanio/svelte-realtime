@@ -35,8 +35,10 @@ export let _lazyGeneration = 0;
 /** @type {Map<any, Promise<any>> | null} Registrations of the active drain that are not done, with their modules. */
 let _activeQueue = null;
 
-/** How long live files wait for the app's init hook, counted from the start. */
+/** How long calls wait for the app's init hook, counted from the start. */
 const _INIT_HOLD_MS = 30_000;
+/** How long work waits that no visitor asks for, such as cron jobs and publishes. */
+const _INIT_LIMIT_MS = 300_000;
 /** After this long the log says that calls wait for it. */
 const _INIT_NOTICE_MS = 5_000;
 /** How long the first call of a development server waits for the first request, with which SvelteKit runs its own init. */
@@ -45,24 +47,35 @@ const _FIRST_REQUEST_MS = 5_000;
 let _initNotice = null;
 /**
  * Pending while the app's init hook has not ended. `steps` is what
- * realtime().init leaves until then.
- * @typedef {{ ended: Promise<void>, release: () => void, timer: any, isRunning: boolean, steps: Array<() => unknown>, finishing: Promise<void> | null }} InitHold
+ * realtime().init leaves until then. When it is late, calls go on, and at the
+ * limit all other work does.
+ * @typedef {{ calls: PromiseWithResolvers<void>, others: PromiseWithResolvers<void>, timer: any, isRunning: boolean, isLate: boolean, isPastLimit: boolean, wasOvertaken: boolean, steps: Array<() => unknown>, finishing: Promise<void> | null }} InitHold
  */
 /** @type {InitHold | null} */
 let _initHold = null;
-/** What init itself calls must not wait for its end. */
+/** true for what init itself calls, which must not wait for its end. @type {AsyncLocalStorage<true | typeof _BACKGROUND>} */
 const _insideInit = new AsyncLocalStorage();
+/** For what init only starts. */
+const _BACKGROUND = 'background';
 
 /** @returns {InitHold} */
 function _beginHold() {
 	if (_initHold !== null) return _initHold;
-	/** @type {() => void} */
-	let release = () => {};
-	const ended = new Promise((/** @type {(value: void) => void} */ resolve) => { release = resolve; });
 	/** @type {InitHold} */
-	const hold = _initHold = { ended, release, timer: null, isRunning: false, steps: [], finishing: null };
-	// An init that ends later still gets the error of a step.
-	hold.timer = setTimer(() => { _finishInit(hold).catch(() => {}); }, _INIT_HOLD_MS);
+	const hold = _initHold = { calls: Promise.withResolvers(), others: Promise.withResolvers(), timer: null, isRunning: false, isLate: false, isPastLimit: false, wasOvertaken: false, steps: [], finishing: null };
+	hold.timer = setTimer(() => {
+		if (!hold.isRunning) return _endHold(hold);
+		// init may still prepare what the policy files use, so nothing but a call
+		// loads them before its end. One that fails now fails until the restart.
+		hold.isLate = true;
+		hold.timer = setTimer(() => {
+			hold.isPastLimit = true;
+			hold.others.resolve();
+			_loadPolicies();
+		}, _INIT_LIMIT_MS - _INIT_HOLD_MS);
+		hold.timer?.unref?.();
+		hold.calls.resolve();
+	}, _INIT_HOLD_MS);
 	hold.timer?.unref?.();
 	if (_policyModules.length !== 0) _startHolding();
 	return hold;
@@ -71,6 +84,8 @@ function _beginHold() {
 /** Run what waited for the end of init, then let calls and publishes go on. @param {InitHold} hold */
 function _finishInit(hold) {
 	return hold.finishing ??= (async () => {
+		// The steps see that this has begun.
+		await null;
 		try { for (const step of hold.steps) await _insideInit.run(true, step); }
 		finally { _endHold(hold); }
 	})();
@@ -89,7 +104,8 @@ function _endHold(hold, failure) {
 	// A development server runs init again, and a build stops.
 	if (failure === undefined) _settleHeld();
 	else if (!_policiesOnDemand) _dropHeld(failure);
-	hold.release();
+	hold.calls.resolve();
+	hold.others.resolve();
 }
 
 /**
@@ -209,8 +225,13 @@ export function __holdForServerInit(hook) {
 
 /** What a call has to wait for before live files may load, or null. */
 function _initPending() {
-	if (_waitsForInit()) return /** @type {InitHold} */ (_initHold).ended;
-	if (_serverInit === null || _insideInit.getStore()) return null;
+	const caller = _insideInit.getStore();
+	if (caller === true) return null;
+	if (_initHold !== null) {
+		if (!_initHold.isLate) return _initHold.calls.promise;
+		if (caller === _BACKGROUND && !_initHold.isPastLimit) return _initHold.others.promise;
+	}
+	if (_serverInit === null) return null;
 	if (_serverInit.timer === null) {
 		_serverInit.timer = setTimer(() => {
 			emitOperationalEvent({
@@ -227,9 +248,6 @@ function _initPending() {
 	return _serverInit.ended;
 }
 
-/** Whether somebody outside of the app's init hook asks while it still runs. */
-function _waitsForInit() { return _initHold !== null && !_insideInit.getStore(); }
-
 function _reportInitWait() {
 	emitOperationalEvent({
 		source: 'svelte-realtime', dataClass: 'operational',
@@ -242,13 +260,13 @@ function _reportInitWait() {
 
 /**
  * Run what init only starts and does not wait for, such as a poll, so that it
- * waits for the end of init like a visitor.
+ * waits for the end of init, longer than a visitor.
  * @template T
  * @param {() => T} fn
  * @returns {T}
  */
 export function _afterInit(fn) {
-	return _initHold === null ? fn() : _insideInit.run(undefined, fn);
+	return _initHold === null ? fn() : _insideInit.run(_BACKGROUND, fn);
 }
 
 /** After this long a module that has not loaded is reported, and its events are no longer kept. */
@@ -495,6 +513,7 @@ export function _resetPolicies() {
 /** Why a file did not load, and what to do. @param {PolicyModule} module @param {unknown} error */
 function _policyFailure({ name }, error) {
 	return new Error(`[svelte-realtime] ${name ?? 'A live module'} did not load: ${diagnosticErrorMessage(error)}\n` +
+		(_initHold?.wasOvertaken ? '  A call loaded it 30 seconds after the start, while init in src/hooks.ws was still running. Move what takes that long to init of src/hooks.server. A built server listens once that one has ended.\n' : '') +
 		'  It has or may have a stream with transform, piiRedact or replay, so it loads when init in src/hooks.ws has ended. ' +
 		'If it uses something outside of its functions that your own setup prepares, prepare that in init of src/hooks.server or src/hooks.ws. ' +
 		"The server cannot wait for an init that src/hooks.ws passes on with export * from: write export { init } from.", { cause: error });
@@ -504,6 +523,8 @@ function _policyFailure({ name }, error) {
 export function _loadPolicies() {
 	if (_policyLoad === null && _policyModules.length !== 0) {
 		const generation = _policyGeneration;
+		const late = _initHold?.isLate && _initHold.finishing === null ? _initHold : null;
+		if (late !== null) late.wasOvertaken = true;
 		const loading = _policyLoad = (async () => {
 			/** @type {PolicyModule[]} */
 			const failed = [];
@@ -566,6 +587,8 @@ export function _loadPolicies() {
 				throw failure;
 			}
 			_holdForPolicies(null);
+			// Loaded before init has ended: what waited for its end starts now.
+			if (late !== null) _finishInit(late).catch(() => {});
 			const then = _onPolicies;
 			_onPolicies = null;
 			try { then?.(); }
@@ -614,7 +637,7 @@ export function _whenPoliciesLoaded(check) {
 export function _policiesSettled() {
 	if (!_isPolicyMissing()) return null;
 	// The event of a call that init makes itself waits, not the call.
-	if (_initHold !== null && _insideInit.getStore()) return null;
+	if (_initHold !== null && _insideInit.getStore() === true) return null;
 	const init = _initPending();
 	if (init !== null) return init.then(() => _policiesSettled() ?? undefined);
 	const loading = _loadPolicies();
