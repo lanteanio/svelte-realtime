@@ -240,9 +240,17 @@ With the replay plugin installed, `replay: true` routes sequenced events from al
 
 Avoid `ctx.publishThrottled` and `ctx.publishDebounced` for a `replay: true` stream. They publish with `{ seq: false }` and bypass the replay buffer.
 
-Realtime calls the replay buffer once. A synchronous return from `ctx.publish()` confirms routing only. The buffer decides whether local delivery can proceed after a storage failure.
+Realtime calls the replay buffer once. A synchronous return from `ctx.publish()` confirms routing only, so a call can answer before the buffer does. Incomplete storage, retention or fan-out emits `replay.publish.incomplete` through the operational event sink, including in production.
 
-Incomplete storage, retention or fan-out emits `replay.publish.incomplete` through the operational event sink, including in production.
+What the pages see when the buffer fails depends on what it could confirm:
+
+| Outcome of the buffer | Realtime |
+| --- | --- |
+| `storage-rejected`, not stored and not sent | Sends the event live without a number, then has the pages load again |
+| `indeterminate`, `fanout-failed`, or the buffer rejects | Does not send the event a second time, only has the pages load again |
+| `degraded`, `retention-failed` | Nothing, the buffer has sent the event |
+
+The pages load again through a [gap notice](#external-change-source-gaps) for the topic. It goes out once no publish has failed for two seconds, at the latest after 30 seconds, and spreads the loads over five seconds. A page that is offline at that moment does not get the notice: when it returns within `resumeMaxCursorAgeMs` (60 seconds), the buffer cannot tell it about an event that was never stored.
 
 A boolean from an older buffer cannot confirm storage, so Realtime reports an indeterminate outcome. It never automatically retries an event that might have reached a subscriber.
 

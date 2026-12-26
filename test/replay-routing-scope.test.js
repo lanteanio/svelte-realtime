@@ -63,7 +63,9 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 				await Promise.resolve();
 				expect(platform.replay.publish).toHaveBeenCalledTimes(1);
 				expect(buffered).toEqual([]);
-				expect(platform.published).toEqual([]);
+				// Only a write that surely failed goes out live, without a number.
+				expect(platform.published).toEqual(outcome === 'storage-rejected'
+					? [expect.objectContaining({ topic, event: 'created', data: { private: 'record data' }, options: { seq: false } })] : []);
 				if (outcome === 'committed') expect(records).toEqual([]);
 				else {
 					expect(records).toHaveLength(1);
@@ -74,6 +76,78 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 			} finally { restore(); }
 		}
 	);
+
+	describe('the pages of a topic whose event the buffer did not send', () => {
+		const rejected = { outcome: 'storage-rejected', persisted: false, broadcasted: false };
+		const GAP = '__realtime.gap';
+		let platform, restore, records;
+		function stream() {
+			const topic = 'rscope-unsent-' + ++n;
+			__register(topic, live.stream(topic, async () => [], { replay: true }));
+			return topic;
+		}
+		const sent = () => platform.published.map(({ topic, event, data, options }) => event === GAP ? [topic, 'load again', options] : [topic, data, options]);
+		beforeEach(() => {
+			vi.useFakeTimers();
+			setRuntimeEnv({ clock: { monotonic: () => Date.now() } });
+			({ platform } = replayPlatform());
+			state.cronPlatform = platform;
+			records = [];
+			restore = setOperationalEventSink(record => records.push(record));
+		});
+		afterEach(() => { restore(); resetRuntimeEnv(); vi.useRealTimers(); });
+
+		it('get a burst of refused events live and load again once afterwards', async () => {
+			const topics = [stream(), stream()];
+			platform.replay.publish = vi.fn(async () => rejected);
+			for (let i = 0; i < 6; i++) {
+				expect(publish(topics[i % 2], 'created', i)).toBe(true);
+				await vi.advanceTimersByTimeAsync(500);
+			}
+			expect(sent()).toEqual([0, 1, 2, 3, 4, 5].map(i => [topics[i % 2], i, { seq: false }]));
+			await vi.advanceTimersByTimeAsync(3000);
+			const again = { seq: false, jitterMs: 5000 };
+			expect(sent().slice(6)).toEqual([[topics[0], 'load again', again], [topics[1], 'load again', again]]);
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(platform.published).toHaveLength(8);
+			expect(records).toHaveLength(6);
+		});
+
+		it('load again every half minute while the store stays away', async () => {
+			const topic = stream();
+			platform.replay.publish = vi.fn(async () => rejected);
+			for (let i = 0; i < 65; i++) {
+				publish(topic, 'created', i);
+				await vi.advanceTimersByTimeAsync(1000);
+			}
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(platform.published.filter(({ event }) => event === GAP)).toHaveLength(3);
+		});
+
+		it.each([
+			['a lost reply', async () => ({ outcome: 'indeterminate', persisted: null, broadcasted: null })],
+			['a partial delivery', async () => ({ outcome: 'fanout-failed', persisted: true, broadcasted: null, seq: 1 })],
+			['a buffer that rejects', async () => { throw new Error('store away'); }]
+		])('load again after %s, without a second delivery', async (_, answer) => {
+			const topic = stream();
+			platform.replay.publish = vi.fn(answer);
+			publish(topic, 'created', 1);
+			await vi.advanceTimersByTimeAsync(3000);
+			expect(sent()).toEqual([[topic, 'load again', { seq: false, jitterMs: 5000 }]]);
+		});
+
+		it.each([
+			['a stored event', { outcome: 'committed', persisted: true, broadcasted: false, seq: 1 }],
+			['a fallback of the buffer', { outcome: 'degraded', persisted: false, broadcasted: false }],
+			['a failed trim', { outcome: 'retention-failed', persisted: true, broadcasted: false, seq: 1 }],
+			['the boolean of an older buffer', false]
+		])('are left alone after %s', async (_, receipt) => {
+			platform.replay.publish = vi.fn(async () => receipt);
+			publish(stream(), 'created', 1);
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(platform.published).toEqual([]);
+		});
+	});
 
 	it('uses a separate receipt method once when replay.publish only reports delivery', async () => {
 		const topic = 'rscope-outcome-' + ++n;
@@ -1478,7 +1552,7 @@ it('reports failed or unrecognized receipts in production without exposing paylo
 		]);
 		expect(JSON.stringify(records)).not.toContain('private');
 		expect(platform.replay.publish).toHaveBeenCalledTimes(3);
-		expect(platform.published).toHaveLength(0);
+		expect(platform.published).toHaveLength(1);
 	} finally {
 		restore();
 		vi.unstubAllEnvs();

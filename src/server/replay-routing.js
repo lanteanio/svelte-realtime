@@ -1,6 +1,6 @@
 // @ts-check
 import { emitOperationalEvent } from '../shared/diagnostic.js';
-import { monotonicNow } from '../shared/runtime.js';
+import { monotonicNow, setTimer } from '../shared/runtime.js';
 import { _IS_DEV } from './env.js';
 import { UNSEQUENCED, _noteTopicPublish, _platformPublish, _replayTarget, _resolveRedactor, _resolveTransform } from './publish-helpers.js';
 import { workerData } from 'node:worker_threads';
@@ -13,6 +13,7 @@ import { _ownerReplays, _takeUnknownOwners } from './topic-owners.js';
 import { createTopicReservations, hasReplayFamilies, topicFamily } from './topic-reservations.js';
 import { _reactiveDepth, _replayFrame } from './reactive-hops.js';
 import { _beginWrite, _endWrite } from './work-lane.js';
+import { sourceGap } from './source-gap.js';
 import { WRAPPED_FOR_REPLAY, _incompleteOutcomes, _reportReplayFailure } from './replay-outcome.js';
 export { WRAPPED_FOR_REPLAY };
 
@@ -523,6 +524,53 @@ function _observeReplayOutcome(result) {
 	};
 }
 
+// A reload after every refused event would meet a store that is still away, so
+// it waits until none was refused for a moment, though not for ever.
+const RELOAD_QUIET_MS = 2_000;
+const RELOAD_MAX_MS = 30_000;
+const RELOAD_JITTER_MS = 5_000;
+/** @type {{ topics: Map<string, any>, since: number, at: number } | null} */
+let _owedReloads = null;
+
+/** Have every page of the topic load its stream again. @param {any} platform @param {string} topic */
+function _oweReload(platform, topic) {
+	const at = monotonicNow();
+	if (_owedReloads !== null) {
+		_owedReloads.at = at;
+		_owedReloads.topics.set(topic, platform);
+		return;
+	}
+	const owed = _owedReloads = { topics: new Map([[topic, platform]]), since: at, at };
+	const send = () => {
+		if (_owedReloads !== owed) return;
+		const due = Math.min(owed.at + RELOAD_QUIET_MS, owed.since + RELOAD_MAX_MS) - monotonicNow();
+		if (due > 0) { arm(due); return; }
+		_owedReloads = null;
+		for (const [name, target] of owed.topics) {
+			try { sourceGap(target, name, { source: 'replay', reason: 'publish-incomplete', jitterMs: RELOAD_JITTER_MS }); }
+			catch { /* The failed write itself was reported. */ }
+		}
+	};
+	const arm = (/** @type {number} */ ms) => { setTimer(send, ms)?.unref?.(); };
+	arm(RELOAD_QUIET_MS);
+}
+
+/**
+ * An event that the buffer did not send must not be missing on the pages in
+ * silence. One that it surely did not store goes out live without a number.
+ * Any other may be stored or have reached some pages, so they only load again.
+ */
+function _recoverUnsent(result, platform, topic, event, data) {
+	const receipt = _observeReplayOutcome(result);
+	// An older buffer that answers with a boolean did its part as far as anyone knows.
+	if (receipt !== result) return receipt;
+	const { outcome } = receipt;
+	if (outcome !== 'storage-rejected' && outcome !== 'indeterminate' && outcome !== 'fanout-failed') return receipt;
+	_oweReload(platform, topic);
+	if (outcome !== 'storage-rejected' || receipt.persisted !== false || receipt.broadcasted !== false) return receipt;
+	return { ...receipt, broadcasted: _platformPublish(platform, topic, event, data, UNSEQUENCED) };
+}
+
 function _unconfirmedReplay() {
 	_reportReplayFailure();
 	throw new Error('Replay publication was not confirmed');
@@ -556,7 +604,10 @@ function _reportRefusal(replay, code) {
 }
 
 function _deliverRefused(error, platform, replay, topic, event, data, seq) {
-	if (!REFUSALS.has(error?.code)) return _unconfirmedReplay();
+	if (!REFUSALS.has(error?.code)) {
+		_oweReload(platform, topic);
+		return _unconfirmedReplay();
+	}
 	_reportRefusal(replay, error.code);
 	const send = epoch => {
 		const options = seq === undefined ? UNSEQUENCED : Number.isSafeInteger(epoch) && epoch > 0 ? { seq, epoch } : { seq };
@@ -581,7 +632,8 @@ function _callerSeq(seq) {
 	if (Number.isSafeInteger(seq) && seq >= 1) return seq;
 }
 
-function _writeReplay(platform, replay, topic, event, data, options) {
+/** `settle` reads the receipt, as `_recoverUnsent` or for a caller that repeats a failed write itself. */
+function _writeReplay(platform, replay, topic, event, data, options, settle = _recoverUnsent) {
 	// The extension broadcasts through platform.publish internally, so this
 	// is the only place the framework can observe the event for the dev watchdog.
 	_noteTopicPublish(topic);
@@ -599,12 +651,12 @@ function _writeReplay(platform, replay, topic, event, data, options) {
 			: deliver.call(replay, target, topic, event, data, { seq });
 		if (result && typeof result.then === 'function') {
 			if (!_sharedBuffer) { _sharedBuffer = true; _reportUnresolved(); }
-			return Promise.resolve(result).then(_observeReplayOutcome, err => _deliverRefused(err, platform, replay, topic, event, data, seq));
+			return Promise.resolve(result).then(receipt => settle(receipt, platform, topic, event, data), err => _deliverRefused(err, platform, replay, topic, event, data, seq));
 		}
 	} catch (err) {
 		return _deliverRefused(err, platform, replay, topic, event, data, seq);
 	}
-	return _observeReplayOutcome(result);
+	return settle(result, platform, topic, event, data);
 }
 
 /** @type {{ topic: string, seen: (write: Promise<any>) => void } | null} */
@@ -664,7 +716,7 @@ export function _confirmedReplayPublish(platform, topic, event, data) {
 	_observeReplayBuffer(replay);
 	_noteUnknownOwners();
 	if (!matched) return false;
-	return Promise.resolve(_writeReplay(platform, replay, topic, event, data, undefined));
+	return Promise.resolve(_writeReplay(platform, replay, topic, event, data, undefined, _observeReplayOutcome));
 }
 
 /**
@@ -674,6 +726,7 @@ export function _confirmedReplayPublish(platform, topic, event, data) {
 export function _resetReplayRouting() {
 	_replayEligibleTopics.clear();
 	refusals = new WeakMap();
+	_owedReloads = null;
 	_replayWireTopics.clear();
 	_replayReservations.clear();
 	_replayUnbufferedTopics.clear();
