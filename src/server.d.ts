@@ -1000,7 +1000,9 @@ export interface StreamOptions<
 	 * Whole numbers compare by value, also as text, which is how database
 	 * drivers return a BIGINT column. Other text (ULIDs, ISO times) compares by
 	 * character and needs a fixed width. A row without a comparable version
-	 * applies. Without it, crud applies writes in arrival order, and
+	 * applies. An `updated` for a row the page does not have is ignored, so
+	 * publish saves that can meet another server or worker as `created`.
+	 * Without it, crud applies writes in arrival order, and
 	 * `seq` cannot order them: it numbers delivery per subscriber.
 	 */
 	rowVersion?: string;
@@ -1489,6 +1491,9 @@ export interface HandleRpcOptions {
 	 * - it bounds the bytes `JSON.parse` ever sees. This is a second
 	 * line of defense for the post-parse shape.
 	 *
+	 * A number above 0 or `Infinity`. `0` and `NaN` mean the default. With a
+	 * value that is no number, such as `'deep'`, every `handleRpc` call throws.
+	 *
 	 * @default 64
 	 */
 	maxEnvelopeDepth?: number;
@@ -1575,7 +1580,8 @@ export interface CreateMessageOptions {
 	/**
 	 * Maximum nesting depth allowed in a parsed `onJsonMessage` envelope.
 	 * Frames deeper than this fall through to `onUnhandled` unparsed.
-	 * Mirrors `handleRpc`'s `maxEnvelopeDepth` semantics; same default.
+	 * Mirrors `handleRpc`'s `maxEnvelopeDepth` semantics; same default. A
+	 * value that is no number throws in `createMessage()`.
 	 *
 	 * @default 64
 	 */
@@ -1908,6 +1914,23 @@ export interface ShortCodes {
 }
 
 /**
+ * The store that `live.idempotent` uses without its `store` option, by name.
+ * It keeps the results in the memory of one worker thread. Pass it as `store`
+ * on a server with several workers when the handler may run once in each.
+ *
+ * @example
+ * ```js
+ * import { live, workerIdempotencyStore } from 'svelte-realtime/server';
+ *
+ * export const warmCache = live.idempotent(
+ *   { keyFrom: (ctx, id) => id, store: workerIdempotencyStore },
+ *   async (ctx, id) => rebuild(id)
+ * );
+ * ```
+ */
+export const workerIdempotencyStore: live.IdempotencyStore;
+
+/**
  * Mint unguessable, sequential-free short codes from a monotonic counter - the
  * companion to room enumeration for join-by-code and share-link rooms. Hand out
  * `encode(id)` as the public code and recover the id with `decode(code)`, so a
@@ -2065,7 +2088,8 @@ export const pushHooks: {
 export interface UploadOptions extends Omit<LiveOptions, 'perRouteConcurrent'> {
 	/**
 	 * Hard cap on total bytes per upload. Bytes received past this point
-	 * abort the upload with `LiveError('PAYLOAD_TOO_LARGE')`.
+	 * abort the upload with `LiveError('PAYLOAD_TOO_LARGE')`. A number above 0
+	 * or `Infinity`; anything else throws at the declaration.
 	 * @default 104857600 (100 MB)
 	 */
 	maxSize?: number;
@@ -2598,6 +2622,7 @@ export namespace live {
 			 * Largest payload in bytes. The call is one WebSocket frame, and one above the
 			 * adapter's `websocket.maxPayloadLength` (1 MiB by default) closes the connection
 			 * before this limit is checked. Use `live.upload` for larger files.
+			 * A number above 0 or `Infinity`; anything else throws at the declaration.
 			 * @default 10485760
 			 */
 			maxSize?: number;
@@ -3029,11 +3054,13 @@ export namespace live {
 	 * Pending durable slots are polled for up to five seconds, then return
 	 * retryable `IDEMPOTENCY_IN_PROGRESS`; retry the same key and payload.
 	 * Waiting never cancels the original owner.
-	 * For multi-instance deployments,
-	 * pass `store: createIdempotencyStore(redis)` from
+	 * The default store belongs to one worker thread. For several workers or
+	 * servers, pass `store: createIdempotencyStore(redis)` from
 	 * `svelte-adapter-uws-extensions/redis/idempotency` (or the durable
 	 * Postgres twin from `svelte-adapter-uws-extensions/postgres/idempotency` -
-	 * same three-state `acquire` contract).
+	 * same three-state `acquire` contract). With `CLUSTER_WORKERS` above 1 and no
+	 * `store`, a call with a key rejects with `UNAVAILABLE` and the handler does
+	 * not run. `store: workerIdempotencyStore` keeps one store in each worker.
 	 *
 	 * Wrapping a completed stream, channel, derived, aggregate, flag, room,
 	 * multiplayer, document, or smooth declaration throws `VALIDATION`
@@ -3059,7 +3086,7 @@ export namespace live {
 	 *
 	 * @example
 	 * ```js
-	 * // Client-supplied key, multi-instance store
+	 * // Client-supplied key, one store for all workers and servers
 	 * import { createIdempotencyStore } from 'svelte-adapter-uws-extensions/redis/idempotency';
 	 * const store = createIdempotencyStore(redis);
 	 *
@@ -3090,7 +3117,7 @@ export namespace live {
 			 * results. Without one, a wrapper that your own functions call serves a single route.
 			 */
 			name?: string;
-			/** Idempotency store. Defaults to a bounded in-process map. */
+			/** Idempotency store. Defaults to a bounded map in each worker, which is refused with several workers. */
 			store?: IdempotencyStore;
 			/** Cache TTL in non-negative integer seconds. Defaults to 172800 (48 hours). Use 0 to skip cache writes. */
 			ttlSeconds?: number;
@@ -3109,7 +3136,7 @@ export namespace live {
 			 * results. Without one, a wrapper that your own functions call serves a single route.
 			 */
 			name?: string;
-			/** Idempotency store. Defaults to a bounded in-process map. */
+			/** Idempotency store. Defaults to a bounded map in each worker, which is refused with several workers. */
 			store?: IdempotencyStore;
 			/** Cache TTL in non-negative integer seconds. Defaults to 172800 (48 hours). Use 0 to skip cache writes. */
 			ttlSeconds?: number;
@@ -5600,6 +5627,10 @@ export interface DocConfig {
 	/** Max retained and pending document bytes. Safe integer >= 2. Defaults to 1 MiB on an adapter with features.documentBudget.
 	 * Enforced per worker. Use admissionStore for an atomic cluster-wide decision. */
 	maxDocumentBytes?: number;
+	/** How many inserts at one place Yjs compares a new one with; raise it when a stored document is refused with
+	 * `UPDATE_TOO_COMPLEX` because it takes too long to build. Above the default of 256 a document may take the server
+	 * that much longer to open. Positive safe integer or `Infinity`. Requires an adapter with features.samePositionInsertLimit. */
+	maxSamePositionInserts?: number;
 	/** Decide synchronously on an isolated candidate before commit. Return false or throw a LiveError to refuse.
 	 * Edits of one mount that wait together are checked once, as one change. A refused change can be checked again in parts
 	 * to keep the valid edits before it, and a commit conflict repeats the check. Read the candidate, never change it.
@@ -6253,8 +6284,9 @@ export function __directCall(
  * cron jobs, also wire a leader gate via
  * `configureCron({ leader })`.
  *
- * Await the result before publishing: it is a promise while modules that
- * declare `transform`, `piiRedact` or `replay` still load.
+ * Return or await the result. Modules that declare `transform`, `piiRedact` or
+ * `replay` load once `init` has ended, and publishes wait for them. Called
+ * elsewhere, it starts loading them and answers a promise until they are there.
  *
  * @example
  * ```js
@@ -7845,7 +7877,9 @@ export interface MemoryDeadLetterStore extends DeadLetterStore {
  * (Redis / Postgres) exposing the same interface.
  */
 export function createDeadLetterStore(options?: {
+	/** Events to keep; the oldest goes first. A positive integer, else it throws. Default 1000. */
 	max?: number;
+	/** Lifetime of an event in whole milliseconds, else it throws. 0 (the default) and `Infinity` set no limit. */
 	ttlMs?: number;
 	/**
 	 * Right-to-erasure attribution: extracts the authoring userId from an
@@ -7896,15 +7930,17 @@ export function getDeadLetter(): DeadLetterStore | null;
  * nothing. Reach records behind them by passing their `ids`
  * (read them with `getDeadLetter().list({ topic, limit })`) or by raising
  * `limit`. `ids` names records explicitly (at most 1000); `limit` is
- * validated but not applied to an `ids` call. An out-of-range limit, a malformed or oversized id list, or a bad
- * initiator rejects with `INVALID_REQUEST`. Each call emits a
+ * validated but not applied to an `ids` call. An out-of-range limit, a malformed or oversized id list, a bad
+ * initiator, a `dryRun` that is not a boolean, a `topic` that is not a string,
+ * an unknown option or an argument that is no plain object rejects with
+ * `INVALID_REQUEST` and sends nothing. Each call emits a
  * `webhook.dead-letter.replayed` operational event carrying `initiator`
  * (default `'api'`) and its counts. When admission refuses a replay, the
  * event includes the `admissionDenied` count.
  */
 export function replayDeadLetter(opts?: {
 	topic?: string;
-	/** Records to replay by id, at most 1000. */
+	/** Records to replay by id, at most 1000. An empty list replays nothing. */
 	ids?: string[];
 	dryRun?: boolean;
 	/** Records to handle in this call, 1 to 1000. Default 100. Not applied when `ids` is given. */

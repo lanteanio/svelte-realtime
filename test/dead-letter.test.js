@@ -413,6 +413,52 @@ describe('replayDeadLetter - bounded calls', () => {
 		expect(getDeadLetter().count()).toBe(1);
 	});
 
+	it.each([
+		['a dryRun that is text', { topic: 't', dryRun: 'true' }], ['a dryRun that is a number', { dryRun: 1 }], ['a dryRun of null', { dryRun: null }],
+		['a misspelled dryRun', { dryrun: true }], ['an id', { id: '1' }], ['an id that is not set', { id: undefined }], ['topics', { topics: ['t'] }],
+		['a topic that is no text', { topic: 5 }], ['the topic alone', 't'], ['a list of ids', ['1']], ['a number', 1], ['null', null],
+		['address parameters', new URLSearchParams('dryRun=true')], ['a Map', new Map([['dryRun', true]])]
+	])('sends nothing for %s', async (_name, opts) => {
+		const { store } = seed([OK, OK]);
+		await expect(replayDeadLetter(/** @type {any} */ (opts))).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		expect(store.count()).toBe(2);
+	});
+
+	it('sends nothing for an empty list of ids', async () => {
+		const { store } = seed([OK, OK]);
+		expect(await replayDeadLetter({ topic: 't', ids: [] })).toEqual({ dryRun: false, total: 0, replayed: 0, removed: 0, results: [] });
+		expect(store.count()).toBe(2);
+	});
+
+	it('takes options that are not set, an object without a prototype and no argument', async () => {
+		seed([OK, OK, OK]);
+		expect(await replayDeadLetter({ topic: 't', ids: undefined, dryRun: undefined, limit: 1, initiator: undefined })).toMatchObject({ replayed: 1 });
+		expect(await replayDeadLetter(Object.assign(Object.create(null), { limit: 1 }))).toMatchObject({ replayed: 1 });
+		expect(await replayDeadLetter()).toMatchObject({ replayed: 1 });
+	});
+
+	it('admin replay sends nothing when the request is not exactly what the command takes', async () => {
+		const { store, ids } = seed([OK, OK, OK]);
+		const admin = adminFor(() => true);
+		const post = (body, address = '') => admin(new Request('http://x/__realtime/dlq/t/replay' + address, { method: 'POST', body }));
+		for (const body of ['{"dryRun":"true"}', '{"dryRun":1}', '{"dryrun":true}', '{"id":"1"}', '{"topic":"t"}', '{"initiator":"me"}', '["1","2"]', '5', '"1"', 'null', 'dryRun=true']) {
+			const answer = await post(body);
+			expect([body, answer.status, (await answer.json()).error]).toEqual([body, 400, 'bad request']);
+		}
+		for (const address of ['?dryRun=true', '?dryrun=true', '?limit=1', '?ids=1', '?dry-run=true', '?dry_run=true', '?id=1', '?ids[]=1', '?ids[0]=1', '?token=x&dryRun']) {
+			const answer = await post(undefined, address);
+			expect([address, answer.status]).toEqual([address, 400]);
+			expect((await answer.json()).message).toContain('belongs in the JSON body');
+		}
+		expect(await (await post('{"ids":[]}')).json()).toMatchObject({ total: 0 });
+		expect(store.count()).toBe(3);
+		expect(await (await post('{"dryRun":true}', '?token=x&a=b&id2=1')).json()).toMatchObject({ dryRun: true, total: 3 });
+		expect(store.count()).toBe(3);
+		expect(await (await post(JSON.stringify({ ids: [ids[0]], dryRun: null, limit: null }))).json()).toMatchObject({ dryRun: false, replayed: 1 });
+		expect(await (await post('{"ids":null,"limit":1}')).json()).toMatchObject({ replayed: 1 });
+		expect(await (await post(undefined)).json()).toMatchObject({ replayed: 1 });
+	});
+
 	it('reports the initiator and counts as an operational event', async () => {
 		seed([OK, BAD, OK]);
 		const events = [];

@@ -6,11 +6,12 @@ import { _acceptsIngressRpcBinding, _executeIngressRpc, _runDocGuard } from './d
 import { registry, state, _closedWs as _crdtClosedWs } from './state.js';
 import { _validPathRe } from './validate.js';
 import { monotonicNow, wallEpoch, randomBytes as runtimeRandomBytes, setTimer, clearTimer } from '../shared/runtime.js';
-import { cameTooEarly, closeDocAdmissions, decideDocEdit, issueDocWrite, loadYjs, queueDocEdit, refreshDoc, renewDocAdmissions, validateLoadedDoc } from './doc-admission.js';
+import { cameTooEarly, closeDocAdmissions, decideDocEdit, issueDocWrite, loadYjs, queueDocEdit, RefusedContent, refreshDoc, renewDocAdmissions, validateLoadedDoc } from './doc-admission.js';
 import { erasureDone, isBeforeErasure, isErasing, lastErasure, learnDocErasure, markDocsErased, sharesDocErasures, syncTime, _resetDocErasures, distrustFor } from './doc-erasure.js';
 import { CALL_ONE_WAY, ON_CALL_REFUSED } from './registration.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
+import { _severalIoWorkers } from './worker-sequence.js';
 import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic, _subscribeAnswer, _denialCode } from './subscribe-gate.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
@@ -22,7 +23,7 @@ import { _isShuttingDown } from './lifecycle.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import { _platformSource } from './ctx.js';
 import { adapterPackage, getPlatformCapabilities, hasPlatformCapability } from './platform-contract.js';
-import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, DOC_RESYNC_EVENT, isDocRefusal } from '../shared/doc-refusal.js';
+import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, DOC_RESYNC_EVENT } from '../shared/doc-refusal.js';
 import { _checkOptionNames } from './option-names.js';
 import { _report } from './reporter.js';
 
@@ -33,7 +34,7 @@ export function installCrdt(seams) {
 	_callTopicFn = seams.callTopicFn;
 }
 
-/** @type {{ createCrdtAuthority: Function, normalizeCrdtAccess: Function, createCrdtWireCodec: Function, applySyncAnswer?: Function, CRDT_TOPIC_PREFIX: string, documentBudget?: boolean, CrdtAuthorityError?: typeof Error } | null} */
+/** @type {{ createCrdtAuthority: Function, normalizeCrdtAccess: Function, createCrdtWireCodec: Function, applySyncAnswer?: Function, CRDT_TOPIC_PREFIX: string, documentBudget?: boolean, samePositionInsertLimit?: boolean, CrdtAuthorityError?: typeof Error } | null} */
 let _crdtRuntime = null;
 /** @type {Promise<any> | null} */
 let _crdtRuntimePromise = null;
@@ -104,6 +105,7 @@ function _loadCrdtRuntime() {
 					applySyncAnswer: sync?.applySyncAnswer,
 					CRDT_TOPIC_PREFIX: codec.CRDT_TOPIC_PREFIX,
 					documentBudget: replica.features?.documentBudget === true,
+					samePositionInsertLimit: replica.features?.samePositionInsertLimit === true,
 					CrdtAuthorityError: replica.CrdtAuthorityError
 				};
 				if (_crdtRuntimePromise !== p) {
@@ -430,8 +432,19 @@ function _localAdmissionOnly(cfg) {
 
 /** @param {any} cfg @param {any} platform @param {string} name */
 function _assertClusterMount(cfg, platform, name) {
-	if (!platform?.crdt || !_localAdmissionOnly(cfg)) return;
-	const error = reportDeploymentFault('crdt-admission-store', new LiveError('UNAVAILABLE', cfg.label + ': Clustered document validation requires admissionStore'));
+	let error;
+	if (!platform?.crdt) {
+		if (!_severalIoWorkers) return;
+		// Each worker would load and save a copy of its own, and the last save
+		// would drop what the pages of the other workers wrote.
+		reportDeploymentFault('crdt-workers', new LiveError('UNAVAILABLE',
+			'live.doc(), live.map() and live.array() need platform.crdt when the server runs several I/O workers (CLUSTER_WORKERS), or each would save a copy of its own. ' +
+			'Set platform.crdt = createCrdtCluster(redis) from svelte-adapter-uws-extensions/redis/crdt, or run one I/O worker. Until then no document opens.'));
+		error = new LiveError('UNAVAILABLE', cfg.label + ': No document coordinator is configured for several workers; the server log names the options');
+	} else {
+		if (!_localAdmissionOnly(cfg)) return;
+		error = reportDeploymentFault('crdt-admission-store', new LiveError('UNAVAILABLE', cfg.label + ': Clustered document validation requires admissionStore'));
+	}
 	if (!cfg.reported) {
 		cfg.reported = true;
 		_report(cfg, 'onError', error, { topic: name, op: 'load' });
@@ -1095,6 +1108,54 @@ function _docRefusalError(code, limit, actual) {
 	return new LiveError('UNAVAILABLE', 'Document is unavailable', metadata);
 }
 
+/** What the operator can do about a stored document that is refused. @type {Record<string, string>} */
+const STORED_CURES = {
+	UPDATE_TOO_COMPLEX: 'It takes too long to build. Raise maxSamePositionInserts of this declaration.',
+	DOCUMENT_TOO_LARGE: 'Raise maxDocumentBytes of this declaration.',
+	ROOT_TYPES_LIMIT_EXCEEDED: 'It has too many root types. Store rows in one root map.',
+	MALFORMED_UPDATE: 'Its bytes are damaged, or persist.load returned something else than bytes. Restore a valid copy.',
+	VALIDATION: 'The validate callback refused its content.'
+};
+const MAX_REPORTED_REFUSALS = 256;
+
+/**
+ * Whether the content of a stored document was refused, which the next load
+ * does again. Any other failure of a load can be over a moment later.
+ * @param {any} rec @param {unknown} error
+ */
+function _isStoredRefusal(rec, error) {
+	if (error instanceof LiveError ? !(rec.current.validate || rec.current.admissionStore) : !(rec.AuthorityError && error instanceof rec.AuthorityError)) return false;
+	return Object.hasOwn(STORED_CURES, /** @type {any} */ (error).code);
+}
+
+/**
+ * The answer for a stored document that is refused. The log names the
+ * declaration and the cure once for each document.
+ * @param {any} rec @param {string} name @param {any} error
+ */
+function _storedRefusal(rec, name, error) {
+	const { code } = error;
+	const limit = error.limit ?? error.params?.limit;
+	const actual = error.actual ?? error.params?.actual;
+	const key = code + '\u0000' + name;
+	if (!rec.reportedRefusals.has(key)) {
+		if (rec.reportedRefusals.size >= MAX_REPORTED_REFUSALS) rec.reportedRefusals.clear();
+		rec.reportedRefusals.add(key);
+		// The function has no name of its own. Its source holds no room or tenant.
+		const source = rec.key.startsWith('fn:') ? ' ' + JSON.stringify(rec.key.slice(3, 123)) : '';
+		emitRuntimeFailure({
+			component: 'server.crdt', event: 'doc.persist.failed', severity: 'error',
+			message: realtimeErrorMessage(REALTIME_ERROR_IDS.DOC_PERSIST, ' ' + rec.current.label + source + ' refused a stored document with ' + code + '. ' + STORED_CURES[code]),
+			attributes: { op: 'load', code, ...(limit === undefined ? {} : { limit }), ...(actual === undefined ? {} : { actual }) }
+		}, { topic: name });
+	}
+	if (code === 'VALIDATION') return error;
+	const refusal = _docRefusalError(code, limit, actual);
+	if (code === 'UPDATE_TOO_COMPLEX') return new LiveError('UPDATE_TOO_COMPLEX', 'Stored document takes too long to build', refusal.params && { params: refusal.params });
+	if (code === 'MALFORMED_UPDATE') return new LiveError('MALFORMED_UPDATE', 'Stored document is malformed');
+	return refusal;
+}
+
 /**
  * Reliable one-way updates have no RPC reply. Notify the originating mount
  * out of band. A refusal makes it discard the refused replica. With `again`
@@ -1232,10 +1293,11 @@ function _normalizeCrdtMountId(rawMount) {
  */
 function _adoptConfig(rec, cfg) {
 	if (rec.current === cfg) return;
-	if (_IS_DEV && (rec.limits.maxDocumentBytes !== cfg.maxDocumentBytes || rec.maxUpdateBytes !== cfg.maxUpdateBytes || rec.limits.gc !== cfg.gc)) {
-		console.warn('[svelte-realtime] ' + cfg.label + ' keeps its previous maxUpdateBytes, maxDocumentBytes and gc until the server restarts.');
+	if (_IS_DEV && (rec.limits.maxDocumentBytes !== cfg.maxDocumentBytes || rec.maxUpdateBytes !== cfg.maxUpdateBytes || rec.limits.gc !== cfg.gc || rec.limits.maxSamePositionInserts !== cfg.maxSamePositionInserts)) {
+		console.warn('[svelte-realtime] ' + cfg.label + ' keeps its previous limits and gc until the server restarts.');
 	}
 	rec.current = cfg;
+	rec.reportedRefusals.clear();
 	renewDocAdmissions(rec);
 }
 
@@ -1274,6 +1336,10 @@ export function _crdtRegister(kind, config) {
 			throw new TypeError('[svelte-realtime] ' + label + ' ' + knob + ' must be a safe integer >= ' + minimum);
 		}
 	}
+	const { maxSamePositionInserts } = config;
+	if (maxSamePositionInserts !== undefined && maxSamePositionInserts !== Infinity && !(Number.isSafeInteger(maxSamePositionInserts) && maxSamePositionInserts > 0)) {
+		throw new TypeError('[svelte-realtime] ' + label + ' maxSamePositionInserts must be a positive safe integer or Infinity');
+	}
 	if (config.validate !== undefined && (typeof config.validate !== 'function' || config.validate.constructor?.name === 'AsyncFunction')) {
 		throw new TypeError(label + ' validate must be a synchronous function');
 	}
@@ -1304,6 +1370,7 @@ export function _crdtRegister(kind, config) {
 		validate: config.validate,
 		maxDocumentBytes,
 		maxUpdateBytes,
+		maxSamePositionInserts,
 		admissionStore: config.admissionStore,
 		persist: config.persist,
 		debounceWait: config.debounceWait,
@@ -1331,8 +1398,15 @@ export function _crdtRegister(kind, config) {
 				label + ' byte limits require an adapter CRDT authority with features.documentBudget'
 			));
 		}
+		if (maxSamePositionInserts !== undefined && !rt.samePositionInsertLimit) {
+			throw reportDeploymentFault('crdt-same-position-inserts', new LiveError(
+				'INTERNAL',
+				label + ' maxSamePositionInserts requires an adapter CRDT authority with features.samePositionInsertLimit'
+			));
+		}
 		let rec = _crdtDecls.get(declKey);
 		if (rec === undefined) {
+			const building = maxSamePositionInserts === undefined ? {} : { maxSamePositionInserts };
 			rec = {
 				key: declKey,
 				authority: null,
@@ -1345,8 +1419,10 @@ export function _crdtRegister(kind, config) {
 				accessByWs: new WeakMap(),
 				createAuthority: rt.createCrdtAuthority,
 				applySyncAnswer: rt.applySyncAnswer,
-				limits: { maxUpdateBytes, maxDocumentBytes, gc: cfg.gc },
+				limits: { maxUpdateBytes, maxDocumentBytes, gc: cfg.gc, ...building },
 				refusal: _docRefusalError,
+				AuthorityError: rt.CrdtAuthorityError,
+				reportedRefusals: new Set(),
 				generations: new Map(),
 				// Calls of the app's storage that have not settled.
 				writes: new Map(),
@@ -1395,6 +1471,7 @@ export function _crdtRegister(kind, config) {
 				gc: cfg.gc,
 				maxDocumentBytes,
 				maxUpdateBytes,
+				...building,
 				onError: (err, info) => {
 					if (err === LEASE_BUSY) {
 						rec.waiting.add(info.topic);
@@ -1402,12 +1479,13 @@ export function _crdtRegister(kind, config) {
 					}
 					const { current } = rec;
 					// Observe the original failure before the application can mutate info.
-					emitRuntimeFailure({
+					// The sync that asked for a refused document reports it with the cure.
+					if (info.op !== 'load' || !_isStoredRefusal(rec, err)) emitRuntimeFailure({
 						component: 'server.crdt', event: 'doc.persist.failed', severity: 'error',
 						message: realtimeErrorMessage(REALTIME_ERROR_IDS.DOC_PERSIST, ' check the persistence hooks.'),
 						attributes: { op: info.op === 'load' ? 'load' : 'store' }
 					}, { error: err, topic: info.topic });
-					_report(current, 'onError', err, info);
+					_report(current, 'onError', err instanceof RefusedContent ? err.cause : err, info);
 				}
 			});
 			_crdtDecls.set(declKey, rec);
@@ -1665,11 +1743,8 @@ export function _crdtRegister(kind, config) {
 					await rec.authority.acquire(name);
 					acquired = true;
 				} catch (err) {
+					if (_isStoredRefusal(rec, err)) throw _storedRefusal(rec, name, err);
 					if (cfg.validate && err instanceof LiveError) throw err;
-					if (rt.CrdtAuthorityError && err instanceof rt.CrdtAuthorityError) {
-						const refusal = /** @type {any} */ (err);
-						if (isDocRefusal(refusal.code)) throw _docRefusalError(refusal.code, refusal.limit, refusal.actual);
-					}
 					throw new Error('Document load failed', { cause: err });
 				} finally {
 					if (--loading.count === 0 && _crdtLoadingTopics.get(name) === loading) _crdtLoadingTopics.delete(name);
@@ -1685,7 +1760,8 @@ export function _crdtRegister(kind, config) {
 			}
 			if (cfg.admissionStore) {
 				if (ctx.platform?.crdt) _ensureCrdtCluster(ctx.platform.crdt);
-				await refreshDoc(rec, name);
+				try { await refreshDoc(rec, name); }
+				catch (err) { throw _isStoredRefusal(rec, err) ? _storedRefusal(rec, name, err) : err; }
 				assertCurrent();
 			}
 			// Walk-visible membership for the reserved wire topic, same as smooth:

@@ -57,7 +57,7 @@ same setup.
 
 Flags are cluster-consistent by default. A single-entry shared replay buffer is enabled automatically, so a `.set()` on any replica writes the cluster-shared buffer, and a client that connects fresh - to any replica, including one that never set the flag locally - is served the cluster-latest value on connect.
 
-With several workers this needs a [Redis bus](redis.md) and a replay store that all of them share. Between `CLUSTER_WORKERS` threads without either, open pages get a new value, but `.get()` on the other workers keeps the old one, and so does a page that is opened there. See [what server code sees of other workers](clustering.md#what-server-code-sees-of-other-workers).
+With several workers this needs a [Redis bus](redis.md) and a replay store that all of them share. Between `CLUSTER_WORKERS` threads without either, open pages get a new value, but `.get()` on the other workers keeps the old one, and so does a page that is opened there. Without the shared store, two workers that set a flag [at the same moment](clustering.md#two-workers-at-the-same-moment) can leave open pages with different values. See [what server code sees of other workers](clustering.md#what-server-code-sees-of-other-workers).
 
 Already-subscribed clients stay in sync wherever they connected, because `.set()` relays the update across the cluster. Pass a custom `replay` object (for example `{ replay: { size: 5 } }`) to size the buffer, or `{ replay: false }` to opt out - a single-process app loses nothing by opting out, since the locally cached value is authoritative in one process.
 

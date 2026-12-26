@@ -9,43 +9,47 @@ import { _inspectReplayOwners } from '../../src/server/replay-routing.js';
 
 // The rules the installed adapter applies to every publish of a worker.
 const policy = await import(new URL('./runtime/handler/cluster-sequence-policy.js', import.meta.resolve('svelte-adapter-uws')));
-const platform = mockContractPlatform();
-const record = platform.publish;
-platform.publish = (topic, event, data, options) => {
-	policy.assertClusterSequenceAuthority(options);
-	return record(topic, event, data, options);
-};
-platform.batch = messages => messages.map(m => platform.publish(m.topic, m.event, m.data, m.options));
 const frames = [];
-platform.publishBatched = messages => {
-	for (const { options } of messages) policy.assertClusterSequenceAuthority(options);
-	frames.push(messages.length);
-	for (const m of messages) record(m.topic, m.event, m.data, m.options);
-	return true;
-};
+function strictPlatform() {
+	const platform = mockContractPlatform();
+	const record = platform.publish;
+	platform.publish = (topic, event, data, options) => {
+		policy.assertClusterSequenceAuthority(options);
+		return record(topic, event, data, options);
+	};
+	platform.batch = messages => messages.map(m => platform.publish(m.topic, m.event, m.data, m.options));
+	platform.publishBatched = messages => {
+		for (const { options } of messages) policy.assertClusterSequenceAuthority(options);
+		frames.push(messages.length);
+		for (const m of messages) record(m.topic, m.event, m.data, m.options);
+		return true;
+	};
+	return platform;
+}
+const platform = strictPlatform();
 const reports = [];
 setOperationalEventSink(({ event }) => { reports.push(event); });
 _activateDerived(platform);
 
 const ws = mockWs({ id: 'alice' });
 let next = 0;
-async function call(rpc, args = [], extra = {}) {
+async function call(rpc, args = [], extra = {}, on = platform) {
 	const id = 'c' + ++next;
 	return new Promise(resolve => {
-		platform.send = (socket, topic, event, data) => {
+		on.send = (socket, topic, event, data) => {
 			if (topic === '__rpc' && event === id) resolve(data);
 			return 1;
 		};
-		handleRpc(ws, toArrayBuffer({ rpc, id, args, ...extra }), platform);
+		handleRpc(ws, toArrayBuffer({ rpc, id, args, ...extra }), on);
 	});
 }
 /** Run a handler and return its answer with what reached the adapter. */
-async function sent(name, handler) {
+async function sent(name, handler, on = platform) {
 	__register('forms/' + name, live(handler));
-	const from = platform.published.length;
-	const { ok, code, error } = await call('forms/' + name);
+	const from = on.published.length;
+	const { ok, code, error } = await call('forms/' + name, [], {}, on);
 	await new Promise(resolve => setTimeout(resolve, 5));
-	return { ok, code, error, frames: platform.published.slice(from).map(({ data, options }) => [data, options]) };
+	return { ok, code, error, frames: on.published.slice(from).map(({ data, options }) => [data, options]) };
 }
 
 const numbers = [undefined, { seq: true }, { seq: 7 }, { seq: 7n, epoch: 3 }, { seq: false }, { seq: 7, relay: false }];
@@ -62,6 +66,18 @@ const forms = {
 	exported: await sent('exported', () => { publish('count', 'set', 1); })
 };
 const plainFrames = frames[0];
+// A message hook that only calls handleRpc: nothing has activated the platform.
+const bare = strictPlatform();
+const connection = Object.create(bare);
+const unwrapped = {
+	first: await sent('bareFirst', ctx => ctx.publish('count', 'set', 1), connection),
+	list: await sent('bareList', ctx => ctx.batch([{ topic: 'count', event: 'set', data: 1 }]), connection),
+	batched: await sent('bareBatched', ctx => ctx.publishBatched([{ topic: 'count', event: 'set', data: 1 }]), connection),
+	platform: await sent('barePlatform', ctx => ctx.platform.publish('count', 'set', 1), connection),
+	nextConnection: await sent('bareNext', ctx => ctx.publish('count', 'set', 1), Object.create(bare))
+};
+_activateDerived(bare);
+unwrapped.activatedLater = await sent('bareLater', ctx => ctx.publish('count', 'set', 1), connection);
 const reportsOfPlain = reports.slice();
 const explicit = [];
 const reportsOfCounter = [];
@@ -70,6 +86,18 @@ for (const [i, options] of numbers.entries()) {
 	if (i === 1) reportsOfCounter.push(...reports);
 }
 const oversized = await sent('oversized', ctx => ctx.publish('count', 'set', 1, { seq: 2n ** 60n }));
+
+const orderReports = () => reports.filter(event => event === 'publish.order.unrelayed').length;
+live.stream('versions', () => [], { merge: 'crud', key: 'id', rowVersion: 'n' });
+live.stream('newest', () => [], { merge: 'latest' });
+// The list of rooms and the owner come from the framework, in order.
+live.room({ topic: (ctx, id) => 'game:' + id, topicArgs: 1, init: async () => [], merge: 'latest', owner: true, enumerable: true });
+const ofOrdered = orderReports();
+live.flag('late', false);
+const ofFlag = orderReports();
+live.stream('value', () => 0, { merge: 'set' });
+live.stream('rows', () => [], { merge: 'crud', key: 'id' });
+const ordering = { ofOrdered, ofFlag, ofUnordered: orderReports() };
 
 // A store all workers share: it numbers each event and broadcasts it itself.
 const stored = [];
@@ -111,11 +139,4 @@ setBus({ wrap: inner => Object.create(inner, {
 const busNumbers = { frames: (await sent('bus', ctx => ctx.publish('count', 'set', 1))).frames, toBus: toBus.slice() };
 const withBus = await withStore();
 
-const orderReports = () => reports.filter(event => event === 'publish.order.unrelayed').length;
-live.stream('versions', () => [], { merge: 'crud', key: 'id', rowVersion: 'n' });
-live.stream('newest', () => [], { merge: 'latest' });
-const ofOrdered = orderReports();
-live.stream('value', () => 0, { merge: 'set' });
-live.stream('rows', () => [], { merge: 'crud', key: 'id' });
-const ordering = { ofOrdered, ofUnordered: orderReports() };
-parentPort.postMessage({ forms, plainFrames, explicit, oversized, reportsOfPlain, reportsOfCounter, reports, alone, withBus, busNumbers, ordering });
+parentPort.postMessage({ forms, unwrapped, plainFrames, explicit, oversized, reportsOfPlain, reportsOfCounter, reports, alone, withBus, busNumbers, ordering });

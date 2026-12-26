@@ -12194,6 +12194,21 @@ describe('__stream() crud rowVersion', () => {
 		ctx.unsub();
 	});
 
+	it('keeps the newest of two saves of a new row when both are created', async () => {
+		const ctx = await setup('rv/new', 'rv-new', []);
+		simulateTopicMessage('rv-new', { event: 'created', data: { id: 'a', rev: 2, value: 2 } });
+		simulateTopicMessage('rv-new', { event: 'created', data: { id: 'a', rev: 1, value: 1 } });
+		expect(ctx.last()).toEqual([{ id: 'a', rev: 2, value: 2 }]);
+		// A mark as deleted that arrives first is not undone by the row.
+		simulateTopicMessage('rv-new', { event: 'created', data: { id: 'b', rev: 2, deleted: true } });
+		simulateTopicMessage('rv-new', { event: 'created', data: { id: 'b', rev: 1 } });
+		expect(ctx.last()).toEqual([{ id: 'a', rev: 2, value: 2 }, { id: 'b', rev: 2, deleted: true }]);
+		// An update of a row the page does not have is ignored.
+		simulateTopicMessage('rv-new', { event: 'updated', data: { id: 'c', rev: 2 } });
+		expect(ctx.last()).toHaveLength(2);
+		ctx.unsub();
+	});
+
 	it('ignores a delete older than the row held, and applies one at its version', async () => {
 		const ctx = await setup('rv/del', 'rv-del', [{ id: 'a', rev: 5 }, { id: 'b', rev: 1 }]);
 		simulateTopicMessage('rv-del', { event: 'deleted', data: { id: 'a', rev: 4 } });

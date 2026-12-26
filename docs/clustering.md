@@ -19,7 +19,46 @@ svelte-realtime also works with the adapter's `CLUSTER_WORKERS` mode, which spaw
 CLUSTER_WORKERS=2 node build
 ```
 
-With more than one worker, `live.lock` needs its [`lock` option](concurrency.md#several-workers-or-servers). Without it, its calls are refused.
+Each worker thread has its own memory. Wherever these pages speak of several instances or servers, a worker thread counts as one.
+
+### What each worker keeps for itself
+
+Which worker a visitor reaches is chance, and a visitor who reconnects can reach another one. With one worker, as in development, everything below works without its option.
+
+**Refused until the state is shared.** Going on would run something twice or lose data. Refused calls answer `UNAVAILABLE` unless the table says otherwise. For the first four, each worker logs [`deployment.capability.missing`](errors.md#diagnostic-deployment.capability.missing) once:
+
+| Feature | Without a shared store | What shares it |
+|---|---|---|
+| [`live.lock`](concurrency.md#several-workers-or-servers) | Calls with a key are refused | `lock: createDistributedLock(redis)` |
+| [`live.idempotent`](idempotency.md#several-workers-or-servers), also for calls from the [offline queue](offline-queue.md) | Calls with a key are refused | `store: createIdempotencyStore(redis)` |
+| [`live.doc`, `live.map`, `live.array`](shared-documents.md#running-across-a-cluster) | No document opens | `platform.crdt = createCrdtCluster(redis)` |
+| [Room hosts](rooms.md#room-ownership-owner-true) (`owner: true`) | No room has a host, and `ownerOnly` actions answer `FORBIDDEN` | `platform.redis` |
+| [`live.aggregate`](aggregate-generations.md) with `forget: 'reset'` | The aggregate does not load, and the page gets `INTERNAL_ERROR`. The log names the option | `realtime({ aggregateGenerationStore })` |
+| [`live.forget`](erasure-jobs.md#cluster-erasure) | Rejects with `FORGET_INCOMPLETE` and erases nothing | `startForgetCluster` in every worker |
+
+**Goes on with what one worker knows.** Each worker logs [`deployment.workers.unshared`](errors.md#diagnostic-deployment.workers.unshared) once for each of these when it is first used, and for webhooks when it starts:
+
+| Feature | Without a shared store | What shares it |
+|---|---|---|
+| [`live.push` and `live.notify`](push.md#cluster-routing) to a user or a session | Reach only connections of the same worker. For anybody else a push answers `NOT_FOUND` and a notify is dropped | `live.configurePush({ remoteRegistry })`, and `open` and `close` of the [registry's hooks](push.md#cluster-routing) in yours |
+| `live.push` and `live.notify` to a topic | Reach only subscribers on the same worker | `platform.topicBroadcast = createTopicBroadcast(redis)` |
+| Members and lobby of a [room](rooms.md) | A page starts with the people and counts of its own worker. Somebody who reloads or closes one of two tabs can disappear from the lists of all pages while still in the room, and an open room from the lobby | [`platform.redis`](redis.md#share-room-lists-between-instances) |
+| [`live.smooth`](smoothed-entities.md#coordinate-workers) | Each worker runs its own copy of the room, with its own ticks, bots and scores | `platform.smooth = createSmoothCluster(redis)` |
+| [`ctx.setAlarm`](room-alarms.md#keep-alarms-across-restarts) | Another worker can neither move nor cancel the alarm. If a room sets its alarm on two workers, `onAlarm` runs twice, once at the older time | `configureAlarm({ store })` |
+| [Undelivered webhooks](outbound-webhooks.md#dead-letter-queue) with `deadLetter: true` | Every worker lists and replays only its own | `deadLetter: createDeadLetter(redis)` |
+
+**Counts or runs per worker, without a message:**
+
+| Feature | What that means |
+|---|---|
+| [Cron jobs](cron.md) | Every worker runs every job, unless a `leader` is set |
+| [`live.rateLimit`](rate-limiting.md), [upload limits](uploads.md#admission-limits), [`live.breaker`](circuit-breaker.md) | Every worker counts on its own. For calls there is a [limit in Redis](rate-limiting.md#global-rate-limiting-with-redis) |
+| [`ctx.publishThrottled` and `ctx.publishDebounced`](throttle-debounce.md) | Every worker has its own timer, so pages can end with different last values when two workers publish to one topic |
+| `ctx.compensate` in a room | A worker knows only the states after actions that ran on it |
+| [`introspect()`](introspection.md), [`live.metrics`](metrics.md) | Show the worker that answers. The adapter adds up its own metrics over all workers |
+| [`shortCodes`](rooms.md#unguessable-join--share-codes-shortcodes) without `secret` | A code of one worker means nothing to another one. Set `secret` |
+
+These lines come only with more than one I/O worker. With one I/O worker next to compute workers, all visitors share its memory. Only `live.lock` counts the compute workers too, because a cron job there can take the key of a call, and a push from a compute worker needs its option, because no visitor is connected there. A compute worker also has its own list of undelivered webhooks.
 
 ### Publishing
 
@@ -29,7 +68,7 @@ A publish needs no option. The event reaches the pages of every worker once, and
 
 Two visitors press a button at the same moment, each on another worker. Both events reach every page, but some pages can get them in the opposite order. A page that keeps the last event then shows the older value until the next event for it, or until it loads the stream again. A [bus](redis.md) does not change that, and separate processes behave the same.
 
-Give such a value a number that only grows and name it with [`rowVersion`](merge-strategies.md#ordering-writes-to-one-row). A single value becomes a list with one row:
+Give such a value a number that only grows and name it with [`rowVersion`](merge-strategies.md#ordering-writes-to-one-row). Publish each save as `created`, also for a row that exists: it replaces the row on the page unless that one is newer. A page ignores an `updated` for a row it does not have, so an `updated` that arrives before the `created` of a new row would be lost. A single value becomes a list with one row:
 
 <!-- doc-code: ambient names="live, db" -->
 ```js
@@ -39,7 +78,7 @@ export const counter = live.stream('count', async () => {
 
 export const increment = live(async (ctx) => {
   const n = await db.counter.increment();
-  ctx.publish('count', 'updated', { id: 1, n });
+  ctx.publish('count', 'created', { id: 1, n });
   return n;
 });
 ```
@@ -48,11 +87,15 @@ The page reads `counter.current[0].n`.
 
 | Stream | When two workers change the same thing at the same moment |
 |---|---|
-| `merge: 'crud'` with `rowVersion`, `created` and `updated` | Every page ends with the newest row |
-| The same, `deleted` | A late `created` can bring the row back, because its version went with it. Publish the row as `updated` with a mark such as `deleted: true` and a higher version, and hide marked rows in the page |
+| `merge: 'crud'` with `rowVersion`, each save published as `created` | Every page ends with the newest row |
+| The same, `updated` | Right for a row that the page has. A page without the row ignores the event and can keep an older `created` that comes later |
+| The same, `deleted` | A late `created` can bring the row back, because its version went with it. Publish the row as `created` with a mark such as `deleted: true` and a higher version, and hide marked rows in the page |
 | `merge: 'crud'` without `rowVersion`, `merge: 'set'`, also in rooms and channels | Pages can keep the older value |
+| [`live.flag()`](feature-flags.md) | Pages can keep the older value, unless the workers have a bus and share a replay store |
 | `merge: 'latest'` | Every page has every event, not always in the same order |
 | `merge: 'presence'` and `merge: 'cursor'` | The last event for a key stays. This is right as long as one worker publishes for each key |
+
+A `created` also adds the row to a page that has not loaded it yet, for example in a list with `loadMore`.
 
 Nothing can go wrong while each value is published from one worker at a time, for example by a [cron job](cron.md) with a leader. A stream with [`staleAfterMs`](stream-lifecycle.md#staleness-watchdog-and-per-stream-onerror) loads again after a quiet time and puts such pages right.
 
@@ -134,7 +177,3 @@ The relay between worker threads reaches open pages only. Server code on another
 | [`live.aggregate()`](aggregates.md) | Each worker counts its own events and sends that count to all pages | Every worker counts every event |
 | [`live.effect()`](effects.md) | Once, on the worker that published. With `leaderOnly` only if that worker leads | Once per worker, or once with `leaderOnly` |
 | [`live.webhooks.outbound()`](outbound-webhooks.md) | Once, from the worker that published. With a leader only if that worker leads | Once per worker, or once with a leader. On a sharded bus only for topics that the worker follows |
-
-Each worker keeps its own list of room members. Set [`platform.redis`](redis.md#share-room-lists-between-instances) so `live.room` and `live.multiplayer` show one list, even on a single machine with several workers.
-
-A room host (`owner: true`) needs that shared list. With several workers and no `platform.redis`, no room has a host and `ownerOnly` actions answer `FORBIDDEN`; each worker logs the reason once. See [room ownership](rooms.md#room-ownership-owner-true).

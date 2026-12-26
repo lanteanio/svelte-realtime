@@ -6,6 +6,12 @@ import { LiveError } from './live-error.js';
 /** Whether the adapter runs several worker threads. Fixed for the life of a worker. */
 export const _multiWorker = Number.isInteger(workerData?.totalWorkers) && workerData.totalWorkers > 1;
 
+/**
+ * Whether the connections are spread over several of them. An adapter that
+ * does not report the I/O workers on their own reports all its workers.
+ */
+export const _severalIoWorkers = Number.isInteger(workerData?.ioWorkers) ? workerData.ioWorkers > 1 : _multiWorker;
+
 /** The options of an event without any. */
 const PLAIN_OPTIONS = Object.freeze({ seq: false });
 
@@ -18,7 +24,7 @@ export function _reportUnrelayedSequence() {
 	emitOperationalEvent({
 		source: 'svelte-realtime', component: 'server.publish', event: 'publish.sequence.unrelayed',
 		severity: 'warn', dataClass: 'operational',
-		message: 'The relay between worker threads cannot carry the number of an event. Every page gets the event without it, and loads its stream again after a reconnect. Set realtime({ bus }) and give each event a number of your own, or use a replay store that all workers share.'
+		message: 'The relay between worker threads cannot carry the number of an event. Every page gets the event without it, and loads its stream again after a reconnect. Numbers need realtime({ bus }), and with it either a number of your own for each event or a replay store that all workers share.'
 	});
 }
 
@@ -39,7 +45,7 @@ export function _reportUnorderedStream(merge, options) {
 	emitOperationalEvent({
 		source: 'svelte-realtime', component: 'server.publish', event: 'publish.order.unrelayed',
 		severity: 'warn', dataClass: 'operational',
-		message: 'If two workers change the same value at the same moment, a page can keep the older one until it loads the stream again. This server has a stream with merge set, or with merge crud and no rowVersion, where that can happen.',
+		message: 'If two workers change the same value at the same moment, a page can keep the older one until it loads the stream again. This server has a stream with merge set, such as a live.flag, or with merge crud and no rowVersion, where that can happen.',
 		attributes: { merge }
 	});
 }

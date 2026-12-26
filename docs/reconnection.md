@@ -66,7 +66,7 @@ If the socket drops during an RPC or `mutate`, its promise rejects with `RpcErro
 The adapter retries with backoff and immediately when a tab becomes visible or the browser comes online.
 
 - A promise-returning call made while disconnected waits within its original timeout, even through failed attempts. A timeout or terminal close discards the unsent frame.
-- A call attempted on an open socket rejects with `DISCONNECTED` if that socket drops or gets replaced. A sent request may already have run. Retry with `.with({ idempotencyKey })`.
+- A call attempted on an open socket rejects with `DISCONNECTED` if that socket drops or gets replaced. A sent request may already have run. Retry with `.with({ idempotencyKey })`; with several workers or servers the handler needs a [shared store](idempotency.md#several-workers-or-servers).
 
 Batched and binary RPCs follow the same rules. Reliable one-way `.send()` uses the adapter queue. If you enable the [offline queue](offline-queue.md), it holds and replays calls made while disconnected.
 

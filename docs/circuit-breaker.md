@@ -1,6 +1,6 @@
 # Circuit breaker
 
-Wrap a stream or RPC initializer with a circuit breaker from `svelte-adapter-uws-extensions`. An open breaker returns the configured fallback. Without one it throws `SERVICE_UNAVAILABLE` with a retry message.
+Wrap a stream or RPC initializer with a circuit breaker from `svelte-adapter-uws-extensions`. An open breaker returns the configured fallback. Without one it throws `SERVICE_UNAVAILABLE` with a retry message. Every [worker](clustering.md#what-each-worker-keeps-for-itself) has its own breaker.
 
 The breaker must provide a synchronous `guard()` or `isOpen()` at registration. Both APIs support optional `success()` and `failure(error)` callbacks. These may be async: Realtime does not wait for them and ignores a rejection.
 
