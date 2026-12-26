@@ -37,7 +37,7 @@ export async function POST({ request, platform }) {
 
 Return the verified event. `transform` receives it. Return `true` when `transform` does not need it.
 
-Throw to reject the request. `false`, `null` and `undefined` reject it too: the sender gets 400, `transform` does not run and nothing is published. Any other value counts as verified, also `0` and an empty string.
+Throw to reject the request. `false`, `null` and `undefined` reject it too: the sender gets 400, `transform` does not run and nothing is published. An empty string rejects a request that has a body. Any other value counts as verified, also `0`.
 
 `verifyWebhookSignature` checks deliveries that [`live.webhooks.outbound`](outbound-webhooks.md) signed. It returns a boolean:
 
@@ -56,7 +56,7 @@ export const partnerOrders = live.webhook('orders', {
 });
 ```
 
-Write the check as an `if` that throws. A chain such as `headers['x-signature'] && check(...) && JSON.parse(body)` returns an empty string when the header is empty, and that counts as verified.
+Write the check as an `if` that throws. A chain such as `headers['x-signature'] && check(...) && JSON.parse(body)` returns an empty string when the header is empty, and for a request without a body that counts as verified.
 
 Some verifiers return nothing on success, such as `svix` since version 2.2.0. Return the event yourself after the call. This works with every version of `svix`:
 

@@ -6489,7 +6489,7 @@ describe('live.webhook()', () => {
 		expect(result.status).toBe(400);
 	});
 
-	it.each([false, null, undefined])('handle() returns 400 when verify returns %s', async verdict => {
+	it.each([false, null, undefined, ''])('handle() returns 400 when verify returns %j for a request with a body', async verdict => {
 		const platform = mockPlatform();
 		const transform = vi.fn(() => ({ event: 'created', data: 1 }));
 		const report = vi.spyOn(console, 'warn').mockImplementation(() => {});
