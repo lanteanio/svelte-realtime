@@ -14,6 +14,7 @@ import { _moduleExports, _liveSource } from './extract-options.js';
 import { _generateServerCalls, _serverVariant, KIT_SERVER, SERVER_VARIANTS } from './codegen-server-calls.js';
 import { _generateClientStubs } from './codegen-client.js';
 import { _reportUnreadExports } from './unread-exports.js';
+import { _noticeOwnTopics } from './own-topics.js';
 import { _guardStoreCalls } from './store-calls.js';
 import { _routeNames } from './route-names.js';
 import { _injectSvelte5ClientInOptimizer, _isCurrentModule, _writeSvelte5Client } from './svelte5-client.js';
@@ -650,6 +651,11 @@ export default function svelteRealtime(options) {
 			if (svelteVersion?.major === 5 && _isCurrentModule(id) && !serverGraph(this, options)) {
 				const injected = _writeSvelte5Client(code);
 				if (injected !== null) return { code: injected, map: null };
+			}
+			if (isDev && !testing && !serverGraph(this, options) && !id.includes('/node_modules/') && !id.startsWith('\0')) {
+				const file = relative(root, id.split('?')[0]).split(sep).join('/');
+				// The page asks for its modules once the hooks have run.
+				if (!file.startsWith('../')) void _noticeOwnTopics(code, file, async () => (await import('../server/state.js')).state.authorizeWireSubscribe);
 			}
 			const guarded = _guardStoreCalls(code, id, liveDir, dir);
 			if (serverGraph(this, options)) {

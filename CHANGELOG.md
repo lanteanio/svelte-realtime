@@ -108,6 +108,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Generated `$live` RPCs and room actions type `.fresh`, `.with()`, `.fireAndForget()`, `.send()` and `.createOptimistic()` with the handler's arguments and result, including each of up to twelve overloads.
 - `live.effect`, `live.derived` with a fixed source list and `live.aggregate` accept `leaderOnly: true` to run only on the worker elected by `realtime({ bus, leader })`. Other workers skip the effect or the recompute, and keep counting aggregate events without publishing. See [multi-node deployments](docs/effects.md#multi-node-deployments).
 - `reactive.leader.failed` reports a `leader()` that throws when a `leaderOnly` watcher or an outbound webhook needs it. `reactive.leader.no-bus` reports events that cannot reach the leader because no bus is configured. See [multi-node deployments](docs/effects.md#multi-node-deployments).
+- `vite dev` says once which file of your app subscribes to a topic itself, for example with `on('lobby')`, and which switch that needs. The server refuses such a topic with `FORBIDDEN`, also when your `subscribe` hook allows it. The [upgrade guide](docs/0.6-upgrade.md#topics-that-a-page-subscribes-to-itself) shows the hook.
 
 ### Changed
 

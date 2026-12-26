@@ -32,12 +32,11 @@ npm install --save-exact svelte-adapter-uws@0.6.0-next.99 svelte-realtime@0.6.0-
 npm install --save-exact svelte-adapter-uws@0.6.0-next.99 svelte-adapter-uws-extensions@0.6.0-next.66 svelte-realtime@0.6.0-next.93
 ```
 
-Both uWS setups need the matching upstream native addon. Keep it when upgrading from 0.5. Install `ws` for development, then check the dependency tree and run the native preflight.
+The adapter brings its native addon. If you installed uWebSockets.js directly for 0.5, run `npm uninstall uWebSockets.js` after the upgrade. Install `ws` for development, then check the dependency tree and run the native preflight.
 
 If your environment blocks GitHub archives, use the [ws adapter](#adapter-startup-checks) from the coordinated release.
 
 ```bash
-npm install https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz
 npm install -D ws
 npm ls --all
 npm exec -- svelte-adapter-uws-preflight
