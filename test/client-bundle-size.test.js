@@ -148,6 +148,7 @@ export const board = live.room({ topic: (ctx, id) => 'board:' + id, init: () => 
 
 	describe('a page pays for what it uses', () => {
 		const LIVE = `// realtime-allow-public
+import { live } from 'svelte-realtime/server';
 export const create = live.public(() => 1);
 export const orders = live.stream('orders', () => []);
 export const total = live.stream('total', () => 0, { merge: 'set' });

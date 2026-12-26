@@ -94,7 +94,7 @@ describe('the helper in a browser build', () => {
 	it('leaves a library alone, whose streams are used by code outside its build', async () => {
 		const helper = started();
 		expect(helper.active(browser)).toBe(true);
-		helper.library = true;
+		helper.whole = true;
 		expect(helper.active(browser)).toBe(false);
 		expect(await helper.plugin.transform.call(browser, 'todos.mutate();', '/app/src/add.js')).toBeNull();
 	});
@@ -142,6 +142,8 @@ describe('the helper in a browser build', () => {
 });
 
 describe('what a live file declares about a stream', () => {
+	const LIVE = "import { live } from 'svelte-realtime/server';\n";
+
 	it.each([
 		["live.stream('a', load)", 'crud'],
 		["live.stream('a', load, { merge: 'latest', max: 5 })", 'latest'],
@@ -156,20 +158,59 @@ describe('what a live file declares about a stream', () => {
 		["live.stream('a', load, { merge: 'set', delta: { fromSeq } })", 'set', true],
 		["live.aggregate('a', reducers, { topic: 'b', replay: { size: 5 } })", 'set', true]
 	])('reads %s', (call, merge, replay = false) => {
-		expect(_declaredStreams(`export const rows = ${call};`).get('rows')).toEqual({ merge, replay });
+		expect(_declaredStreams(LIVE + `export const rows = ${call};`).get('rows')).toEqual({ merge, replay });
 	});
 
 	it.each([
 		"live.stream('a', load, options)",
 		"live.stream('a', load, { ...shared })",
 		"live.stream('a', load, { [name]: 'set' })",
+		"live.stream('a', load, { __proto__: shared })",
+		"live.stream('a', load, { get merge() { return kind; } })",
 		"live.stream('a', load, { merge })",
 		"live.stream('a', load, { merge: fast ? 'set' : 'crud' })",
 		'live.stream(...parts)',
 		"live.derived(['a'], count, withMerge())",
 		"other.stream('a', load)"
 	])('does not guess for %s', (call) => {
-		expect(_declaredStreams(`export const rows = ${call};`).has('rows')).toBe(false);
+		expect(_declaredStreams(LIVE + `export const rows = ${call};`).has('rows')).toBe(false);
+	});
+
+	it.each([
+		["import { live } from 'svelte-realtime';", true],
+		["import { live, guard, pipe } from 'svelte-realtime/server';\nexport const _guard = guard(() => {});\nexport const add = live(async () => ({ live: 1 }));", true],
+		["import { live } from '$lib/live.js';", false],
+		["import { live as base } from 'svelte-realtime/server';\nconst live = withReplay(base);", false],
+		["import { smooth as live } from 'svelte-realtime/server';", false],
+		["import * as live from 'svelte-realtime/server';", false],
+		["import live from 'svelte-realtime/server';", false],
+		["import { live } from 'svelte-realtime/server';\nlive.stream = withReplay(live.stream);", false],
+		["import { live } from 'svelte-realtime/server';\nlive['stream'] = withReplay(live.stream);", false],
+		["import { live } from 'svelte-realtime/server';\naddDefaults(live);", false],
+		["import { live } from 'svelte-realtime/server';\nconst own = live;", false],
+		["import { live } from 'svelte-realtime/server';\nimport { pipe } from '$lib/pipe.js';", false],
+		["import { live } from 'svelte-realtime/server';\nconst pipe = (stream) => stream;", false],
+		['', false]
+	])('trusts the options only with the live of this package: %j', (head, trusted) => {
+		expect(_declaredStreams(head + "\nexport const rows = live.stream('a', load, { key: 'id' });")?.get('rows')).toEqual(trusted ? { merge: 'crud', replay: false } : undefined);
+	});
+
+	it('gives every stream of a wrapped live all parts, also those of a room', () => {
+		const folder = mkdtempSync(join(tmpdir(), 'realtime-wrapped-live-'));
+		try {
+			const file = join(folder, 'orders.js');
+			writeFileSync(file, `// realtime-allow-public
+import { live } from '$lib/live.js';
+export const orders = live.stream('orders', load, { merge: 'set' });
+export const board = live.room({ topic: (ctx, id) => 'board:' + id, init: load, presence: who, cursors: true });
+export const maintenance = live.flag('maintenance', false);`);
+			const code = _generateClientStubs(file, 'orders', 'src/live', undefined, undefined, true);
+			const streams = code.match(/__stream\(".*/g);
+			expect(streams).toHaveLength(5);
+			for (const call of streams) expect(call).toMatch(/, __allMerges\)[;,]$/);
+		} finally {
+			rmSync(folder, { recursive: true, force: true });
+		}
 	});
 
 	it('hands each generated stream its own kind, and all kinds where it cannot tell', () => {
@@ -177,6 +218,7 @@ describe('what a live file declares about a stream', () => {
 		try {
 			const file = join(folder, 'orders.js');
 			writeFileSync(file, `// realtime-allow-public
+import { live } from 'svelte-realtime/server';
 export const create = live.public(() => 1);
 export const orders = live.stream('orders', load);
 export const total = live.stream((ctx, id) => 'total:' + id, load, { merge: 'set' });

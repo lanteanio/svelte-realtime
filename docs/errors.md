@@ -410,7 +410,7 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 | [`SERVICE_UNAVAILABLE`](#live-error-service-unavailable) | <code>Service is temporarily unavailable, try again shortly</code> |
 | [`SOURCE_ERROR`](#live-error-source-error) | computed |
 | [`STALE`](#live-error-stale) | <code>Offline mutation dropped by beforeReplay filter</code>; <code>Offline mutation dropped by the replay function</code>; <code>Offline mutation dropped: beforeReplay returned a promise</code>; <code>Offline mutation dropped: beforeReplay threw</code>; <code>Offline mutation dropped: its stored args cannot be sent</code>; <code>Offline mutation dropped: the replay function gave it args that cannot be sent</code>; <code>Offline mutation expired</code>; <code>Offline mutation expired: the server asked to retry it after its retention ends</code> |
-| [`STREAM_ERROR`](#live-error-stream-error) | <code>Stream '&lt;path&gt;' failed to attach</code>; <code>Stream failed</code>; <code>The server now merges stream '&lt;path&gt;' as '&lt;merge&gt;', which this page was not built for. Reload the page.</code> |
+| [`STREAM_ERROR`](#live-error-stream-error) | <code>Stream '&lt;path&gt;' failed to attach</code>; <code>Stream '&lt;path&gt;' needs &lt;missing&gt;, which this page was built without. Reload the page if the server is newer. Otherwise write merge, replay and delta in the call itself, with live from svelte-realtime/server.</code>; <code>Stream failed</code> |
 | [`TENANT_GUARD_REQUIRED`](#live-error-tenant-guard-required) | <code>Smooth cell subscribe requires tenant hooks</code>; <code>Subscribe refused: the server does not route subscribes through its tenant hooks</code> |
 | [`TIMEOUT`](#live-error-timeout) | <code>Batch timed out after &lt;value&gt;</code>; <code>Binary RPC '&lt;path&gt;' timed out after &lt;value&gt;</code>; <code>RPC '&lt;path&gt;' timed out after &lt;value&gt;</code>; <code>RPC '&lt;rpc&gt;' timed out after &lt;value&gt;</code>; <code>Stream '&lt;path&gt;' timed out after &lt;value&gt;</code>; <code>The call passed its deadline</code>; <code>Upload '&lt;path&gt;' timed out after &lt;value&gt;</code>; <code>Upload stalled while waiting for the next chunk. Increase chunkTimeoutMs in live.upload to allow longer pauses.</code>; <code>live.derived() recomputation exceeded timeoutMs &lt;timeoutMs&gt;</code>; <code>live.effect '&lt;id&gt;' calls did not settle within timeoutMs &lt;timeoutMs&gt;; their slots were released.</code>; <code>loadMore '&lt;path&gt;' timed out after &lt;value&gt;</code>; <code>upload timed out</code> |
 | [`TOO_MANY_UPLOADS`](#live-error-too-many-uploads) | <code>too many concurrent uploads</code>; <code>too many concurrent uploads for this tenant</code>; <code>too many concurrent uploads for this user</code>; <code>too many concurrent uploads on this session</code>; <code>too many uploads awaiting authorization on this session</code> |
@@ -862,7 +862,7 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 - Consequence: The stream store enters its error state with a STREAM_ERROR RpcError. Any pending `attach()` rejects with it and later `attach()` calls reject immediately.
 - Automatic recovery: The stream subscribes again after the next reconnect while it still has subscribers. Otherwise nothing retries.
 - Next action: Inspect the error message and server logs for the subscribe. Fix the cause, then `detach()` and `attach()` or resubscribe.
-- Message patterns: <code>Stream '&lt;path&gt;' failed to attach</code>; <code>Stream failed</code>; <code>The server now merges stream '&lt;path&gt;' as '&lt;merge&gt;', which this page was not built for. Reload the page.</code>
+- Message patterns: <code>Stream '&lt;path&gt;' failed to attach</code>; <code>Stream '&lt;path&gt;' needs &lt;missing&gt;, which this page was built without. Reload the page if the server is newer. Otherwise write merge, replay and delta in the call itself, with live from svelte-realtime/server.</code>; <code>Stream failed</code>
 - Owning sources: [src/client/stream.js](../src/client/stream.js)
 
 <a id="live-error-tenant-guard-required"></a>
@@ -2634,6 +2634,7 @@ Some development logs include the original error from an application hook, store
 ### <code>console-720962af6d311278</code>
 
 - Message pattern: <code>[svelte-realtime] &lt;message&gt;</code>
+- [src/client/stream.js](../src/client/stream.js) (`console.error`)
 - [src/server/option-names.js](../src/server/option-names.js) (`console.warn`)
 
 <a id="diagnostic-console-7addfdc117d45bc3"></a>

@@ -61,7 +61,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 		imports.add(streamImport);
 		let kinds = '';
 		if (lean) {
-			const merge = known?.merge === options.merge ? MERGE_KINDS[/** @type {keyof typeof MERGE_KINDS} */ (options.merge)] : undefined;
+			const merge = declared && known?.merge === options.merge ? MERGE_KINDS[/** @type {keyof typeof MERGE_KINDS} */ (options.merge)] : undefined;
 			imports.add(merge ?? '__allMerges');
 			if (merge && known?.replay) imports.add('__replay');
 			kinds = ', ' + (merge ? `{ ${options.merge}: ${merge}${known?.replay ? ', replay: __replay' : ''} }` : '__allMerges');

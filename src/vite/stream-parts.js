@@ -103,7 +103,7 @@ export function _streamPartsHelper() {
 	const browser = (context, options) => context?.environment ? context.environment.config?.consumer !== 'server' : options?.ssr !== true;
 	const state = {
 		/** @param {any} context */
-		active(context) { return !state.library && running.has(context?.environment ?? state); },
+		active(context) { return !state.whole && running.has(context?.environment ?? state); },
 		plugin: {
 			name: 'svelte-realtime:stream-parts',
 			/** @param {string} id */
@@ -141,13 +141,17 @@ export function _streamPartsHelper() {
 		},
 		/** Vite 5 has no environments: whether this is the server build. */
 		ssr: false,
-		library: false
+		/** Whether every part goes into the build. */
+		whole: false
 	};
 	return state;
 }
 
 /** The client export for each merge kind. */
 export const MERGE_KINDS = { crud: '__mergeCrud', latest: '__mergeLatest', set: '__mergeSet', presence: '__mergePresence', cursor: '__mergeCursor' };
+
+/** The entries that export `live`. */
+const SERVER_ENTRY = /^svelte-realtime(?:\/server)?$/;
 
 /** Where each kind of declaration takes its options, and its merge kind without them. */
 const DECLARATIONS = new Map([['stream', { options: 2, merge: 'crud' }], ['channel', { options: 1, merge: 'set' }], ['derived', { options: 2, merge: 'set' }], ['aggregate', { options: 2, merge: 'set' }],
@@ -161,19 +165,58 @@ const plain = (node) => {
 };
 
 /**
+ * Whether `live` in a live file is the one of this package, used only to
+ * declare. A wrapper of the app can give every stream other options, and so can
+ * a file that changes `live` or hands it on. The same goes for `pipe`, whose
+ * stream is read as if it stood alone.
+ * @param {any[]} body
+ */
+function usesOwnLive(body) {
+	let own = false;
+	let changed = false;
+	for (const statement of body) {
+		if (statement.type !== 'ImportDeclaration') continue;
+		const ours = SERVER_ENTRY.test(statement.source.value);
+		for (const { type, imported, local } of statement.specifiers) {
+			const name = type === 'ImportSpecifier' ? imported.name ?? imported.value : null;
+			if (local.name === 'live') own = ours && name === 'live';
+			else if (local.name === 'pipe' && !(ours && name === 'pipe')) changed = true;
+		}
+	}
+	/** @param {any} node @param {any} parent @param {string} key @param {any} above */
+	const visit = (node, parent, key, above) => {
+		if (changed || !node || typeof node !== 'object') return;
+		if (Array.isArray(node)) { for (const item of node) visit(item, parent, key, above); return; }
+		if (typeof node.type !== 'string' || node.type === 'ImportDeclaration') return;
+		if (node.type === 'Identifier' && (node.name === 'live' || node.name === 'pipe')) {
+			const named = (key === 'property' || key === 'key') && !parent.computed;
+			const called = key === 'callee' && parent.type === 'CallExpression';
+			const member = key === 'object' && node.name === 'live' && !(above?.type === 'AssignmentExpression' && above.left === parent) && above?.type !== 'UpdateExpression' && above?.type !== 'UnaryExpression';
+			if (!named && !called && !member) changed = true;
+			return;
+		}
+		for (const name in node) if (!/^(?:loc|extra|.*[cC]omments|typeAnnotation|typeParameters)$/.test(name)) visit(node[name], node, name, parent);
+	};
+	if (own) visit(body, null, '', null);
+	return own && !changed;
+}
+
+/**
  * What the options of every exported stream say about the code it needs: its
  * merge kind, and whether its events can be numbered (`replay`, `delta`). Only
  * options written in the call itself count, without a spread or a computed
  * name, and `merge` as a string or not at all. A stream whose options come
- * from a variable, a call or a wrapper is left out and gets everything.
+ * from a variable, a call or a wrapper is left out and gets everything. The
+ * answer is null when nothing in the file can be trusted.
  * @param {string} source - a live file, wrappers around its streams removed
- * @returns {Map<string, { merge: string, replay: boolean }>}
+ * @returns {Map<string, { merge: string, replay: boolean }> | null}
  */
 export function _declaredStreams(source) {
 	const streams = new Map();
 	/** @type {any[]} */
 	let body;
-	try { body = parse(source, { sourceType: 'module', plugins: ['typescript', 'decorators-legacy'] }).program.body; } catch { return streams; }
+	try { body = parse(source, { sourceType: 'module', plugins: ['typescript', 'decorators-legacy'] }).program.body; } catch { return null; }
+	if (!usesOwnLive(body)) return null;
 	for (const { type, declaration } of body) {
 		if (type !== 'ExportNamedDeclaration' || declaration?.type !== 'VariableDeclaration' || declaration.kind !== 'const') continue;
 		for (const { id, init } of declaration.declarations) {
@@ -185,7 +228,7 @@ export function _declaredStreams(source) {
 			let { merge } = kind;
 			let replay = false;
 			if (options) {
-				if (options.type !== 'ObjectExpression' || options.properties.some((/** @type {any} */ member) => member.type === 'SpreadElement' || member.computed)) continue;
+				if (options.type !== 'ObjectExpression' || options.properties.some((/** @type {any} */ member) => member.type === 'SpreadElement' || member.computed || (member.key.name ?? member.key.value) === '__proto__')) continue;
 				/** @param {string} name */
 				const written = (name) => options.properties.findLast((/** @type {any} */ member) => (member.key.name ?? member.key.value) === name);
 				const value = written('merge');
