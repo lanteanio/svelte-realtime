@@ -245,7 +245,7 @@ export const game = live.room({
   topicArgs: 1,
   init: async (ctx, id) => loadGame(id),
   meta: (id) => ({ name: nameFor(id), clan: clanFor(id), private: isPrivate(id) }),
-  enumerable: (ctx, room) => !room.meta.private || ctx.user?.clan === room.meta.clan
+  enumerable: (ctx, room) => !room.meta.private || (!!ctx.user?.clan && ctx.user.clan === room.meta.clan)
 });
 ```
 
