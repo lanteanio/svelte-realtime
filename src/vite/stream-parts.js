@@ -83,7 +83,7 @@ export function _namedStreamParts(code) {
  * Rollup reads every file as an ES module and keeps a `require` as it is, which
  * no browser has. Rolldown knows scripts and CommonJS, resolves `require`
  * there, and an import would turn the file into an ES module, with another
- * `this` and strict mode.
+ * `this` and strict mode. A script with a `require` of its own gets it anyway.
  * @param {string} code
  * @param {string[]} parts
  * @param {boolean} rolldown
@@ -92,7 +92,8 @@ function withParts(code, parts, rolldown) {
 	/** @type {any} */
 	let program;
 	try { ({ program } = parse(code, { sourceType: 'unambiguous', errorRecovery: true, plugins: ['jsx'] })); } catch { /* the bundler reports it */ }
-	const script = rolldown && program?.sourceType === 'script';
+	const ownRequire = program?.body.some((/** @type {any} */ node) => [node.id, ...(node.declarations ?? []).map((/** @type {any} */ one) => one.id)].some((id) => id?.name === 'require'));
+	const script = rolldown && program?.sourceType === 'script' && !ownRequire;
 	const added = parts.map((part) => script ? 'require("' + PUBLIC_PREFIX + part + '");' : 'import "' + PUBLIC_PREFIX + part + '";').join('');
 	const first = script ? program.body[0] : program?.body.find((/** @type {any} */ node) => node.source && /^(?:Import|Export)/.test(node.type));
 	return first ? code.slice(0, first.start) + added + code.slice(first.start) : code + '\n' + added;

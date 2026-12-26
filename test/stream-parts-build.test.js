@@ -26,6 +26,8 @@ describe('a script that names a method of a stream', () => {
 	const scripts = {
 		'a string in a script': "(function () { globalThis.keys = { z: 'undo' }; })();",
 		'a bundle for several module systems': "(function (root, factory) { if (typeof exports === 'object') module.exports = factory(); else root.keys = factory(); })(globalThis, function () { return { z: 'undo' }; });",
+		'a bundle with its own require': "var require = function (name) { if (name !== 'keys') throw new Error('Cannot find ' + name); return { z: 'undo' }; };\nglobalThis.keys = require('keys');",
+		'a script with a function named require': "function require() { return { z: 'undo' }; }\nglobalThis.keys = require();",
 		'a module': "globalThis.keys = { z: 'undo' };\nexport {};"
 	};
 	it.each(Object.entries(scripts).flatMap(([name, code]) => [['Rollup', name, code], ['Rolldown', name, code]]))('runs in a bundle of %s: %s', async (bundler, _name, code) => {
