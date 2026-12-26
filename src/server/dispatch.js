@@ -1712,7 +1712,7 @@ async function _executeBatch(ws, msg, platform, options) {
 			if (invalid) return done(i, invalid);
 			const track = (call.stream === true || options?.onError) ? { stream: call.stream === true } : undefined;
 			if (track) (streamTracks ||= [])[i] = track;
-			_executeSingleRpc(ws, call, platform, options, track, undefined, false, msg).then(result => {
+			_executeSingleRpc(ws, call, platform, options, track, undefined, false, msg, result => {
 				try { done(i, result); } catch { _dispatchFailed(); }
 			}, _dispatchFailed);
 		});
@@ -2579,31 +2579,47 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
  * return immediately); every accepted call is counted so `onShutdown`'s drain
  * waits for it to settle. Counting happens before the first `await` so there is
  * no gap between the gate check and the in-flight increment.
+ *
+ * A batch passes `settled` and `failed`, neither of which may throw, in place of
+ * a second promise for each member. The returned promise is then of no use.
  */
-function _executeSingleRpc(ws, msg, platform, options, track, accepts, isVolatile = false, frame = msg) {
+function _executeSingleRpc(ws, msg, platform, options, track, accepts, isVolatile = false, frame = msg, settled = undefined, failed = undefined) {
 	let requestId, traced;
 	try {
 		requestId = isVolatile ? msg.id : _operationRequestId(msg.id);
 		const protocolRejection = _protocolRejection(ws, platform);
 		if (protocolRejection) {
 			_recordRejectedRpc(msg.rpc, protocolRejection.code, ws);
-			return Promise.resolve({ id: msg.id, ...protocolRejection, requestId });
+			const refused = { id: msg.id, ...protocolRejection, requestId };
+			return settled ? settled(refused) : Promise.resolve(refused);
 		}
 		if (_isShuttingDown(platform)) {
 			_recordRejectedRpc(msg.rpc, 'UNAVAILABLE', ws);
-			return Promise.resolve({ id: msg.id, ok: false, code: 'UNAVAILABLE', error: 'Server is shutting down', requestId });
+			const refused = { id: msg.id, ok: false, code: 'UNAVAILABLE', error: 'Server is shutting down', requestId };
+			return settled ? settled(refused) : Promise.resolve(refused);
 		}
 		traced = platform?.trace?.enabled;
 	} catch (err) {
-		return Promise.reject(err);
+		return failed ? failed() : Promise.reject(err);
 	}
 	_enterInFlight();
-	if (traced) return _executeTracedRpc(ws, msg, platform, options, requestId, track, accepts, isVolatile, frame);
+	if (traced) {
+		const run = _executeTracedRpc(ws, msg, platform, options, requestId, track, accepts, isVolatile, frame);
+		return settled ? run.then(settled, failed) : run;
+	}
 	// Handlers on the promise instead of an async function around the call: it
 	// settles on the same turn and costs less, which a batch pays per member.
 	return _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts, isVolatile, frame).then(
-		result => { _exitInFlight(); return _withFailureRequestId(result, requestId); },
-		err => { _exitInFlight(); throw err; }
+		result => {
+			_exitInFlight();
+			result = _withFailureRequestId(result, requestId);
+			return settled ? settled(result) : result;
+		},
+		err => {
+			_exitInFlight();
+			if (failed) return failed();
+			throw err;
+		}
 	);
 }
 
