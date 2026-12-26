@@ -883,6 +883,18 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None needed. The shipped client binds only command handlers with the declared room arguments and sends its JSON sync before its first binary command, so it never meets these refusals; later frames are judged one by one.',
 		nextAction: 'For `connection` or `options`, check that `open` and `message` come from the same realtime configuration. Pass the fixed `createMessage(options)` as its `message` option for binary commands, or keep the generated view on JSON. Reconnect after a development hook reload. For `platform`, check the configured platform transform.'
 	}),
+	'publish.order.unrelayed': Object.freeze({
+		cause: 'With `CLUSTER_WORKERS` above 1, a stream with `merge: \'set\'`, or with `merge: \'crud\'` and no `rowVersion`, was declared. Events of two workers can reach a page in another order than they were published, and in these streams the last one stays. A bus does not change that.',
+		consequence: 'If two workers change the same value at the same moment, some pages keep the older one until they load the stream again. Nothing is wrong while each value changes in one place at a time.',
+		automaticRecovery: 'None. Each worker reports this once, for the first such stream. The next event for the value or a reconnect puts the page right.',
+		nextAction: 'Set `rowVersion` to a number that only grows, and make a value a row of a `crud` stream with one entry. The guide on [several workers](clustering.md#two-workers-at-the-same-moment) shows it and says what to do about deletes. If only one worker changes each value, nothing is to be done.'
+	}),
+	'publish.sequence.unrelayed': Object.freeze({
+		cause: 'With `CLUSTER_WORKERS` above 1, an application published with `{ seq: number }` or `{ seq: true }`, or a replay store is set, and there is no `realtime({ bus })` or the workers do not share the store. Several workers publish at the same time, and the relay between them keeps no common order.',
+		consequence: 'Every page gets every event, without its number. A page that was offline loads its stream again. It does not ask the replay store or `delta.fromSeq` for what it missed.',
+		automaticRecovery: 'None needed for the data. Each worker reports this once.',
+		nextAction: 'Pass a Redis bus to `realtime({ bus })` and set `platform.replay` to a store in Redis or PostgreSQL. `{ seq: true }` asks for the counter of one worker, which nobody else shares, so publish with a number of your own instead. An application that sends each event to every worker by itself passes `{ seq, relay: false }` there. If loading the stream again is fine, remove the number or the store.'
+	}),
 	'publish.deferred.failed': Object.freeze({
 		cause: 'A publish failed in a step that runs after its call has returned: the microtask that sends the events of `ctx.publish`, the timer of `ctx.publishThrottled` or `ctx.publishDebounced`, the end of a `ctx.batch(fn)` collector, or an `onCommit` hook. Names that no frame can carry are refused inside the call, so this usually means that the data has no JSON form (a BigInt, circular reference, function, symbol or throwing `toJSON`), that the platform or a bus refused the events, or that an `onCommit` hook threw.',
 		consequence: 'The `failed` events of that step were not sent, and the other events of the same step were. The `lane` attribute names the step: `microtask`, `throttle`, `debounce`, `batch` or `onCommit`. For `onCommit` the event was sent and only the hook failed.',

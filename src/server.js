@@ -88,6 +88,7 @@ import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore, _dropGenerationWait, _dropGenerationWaits } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
 import { createTopicInference } from './server/topic-inference.js';
+import { ORDERED, _reportUnorderedStream } from './server/worker-sequence.js';
 import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _enableOwnerReplay, _inspectReplayOwners, _noteReplayStream, _checkReplayFamilies, _installReplayFamilies, _forgetUnresolvedReplay } from './server/replay-routing.js';
 import { _configureTopicMetadata, topicFamily } from './server/topic-reservations.js';
 import { _createTopicOwner, _addTopicOwner, _removeTopicOwner, _clearTopicOwners, _retireTopicOwners, _finishTopicOwners, _restoreTopicOwners, _ownerCoverage } from './server/topic-owners.js';
@@ -2725,8 +2726,9 @@ live.stream = function stream(topic, initFn, options) {
 			throw new Error(`[svelte-realtime] live.stream topic function must not be async - topic resolution is synchronous\n  See: https://svti.me/streams`);
 		}
 	}
-	const { scope: scopeOpt, merge = 'crud', replay, onSubscribe, onUnsubscribe, filter, access, delta, version, migrate, coalesceBy, classOfService, args: argsSchema, transform, transformTopic, piiRedact, volatile: volatileOpt, staleAfterMs, onError: streamOnError, invalidateOn, perRouteConcurrent, ...rest } = options || {};
+	const { scope: scopeOpt, merge = 'crud', replay, onSubscribe, onUnsubscribe, filter, access, delta, version, migrate, coalesceBy, classOfService, args: argsSchema, transform, transformTopic, piiRedact, volatile: volatileOpt, staleAfterMs, onError: streamOnError, invalidateOn, perRouteConcurrent, [ORDERED]: ordered, ...rest } = options || {};
 	_assertMergeStrategy(merge, 'live.stream');
+	if (!ordered) _reportUnorderedStream(merge, rest);
 	const scope = _validateScope(scopeOpt);
 	const isShared = scope === 'shared';
 	if (isShared && typeof topic !== 'function') _assertLogicalSharedTopic(topic);

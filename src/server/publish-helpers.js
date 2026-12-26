@@ -545,9 +545,12 @@ export function _projectWrapper(wrapped) {
 	return platform;
 }
 
+/** @param {any} platform */
+export const _isBusWrapper = (platform) => platform?.[WRAPPED_PLATFORM] !== undefined;
+
 /** A platform for `handleRpc` that says it is a bus wrapper. Any other is left as the application made it. @param {any} platform */
 export function _projectBusWrapper(platform) {
-	return platform?.[WRAPPED_PLATFORM] === undefined ? platform : _projectWrapper(platform);
+	return _isBusWrapper(platform) ? _projectWrapper(platform) : platform;
 }
 
 /** `platform.topic` of a wrapper, whose helpers may go anywhere. @param {(name: string) => any} scope */

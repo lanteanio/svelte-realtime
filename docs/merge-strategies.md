@@ -46,7 +46,7 @@ For ordered writes, have the publisher set a monotonic revision from a shared st
 | Incoming row | What happens |
 | --- | --- |
 | `created` or `updated` | Ignore versions at or below the current row's version. |
-| `deleted` | Ignore older deletes. Deleting a row also removes its version, so a repeated `created` can bring it back. |
+| `deleted` | Ignore older deletes. Deleting a row also removes its version, so a late or repeated `created` can bring it back. If two servers or workers can write the row at the same moment, publish `updated` with a mark such as `deleted: true` and a higher version instead, and hide marked rows. |
 | Version absent or incomparable | Apply in arrival order. |
 
 Use numbers or fixed-width strings such as `'0009'` and `'0010'`. Strings compare character by character, so `'10'` sorts before `'9'`. Dropped events emit no value notification in Node or in a browser animation frame. Pending optimistic mutations settle as usual.
@@ -75,7 +75,7 @@ export const stats = live.stream('stats', async (ctx) => {
 }, { merge: 'set' });
 ```
 
-With more than one server instance, two concurrent writes can reach browsers in opposite order, and a `'set'` stream shows whichever arrived last. For a value that several people change at once, use a `crud` stream with one row and `rowVersion` set to a number that only grows (for example, the counter itself):
+With more than one server instance or [worker thread](clustering.md#two-workers-at-the-same-moment), two concurrent writes can reach browsers in opposite order, and a `'set'` stream shows whichever arrived last. For a value that several people change at once, use a `crud` stream with one row and `rowVersion` set to a number that only grows (for example, the counter itself):
 
 <!-- doc-code: ambient names="live" -->
 ```js

@@ -1554,12 +1554,16 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	/**
-	 * Whether to display a numbered application event.
+	 * Whether to display an event of a stream that the application numbers.
 	 * @param {any} frame
 	 */
 	function _acceptApplication(frame) {
 		const { seq, event, data } = frame;
-		if (!Number.isSafeInteger(seq) || seq < 0) return true;
+		if (!Number.isSafeInteger(seq) || seq < 0) {
+			// The cursor stays behind it, so an answer from there would bring it again.
+			if (appHigh !== null) _replayNeedsSnapshot = true;
+			return true;
+		}
 		let gone = false;
 		if (appHigh === null || seq > appHigh) {
 			// Nothing tells an unused number from a lost event. Display this
@@ -3537,7 +3541,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (_replaced !== null) _rememberChange(envelope);
 			if (!initialLoaded) bufferBeforeAnswer(envelope);
 			else if (_lastReplayEpoch !== undefined) _receiveCounted(envelope);
-			else if (_applicationSeq === undefined || envelope.seq === undefined || _acceptApplication(envelope)) _jitter.dispatch(envelope);
+			else if (_applicationSeq === undefined || _acceptApplication(envelope)) _jitter.dispatch(envelope);
 		});
 		initial = false;
 	}
@@ -3906,7 +3910,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (buffer.length === 0) return;
 		// The page has them now, so a later local change comes after them.
 		if (_replaced !== null) _replaced.waiting = 0;
-		_applyBatch(buffer.filter(evt => _applicationSeq === undefined || evt.seq === undefined || _acceptApplication(evt)));
+		_applyBatch(buffer.filter(evt => _applicationSeq === undefined || _acceptApplication(evt)));
 		if (_optimisticQueue.length > 0) _recomputeDisplay();
 		else store.set(currentValue);
 		resetBuffer();
@@ -4315,7 +4319,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						}
 					}
 					_applyBatch(buffer.filter(evt => {
-						if (_applicationSeq !== undefined && evt.seq !== undefined && !_acceptApplication(evt)) return false;
+						if (_applicationSeq !== undefined && !_acceptApplication(evt)) return false;
 						return !included?.has(evt.seq) && !(replacedTo >= 0 && Number.isSafeInteger(evt.seq) && evt.seq <= replacedTo);
 					}));
 					if (_optimisticQueue.length > 0) _recomputeDisplay();

@@ -33,7 +33,7 @@ import { _shouldShed } from './admission.js';
 import { _getIdentityKey, _getSurfaceIdentityKey, _getAuthenticatedId } from './identity.js';
 import { _bindAlarmCtx } from './alarm.js';
 import { topicFamily, beginTopicAdmission, endTopicAdmission } from './topic-reservations.js';
-import { _reserveReplayTopic, _sharedReplayRefusal } from './replay-routing.js';
+import { _countsEvents, _reserveReplayTopic, _sharedReplayRefusal } from './replay-routing.js';
 import { _checkProjectionOwner, _reserveRedactTopic, _resolveRedactor, _transformRow, _projectBusWrapper, _projectWrapper } from './publish-helpers.js';
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
 import { _stripAnyTenantTopic, _resolveSurfaceTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
@@ -2217,7 +2217,11 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	const deltaOpts = /** @type {any} */ (fn).__delta;
 	const transform = /** @type {any} */ (fn).__streamTransform;
 	const clientVersion = msg.version;
-	const replay = replayOpts ? platform.replay : undefined;
+	const sharedFlag = /** @type {any} */ (fn).__isFlag;
+	// Where numbers get lost between workers a store can still hold the value
+	// of a flag, but a cursor into it would skip events.
+	const counts = !replayOpts || !platform.replay || _countsEvents(platform);
+	const replay = replayOpts && (counts || sharedFlag) ? platform.replay : undefined;
 	const hasLog = typeof deltaOpts?.fromSeq === 'function';
 	const applicationReplay = !!replayOpts && hasLog;
 	const logCursor = hasLog && !olderSchema && clientEpoch === undefined && Number.isSafeInteger(clientSeq) && clientSeq >= 0;
@@ -2226,6 +2230,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// complete caller-numbered read can promote that tentative cursor.
 	const tentative = logCursor && applicationReplay && msg.applicationSeq === false;
 	const resumesFromBuffer = !!(replay && typeof clientSeq === 'number');
+	// A flag starts its page with the last event of the store, or without numbers with its value.
+	const seeds = counts && !resumesFromBuffer;
 	// A backend without atomic reads can still use an independent application
 	// version. A generation-bound cursor always requires a checked read.
 	const needsReplayCheck = (applicationReplay && (logResume || tentative)) || clientEpoch !== undefined || (resumesFromBuffer && typeof replay.read === 'function');
@@ -2257,7 +2263,6 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		} catch {}
 	}
 
-	const sharedFlag = /** @type {any} */ (fn).__isFlag;
 	const replayReply = (data, cursor, incremental) => {
 		armReloads();
 		return { id, ok: true, data, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, ...cursor, replay: incremental, ...(roomSelf !== undefined && { self: roomSelf }) };
@@ -2291,11 +2296,11 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			// Read before the loader so a publish during the load cannot move the
 			// returned cursor beyond the snapshot. An out-of-range cursor requests
 			// just the head when there is no incremental read or flag to seed.
-			const checkedResume = !snapshot && resumesFromBuffer && Number.isSafeInteger(clientEpoch) && Number.isSafeInteger(clientSeq) && clientSeq >= 0;
+			const checkedResume = counts && !snapshot && resumesFromBuffer && Number.isSafeInteger(clientEpoch) && Number.isSafeInteger(clientSeq) && clientSeq >= 0;
 			let read = await replay.read(topic, checkedResume ? clientSeq : sharedFlag ? 0 : Number.MAX_SAFE_INTEGER, checkedResume ? clientEpoch : undefined);
 			_assertRegistrationRevision(registrationRevision);
 			if (_hasReplayHead(read)) {
-				head = { seq: read.seq, epoch: read.epoch };
+				if (counts) head = { seq: read.seq, epoch: read.epoch };
 				if (checkedResume && _continuesReplay(read, clientSeq, clientEpoch)) return replayReply(read.events, head, true);
 			}
 			// A flag's last set is the shared source of truth. If its cursor is
@@ -2306,10 +2311,10 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 					_assertRegistrationRevision(registrationRevision);
 				}
 				if (_hasReplayHead(read)) {
-					head = { seq: read.seq, epoch: read.epoch };
+					if (counts) head = { seq: read.seq, epoch: read.epoch };
 					const newest = Array.isArray(read.events) ? read.events.at(-1) : null;
 					if (newest?.event === 'set' && newest.seq === read.seq) {
-						return replayReply(resumesFromBuffer ? newest.data : [newest], head, !resumesFromBuffer);
+						return replayReply(seeds ? [newest] : newest.data, head, seeds);
 					}
 				}
 			}
@@ -2320,13 +2325,13 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			// Flags can still take a full value from the shared buffer.
 			const seq = await replay.seq(topic);
 			_assertRegistrationRevision(registrationRevision);
-			head = { seq };
+			if (counts) head = { seq };
 			if (sharedFlag) {
 				const events = await replay.since(topic, 0);
 				_assertRegistrationRevision(registrationRevision);
 				const newest = events?.at(-1);
 				if (newest?.event === 'set' && newest.seq === seq) {
-					return replayReply(resumesFromBuffer ? newest.data : [newest], head, !resumesFromBuffer);
+					return replayReply(seeds ? [newest] : newest.data, head, seeds);
 				}
 			}
 		} catch {}

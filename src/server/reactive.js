@@ -36,6 +36,7 @@ import { _derivedScope, _matchesDerivedScope } from './derived-topic.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { hasPlatformCapability, NOTIFY_COALESCED } from './platform-contract.js';
 import { _report } from './reporter.js';
+import { _relayingPublish } from './worker-sequence.js';
 
 // Seam: the cron leader gate lives in server.js (configureCron). The webhook
 // fan-out in fireWatchers consults it through this getter, injected at init.
@@ -1127,12 +1128,12 @@ function _wrapPlatformPublish(platform) {
 	// path but already carry the producer's projection.
 	platform[Symbol.for('svelte-realtime.project-notify.v1')] = _projectNotify;
 
-	const originalPublish = platform.publish.bind(platform);
+	const originalPublish = _relayingPublish(platform.publish.bind(platform));
 	const originalPublishBatched = hasPlatformCapability(platform, 'publishBatched')
-		? /** @type {any} */ (platform).publishBatched.bind(platform)
+		? _relayingPublish(/** @type {any} */ (platform).publishBatched.bind(platform), true)
 		: null;
 	const originalBatch = hasPlatformCapability(platform, 'batch')
-		? /** @type {any} */ (platform).batch.bind(platform)
+		? _relayingPublish(/** @type {any} */ (platform).batch.bind(platform), true)
 		: null;
 	// An adapter that has deliverReceived (0.6.0-next.98 and later) publishes
 	// batch entries through its built-in publish; an older one calls
