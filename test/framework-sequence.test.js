@@ -50,6 +50,9 @@ describe('framework frames on a multi-worker adapter', () => {
 				const values = form === 'plain' ? [1, 2] : [form === 'transformed' ? 2 : 1];
 				expect(frames, form).toEqual(values.map(value => [value, options]));
 			}
+			for (const [form, { ok, frames }] of Object.entries(workers.unwrapped)) {
+				expect([ok, frames], 'without init: ' + form).toEqual([true, [[1, options]]]);
+			}
 			// Two events of one turn share a frame.
 			expect(workers.plainFrames).toBe(2);
 			expect(workers.reportsOfPlain).toEqual([]);
@@ -88,8 +91,8 @@ describe('framework frames on a multi-worker adapter', () => {
 		expect(one.reports).not.toContain('publish.sequence.unrelayed');
 		expect(two.reports.filter(event => event === 'publish.sequence.unrelayed')).toHaveLength(1);
 		// A stream whose last event wins is reported when it is declared, once.
-		expect(one.ordering).toEqual({ ofOrdered: 0, ofUnordered: 0 });
-		expect(two.ordering).toEqual({ ofOrdered: 0, ofUnordered: 1 });
+		expect(one.ordering).toEqual({ ofOrdered: 0, ofFlag: 0, ofUnordered: 0 });
+		expect(two.ordering).toEqual({ ofOrdered: 0, ofFlag: 1, ofUnordered: 1 });
 	}, 20000);
 
 	it('delivers user signals without a per-worker sequence counter', () => {

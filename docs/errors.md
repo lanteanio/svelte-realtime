@@ -1494,11 +1494,11 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 
 - Severity: warn
 - Delivered to: operational event sink
-- Message patterns: <code>If two workers change the same value at the same moment, a page can keep the older one until it loads the stream again. This server has a stream with merge set, or with merge crud and no rowVersion, where that can happen.</code>
-- Cause: With `CLUSTER_WORKERS` above 1, a stream with `merge: 'set'`, or with `merge: 'crud'` and no `rowVersion`, was declared. Events of two workers can reach a page in another order than they were published, and in these streams the last one stays. A bus does not change that.
+- Message patterns: <code>If two workers change the same value at the same moment, a page can keep the older one until it loads the stream again. This server has a stream with merge set, such as a live.flag, or with merge crud and no rowVersion, where that can happen.</code>
+- Cause: With `CLUSTER_WORKERS` above 1, a stream with `merge: 'set'`, or with `merge: 'crud'` and no `rowVersion`, was declared. A `live.flag` is a `set` stream. Events of two workers can reach a page in another order than they were published, and in these streams the last one stays. A bus alone does not change that.
 - Consequence: If two workers change the same value at the same moment, some pages keep the older one until they load the stream again. Nothing is wrong while each value changes in one place at a time.
 - Automatic recovery: None. Each worker reports this once, for the first such stream. The next event for the value or a reconnect puts the page right.
-- Next action: Set `rowVersion` to a number that only grows, and make a value a row of a `crud` stream with one entry. The guide on [several workers](clustering.md#two-workers-at-the-same-moment) shows it and says what to do about deletes. If only one worker changes each value, nothing is to be done.
+- Next action: Set `rowVersion` to a number that only grows, make a value a row of a `crud` stream with one entry, and publish each save as `created`. The guide on [several workers](clustering.md#two-workers-at-the-same-moment) shows it and says what to do about deletes. Nothing is to be done if only one worker changes each value, or if the stream is a flag and the workers have a bus and share a replay store.
 - Owning sources: [src/server/worker-sequence.js](../src/server/worker-sequence.js)
 
 <a id="diagnostic-publish.sequence.unrelayed"></a>
@@ -1506,7 +1506,7 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 
 - Severity: warn
 - Delivered to: operational event sink
-- Message patterns: <code>The relay between worker threads cannot carry the number of an event. Every page gets the event without it, and loads its stream again after a reconnect. Set realtime({ bus }) and give each event a number of your own, or use a replay store that all workers share.</code>
+- Message patterns: <code>The relay between worker threads cannot carry the number of an event. Every page gets the event without it, and loads its stream again after a reconnect. Numbers need realtime({ bus }), and with it either a number of your own for each event or a replay store that all workers share.</code>
 - Cause: With `CLUSTER_WORKERS` above 1, an application published with `{ seq: number }` or `{ seq: true }`, or a replay store is set, and there is no `realtime({ bus })` or the workers do not share the store. Several workers publish at the same time, and the relay between them keeps no common order.
 - Consequence: Every page gets every event, without its number. A page that was offline loads its stream again. It does not ask the replay store or `delta.fromSeq` for what it missed.
 - Automatic recovery: None needed for the data. Each worker reports this once.
