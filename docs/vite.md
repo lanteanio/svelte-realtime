@@ -53,7 +53,7 @@ A production build gives each page the parts of the stream client it uses. Nothi
 - A page that only calls functions opens the connection without the topics of the adapter's client. The first page with a stream adds them to the same connection. This needs an adapter with [`getCoreConnection()`](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/client.md#rpc-only-clients); with another one the page loads the topics too.
 - Development, Vitest, a library build (`build.lib`) and a direct import from `svelte-realtime/client` have all parts.
 
-What Realtime and the adapter add to a small SvelteKit 3 page, minified and compressed with Brotli. The adapter is the one released with this version:
+What Realtime and the adapter add to a page of a SvelteKit 3 app, minified and compressed with Brotli. The adapter is the one released with this version. In an app with one kind of page:
 
 | Page | `0.5.12` | `0.6.0-next.93` | Now, at the start | Now, all files |
 |---|---|---|---|---|
@@ -62,9 +62,18 @@ What Realtime and the adapter add to a small SvelteKit 3 page, minified and comp
 | Shows rows and changes them with `mutate()` | 10.6 KB | 32.0 KB | 36.2 KB | 36.3 KB |
 | Imports such a list after the start | - | - | 1.4 KB | 36.7 KB |
 
+A bundler shares code between pages by whole files, so a page starts with more when other pages of the app use other parts. The seven kinds here are calls, calls next to a stream, rows, rows with page data, rows with `mutate()`, a room and a smooth view. The app for `0.5.12` has the first five:
+
+| Page, in an app with seven kinds of pages | `0.5.12` | `0.6.0-next.93` | Now, at the start |
+|---|---|---|---|
+| Calls a function | 12.5 KB | 35.4 KB | 19.2 KB |
+| Shows rows | 12.7 KB | 35.6 KB | 37.8 KB |
+| Shows rows and changes them with `mutate()` | 12.7 KB | 35.6 KB | 44.7 KB |
+| Shows a `live.smooth()` view | - | 46.6 KB | 48.7 KB |
+
 ### Load a list after the start
 
-To show the page before the client is there, put the list into a component of its own and import that in `onMount()`: `({ default: List } = await import('./List.svelte'))`, with `let List = $state.raw()`. The page then starts with 1.4 KB, but the rows arrive one download later and are not in the HTML from the server. If the import fails, for example without a network, it rejects: catch that, show a button, and import again when it is pressed, which loads the list in Chromium.
+To show the page before the client is there, put the list into a component of its own and import that in `onMount()`: `({ default: List } = await import('./List.svelte'))`, with `let List = $state.raw()`. In an app with only that page it then starts with 1.4 KB, but the rows arrive one download later and are not in the HTML from the server. If the import fails, for example without a network, it rejects: catch that, show a button, and import again when it is pressed, which loads the list in Chromium.
 
 ## Which exports count
 
