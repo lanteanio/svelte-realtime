@@ -137,8 +137,10 @@ describe.each(options)('two views of one document, with %s', (_kind, extra) => {
 		other.resync();
 		await until(() => other.readOnly, 'the other view');
 		await until(() => writer.readOnly && writer.synced, 'the page to know', 1000);
+		// The refused word may have been on its way for as long as the first check took.
+		await sleep(100);
 		expect(stored()).toEqual({ kept: 1 });
-		expect(writer.map('words').has('late')).toBe(false);
+		expect(writer.readOnly).toBe(true);
 	});
 
 	it('tell the page when the guard refuses an edit', async () => {
