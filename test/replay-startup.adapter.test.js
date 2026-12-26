@@ -3,7 +3,6 @@ import { createTestServer } from 'svelte-adapter-uws/testing';
 import { afterEach, expect, it } from 'vitest';
 import { live, realtime, publish, __register, setOperationalEventSink } from '../src/server.js';
 import { WRAPPED_FOR_REPLAY, _resetReplayRouting } from '../src/server/replay-routing.js';
-import { mockPlatform } from './helpers/mock-platform.js';
 
 afterEach(() => { _resetReplayRouting(); });
 
@@ -95,8 +94,10 @@ it('says once at startup that a shared buffer does not tell pages about a lost e
 		const records = [], restore = setOperationalEventSink(record => { if (record.event === 'replay.buffer.silent') records.push(record); });
 		try {
 			for (const path of streams) __register('silent/' + path, live.stream('silent:' + path, () => [], { replay: true }));
-			for (let i = 0; i < 2; i++) await realtime({ subscribe: () => true }).init({ platform: Object.assign(mockPlatform(), platform) });
-			await new Promise(resolve => setImmediate(resolve));
+			for (let i = 0; i < 2; i++) {
+				const hooks = realtime({ subscribe: () => true });
+				await (await createTestServer({ handler: { ...hooks, init(ctx) { Object.assign(ctx.platform, platform); return hooks.init(ctx); } } })).close();
+			}
 			return records.length;
 		} finally { restore(); _resetReplayRouting(); }
 	};
