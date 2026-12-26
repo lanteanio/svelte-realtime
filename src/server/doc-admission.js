@@ -20,7 +20,7 @@ import { _report } from './reporter.js';
  *   settle: (error: unknown, retry: boolean) => void }} DocEdit
  * @typedef {{ queued?: number }} DocWriter one connection's access to one document
  * @typedef {{ owner: DocWriter, mountId: unknown, edits: DocEdit[], waiting: boolean }} EditGroup
- * @typedef {{ group: EditGroup, edits: DocEdit[], updates: Uint8Array[], merged: Uint8Array[] }} AcceptedEdits `merged` is what is stored and sent
+ * @typedef {{ group: EditGroup, edits: DocEdit[], updates: Uint8Array[], changed: boolean, merged: Uint8Array[] }} AcceptedEdits `merged` is what is stored and sent, `changed` when the authority changed an edit
  * @typedef {{ edits: DocEdit[], bytes: number, refresh: { promise: Promise<void>, resolve: () => void, reject: (error: unknown) => void } | null,
  *   running: boolean, closed: boolean, stale: boolean, controller: AbortController, store: any, revision: string | null, ahead: boolean,
  *   scratch: any, candidate: any, known: Map<number, number> | null, exact: boolean,
@@ -632,7 +632,7 @@ async function stage(rec, name, state, config, group, accepted, refused, started
 			}
 		} else {
 			if (tried.length > 0) {
-				accepted.push({ group, edits: tried, updates: result.updates, merged: [] });
+				accepted.push({ group, edits: tried, updates: result.updates, changed: result.changed, merged: [] });
 				took = true;
 			}
 			edits = edits.slice(end);
@@ -663,7 +663,7 @@ async function stage(rec, name, state, config, group, accepted, refused, started
  * With `kept` the copies hold the tried edits, and an `error` is the reason
  * to refuse the edit at `end`. Otherwise it is the reason to refuse the tried
  * edits, and the copies are of no more use.
- * @returns {{ kept: boolean, tried: DocEdit[], end: number, error: unknown, updates: Uint8Array[] }}
+ * @returns {{ kept: boolean, tried: DocEdit[], end: number, error: unknown, updates: Uint8Array[], changed: boolean }}
  */
 function tryEdits(rec, name, state, config, edits, count, early, until) {
 	const { scratch } = state;
@@ -671,7 +671,7 @@ function tryEdits(rec, name, state, config, edits, count, early, until) {
 	const updates = [];
 	/** @type {DocEdit[]} */
 	const tried = [];
-	let ctx, error = null, end = 0;
+	let ctx, error = null, end = 0, changed = false;
 	for (; end < count; end++) {
 		if (end > 0 && monotonicNow() >= until) break;
 		const edit = edits[end];
@@ -691,6 +691,7 @@ function tryEdits(rec, name, state, config, edits, count, early, until) {
 		tried.push(edit);
 		if (!result.applied) continue;
 		updates.push(result.bytes);
+		changed ||= !rec.sameBytes(result.bytes, edit.bytes);
 		({ ctx } = edit);
 		const { known } = state;
 		adds.forEach((clock, client) => { known.set(client, clock); });
@@ -699,15 +700,15 @@ function tryEdits(rec, name, state, config, edits, count, early, until) {
 		if (adds.size > 1) {
 			const now = readState(state, name);
 			for (const [client, clock] of adds) {
-				if ((now.get(client) ?? 0) < clock) return { kept: false, tried, end: end + 1, error: missingEdits(), updates: [] };
+				if ((now.get(client) ?? 0) < clock) return { kept: false, tried, end: end + 1, error: missingEdits(), updates: [], changed };
 			}
 		}
 	}
 	if (config.validate && updates.length > 0) {
 		try { validate(state, config, name, updates, ctx); }
-		catch (refusal) { return { kept: false, tried, end, error: refusal, updates: [] }; }
+		catch (refusal) { return { kept: false, tried, end, error: refusal, updates: [], changed }; }
 	}
-	return { kept: true, tried, end, error, updates };
+	return { kept: true, tried, end, error, updates, changed };
 }
 
 /**
@@ -873,11 +874,11 @@ function mergeWithin(updates, limit) {
 	return merged;
 }
 
-/** Apply a decided change to the replica and send it to the other subscribers. */
-function serve(rec, name, state, { group, merged }) {
+/** Apply a decided change to the replica and send it to the subscribers. Its writer has it already unless the authority changed it. */
+function serve(rec, name, state, { group, changed, merged }) {
 	for (const bytes of merged) {
 		const result = rec.authority.admitUpdate(name, bytes, { source: 'client' });
-		if (result.applied) rec.broadcast(rec, name, result.bytes, group.edits[0].ctx.ws);
+		if (result.applied) rec.broadcast(rec, name, result.bytes, changed || !rec.sameBytes(result.bytes, bytes) ? undefined : group.edits[0].ctx.ws);
 		else if (!result.ok && state.scratch) {
 			// The copy that accepted this edit is the document now.
 			rec.merge(rec, name, state.scratch.diff(name, null), true);

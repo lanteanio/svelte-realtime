@@ -314,6 +314,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- When the server changes an edit of a shared document as it accepts it, the page that made the edit gets the changed form too. It kept a state that nobody else had.
 - An entity of a `live.smooth()` room that stops in full motion no longer runs past its place on other screens. The server [says its last state once more](docs/smoothed-entities.md#prediction-and-delivery), also with `broadcastHz`, `stagger`, `interest` and on several servers. With `svelte-adapter-uws` later than `0.6.0-next.99` a room in which nobody moves is no longer reported as `stalled` either. `onTick` runs for up to about half a second after the last change.
 - An event of a `replay: true` stream no longer vanishes when the replay buffer refuses to store it, for example while its database is away. The call answered ok, but no page got the event, 0.5 included. Such an event now goes out live, and the pages of the topic [load their stream again](docs/delta-sync.md#which-publishes-enter-replay) afterwards, also after a write whose reply was lost.
 - A replay of failed webhook events with a mistake in its options sends nothing. `dryRun: 'true'`, `dryrun`, `id`, an option in the address of the admin route or an empty `ids` list used to send up to 100 events again instead of a preview or a selection. An empty list now sends nothing, and `replayDeadLetter()` refuses the others with `INVALID_REQUEST`, the route with HTTP 400. See [replay a topic](docs/outbound-webhooks.md#replay-a-topic).

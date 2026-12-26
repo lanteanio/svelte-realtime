@@ -7,6 +7,14 @@ vi.mock('svelte-adapter-uws/testing', async importOriginal => {
 	return { ...actual, createTestServer: vi.fn(options => actual.createTestServer(options)) };
 });
 
+// Every update goes to every other replica once. Its writer gets it as well when
+// the authority changed it, which later adapters do for some deletes of a map key.
+function expectDeliveries({ deliveries, generatedUpdates, replicas }, others) {
+	expect(generatedUpdates * (replicas - 1)).toBe(others);
+	expect(deliveries).toBeGreaterThanOrEqual(others);
+	expect(deliveries).toBeLessThan(others + generatedUpdates / 2);
+}
+
 it('restricts the actual native oracle route to loopback peers at a fresh opaque path', async () => {
 	const first = await runCrdtConvergence({ seed: 'route-isolation', replicas: 2, operations: 2 });
 	const options = createTestServer.mock.calls.at(-1)[0];
@@ -33,8 +41,7 @@ it('runs the public no-configuration composition with actual native work', async
 	expect(result.updateRequests).toBe(64);
 	// A duplicated request that adds no state is not fanned out again, so each
 	// distinct update reaches every other replica exactly once.
-	expect(result.deliveries).toBe(result.generatedUpdates * (result.replicas - 1));
-	expect(result.deliveries).toBe(96);
+	expectDeliveries(result, 96);
 });
 
 it('rejects overlapping runs without corrupting the active native run', async () => {
@@ -49,8 +56,7 @@ it('executes concurrent document edits through native RPCs and validates an inde
 	expect(result.executed).toBe(18);
 	expect(result.generatedUpdates).toBe(18);
 	expect(result.updateRequests).toBe(24);
-	expect(result.deliveries).toBe(result.generatedUpdates * (result.replicas - 1));
-	expect(result.deliveries).toBe(36);
+	expectDeliveries(result, 36);
 	expect(result.actual).toHaveLength(4);
 	expect(result.actual.every(state => JSON.stringify(state) === JSON.stringify(result.actual[0]))).toBe(true);
 	expect(result.actual[0].map).toEqual(result.expected.map);
