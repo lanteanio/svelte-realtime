@@ -137,7 +137,7 @@ export interface CronContext extends Pick<LiveContext,
 	 * `coalesceBy`, and the dev silent-topic watchdog). Refuses `__`-prefixed
 	 * topics (and `@t/` on unscoped tenant-aware connections). Plain publishes
 	 * microtask-batch through `platform.publishBatched` when supported. The
-	 * data is not copied: with one worker it is read when that microtask runs,
+	 * data is not copied: it is read when that microtask runs,
 	 * so finish the object before publishing it, or publish a copy.
 	 */
 	publish: Platform['publish'];
@@ -394,7 +394,7 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * `coalesceBy`, and the dev silent-topic watchdog). Refuses `__`-prefixed
 	 * topics (and `@t/` on unscoped tenant-aware connections). Plain publishes
 	 * microtask-batch through `platform.publishBatched` when supported. The
-	 * data is not copied: with one worker it is read when that microtask runs,
+	 * data is not copied: it is read when that microtask runs,
 	 * so finish the object before publishing it, or publish a copy.
 	 */
 	publish: Platform['publish'];
@@ -1119,9 +1119,10 @@ export interface StreamOptions<
 	 *   `[]` means "nothing missed" (no-op for the client). The client resumes
 	 *   from the `seq` of the last event it received, so publish every live
 	 *   event of the stream with the same number:
-	 *   `ctx.publish(topic, 'created', row, { seq: row.seq })`. On a multi-worker
-	 *   adapter, the ordered source fans out the numbered event to every worker,
-	 *   whose local adapter publish takes `{ seq: row.seq, relay: false }`.
+	 *   `ctx.publish(topic, 'created', row, { seq: row.seq })`. With several
+	 *   worker threads the number needs `realtime({ bus })`, or a source of your
+	 *   own that hands the event to every worker, which publishes it with
+	 *   `{ seq: row.seq, relay: false }`.
 	 *   A full loader snapshot clears any cursor it cannot verify.
 	 *
 	 * Every hook receives, after its cursor, the `ctx` and arguments the

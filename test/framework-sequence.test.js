@@ -33,19 +33,54 @@ let env;
 afterEach(() => { env?.cleanup(); env = undefined; });
 
 describe('framework frames on a multi-worker adapter', () => {
-	it.each([1, 2])('keeps the socket alive after application publishes with %i workers', async totalWorkers => {
+	/** @param {number} totalWorkers */
+	async function publishAs(totalWorkers) {
 		const worker = new Worker(new URL('./helpers/cluster-publish-worker.mjs', import.meta.url), { workerData: { totalWorkers } });
 		try {
 			const [result] = await once(worker, 'message', { signal: AbortSignal.timeout(15000) });
-			for (const reply of [result.plain, result.transformed]) {
-				expect(reply.ok).toBe(true);
-				if (totalWorkers > 1) expect(reply.data).toMatch(/clustered publish/);
-				else expect(reply.data).toBe('accepted');
-			}
-			expect(result.uncaught.ok).toBe(totalWorkers === 1);
-			expect(result.nextCall).toMatchObject({ ok: true, data: 'accepted' });
-			expect(result.delivered).toBe(totalWorkers === 1 ? 4 : 1);
+			return result;
 		} finally { await worker.terminate(); }
+	}
+
+	it('delivers every form of publish without an option and keeps one worker as it was', async () => {
+		const [one, two] = await Promise.all([publishAs(1), publishAs(2)]);
+		for (const [workers, options] of [[one, undefined], [two, { seq: false }]]) {
+			for (const [form, { ok, frames }] of Object.entries(workers.forms)) {
+				expect(ok, form).toBe(true);
+				const values = form === 'plain' ? [1, 2] : [form === 'transformed' ? 2 : 1];
+				expect(frames, form).toEqual(values.map(value => [value, options]));
+			}
+			// Two events of one turn share a frame.
+			expect(workers.plainFrames).toBe(2);
+			expect(workers.reportsOfPlain).toEqual([]);
+		}
+		expect(one.explicit).toEqual([undefined, { seq: true }, { seq: 7 }, { seq: 7n, epoch: 3 }, { seq: false }, { seq: 7, relay: false }]);
+		expect(two.explicit).toEqual([{ seq: false }, { seq: false }, { seq: false }, { seq: false, epoch: 3 }, { seq: false }, { seq: 7, relay: false }]);
+		expect(two.oversized).toMatchObject({ ok: false, code: 'VALIDATION', frames: [] });
+		expect(two.oversized.error).toContain('9007199254740991');
+	}, 20000);
+
+	it('gives a page a replay cursor only where every worker gets the numbers', async () => {
+		const [one, two] = await Promise.all([publishAs(1), publishAs(2)]);
+		for (const { added, opened, resumed, beta } of [one.alone, one.withBus, two.withBus]) {
+			expect(added.frames).toEqual([['new', expect.objectContaining({ seq: 1, epoch: 9 })]]);
+			expect(opened).toMatchObject({ data: ['loaded'], seq: 1, epoch: 9 });
+			expect(resumed).toMatchObject({ replay: true, data: [{ seq: 1, data: 'new' }] });
+			expect(beta).toMatchObject({ replay: true, seq: 1, data: [{ seq: 1, data: true }] });
+		}
+		// Without a bus the event still arrives, and a reconnect loads the list.
+		const { added, opened, resumed, beta } = two.alone;
+		expect(added).toMatchObject({ ok: true, frames: [['new', { seq: false, epoch: 9 }]] });
+		for (const answer of [opened, resumed]) {
+			expect(answer).toMatchObject({ ok: true, data: ['loaded'] });
+			expect(answer.replay).not.toBe(true);
+			expect(answer.seq).toBeUndefined();
+			expect(answer.epoch).toBeUndefined();
+		}
+		expect(beta).toMatchObject({ ok: true, data: true });
+		expect(beta.seq).toBeUndefined();
+		expect(one.reports).not.toContain('publish.sequence.unrelayed');
+		expect(two.reports.filter(event => event === 'publish.sequence.unrelayed')).toHaveLength(1);
 	}, 20000);
 
 	it('delivers user signals without a per-worker sequence counter', () => {
@@ -56,15 +91,6 @@ describe('framework frames on a multi-worker adapter', () => {
 		expect(platform.published).toEqual([{
 			topic: '__signal:alice', event: 'notice', data: { unread: 2 }, options: { seq: false }
 		}]);
-	});
-
-	it('keeps application publish sequence choices explicit', () => {
-		const platform = mockPlatform();
-		enforceClusterPublishPolicy(platform);
-		const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
-		expect(() => ctx.publish('app', 'set', 1)).toThrow(/clustered publish/);
-		ctx.publish('app', 'set', 2, { seq: 17, relay: false });
-		expect(platform.published[0].options).toEqual({ seq: 17, relay: false });
 	});
 
 	it('delivers room membership, cursor, presence fields and reactions to peers', async () => {
