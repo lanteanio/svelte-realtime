@@ -533,8 +533,8 @@ function _policyFailure({ name }, error) {
 export function _loadPolicies() {
 	if (_policyLoad === null && _policyModules.length !== 0) {
 		const generation = _policyGeneration;
-		const late = _initHold?.isLate && _initHold.finishing === null ? _initHold : null;
-		if (late !== null) late.wasOvertaken = true;
+		const overtaken = _initHold?.isLate && _initHold.finishing === null ? _initHold : null;
+		if (overtaken !== null) overtaken.wasOvertaken = true;
 		const loading = _policyLoad = (async () => {
 			/** @type {PolicyModule[]} */
 			const failed = [];
@@ -598,7 +598,7 @@ export function _loadPolicies() {
 			}
 			_holdForPolicies(null);
 			// Loaded before init has ended: what waited for its end starts now.
-			if (late !== null) _finishInit(late).catch(() => {});
+			if (overtaken !== null) _finishInit(overtaken).catch(() => {});
 			const then = _onPolicies;
 			_onPolicies = null;
 			try { then?.(); }

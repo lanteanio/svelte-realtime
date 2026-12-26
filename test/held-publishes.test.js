@@ -139,7 +139,7 @@ it.each([['a call after 30 seconds', 31_000, true], ['nobody after 5 minutes', 3
 	const order = [], platform = mockPlatform(), topic = 'members-never-' + ms;
 	const hooks = realtime({ platformContract: MOCK_PLATFORM_CONTRACT, bus: { wrap: (inner) => inner, activate: async () => { order.push('bus'); }, deactivate: async () => {} } });
 	__registerStreamPolicy(members(topic), true, 'src/live/members.js');
-	void __holdForInit(async (ctx) => { await hooks.init(ctx); await new Promise(() => {}); })({ platform });
+	__holdForInit(async (ctx) => { await hooks.init(ctx); await new Promise(() => {}); })({ platform }).catch((failure) => order.push(failure.message));
 	platform.publish(topic, 'created', row(1));
 	await vi.advanceTimersByTimeAsync(ms);
 	if (hasCall) {
