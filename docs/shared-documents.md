@@ -8,9 +8,10 @@ Set `maxUpdateBytes` (positive safe integer, defaults to the smaller of 256 KiB 
 
 During sync the server tells the client the update limit and the adapter's configured WebSocket payload limit. If the reply omits them, the client uses 256 KiB for the update and 1 MiB for the encoded frame. Edits that exceed a limit together [go up in parts](#large-uploads).
 
-`svelte-adapter-uws` releases after `0.6.0-next.99` add two limits with fixed values that `live.doc`, `live.map` and `live.array` cannot change:
+`svelte-adapter-uws` releases after `0.6.0-next.99` add three limits with fixed values that `live.doc`, `live.map` and `live.array` cannot change:
 
 - A document holds at most 1,024 distinct root types (`ROOT_TYPES_LIMIT_EXCEEDED`). Store rows in one shared root map keyed by id, for example `doc.map('cards').set(id, card)`, instead of creating a root container per row.
+- An edit that would fill the last 512 bytes of `maxDocumentBytes` is refused (`DOCUMENT_TOO_LARGE`), below a limit of 128 KiB the last 1/256 of it. That room is left for edits another worker accepted at the same moment. An edit that makes the document smaller always fits.
 - One update may make Yjs copy at most 134,217,728 array values (`UPDATE_TOO_COMPLEX`). Yjs copies the rest of a long run of plain values at every place where an update changes it, so deleting every other one of 20,000 numbers in one transaction is refused. Values next to each other count as one place, so a large paste or import does not. Split such a change into several transactions while connected, or keep the records in a map.
 
 Edits made while disconnected or before the first sync upload together, up to `maxUpdateBytes` in one update, whatever their transactions. The view's `lastRefusal` exposes client-side size refusals and the authority's `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `ROOT_TYPES_LIMIT_EXCEEDED`, `UPDATE_TOO_COMPLEX`, and `MALFORMED_UPDATE` refusals. The affected replica reloads accepted state.
