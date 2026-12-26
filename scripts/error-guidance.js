@@ -494,8 +494,8 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'Pass the Redis bus to `realtime({ bus, leader })`, also between the workers of one machine.'
 	}),
 	'reactive.source.follow-failed': Object.freeze({
-		cause: 'The sharded bus could not update a server-side watcher subscription after startup.',
-		consequence: 'A watcher can miss remote updates or keep receiving traffic for a source it no longer uses.',
+		cause: 'The sharded bus could not update its subscription for a watcher or for the topic of an open stream.',
+		consequence: 'A page whose topic was refused gets `UNAVAILABLE`. A watcher can miss remote updates or keep receiving traffic for a source it no longer uses.',
 		automaticRecovery: 'The next registration refresh reconciles the active sources. Events missed during the gap are not replayed.',
 		nextAction: 'Check the Redis connection and topic limit, then reload the affected modules or restart the worker and refresh its state.'
 	}),

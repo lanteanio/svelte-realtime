@@ -110,7 +110,7 @@ import { CALL_PATH, ON_CALL_REFUSED } from './server/registration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus, _startSignalRouting, _stopSignalRouting, _followSignal, _closeSignals } from './server/bus.js';
 import { _createFlagCell, _storeFlag } from './server/flag-value.js';
-import { startWatcherSources, stopWatcherSources, refreshWatcherSources } from './server/watcher-sources.js';
+import { startWatcherSources, stopWatcherSources, refreshWatcherSources, releaseWatcherSource } from './server/watcher-sources.js';
 import { _publishTransformedAndRedacted, _getCtxHelpers, _flushWaiting, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
 import { _pruneWatchedTopic, _unwatchDerived, _reopenDerived, _stopDerivedEntry, _stopEffectEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, _deliverEarly, _deliverRestored, installReactive, _dropHeld, _forgetWatchedTopic } from './server/reactive.js';
@@ -1702,6 +1702,7 @@ function _rollbackStreamSubscribe(ws, topic, fn, ctx, isActive) {
 			wsSet.delete(ws);
 			if (wsSet.size === 0) {
 				_topicWsCounts.delete(topic);
+				releaseWatcherSource(topic);
 				_unregisterStaleWatch(topic);
 				_unregisterInvalidationWatch(topic, fn);
 				_disarmSilentTopicWatch(topic);
@@ -6530,6 +6531,7 @@ function _unsubscribeStream(ws, topic, platform, releasedDerived, releasedTenant
 		wsSet.delete(ws);
 		if (wsSet.size === 0) {
 			_topicWsCounts.delete(topic);
+			releaseWatcherSource(topic);
 			_unregisterStaleWatch(topic);
 			for (const entry of owners) _unregisterInvalidationWatch(topic, entry.fn);
 			_disarmSilentTopicWatch(topic);
@@ -6664,6 +6666,7 @@ function _drainConnectionState(ws, ctx, forTest) {
 				wsSet.delete(ws);
 				if (wsSet.size === 0) {
 					_topicWsCounts.delete(topic);
+					releaseWatcherSource(topic);
 					_unregisterStaleWatch(topic);
 					for (const entry of owners) _unregisterInvalidationWatch(topic, entry.fn);
 					_disarmSilentTopicWatch(topic);
@@ -6939,8 +6942,7 @@ const subscriberOwners = new WeakMap();
  * remain first-class and write the same backing state.
  * With an activatable bus, return or await `init(ctx)` in any wrapper.
  * Activation failure rejects startup. `shutdown` stops the subscriber
- * after draining. Connection-level health and sharded topic subscriptions
- * still require the corresponding bus hooks.
+ * after draining. Connection-level health still requires the bus's `open` hook.
  *
  * @param {{
  *   bus?: import('./server.d.ts').ClusterBus | null,

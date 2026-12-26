@@ -112,7 +112,7 @@ With `leader` alone, subscribers on other instances miss the elected worker's up
 
 Configure `bus` to relay updates to every instance. Both the automatic `set` event for a return value and calls to `ctx.publish(...)` use the shared publish path through `bus.wrap(platform)`.
 
-The extensions package provides `redis/pubsub` for one broadcast channel and `redis/sharded-pubsub` for per-shard channels.
+The extensions package provides `redis/pubsub` for one broadcast channel and `redis/sharded-pubsub` for [a channel per topic](redis.md#sharded-bus).
 
 For coalesced values to cross processes, the wrapped platform must expose `relayCoalesced`. Without that hook, native relay reaches only sibling workers in the same adapter cluster.
 

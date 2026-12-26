@@ -2,6 +2,7 @@
 import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { state } from './state.js';
+import { forgetPageTopics } from './watcher-sources.js';
 
 export const COALESCED_RELAY_AVAILABLE = Symbol();
 
@@ -159,6 +160,7 @@ export function _setBus(bus) {
 	if (bus) _requireClusterGenerationStore('bus');
 	if (bus) _startSignalRouting(bus);
 	else if (state.bus) _stopSignalRouting(state.bus);
+	if (state.bus && state.bus !== bus) forgetPageTopics(state.bus);
 	state.bus = bus;
 	state.cronBus = bus;
 	state.busEpoch++;

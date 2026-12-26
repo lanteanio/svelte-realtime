@@ -7376,9 +7376,9 @@ export interface ClusterBus {
 	resolvePublishData?(data: unknown): unknown;
 	/** Start the inbound subscriber. A rejection fails adapter startup. */
 	activate?(platform: Platform): void | Promise<void>;
-	/** Sharded buses reserve one reference per distinct watcher source after activation. */
+	/** Sharded buses hold one reference per topic: for the sources of watchers and for each topic a page has open. */
 	followBatch?(topics: string[]): void | Promise<void>;
-	/** Release one reference when the last watcher leaves a source. */
+	/** Release one reference when the last watcher or page leaves a topic. */
 	unfollow?(topic: string): void | Promise<void>;
 	/** Stop the subscriber and cancel any pending activation. */
 	deactivate?(): void | Promise<void>;
@@ -7545,7 +7545,8 @@ export interface RealtimeConfig {
 	 * Cluster bus. Pass `createPubSubBus(redis)` or any object exposing
 	 * `wrap(platform)` to enable cluster fan-out. The factory starts an
 	 * activatable bus in `init` and stops it after the shutdown drain.
-	 * Wire connection-level health and sharded topic hooks separately.
+	 * Wire connection-level health separately. A sharded bus follows the topics
+	 * of open streams by itself.
 	 * Omit (or pass `null`) for single-replica.
 	 */
 	bus?: ClusterBus | null;
