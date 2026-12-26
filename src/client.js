@@ -4,7 +4,8 @@ export { colorForKey, hueForKey } from './shared/color.js';
 export { __devtools } from './client/devtools-instrument.js';
 export { quiescent, _resetQuiescence } from './client/quiescence.js';
 export { health, degradation, _resetHealth, _setSmoothDegraded, _setCrdtDegraded } from './client/health.js';
-export { RpcError, empty, MAX_OPTIMISTIC_QUEUE_DEPTH, _setCapsForTest, _resetCapsForTest, _resetDedupCoalesceWarned } from './client/internal-state.js';
+export { empty } from './client/empty.js';
+export { RpcError, MAX_OPTIMISTIC_QUEUE_DEPTH, _setCapsForTest, _resetCapsForTest, _resetDedupCoalesceWarned } from './client/internal-state.js';
 export { __upload, _resetUploadAutoDiscovery } from './client/upload.js';
 export { __rpc, __binaryRpc, __mpFields, batch, _resetClientPublishRateWarning } from './client/rpc.js';
 export { bindMultiplayerRpc as __bindCursorRpc } from './client/multiplayer-rpc.js';
@@ -49,7 +50,8 @@ export { __addWhen } from './client/stream-when.js';
  * without a separate adapter import.
  */
 export { onDerived, __events } from './client/adapter-topics.js';
-export { failure, revoked, status, simulateOffline, resumeOnline } from './client/connection.js';
+export { failure, revoked, status } from './client/connection-stores.js';
+export { simulateOffline, resumeOnline } from './client/connection.js';
 
 /**
  * Re-export `createSharedRandom` from the adapter's smooth plugin. The deterministic

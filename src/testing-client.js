@@ -1,5 +1,5 @@
 // @ts-check
-import { empty } from './client/internal-state.js';
+import { empty } from './client/empty.js';
 import { _createStreamAtSchemaVersion } from './client/stream-whole.js';
 
 /**

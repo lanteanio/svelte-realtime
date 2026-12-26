@@ -1,6 +1,5 @@
 // @ts-check
 import { readable } from 'svelte/store';
-import { _withCurrent, _localValue, _notifyCurrent } from './current.js';
 import { __devtools, _devtoolsConnectionStatus, _devtoolsConnectionFailure } from './devtools-instrument.js';
 import { openConnection, onReserved, adapterStatus as _adapterStatus, adapterFailure as _adapterFailure, adapterRevoked as _adapterRevoked } from './adapter-link.js';
 import { now, clearTimer } from '../client-runtime.js';
@@ -498,7 +497,7 @@ export function _closedForGoodNow() {
 // An explicit close clears the adapter's failure. A terminal socket error
 // keeps its cause, so a detached view can still show its last good snapshot.
 export function _explicitlyClosed() {
-	return _closedForGoodNow() && (!_bound?.failure || _localValue(_bound.failure) === null);
+	return _closedForGoodNow() && _boundValue('failure') === null;
 }
 
 /** @returns {RpcError} */
@@ -548,21 +547,25 @@ function _drainPendingUploadsOnDisconnect() {
 /** @type {(() => void) | undefined} */
 let notifyStatus;
 
+/** @param {() => void} notify */
+export function _onStatusRead(notify) { notifyStatus = notify; }
+
+/** @param {import('svelte/store').Readable<any>} store */
+function _read(store) {
+	/** @type {any} */
+	let value;
+	store.subscribe((v) => { value = v; })();
+	return value;
+}
+
 /**
- * The status store of the bound connection. Subscribing binds first, so the
- * client's own status listener runs before any subscriber made here (a call
- * made on 'failed' already fails fast), and subscribing after a close for good
- * reports 'failed' instead of building a new connection.
- * @type {import('svelte/store').Readable<'connecting' | 'open' | 'suspended' | 'disconnected' | 'failed'>}
+ * What a store of the bound connection holds, null without one.
+ * @param {string} name
  */
-export const status = /* @__PURE__ */ _withCurrent({
-	subscribe(fn) {
-		return _conn().status.subscribe(fn);
-	}
-}, () => {
-	notifyStatus ??= () => _notifyCurrent(status);
-	return _bound === null ? 'disconnected' : _localValue(_bound.status);
-});
+export function _boundValue(name) {
+	const store = _bound?.[name];
+	return store ? _read(store) : null;
+}
 
 /**
  * Take the bound connection offline as a dropped network would: the socket
@@ -575,7 +578,7 @@ export function simulateOffline() {
 	_conn();
 	const conn = _bound;
 	if (typeof conn.simulateOffline !== 'function') return;
-	const before = _statusOf(conn);
+	const before = _read(conn.status);
 	const wasPaused = _offlinePaused;
 	// Set before the call: the 'disconnected' the pause emits reaches the
 	// status listener while it runs.
@@ -585,14 +588,7 @@ export function simulateOffline() {
 	// paused, or without a URL during SSR; only a live status it took down
 	// marks a pause. A pause of a socket already waiting to reconnect emits
 	// nothing and needs no mark.
-	if (before === 'disconnected' || before === 'failed' || _statusOf(conn) !== 'disconnected') _offlinePaused = wasPaused;
-}
-
-/** @param {{ status: import('svelte/store').Readable<string> }} conn */
-function _statusOf(conn) {
-	let s;
-	conn.status.subscribe((/** @type {string} */ v) => { s = v; })();
-	return s;
+	if (before === 'disconnected' || before === 'failed' || _read(conn.status) !== 'disconnected') _offlinePaused = wasPaused;
 }
 
 /**
@@ -605,23 +601,3 @@ export function resumeOnline() {
 	_offlinePaused = false;
 	_bound.resumeOnline?.();
 }
-
-/**
- * The failure store of the bound connection (see `status`).
- * @type {import('svelte/store').Readable<any>}
- */
-export const failure = /* @__PURE__ */ _withCurrent({
-	subscribe(fn) {
-		return _conn().failure.subscribe(fn);
-	}
-}, () => _bound?.failure ? _localValue(_bound.failure) : null);
-
-/**
- * The revocation reported by the bound connection, or null until one arrives.
- * @type {import('svelte/store').Readable<import('svelte-adapter-uws/client').ConnectionRevocation | null>}
- */
-export const revoked = /* @__PURE__ */ _withCurrent({
-	subscribe(fn) {
-		return _conn().revoked.subscribe(fn);
-	}
-}, () => _bound?.revoked ? _localValue(_bound.revoked) : null);

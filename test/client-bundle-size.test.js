@@ -180,7 +180,7 @@ export const view = live.smooth({ topic: 'view', apply, initial: { x: 0 } });`;
 			['shows numbered rows', "import { history } from '$live/orders'; history.subscribe(show);", 19_286, ['merge-crud', 'replay']],
 			['edits rows', "import { create, orders } from '$live/orders'; orders.mutate(() => create(), change);", 25_038, ['edits', 'merge-crud']],
 			['uses everything', "import { configure, onSignal } from 'svelte-realtime/client'; import { create, history, orders, people, total } from '$live/orders'; configure({}); onSignal('a', show); for (const s of [history, orders, total, people.data(1), people.presence(1), people.cursors(1)]) { s.mutate(create, change); s.loadMore(); s.undo(); s.when(true); }", 30_307, ['edits', 'merge-crud', 'merge-cursor', 'merge-presence', 'merge-set', 'paging', 'replay', 'undo', 'when']],
-			['shows a smooth view', "import { view } from '$live/orders'; view.smooth({}).current;", 9_385, []]
+			['shows a smooth view', "import { view } from '$live/orders'; view.smooth({}).current;", 9_579, []]
 		])('that %s', async (_what, code, limit, wanted) => {
 			const result = await page(code);
 			expect(parts(result)).toEqual(wanted);

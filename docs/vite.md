@@ -58,18 +58,18 @@ What Realtime and the adapter add to a page of a SvelteKit 3 app, minified and c
 | Page | `0.5.12` | `0.6.0-next.93` | Now, at the start | Now, all files |
 |---|---|---|---|---|
 | Calls a function | 5.9 KB | 18.6 KB | 11.9 KB | 11.9 KB |
-| Shows rows | 10.6 KB | 32.0 KB | 30.2 KB | 30.2 KB |
-| Shows rows and changes them with `mutate()` | 10.6 KB | 32.0 KB | 36.2 KB | 36.3 KB |
-| Imports such a list after the start | - | - | 1.4 KB | 36.7 KB |
+| Shows rows | 10.6 KB | 32.0 KB | 30.3 KB | 30.3 KB |
+| Shows rows and changes them with `mutate()` | 10.6 KB | 32.0 KB | 36.4 KB | 36.4 KB |
+| Imports such a list after the start | - | - | 1.4 KB | 36.8 KB |
 
 A bundler shares code between pages by whole files, so a page starts with more when other pages of the app use other parts. The seven kinds here are calls, calls next to a stream, rows, rows with page data, rows with `mutate()`, a room and a smooth view. The app for `0.5.12` has the first five:
 
 | Page, in an app with seven kinds of pages | `0.5.12` | `0.6.0-next.93` | Now, at the start |
 |---|---|---|---|
-| Calls a function | 12.5 KB | 35.4 KB | 19.2 KB |
-| Shows rows | 12.7 KB | 35.6 KB | 37.8 KB |
-| Shows rows and changes them with `mutate()` | 12.7 KB | 35.6 KB | 44.7 KB |
-| Shows a `live.smooth()` view | - | 46.6 KB | 48.7 KB |
+| Calls a function | 12.5 KB | 35.4 KB | 18.3 KB |
+| Shows rows | 12.7 KB | 35.6 KB | 37.9 KB |
+| Shows rows and changes them with `mutate()` | 12.7 KB | 35.6 KB | 44.9 KB |
+| Shows a `live.smooth()` view | - | 46.6 KB | 48.8 KB |
 
 ### Load a list after the start
 
