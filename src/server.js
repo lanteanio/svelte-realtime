@@ -179,7 +179,7 @@ import { _roomRegister, installRoom } from './server/room.js';
 import { _flagRegister, _derivedRegister, _configureDynamicDerived, _effectRegister, _aggregateRegister, installReactiveFamilies } from './server/reactive-families.js';
 import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy, _registerFixedMessageAlias, _registerPayloadHandler, _resolveWhenLoaded, _whenAllLoaded, _dropLoadingCalls } from './server/dispatch.js';
 export { handleRpc, guard, __directCall, message, createMessage };
-installDispatch({ isLazyResolved: _isLazyResolved, isHmrReloading: _isHmrReloading, trackStreamSub: _trackStreamSub, rollbackStreamSubscribe: _rollbackStreamSubscribe, streamReleaseGeneration: _streamReleaseGeneration, registerStaleWatch: _registerStaleWatch, registerInvalidationWatch: _registerInvalidationWatch, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, hasModuleGuard: (/** @type {string} */ path) => guards.has(path) && guards.get(path) !== _noModuleGuard, resolveAllLazy: _resolveAllLazy, runWithMiddleware: _runWithMiddleware, hasMiddleware: () => _globalMiddleware.length > 0, validate: _validate, callTopicFn: _callTopicFn, applyInitTransform: _applyTransform });
+installDispatch({ isLazyResolved: _isLazyResolved, isHmrReloading: _isHmrReloading, trackStreamSub: _trackStreamSub, rollbackStreamSubscribe: _rollbackStreamSubscribe, abandonStreamAdmission: _abandonStreamAdmission, streamReleaseGeneration: _streamReleaseGeneration, registerStaleWatch: _registerStaleWatch, registerInvalidationWatch: _registerInvalidationWatch, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, hasModuleGuard: (/** @type {string} */ path) => guards.has(path) && guards.get(path) !== _noModuleGuard, resolveAllLazy: _resolveAllLazy, runWithMiddleware: _runWithMiddleware, hasMiddleware: () => _globalMiddleware.length > 0, validate: _validate, callTopicFn: _callTopicFn, applyInitTransform: _applyTransform });
 installAlarms({ resolveRegistryEntry: _resolveRegistryEntry });
 export { _resetUploadAutoDiscovery };
 export { _armSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning };
@@ -1632,6 +1632,18 @@ function _releaseStreamMembership(ws, topic) {
 	if (!released) {
 		try { ws.unsubscribe(topic); } catch {}
 	}
+}
+
+/**
+ * Give up an admission before any stream was recorded for it, so that no leave
+ * hook runs for a subscriber that never joined. Another stream of the socket
+ * keeps the topic.
+ * @param {any} ws @param {string} topic
+ */
+function _abandonStreamAdmission(ws, topic) {
+	if (_wsStreamOwners.get(ws)?.has(topic)) return;
+	forgetDeliverySubscription(ws, topic);
+	_releaseStreamMembership(ws, topic);
 }
 
 /** @param {Leave} leave @param {any} entry @param {any} ctx */

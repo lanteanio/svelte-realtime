@@ -310,7 +310,7 @@ function _withFailureRequestId(result, requestId) {
 
 // Seam: stateful staying machinery (subscription bookkeeping, registry/guard/lazy
 // resolvers, middleware, shared validators), injected once by server.js at init.
-let _isHmrReloading, _trackStreamSub, _rollbackStreamSubscribe, _streamReleaseGeneration, _registerStaleWatch, _registerInvalidationWatch, _resolveRegistryEntry, _resolveGuard, _resolveAllLazy, _runWithMiddleware, _validate, _callTopicFn, _applyInitTransform;
+let _isHmrReloading, _trackStreamSub, _rollbackStreamSubscribe, _streamReleaseGeneration, _registerStaleWatch, _registerInvalidationWatch, _resolveRegistryEntry, _resolveGuard, _resolveAllLazy, _runWithMiddleware, _validate, _callTopicFn, _applyInitTransform, _abandonStreamAdmission;
 /** @type {() => boolean} */
 let _isLazyResolved;
 /** @type {() => boolean} */
@@ -322,6 +322,7 @@ export function installDispatch(seams) {
 	_isHmrReloading = seams.isHmrReloading;
 	_trackStreamSub = seams.trackStreamSub;
 	_rollbackStreamSubscribe = seams.rollbackStreamSubscribe;
+	_abandonStreamAdmission = seams.abandonStreamAdmission;
 	_streamReleaseGeneration = seams.streamReleaseGeneration;
 	_registerStaleWatch = seams.registerStaleWatch;
 	_registerInvalidationWatch = seams.registerInvalidationWatch;
@@ -2193,13 +2194,15 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// (possibly tenant-scoped) topic. Sent only when the request opts in, so an
 	// older client never sees a non-ok frame.
 	_assertRegistrationRevision(registrationRevision);
-	const unnamed = msg.attach === true && typeof topic === 'string' && _respond(ws, platform, id, { attach: true, topic });
+	if (msg.attach === true && typeof topic === 'string' && _respond(ws, platform, id, { attach: true, topic })) {
+		// Without this frame the page cannot see events of the topic while the
+		// loader runs, so a connection that has no room for it is refused here.
+		_abandonStreamAdmission(ws, topic);
+		return { id, ok: false, code: 'OVERLOADED', error: 'The connection has no room for more data' };
+	}
 	subscribedRef.isActive = _trackStreamSub(ws, topic, fn, ctx, msg.rpc);
 	subscribedRef.topic = topic;
 	subscribedRef.owner = subscribedRef.isActive.owner;
-	// Without the attach frame the page cannot see events of the topic while the
-	// loader runs, so a connection that has no room for it is refused.
-	if (unnamed) throw new LiveError('OVERLOADED', 'The connection has no room for more data');
 
 	_assertRegistrationRevision(registrationRevision);
 	if (/** @type {any} */ (fn).__onSubscribe) {
