@@ -271,15 +271,17 @@ What the pages see when the buffer fails depends on what it could confirm:
 
 | Outcome of the buffer | Realtime |
 | --- | --- |
-| `storage-rejected`, not stored and not sent | Sends the event live without a number, then has the pages load again |
-| `indeterminate`, `fanout-failed`, or the buffer rejects | Does not send the event a second time, only has the pages load again |
-| `degraded`, `retention-failed` | Nothing, the buffer has sent the event |
+| `storage-rejected`, or refused with `REPLAY_SERIALIZATION_FAILED`: not stored and not sent | Sends the event live without a number |
+| `indeterminate`, `fanout-failed`, or the buffer rejects with another error | Does not send the event a second time |
+| `degraded`, `retention-failed` | Nothing, the buffer has sent the event or tells the pages |
 
-The pages load again through a [gap notice](#external-change-source-gaps) for the topic, which spreads the loads over five seconds. It goes out once no publish has failed for two seconds, or after 30 seconds while publishes keep failing, but not before the buffer answers again. Until then Realtime asks it with `replay.seq(topic)`, after two seconds and then with growing pauses of up to ten. A question that is refused, or not answered within 30 seconds, is followed by one about another topic. The first answer stands for all topics. Two rounds of notices are at least 30 seconds apart, because a buffer can answer and still refuse to write. A buffer without `seq` is not asked.
+The buffer of the event does the rest. The Redis and PostgreSQL stores of `svelte-adapter-uws-extensions` send a [gap notice](#external-change-source-gaps) for the topic [as soon as they accept writes again](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/docs/replay-publish-outcomes.md#when-an-event-is-lost), and every open page loads its stream again. A page that was offline loads in full when it returns, because the topic has a new epoch. If the server ends before that, nobody is told. For a buffer of your own, call `sourceGap(platform, topic, { source: 'replay' })` once it can store again.
 
-A loader that reads another database than the buffer can still meet one that is away. The same happens in an app with two buffers, or with one on a cluster, while only a part of it answers, because the pages of all topics are told together. The page then keeps its rows, but `store.status` is `error` and it gets no more events until it reconnects or is loaded again. Throw `new LiveError('UNAVAILABLE')` from the loader when its database does not answer: the page then [asks again by itself](reconnection.md#when-the-server-refuses-a-subscription).
+An event larger than `maxDataBytes` of the store, 256 KiB by default, is such an event on a healthy database. Raise the limit if your rows are that large, because every page loads the stream again for each one, at most every ten seconds.
 
-A page that is offline when the notice goes out does not get it: when it returns within `resumeMaxCursorAgeMs` (60 seconds), the buffer cannot tell it about an event that was never stored.
+[Effects, aggregates and outbound webhooks](effects.md) do not run again for an event that reached nobody.
+
+A loader that reads another database than the buffer can still meet one that is away. The page then keeps its rows, but `store.status` is `error` and it gets no more events until it reconnects or is loaded again. Throw `new LiveError('UNAVAILABLE')` from the loader when its database does not answer: the page then [asks again by itself](reconnection.md#when-the-server-refuses-a-subscription).
 
 A boolean from an older buffer cannot confirm storage, so Realtime reports an indeterminate outcome. It never automatically retries an event that might have reached a subscriber.
 

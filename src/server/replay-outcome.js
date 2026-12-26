@@ -21,21 +21,36 @@ export const WRAPPED_FOR_REPLAY = Symbol.for('svelte-realtime.wrapped-for-replay
 
 export const _incompleteOutcomes = new Set(['storage-rejected', 'degraded', 'retention-failed', 'fanout-failed', 'indeterminate']);
 
-/** @param {string} [outcome] */
-export function _reportReplayFailure(outcome) {
+/**
+ * The code of a backend error, which carries no data: its `code`, or the first word of a Redis reply such as `OOM` or `READONLY`.
+ * @param {any} error
+ * @returns {string | undefined}
+ */
+function _reasonOf(error) {
+	try {
+		// The code of the wrapper says no more than the outcome does.
+		if (error?.code === 'REPLAY_STORAGE_FAILED' && error.cause) error = error.cause;
+		if (typeof error?.code === 'string' && /^\w{1,64}$/.test(error.code)) return error.code;
+		if (error?.name === 'ReplyError') return /^[A-Z]{2,32}(?= )/.exec(error.message)?.[0];
+	} catch { /* A driver's accessor must not hide the failure. */ }
+}
+
+/** @param {string} [outcome] @param {any} [error] what the buffer answered or threw */
+export function _reportReplayFailure(outcome, error) {
 	// Backend errors and wire topics can both contain tenant or application data.
 	const known = outcome && _incompleteOutcomes.has(outcome) ? outcome : 'indeterminate';
+	const reason = _reasonOf(error);
 	emitOperationalEvent({
 		source: 'svelte-realtime', component: 'server.replay', event: 'replay.publish.incomplete',
 		severity: known === 'degraded' ? 'warn' : 'error', dataClass: 'operational',
 		message: 'A replay publish reported incomplete storage, maintenance or live delivery.',
-		attributes: { outcome: known }
+		attributes: reason === undefined ? { outcome: known } : { outcome: known, reason }
 	});
 }
 
 /** @param {any} result */
 function _reportIfIncomplete(result) {
-	if (_incompleteOutcomes.has(result?.outcome)) _reportReplayFailure(result.outcome);
+	if (_incompleteOutcomes.has(result?.outcome)) _reportReplayFailure(result.outcome, result.error);
 }
 
 /**
@@ -47,6 +62,6 @@ function _reportIfIncomplete(result) {
  */
 export function _observeWrapperPublish(platform, result) {
 	if (!platform[WRAPPED_FOR_REPLAY]) return;
-	if (typeof result.then === 'function') Promise.resolve(result).then(_reportIfIncomplete).catch(() => _reportReplayFailure());
+	if (typeof result.then === 'function') Promise.resolve(result).then(_reportIfIncomplete).catch(error => _reportReplayFailure(undefined, error));
 	else _reportIfIncomplete(result);
 }

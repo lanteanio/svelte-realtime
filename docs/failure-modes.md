@@ -6,6 +6,8 @@ All Redis extensions accept an optional circuit breaker. The breaker trips after
 
 Local delivery continues normally: `ctx.publish()` still reaches subscribers on the same instance. With [`CLUSTER_WORKERS`](clustering.md#multiple-worker-threads-cluster_workers) and a bus, the other workers get events through Redis too, so they miss them until it is back.
 
+An event of a `replay: true` stream that Redis did not store also goes out live. When Redis accepts writes again, the pages of its topic load the stream once more, and a page that was offline meanwhile [loads in full](delta-sync.md#which-publishes-enter-replay).
+
 After a configurable timeout (default 30s), the breaker enters a probing state where a single request is allowed through. If it succeeds, the breaker resets to healthy and all extensions resume.
 
 ## Instance crashes mid-session
