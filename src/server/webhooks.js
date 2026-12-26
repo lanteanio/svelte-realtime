@@ -25,9 +25,9 @@ async function _handleInboundWebhook(req, config, topic) {
 	} catch {
 		return { status: 400, body: 'Verification failed' };
 	}
-	// A failed check in the form of a value. '' is one as well when there is a body:
+	// A failed check in the form of a value. '' is one as well:
 	// headers['x-signature'] && check(...) answers with the empty header.
-	if (event === false || event === null || event === undefined || (event === '' && req.body)) {
+	if (event === false || event === null || event === undefined || event === '') {
 		if (event === undefined && !_reportedSilentVerify.has(config)) {
 			_reportedSilentVerify.add(config);
 			emitOperationalEvent({
