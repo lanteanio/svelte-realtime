@@ -2106,9 +2106,9 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 
 - Severity: error
 - Delivered to: operational event sink
-- Message patterns: <code>The &lt;name&gt; hook gave an answer Realtime cannot read, so the subscribe was refused with INTERNAL_ERROR. &lt;lead&gt; of type &lt;type&gt;. &lt;fix&gt;</code>
+- Message patterns: <code>The &lt;name&gt; hook gave an answer Realtime cannot read, so the subscribe was refused. A topic that the page asks for itself gets INTERNAL_ERROR, a stream, document or smooth view UNAVAILABLE. &lt;lead&gt; of type &lt;type&gt;. &lt;fix&gt;</code>
 - Cause: A `subscribe` hook answered with something other than `true`, `false`, `null`, `undefined` or a string, such as `403` or `{ allowed: false }`, or a `subscribeBatch` hook with something other than a plain object of such verdicts, `null` or `undefined`.
-- Consequence: The subscribe is refused with INTERNAL_ERROR, for every topic of the call when the whole batch answer cannot be read. A stream, document or smooth view gets UNAVAILABLE.
+- Consequence: The subscribe is refused, for every topic of the call when the whole batch answer cannot be read. A topic that the page asks for itself gets INTERNAL_ERROR, a stream, document or smooth view UNAVAILABLE.
 - Automatic recovery: None. The hook is asked again on the next subscribe. The report repeats at most once a minute for each hook.
 - Next action: Return `false` or a reason string to refuse, and `true`, `null` or nothing to allow. From `subscribeBatch` return a plain object with a verdict for each refused topic. A missing `await` inside that object also ends here.
 - Owning sources: [src/server/subscribe-answer.js](../src/server/subscribe-answer.js)

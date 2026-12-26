@@ -21,7 +21,7 @@ function _reportUnreadable(name, hook, lead, answer, fix) {
 		const type = Array.isArray(answer) ? 'array' : typeof answer;
 		emitOperationalEvent({
 			source: 'svelte-realtime', component: 'server.subscribe', event: 'subscribe.answer.unreadable', severity: 'error', dataClass: 'operational',
-			message: `The ${name} hook gave an answer Realtime cannot read, so the subscribe was refused with INTERNAL_ERROR. ${lead} of type ${type}. ${fix}`,
+			message: `The ${name} hook gave an answer Realtime cannot read, so the subscribe was refused. A topic that the page asks for itself gets INTERNAL_ERROR, a stream, document or smooth view UNAVAILABLE. ${lead} of type ${type}. ${fix}`,
 			attributes: { hook: name, type }
 		});
 	} catch { /* Reporting cannot let the subscribe in. */ }

@@ -122,6 +122,8 @@ describe.each(Object.keys(surfaces))('a subscribe gate on %s', surface => {
 			expect(seen.map(record => record.attributes)).toEqual(type ? [{ hook: Object.keys(gate)[0], type }] : []);
 			for (const record of seen) {
 				expect(record.message).toContain('of type ' + type);
+				// The code that the caller got.
+				expect(record.message).toContain('smooth view ' + expected);
 				expect(JSON.stringify(record)).not.toContain('board');
 			}
 		}
