@@ -5600,6 +5600,10 @@ export interface DocConfig {
 	/** Max retained and pending document bytes. Safe integer >= 2. Defaults to 1 MiB on an adapter with features.documentBudget.
 	 * Enforced per worker. Use admissionStore for an atomic cluster-wide decision. */
 	maxDocumentBytes?: number;
+	/** How many inserts at one place Yjs compares a new one with; raise it when a stored document is refused with
+	 * `UPDATE_TOO_COMPLEX` because it takes too long to build. Above the default of 256 a document may take the server
+	 * that much longer to open. Positive safe integer or `Infinity`. Requires an adapter with features.samePositionInsertLimit. */
+	maxSamePositionInserts?: number;
 	/** Decide synchronously on an isolated candidate before commit. Return false or throw a LiveError to refuse.
 	 * Edits of one mount that wait together are checked once, as one change. A refused change can be checked again in parts
 	 * to keep the valid edits before it, and a commit conflict repeats the check. Read the candidate, never change it.

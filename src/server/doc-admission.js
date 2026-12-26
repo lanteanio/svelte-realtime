@@ -1002,7 +1002,7 @@ async function load(rec, name, state, limit) {
 
 /** Combine the stored updates of a whole document. Superseded values in them count toward no limit. */
 async function combine(rec, name, updates) {
-	const whole = rec.createAuthority({ gc: rec.limits.gc, maxDocumentBytes: Number.MAX_SAFE_INTEGER, maxUpdateBytes: Number.MAX_SAFE_INTEGER });
+	const whole = rec.createAuthority({ ...rec.limits, maxDocumentBytes: Number.MAX_SAFE_INTEGER, maxUpdateBytes: Number.MAX_SAFE_INTEGER });
 	try {
 		await whole.acquire(name);
 		for (const bytes of updates) {

@@ -64,6 +64,7 @@ function buildStructuralRuntime() {
 		createCrdtWireCodec: realCrdtCodec.createCrdtWireCodec,
 		CRDT_TOPIC_PREFIX: realCrdtCodec.CRDT_TOPIC_PREFIX,
 		documentBudget: realCrdtReplica.features?.documentBudget === true,
+		samePositionInsertLimit: realCrdtReplica.features?.samePositionInsertLimit === true,
 		CrdtAuthorityError: realCrdtReplica.CrdtAuthorityError
 	};
 	if (realCrdtReplica.features?.rootTypesLimit) {
@@ -96,7 +97,8 @@ function buildStructuralRuntime() {
 						if (data && data.length > 0) {
 							const u8 = data instanceof Uint8Array ? data : Uint8Array.from(data);
 							const roots = new Set();
-							collectRoots(u8, roots);
+							// The authority itself refuses what cannot be read.
+							try { collectRoots(u8, roots); } catch { return data; }
 							if (roots.size > DEFAULT_MAX_ROOT_TYPES) {
 								throw new realCrdtReplica.CrdtAuthorityError(
 									'ROOT_TYPES_LIMIT_EXCEEDED',
@@ -179,6 +181,46 @@ async function until(check, what, timeoutMs = 6000) {
 		await sleep(10);
 	}
 }
+
+/**
+ * A stored document of 24 KB that takes Yjs more than 4.2 million comparisons in
+ * any order: 2,060 items at one place, each of which has to pass 2,060 others.
+ */
+function costlyDocument() {
+	const count = 2060;
+	const update = (write) => {
+		const out = [];
+		write((n) => { for (; n > 127; n = Math.floor(n / 128)) out.push(128 | n % 128); out.push(n); }, out);
+		return Uint8Array.from(out);
+	};
+	const chain = (v, o, start) => {
+		for (let i = 0; i < count; i++) {
+			const text = i % 2 === 1;
+			o.push((text ? 4 : 8) | 128);
+			start(i);
+			o.push(1, text ? 120 : 126);
+		}
+		v(0);
+	};
+	const doc = new Y.Doc();
+	for (const bytes of [
+		update((v, o) => { [1, 1, 5, 0].forEach(v); o.push(4, 1, 1, 97, 1, 120); v(0); }),
+		update((v, o) => { [1, 1, 4, 0].forEach(v); o.push(8 | 128); v(5); v(0); o.push(1, 126); v(0); }),
+		update((v, o) => { [1, count, 7, 0].forEach(v); chain(v, o, (i) => { if (i === 0) { v(4); v(0); } else { v(7); v(i - 1); } }); }),
+		update((v, o) => { [1, count, 7, count].forEach(v); chain(v, o, () => { v(5); v(0); }); })
+	]) Y.applyUpdate(doc, bytes);
+	const stored = Y.encodeStateAsUpdate(doc);
+	doc.destroy();
+	return stored;
+}
+const costly = costlyDocument();
+/** Whether the installed adapter refuses it. Releases up to 0.6.0-next.99 build it, however long it takes. */
+const refusesCostly = await (async () => {
+	const authority = realCrdtReplica.createCrdtAuthority({ persist: { load: () => costly } });
+	try { await authority.acquire('t'); return false; }
+	catch (error) { return error.code === 'UPDATE_TOO_COMPLEX'; }
+	finally { authority.destroy(); }
+})();
 
 let server, conn, runes;
 let docSeq = 0;
@@ -538,6 +580,87 @@ describe('live.doc structural refusals on real server and client', () => {
 		expect(view.degraded).toBe(true);
 		await sleep(1300);
 		expect(synced()).toBe(1);
+	});
+
+	it.each([
+		['damaged bytes', 'MALFORMED_UPDATE', 'Stored document is malformed', undefined, 'Restore a valid copy.', {}, () => Uint8Array.of(1, 255, 7)],
+		['content that validate refuses', 'VALIDATION', 'Document update rejected', undefined, 'The validate callback refused its content.', { validate: (_ctx, doc) => !doc.getMap('root').has('bad') }, () => {
+			const doc = new Y.Doc();
+			doc.getMap('root').set('bad', 1);
+			return Y.encodeStateAsUpdate(doc);
+		}],
+		['a document that takes too long to build', 'UPDATE_TOO_COMPLEX', 'Stored document takes too long to build', { limit: 4194304, actual: 4194305 }, 'Raise maxSamePositionInserts of this declaration.', {}, () => {
+			throw new realCrdtReplica.CrdtAuthorityError('UPDATE_TOO_COMPLEX', 'too many comparisons', { limit: 4194304, actual: 4194305 });
+		}]
+	])('says why a stored document stays closed and does not ask for it again: %s', async (_label, code, message, params, cure, extra, load) => {
+		let broken = true;
+		let loads = 0;
+		const errors = [];
+		const records = [];
+		const restore = setOperationalEventSink((record) => { records.push(record); });
+		try {
+			const base = declare({
+				...extra,
+				persist: { load: async () => { loads++; return broken ? load() : null; }, store: async () => {} },
+				onError: (error, info) => { errors.push([error.code, info.op]); }
+			});
+			const topic = 'struct-refusal-' + docSeq;
+			expect((await connectPeer(base)).reply).toMatchObject({ ok: false, code, ...(params && { params }) });
+			const { view, synced } = await mountDoc(base, 'doc', false);
+			await until(() => view.lastRefusal !== null, 'the view to learn why');
+			expect(view.lastRefusal).toEqual({ code, message, params });
+			expect([view.degraded, view.synced]).toEqual([true, false]);
+			await sleep(2300);
+			expect([synced(), loads]).toEqual([1, 2]);
+
+			// The application hears of both, the log names the declaration and the cure once.
+			expect(errors).toEqual([[code, 'load'], [code, 'load']]);
+			const lines = records.filter((record) => record.event === 'doc.persist.failed');
+			expect(lines).toHaveLength(1);
+			expect(lines[0].message).toContain(`live.doc() "${topic}" refused a stored document with ${code}. `);
+			expect(lines[0].message).toContain(cure);
+			expect(lines[0].attributes).toMatchObject({ op: 'load', code, ...params });
+
+			broken = false;
+			view.resync();
+			await until(() => view.synced, 'the repaired document to open');
+			expect(view.degraded).toBe(false);
+		} finally { restore(); }
+	});
+
+	it('asks again by itself when the storage fails for a moment', async () => {
+		let loads = 0;
+		const base = declare({ persist: { load: async () => { if (++loads === 1) throw new Error('storage is away'); return null; }, store: async () => {} } });
+		const { view } = await mountDoc(base);
+		expect([loads, view.lastRefusal]).toEqual([2, null]);
+	});
+
+	const persist = { load: async () => costly, store: async () => {} };
+	it.runIf(refusesCostly).each([
+		['plain', { persist }],
+		['validated', { persist, validate: () => true }],
+		['admissionStore', { admissionStore: { load: async () => ({ revision: 'r1', complete: true, updates: [costly] }), commit: async () => false } }]
+	])('opens a document that takes long to build once its limit is raised (%s)', async (_label, stored) => {
+		const closed = await mountDoc(declare(stored), 'doc', false);
+		await until(() => closed.view.lastRefusal !== null, 'the view to learn why', 20000);
+		expect(closed.view.lastRefusal).toMatchObject({ code: 'UPDATE_TOO_COMPLEX', message: 'Stored document takes too long to build', params: { limit: 4194304 } });
+		await sleep(1300);
+		expect(closed.synced()).toBe(1);
+
+		const { view } = await mountDoc(declare({ ...stored, maxSamePositionInserts: 512 }), 'doc', false);
+		await until(() => view.synced, 'the document to open', 20000);
+		expect(view.text('a').value).toHaveLength(2061);
+	}, 60000);
+
+	it('refuses a maxSamePositionInserts that is no count, and one that the adapter does not know', async () => {
+		for (const maxSamePositionInserts of [0, -1, 1.5, NaN, '512', null]) {
+			expect(() => live.doc({ topic: 'never', maxSamePositionInserts })).toThrow('live.doc() maxSamePositionInserts must be a positive safe integer or Infinity');
+		}
+		_setCrdtRuntime({ ...buildStructuralRuntime(), samePositionInsertLimit: false });
+		try {
+			expect((await connectPeer(declare({ maxSamePositionInserts: 512 }))).reply).toMatchObject({ ok: false, code: 'INTERNAL' });
+			expect((await connectPeer(declare())).reply).toMatchObject({ ok: true });
+		} finally { _setCrdtRuntime(buildStructuralRuntime()); }
 	});
 
 	it('reports real UPDATE_TOO_COMPLEX and ROOT_TYPES_LIMIT_EXCEEDED codes through admissionStore live edits', async () => {

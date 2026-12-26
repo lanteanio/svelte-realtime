@@ -28,7 +28,7 @@ import { SvelteMap } from 'svelte/reactivity';
 import { on } from 'svelte-adapter-uws/client';
 import { _setCrdtDegraded } from './client/health.js';
 import { microtask, setTimer, clearTimer, randomFloat } from './client-runtime.js';
-import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, DOC_RESYNC_EVENT } from './shared/doc-refusal.js';
+import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, DOC_RESYNC_EVENT, isDocRefusal } from './shared/doc-refusal.js';
 
 /** @typedef {{ maxUpdateBytes?: number, maxFrameBytes?: number, diff?: Uint8Array | number[] }} DocSendLimits */
 /** @typedef {{ code: string, message: string, params?: { limit?: number, actual?: number } }} DocRefusal */
@@ -290,7 +290,8 @@ class SharedDoc {
 			} catch (error) {
 				if (stale()) return claimed ? {} : null;
 				const code = /** @type {any} */ (error)?.code;
-				if (code === 'DOCUMENT_TOO_LARGE' || code === 'ROOT_TYPES_LIMIT_EXCEEDED') {
+				// The stored document is refused, and the next question would get the same answer.
+				if (code === 'VALIDATION' || isDocRefusal(code)) {
 					this.#releaseRetiring();
 					this.lastRefusal = {
 						code,
@@ -591,7 +592,7 @@ export class DocView {
 		return this._shared.access !== null && !this._shared.access.write;
 	}
 
-	/** The most recent edit refused by the document authority. */
+	/** Why the server refused the most recent edit, or the stored document. */
 	get lastRefusal() {
 		return this._shared.lastRefusal;
 	}

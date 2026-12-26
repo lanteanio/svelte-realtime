@@ -5,7 +5,7 @@ const NO_CALLER = 'it runs on the server without a caller, so there is nobody to
 /** @param {string} filter */
 const unattended = filter => ({ filter, validate: NO_CALLER, rateLimit: NO_CALLER, maxSize: NO_CALLER });
 const GUARDED = 'is protected by guard';
-const DOCUMENT = { at: 0, access: 'a document ' + GUARDED, instead: { maxSize: 'limit a document with maxUpdateBytes and maxDocumentBytes' }, options: ['scope', 'topic', 'topicArgs', 'guard', 'validate', 'maxUpdateBytes', 'maxDocumentBytes', 'admissionStore', 'persist', 'debounceWait', 'debounceMaxWait', 'snapshotEvery', 'persistOnEmpty', 'gc', 'onError'] };
+const DOCUMENT = { at: 0, access: 'a document ' + GUARDED, instead: { maxSize: 'limit a document with maxUpdateBytes and maxDocumentBytes' }, options: ['scope', 'topic', 'topicArgs', 'guard', 'validate', 'maxUpdateBytes', 'maxDocumentBytes', 'maxSamePositionInserts', 'admissionStore', 'persist', 'debounceWait', 'debounceMaxWait', 'snapshotEvery', 'persistOnEmpty', 'gc', 'onError'] };
 const INBOUND = { at: 1, access: 'a webhook is protected by verify', instead: { filter: 'return null from transform to ignore an event', validate: 'check the event in transform', rateLimit: 'limit the endpoint that receives the webhook', maxSize: 'limit the body in the endpoint that receives the webhook' }, options: ['scope', 'verify', 'transform'] };
 
 /**
