@@ -135,7 +135,7 @@ describe('a login check in a live file of a built app', () => {
 		const refusal = warnings.filter((line) => line.includes('Every call is refused, because its check is missing'));
 		expect(refusal).toEqual([expect.stringMatching(/"path":"account"/)]);
 		expect(refusal[0]).toContain('no DATABASE_URL');
-		expect(refusal[0]).toContain('a call loaded it before init had finished');
+		expect(refusal[0]).toContain('loaded it before init had finished. Prepare that in init of src/hooks.server.');
 	});
 
 	it('says once that a check came too late when an imported file registers it', async () => {

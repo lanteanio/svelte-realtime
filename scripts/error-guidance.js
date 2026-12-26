@@ -448,7 +448,7 @@ export const EVENT_GUIDANCE = Object.freeze({
 	'lazy.init.waiting': Object.freeze({
 		cause: 'A call or a `.load()` has waited 5 seconds for the end of `init` in `src/hooks.ws`. Live files with `transform`, `piiRedact`, `replay`, `live.middleware()`, `live.rateLimits()` or `live.admission()` load after it, because they may use what it prepares. `init` is slow, or it awaits a request to its own server, which waits for `init` in turn. In `vite dev` a call can also wait for `init` in `src/hooks.server`, which SvelteKit runs with the first request.',
 		consequence: 'Calls, streams and pages that use `.load()` get no answer meanwhile.',
-		automaticRecovery: 'They go on when `init` ends, at the latest 30 seconds after the start. A live file that then loads too early and fails stays broken until the restart. For `init` in `src/hooks.server` a call waits 5 seconds.',
+		automaticRecovery: 'They go on when `init` ends. 30 seconds after the start they no longer wait: calls are refused with `OVERLOADED` and `.load()` throws `UNAVAILABLE` until `init` ends, for 5 minutes at most. Streams and the offline queue ask again by themselves. After the 5 minutes the live files load, and one that needs what `init` has not prepared yet stays broken until the restart. For `init` in `src/hooks.server` a call waits 5 seconds.',
 		nextAction: 'Do not await a request to the own server in `init`; start it there without `await` instead. Make connections that can take that long in `init` of `src/hooks.server`, which ends before a built server listens.'
 	}),
 	'lazy.registration.stalled': Object.freeze({

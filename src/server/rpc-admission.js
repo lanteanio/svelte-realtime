@@ -224,6 +224,8 @@ const _EXPIRED = {
 };
 export const _QUEUE_FULL = _rejection('queue_full', 'global', false);
 export const _CONNECTION_QUEUE_FULL = _rejection('queue_full', 'connection', false);
+/** Not a limit, but it runs nothing either. An offline queue keeps a call that is refused like this. */
+export const _STARTING = _rejection('queue_full', 'global', false);
 export const _CLOSED_WAITING = _rejection('concurrency_limit', 'connection', false, true);
 
 /** A signal for work outside a wire call (cron, effects, direct calls); it never fires. */
