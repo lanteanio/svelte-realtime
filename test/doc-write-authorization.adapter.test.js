@@ -185,20 +185,26 @@ it('a pending write cannot outlive a replacement declaration with a denying guar
 	expect(observer.frames).toEqual([]);
 });
 
-it('a permission check settling after socket close cannot publish or change the authority', async () => {
+it.each([
+	['a closed tab does not lose the edit that waits for its guard', peer => peer.socket.close(), true, { stale: 1 }],
+	['a closed tab does not get past its guard', peer => peer.socket.close(), false, {}],
+	['a permission check settling after the access was revoked cannot publish or change the authority', peer => peer.socket.send(JSON.stringify({ rpc: 'authorization/board/revoke', args: [] })), true, {}]
+])('%s', async (_name, end, answer, stored) => {
 	let pending;
 	let delayed = false;
 	const { writer, observer, draft } = await setup(() => delayed
 		? new Promise(resolve => { pending = resolve; }) : true);
+	__register('authorization/board/revoke', live.public(live(ctx => { ctx.ws.end(4403, 'revoked'); })));
 	delayed = true;
-	writer.socket.send(JSON.stringify({ rpc: 'authorization/board/update', id: 'closing-write', args: [edit(draft, 'stale', 1)] }));
+	writer.socket.send(JSON.stringify({ rpc: 'authorization/board/update', id: 'closing-write', args: [edit(draft, 'stale', 1), 1] }));
 	await until(() => pending);
-	writer.socket.close();
-	await until(() => writer.socket.readyState === WebSocket.CLOSED);
 	delayed = false;
-	pending(true);
-	expect(await read(observer)).toEqual({});
-	expect(observer.frames).toEqual([]);
+	end(writer);
+	await until(() => writer.socket.readyState === WebSocket.CLOSED);
+	pending(answer);
+	await sleep(20);
+	expect(await read(observer)).toEqual(stored);
+	expect(observer.frames.length).toBe(Object.keys(stored).length);
 });
 
 it('a superseded first sync cannot install an older guard after a replacement declaration', async () => {
@@ -457,7 +463,7 @@ it('each newer sync refusal requires a fresh stable permission decision', async 
 	expect(observer.frames).toEqual([]);
 });
 
-it('connection cancellation ends a pending permission recheck without publication', async () => {
+it('a pending permission recheck decides after the connection is cancelled', async () => {
 	let mode = 'allow';
 	const pending = [], contexts = [];
 	const { writer, observer, draft } = await setup(ctx => {
@@ -476,7 +482,8 @@ it('connection cancellation ends a pending permission recheck without publicatio
 	await until(() => writer.socket.readyState === WebSocket.CLOSED);
 	expect(contexts[1].abortSignal.aborted).toBe(true);
 	mode = 'allow';
-	pending[1](true);
+	pending[1](false);
+	await sleep(20);
 	expect(await read(observer)).toEqual({});
 	expect(observer.frames).toEqual([]);
 });

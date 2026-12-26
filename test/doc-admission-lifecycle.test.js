@@ -206,7 +206,9 @@ describe.each([['without a validator', {}], ['with a validator', { validate: () 
 				test.board = test.declare();
 			}
 		}],
-		['is stopped by a closed socket', {}, { meanwhile(test) { _drainCrdtOnClose(test.writer.ws); } }]
+		['is decided although the tab is closed', { late: true }, { meanwhile(test) { _drainCrdtOnClose(test.writer.ws, 1001); } }],
+		['is refused although the tab is closed', {}, { allowed: false, meanwhile(test) { _drainCrdtOnClose(test.writer.ws, 1001); } }],
+		['is stopped by a revoked connection', {}, { meanwhile(test) { _drainCrdtOnClose(test.writer.ws, 4403); } }]
 	])('%s', async (_name, left, { allowed = true, meanwhile }) => {
 		const writer = client('writer'), decision = Promise.withResolvers();
 		const test = { writer, reader: client('reader', writer.platform), answer: true, declare: () => live.doc({ topic, guard: () => test.answer, ...options }) };

@@ -707,9 +707,12 @@ export async function _purgeCrdtDocs(names, holders, wait = writes => writes, at
  * Close-path drain: release every document reference a closing socket holds.
  * The adapter clears the socket's topic subscriptions itself; this returns
  * the replica references so empty documents persist-on-empty and unload.
- * @param {any} ws
+ * An edit that waits for its guard is still decided, because somebody who types
+ * and closes the tab has seen it on the page. After a close that takes the
+ * access away nothing is written any more.
+ * @param {any} ws @param {number} [code] of the close
  */
-export function _drainCrdtOnClose(ws) {
+export function _drainCrdtOnClose(ws, code) {
 	_clearWsSyncSnapshots(ws);
 	_crdtAdmissions.delete(ws);
 	_crdtPendingSyncs.delete(ws);
@@ -719,13 +722,19 @@ export function _drainCrdtOnClose(ws) {
 	docs.clear();
 	for (const held of entries) {
 		const { rec, name, generation } = held;
-		const acc = rec.accessByWs.get(ws);
-		if (acc) acc.delete(name);
-		_dropSlot(held);
-		if (rec.generations.get(name) === generation) {
-			releaseGeneration(rec, name, generation);
-			rec.authority.release(name);
-		}
+		const release = () => {
+			const acc = rec.accessByWs.get(ws);
+			if (acc) acc.delete(name);
+			_dropSlot(held);
+			if (rec.generations.get(name) === generation) {
+				releaseGeneration(rec, name, generation);
+				rec.authority.release(name);
+			}
+		};
+		const deciding = ACCESS_CLOSE_CODES.has(code) ? [] :
+			[...held.mounts].map((mountId) => _docEditsDecided({ ws, platform: rec.platform }, rec, name, held, mountId)).filter(Boolean);
+		if (deciding.length === 0) release();
+		else void Promise.all(deciding).then(release, release);
 	}
 }
 
@@ -1171,7 +1180,8 @@ function _notifyDocRefusal(ws, platform, rec, name, mountId, error, again = fals
 	const held = _crdtWsDocs.get(ws)?.get(rec.key + '\u0000' + name);
 	if (!held?.mounts.has(mountId)) return;
 	if (again) {
-		// One notice brings every missing edit back. The next sync re-arms it.
+		// One notice brings every missing edit back. The page asks for one sync at a
+		// time and would miss another one, so the answer to that sync re-arms it.
 		if (held.resyncing?.has(mountId)) return;
 		(held.resyncing ??= new Set()).add(mountId);
 	}
@@ -1224,6 +1234,8 @@ function _queueDocUpdate(ctx, rec, name, bytes, mountId, owner, held) {
 	return edit;
 }
 
+/** Close codes for somebody who may not be here, or no longer: a policy violation, 401, 403. */
+const ACCESS_CLOSE_CODES = new Set([1008, 4401, 4403]);
 /** How long a sync or a close waits for the guard of an edit before it. */
 const GUARD_WAIT_MS = 10_000;
 
@@ -1647,7 +1659,10 @@ export function _crdtRegister(kind, config) {
 			const end = Math.min(entry.bytes.length, start + entry.partSize);
 			const slice = entry.bytes.subarray(start, end);
 			const parts = entry.parts;
-			if (partReq.part === parts - 1) _clearSyncSnapshot(entry);
+			if (partReq.part === parts - 1) {
+				_clearSyncSnapshot(entry);
+				held.resyncing?.delete(mountId);
+			}
 			else if (partReq.part > entry.part) {
 				entry.part = partReq.part;
 				_renewSyncSnapshot(entry);
@@ -1709,7 +1724,6 @@ export function _crdtRegister(kind, config) {
 			heldAtStart = undefined;
 		}
 		let alreadyHeld = !!heldAtStart;
-		heldAtStart?.resyncing?.delete(mountId);
 		const wireTopic = rec.prefix + name;
 		function assertCurrent() {
 			_assertClusterMount(cfg, ctx.platform, name);
@@ -1908,6 +1922,9 @@ export function _crdtRegister(kind, config) {
 					// per slot.
 					if (acquired) { acquired = false; rec.authority.release(name); }
 					held.mounts.add(mountId);
+					// The page uploads what this answer lacks, also what was refused while it
+					// waited. A refusal after it needs a notice of its own.
+					if (parts === 1) held.resyncing?.delete(mountId);
 				} else {
 					// One slot per (connection, document), counting MOUNTS:
 					// several client stores on one connection can resolve to the
@@ -1921,12 +1938,14 @@ export function _crdtRegister(kind, config) {
 				}
 				// A sync record proves this socket mounted this document. Writes
 				// also re-evaluate the current guard before changing the authority.
+				// It stays while the views may write: an edit of one view can wait
+				// for its guard while another view syncs.
 				let acc = rec.accessByWs.get(ctx.ws);
 				if (!acc) {
 					acc = new Map();
 					rec.accessByWs.set(ctx.ws, acc);
 				}
-				if (!(cfg.validate || cfg.admissionStore) || !access.write || !acc.get(name)) {
+				if (!access.write || !acc.get(name)) {
 					acc.set(name, { permissionVersion: 0, generation });
 				}
 			}
@@ -2023,7 +2042,8 @@ export function _crdtRegister(kind, config) {
 		const access = acc ? acc.get(name) : undefined;
 		if (!acc || !access) return;
 		if (rec.generations.get(name) !== access.generation) {
-			if (access.generation.erasure.at < lastErasure(name).at && typeof mountId === 'number' && _crdtWsDocs.get(ctx.ws)?.get(declKey + '\u0000' + name)?.mounts.has(mountId)) _sendErased(rec, ctx.ws, name, mountId);
+			if (access.generation.erasure.at >= lastErasure(name).at) _notifyDocRefusal(ctx.ws, ctx.platform, rec, name, mountId, new LiveError('UNAVAILABLE', 'Document admission changed'), true);
+			else if (typeof mountId === 'number' && _crdtWsDocs.get(ctx.ws)?.get(declKey + '\u0000' + name)?.mounts.has(mountId)) _sendErased(rec, ctx.ws, name, mountId);
 			return;
 		}
 		const held = bytes instanceof Uint8Array || mountId !== undefined ? _crdtWsDocs.get(ctx.ws)?.get(declKey + '\u0000' + name) : null;
@@ -2039,6 +2059,12 @@ export function _crdtRegister(kind, config) {
 		}
 		const permissionVersion = access.permissionVersion;
 		let edit = null;
+		/** Tell the page about an edit that is not taken. With `again` it syncs and sends the edit again. @param {LiveError} error @param {boolean} again */
+		const drop = (error, again) => {
+			if (edit) return _dropDocEdit(ctx, rec, name, edit, error, again);
+			if (!again && mounts?.has(mountId)) (held.refused ??= new Map()).set(mountId, error);
+			_notifyDocRefusal(ctx.ws, ctx.platform, rec, name, mountId, error, again);
+		};
 		if (current.validate || current.admissionStore) {
 			if (mountId !== undefined && !mounts?.has(mountId)) return;
 			if (bytes.length > rec.maxUpdateBytes) {
@@ -2077,21 +2103,23 @@ export function _crdtRegister(kind, config) {
 			} catch (error) {
 				if (_crdtCurrentConfigs.get(declKey) === current && acc.get(name) === access) access.permissionVersion++;
 				// Only a LiveError is the guard's answer. After any other failure the edit is still wanted.
-				if (edit) _dropDocEdit(ctx, rec, name, edit, error instanceof LiveError ? error : new LiveError('UNAVAILABLE', 'Document admission changed'), !(error instanceof LiveError));
+				drop(error instanceof LiveError ? error : new LiveError('UNAVAILABLE', 'Document admission changed'), !(error instanceof LiveError));
 				throw error;
 			}
-			if (rec.generations.get(name) !== access.generation || signal?.aborted || _crdtClosedWs.has(ctx.ws) || _crdtDecls.get(declKey) !== rec || _crdtCurrentConfigs.get(declKey) !== current
+			// The end of the connection does not stop the edit. Its record goes when
+			// the connection lets go of the document.
+			if (rec.generations.get(name) !== access.generation || (signal?.aborted && signal.reason?.code !== 'CONNECTION_CLOSED') || _crdtDecls.get(declKey) !== rec || _crdtCurrentConfigs.get(declKey) !== current
 				|| acc.get(name) !== access || access.permissionVersion !== permissionVersion || (mounts && !mounts.has(mountId)) || edit?.allowed === false) {
-				if (edit) _dropDocEdit(ctx, rec, name, edit, new LiveError('UNAVAILABLE', 'Document admission changed'), true);
+				drop(new LiveError('UNAVAILABLE', 'Document admission changed'), true);
 				return;
 			}
 			if (!allowed) {
 				// A newer refusal invalidates older permission checks still waiting.
 				access.permissionVersion++;
-				if (!edit) return;
 				const authed = _getAuthenticatedId(ctx) !== null;
 				const denied = new LiveError(authed ? 'FORBIDDEN' : 'UNAUTHENTICATED', authed ? 'Document write denied' : 'Authentication required');
-				_dropDocEdit(ctx, rec, name, edit, denied, false);
+				drop(denied, false);
+				if (!edit) return;
 				throw denied;
 			}
 			if ((acc.observationVersion || 0) === observationVersion) break;
