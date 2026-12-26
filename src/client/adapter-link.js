@@ -11,7 +11,11 @@ export { status as adapterStatus, failure as adapterFailure, revoked as adapterR
 /** The shared connection, opened when there is none. @returns {any} */
 export const openConnection = () => connect();
 
-/** How often `close()` ended a session. An adapter that does not count them answers 0. @returns {number} */
+/**
+ * How often `close()` ended a session. An adapter that does not count them
+ * answers 0, also as a mock in a test, where reading a missing export throws.
+ * @returns {number}
+ */
 // @ts-ignore an older adapter does not export it
 export const closedSessions = () => { try { return adapter.sessionGeneration(); } catch { return 0; } };
 
