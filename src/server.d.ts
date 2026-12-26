@@ -6250,8 +6250,9 @@ export function __directCall(
  * cron jobs, also wire a leader gate via
  * `configureCron({ leader })`.
  *
- * Await the result before publishing: it is a promise while modules that
- * declare `transform`, `piiRedact` or `replay` still load.
+ * Return or await the result. Modules that declare `transform`, `piiRedact` or
+ * `replay` load once `init` has ended, and publishes wait for them. Called
+ * elsewhere, it starts loading them and answers a promise until they are there.
  *
  * @example
  * ```js

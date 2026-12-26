@@ -63,7 +63,7 @@ export function init({ platform }) {
 }
 ```
 
-Return or await the result. In a build it loads the modules with [stream policies](redaction.md#protect-dynamic-topics-across-workers), and publishing before that throws `UNAVAILABLE`.
+Return or await the result. The modules with a [stream policy](redaction.md#when-modules-with-a-policy-load) load once your `init` has ended, and what it publishes waits for them.
 
 If a tick fires before a platform is available, cron skips it. In development it also warns once.
 
