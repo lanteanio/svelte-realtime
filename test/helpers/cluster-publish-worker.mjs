@@ -64,7 +64,11 @@ const forms = {
 const plainFrames = frames[0];
 const reportsOfPlain = reports.slice();
 const explicit = [];
-for (const [i, options] of numbers.entries()) explicit.push((await sent('explicit' + i, ctx => ctx.publish('count', 'set', 1, options))).frames[0][1]);
+const reportsOfCounter = [];
+for (const [i, options] of numbers.entries()) {
+	explicit.push((await sent('explicit' + i, ctx => ctx.publish('count', 'set', 1, options))).frames[0][1]);
+	if (i === 1) reportsOfCounter.push(...reports);
+}
 const oversized = await sent('oversized', ctx => ctx.publish('count', 'set', 1, { seq: 2n ** 60n }));
 
 // A store all workers share: it numbers each event and broadcasts it itself.
@@ -93,10 +97,25 @@ async function withStore() {
 	return { added, opened, resumed, beta };
 }
 const alone = await withStore();
+// A bus that reaches every worker itself, and numbers what declines no number.
+const toBus = [];
+let numbered = 0;
+const viaBus = options => {
+	toBus.push(options);
+	return options?.seq === undefined ? { ...options, seq: ++numbered, relay: false } : { ...options, relay: false };
+};
 setBus({ wrap: inner => Object.create(inner, {
-	publish: { value(topic, event, data, options) {
-		return inner.publish(topic, event, data, { ...options, relay: false });
-	} }
+	publish: { value: (topic, event, data, options) => inner.publish(topic, event, data, viaBus(options)) },
+	publishBatched: { value: messages => inner.publishBatched(messages.map(m => ({ ...m, options: viaBus(m.options) }))) }
 }) });
+const busNumbers = { frames: (await sent('bus', ctx => ctx.publish('count', 'set', 1))).frames, toBus: toBus.slice() };
 const withBus = await withStore();
-parentPort.postMessage({ forms, plainFrames, explicit, oversized, reportsOfPlain, reports, alone, withBus });
+
+const orderReports = () => reports.filter(event => event === 'publish.order.unrelayed').length;
+live.stream('versions', () => [], { merge: 'crud', key: 'id', rowVersion: 'n' });
+live.stream('newest', () => [], { merge: 'latest' });
+const ofOrdered = orderReports();
+live.stream('value', () => 0, { merge: 'set' });
+live.stream('rows', () => [], { merge: 'crud', key: 'id' });
+const ordering = { ofOrdered, ofUnordered: orderReports() };
+parentPort.postMessage({ forms, plainFrames, explicit, oversized, reportsOfPlain, reportsOfCounter, reports, alone, withBus, busNumbers, ordering });

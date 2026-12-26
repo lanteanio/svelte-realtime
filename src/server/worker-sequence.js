@@ -6,8 +6,8 @@ import { LiveError } from './live-error.js';
 /** Whether the adapter runs several worker threads. Fixed for the life of a worker. */
 export const _multiWorker = Number.isInteger(workerData?.totalWorkers) && workerData.totalWorkers > 1;
 
-/** The options of an event without any, which saves `_relayingPublish` a copy. */
-export const _PLAIN_OPTIONS = _multiWorker ? Object.freeze({ seq: false }) : undefined;
+/** The options of an event without any. */
+const PLAIN_OPTIONS = Object.freeze({ seq: false });
 
 let reported = false;
 
@@ -18,7 +18,29 @@ export function _reportUnrelayedSequence() {
 	emitOperationalEvent({
 		source: 'svelte-realtime', component: 'server.publish', event: 'publish.sequence.unrelayed',
 		severity: 'warn', dataClass: 'operational',
-		message: 'The relay between worker threads cannot carry the number of an event. Every page gets the event without it, and loads its stream again after a reconnect. Set realtime({ bus }) and a replay store that all workers share to keep the numbers.'
+		message: 'The relay between worker threads cannot carry the number of an event. Every page gets the event without it, and loads its stream again after a reconnect. Set realtime({ bus }) and give each event a number of your own, or use a replay store that all workers share.'
+	});
+}
+
+/** On the options of a stream the framework orders by itself. */
+export const ORDERED = Symbol('svelte-realtime.ordered');
+
+let unordered = false;
+
+/**
+ * Tell once per worker, when a stream is declared, that events of two workers
+ * can reach a page in the wrong order and the last one stays. A bus does not
+ * change that.
+ * @param {string} merge @param {any} options
+ */
+export function _reportUnorderedStream(merge, options) {
+	if (!_multiWorker || unordered || (merge !== 'set' && (merge !== 'crud' || options?.rowVersion))) return;
+	unordered = true;
+	emitOperationalEvent({
+		source: 'svelte-realtime', component: 'server.publish', event: 'publish.order.unrelayed',
+		severity: 'warn', dataClass: 'operational',
+		message: 'If two workers change the same value at the same moment, a page can keep the older one until it loads the stream again. This server has a stream with merge set, or with merge crud and no rowVersion, where that can happen.',
+		attributes: { merge }
 	});
 }
 
@@ -31,10 +53,11 @@ export function _reportUnrelayedSequence() {
  * @param {any} options
  */
 function relayOptions(options) {
-	if (options == null) return _PLAIN_OPTIONS;
+	if (options == null) return PLAIN_OPTIONS;
 	const { seq, relay } = options;
 	if (seq === false || seq === null) return options;
-	if (seq !== undefined && seq !== true) {
+	if (seq === true) _reportUnrelayedSequence();
+	else if (seq !== undefined) {
 		if (!((typeof seq === 'number' || typeof seq === 'bigint') && seq >= 1 && Number.isSafeInteger(Number(seq)))) {
 			throw new LiveError('VALIDATION', 'The seq of a publish must be true, false, null or a whole number from 1 to ' + Number.MAX_SAFE_INTEGER);
 		}

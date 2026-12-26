@@ -56,6 +56,12 @@ describe('framework frames on a multi-worker adapter', () => {
 		}
 		expect(one.explicit).toEqual([undefined, { seq: true }, { seq: 7 }, { seq: 7n, epoch: 3 }, { seq: false }, { seq: 7, relay: false }]);
 		expect(two.explicit).toEqual([{ seq: false }, { seq: false }, { seq: false }, { seq: false, epoch: 3 }, { seq: false }, { seq: 7, relay: false }]);
+		expect(one.reportsOfCounter).toEqual([]);
+		expect(two.reportsOfCounter).toEqual(['publish.sequence.unrelayed']);
+		// What numbers events above the adapter still sees that nobody chose.
+		for (const { busNumbers } of [one, two]) {
+			expect(busNumbers).toEqual({ toBus: [undefined], frames: [[1, { seq: 1, relay: false }]] });
+		}
 		expect(two.oversized).toMatchObject({ ok: false, code: 'VALIDATION', frames: [] });
 		expect(two.oversized.error).toContain('9007199254740991');
 	}, 20000);
@@ -81,6 +87,9 @@ describe('framework frames on a multi-worker adapter', () => {
 		expect(beta.seq).toBeUndefined();
 		expect(one.reports).not.toContain('publish.sequence.unrelayed');
 		expect(two.reports.filter(event => event === 'publish.sequence.unrelayed')).toHaveLength(1);
+		// A stream whose last event wins is reported when it is declared, once.
+		expect(one.ordering).toEqual({ ofOrdered: 0, ofUnordered: 0 });
+		expect(two.ordering).toEqual({ ofOrdered: 0, ofUnordered: 1 });
 	}, 20000);
 
 	it('delivers user signals without a per-worker sequence counter', () => {

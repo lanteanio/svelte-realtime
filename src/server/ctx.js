@@ -25,7 +25,6 @@ import { hasPlatformCapability, _notifyCoalesced } from './platform-contract.js'
 import { _plainValue } from './plain-value.js';
 import { _resolveTenant, _tenantTopic, _makeTenantScope, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _isTenancyEnabled, _validTenantId, _sharedTopic, _assertPublishSharedTopic, _assertNotSharedPrefix, _publishShared } from './tenant.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
-import { _PLAIN_OPTIONS } from './worker-sequence.js';
 import { _report } from './reporter.js';
 
 // No application value from a failed context is safe to put on the wire or
@@ -584,7 +583,7 @@ export function _getCtxHelpers(platform) {
 				catch (err) { throw _publishRefusal(err, topic, event, data); }
 				return _ownsReplay ? _handedOver(result) : result;
 			}
-			const opts = finalOptions != null && typeof finalOptions === 'object' ? { ...finalOptions } : finalOptions ?? _PLAIN_OPTIONS;
+			const opts = finalOptions != null && typeof finalOptions === 'object' ? { ...finalOptions } : finalOptions;
 			// Only the adapter can judge an option it may refuse. Keep its
 			// decision inside the caller's error boundary, including through a
 			// bus wrapper.
