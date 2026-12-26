@@ -34,7 +34,7 @@ import { _getIdentityKey, _getSurfaceIdentityKey, _getAuthenticatedId } from './
 import { _bindAlarmCtx } from './alarm.js';
 import { topicFamily, beginTopicAdmission, endTopicAdmission } from './topic-reservations.js';
 import { _countsEvents, _reserveReplayTopic, _sharedReplayRefusal } from './replay-routing.js';
-import { _checkProjectionOwner, _reserveRedactTopic, _resolveRedactor, _transformRow, _projectBusWrapper, _projectWrapper } from './publish-helpers.js';
+import { _checkProjectionOwner, _reserveRedactTopic, _resolveCoalesce, _resolveRedactor, _transformRow, _projectBusWrapper, _projectWrapper } from './publish-helpers.js';
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
 import { _stripAnyTenantTopic, _resolveSurfaceTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
@@ -2232,7 +2232,9 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// Where numbers get lost between workers a store can still hold the value
 	// of a flag, but a cursor into it would skip events.
 	const counts = !replayOpts || !platform.replay || _countsEvents(platform);
-	const replay = replayOpts && (counts || sharedFlag) ? platform.replay : undefined;
+	// The buffer never sees a coalesced value, so it cannot tell what a page missed.
+	// Another stream on the same topic can be the one that coalesces.
+	const replay = replayOpts && !(/** @type {any} */ (fn).__coalesceBy || _resolveCoalesce(topic)) && (counts || sharedFlag) ? platform.replay : undefined;
 	const hasLog = typeof deltaOpts?.fromSeq === 'function';
 	const applicationReplay = !!replayOpts && hasLog;
 	const logCursor = hasLog && !olderSchema && clientEpoch === undefined && Number.isSafeInteger(clientSeq) && clientSeq >= 0;
@@ -2250,9 +2252,10 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// checked. Read the replay head before loading, even on a full snapshot.
 	const versionedPipe = clientVersion !== undefined && !!(/** @type {any} */ (fn).__isPiped);
 	let snapshot = olderSchema || versionedPipe;
+	let currentVersion;
 	if (!olderSchema && clientVersion !== undefined && deltaOpts?.version && (versionedPipe || (!needsReplayCheck && deltaOpts.diff))) {
 		try {
-			const currentVersion = await deltaOpts.version(ctx, ...streamArgs);
+			currentVersion = await deltaOpts.version(ctx, ...streamArgs);
 			_assertRegistrationRevision(registrationRevision);
 			if (currentVersion === clientVersion) {
 				snapshot = false;
@@ -2382,10 +2385,17 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 					...(roomSelf !== undefined && { self: roomSelf })
 				};
 				if (respSeq !== undefined) deltaResp.seq = respSeq;
+				if (currentVersion !== undefined) deltaResp.version = currentVersion;
 				armReloads();
 				return deltaResp;
 			}
 		} catch {}
+	}
+
+	// Read before the loader: a write that lands while it runs then makes the
+	// next version differ, so the client asks for that write again.
+	if (deltaOpts?.version && currentVersion === undefined) {
+		try { currentVersion = await deltaOpts.version(ctx, ...streamArgs); } catch {}
 	}
 
 	let result;
@@ -2464,9 +2474,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			response.applicationSeq = !replay || !!head;
 			if (!head) response.seq = null;
 		}
-		if (deltaOpts && deltaOpts.version) {
-			try { response.version = await deltaOpts.version(ctx, ...streamArgs); } catch {}
-		}
+		response.version = currentVersion;
 	}
 	if (serverVersion !== undefined) response.schemaVersion = serverVersion;
 	if (roomSelf !== undefined) /** @type {any} */ (response).self = roomSelf;

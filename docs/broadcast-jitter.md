@@ -16,3 +16,5 @@ The server fans out the broadcast as usual and keeps no per-subscriber timers.
 - In a cluster, the bus forwards the window to every worker.
 
 Reserve jitter for occasional control events. A positive `jitterMs` takes the direct publish path and bypasses replay capture and publish coalescing.
+
+On a `replay: true` stream such an event is not stored. A page that is offline at that moment never gets it: when the page comes back, the buffer says that nothing was missed. `ctx.publishThrottled` and `ctx.publishDebounced` have the same effect, and in development a warning says so once per topic. For a change that every page has to see, publish without `jitterMs` or leave `replay: true` off the stream.

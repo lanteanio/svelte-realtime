@@ -2768,6 +2768,9 @@ live.stream = function stream(topic, initFn, options) {
 	if (volatileOpt && replay) {
 		throw new Error('[svelte-realtime] live.stream cannot combine volatile: true with replay - volatile messages are intentionally not buffered for resume. Drop replay or drop volatile.');
 	}
+	if (_IS_DEV && coalesceBy && replay) {
+		console.warn("[svelte-realtime] live.stream('" + (typeof topic === 'string' ? topic : '<topic function>') + "', ..., { coalesceBy, replay }): replay has no effect together with coalesceBy. A page that comes back loads the current values. Remove replay.");
+	}
 	if (staleAfterMs !== undefined) {
 		if (typeof staleAfterMs !== 'number' || !Number.isFinite(staleAfterMs) || staleAfterMs <= 0 || staleAfterMs > _MAX_TIMER_DELAY_MS) {
 			throw new Error(`[svelte-realtime] live.stream staleAfterMs must be a positive finite number <= ${_MAX_TIMER_DELAY_MS}`);
