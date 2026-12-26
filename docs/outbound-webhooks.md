@@ -200,15 +200,17 @@ If a record contains a BigInt or a cycle that prevents serialization, the respon
 
 ### Replay a topic
 
-Send a JSON body shaped like `{ dryRun?: boolean, ids?: string[], limit?: number }`. Invalid input returns HTTP 400.
+Send a JSON body shaped like `{ dryRun?: boolean, ids?: string[], limit?: number }`. Without a body the call sends the first 100 events. HTTP 400, with nothing sent, is the answer to a wrong value such as `"dryRun": "true"`, to any other name, to a body that is no JSON object, and to one of the three names in the address. `null` counts as not set.
 
 - Set `dryRun: true` to preview which records would replay without sending them.
 - By default a call takes the first `limit` records in store list order, newest first in memory. The default is 100 and the maximum is 1000.
-- To target specific records, supply up to 1000 non-empty strings in `ids`. With named IDs, the server validates `limit` but doesn't use it to truncate the list.
+- To target specific records, supply up to 1000 non-empty strings in `ids`. An empty list sends nothing. With named IDs, the server validates `limit` but doesn't use it to truncate the list.
 
 A live replay repeats admission and the full delivery path, including the configured SSRF checks. With strict mode, the sender checks and pins the destination again under the DNS cache policy. If the webhook has been removed, the result is `webhook-unregistered` and nothing is sent.
 
 Successful deliveries leave the queue. Records with status `failed`, `admission-denied` or `webhook-unregistered` stay in place. Stop iterating when a call replays nothing. To reach later records, page through `GET /__realtime/dlq/<topic>` and pass their `ids`.
+
+`replayDeadLetter({ topic, ids, dryRun, limit, initiator })` does the same from code and refuses the same mistakes with `INVALID_REQUEST`. Without `topic` it takes events of all topics.
 
 Every replay call emits a `webhook.dead-letter.replayed` operational event with its initiator (`'admin'` for the route, `replayDeadLetter({ initiator })` from code, default `'api'`) and its counts. When admission refuses a replay, the event includes the `admissionDenied` count.
 

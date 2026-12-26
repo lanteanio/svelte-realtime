@@ -7898,15 +7898,17 @@ export function getDeadLetter(): DeadLetterStore | null;
  * nothing. Reach records behind them by passing their `ids`
  * (read them with `getDeadLetter().list({ topic, limit })`) or by raising
  * `limit`. `ids` names records explicitly (at most 1000); `limit` is
- * validated but not applied to an `ids` call. An out-of-range limit, a malformed or oversized id list, or a bad
- * initiator rejects with `INVALID_REQUEST`. Each call emits a
+ * validated but not applied to an `ids` call. An out-of-range limit, a malformed or oversized id list, a bad
+ * initiator, a `dryRun` that is not a boolean, a `topic` that is not a string,
+ * an unknown option or an argument that is no plain object rejects with
+ * `INVALID_REQUEST` and sends nothing. Each call emits a
  * `webhook.dead-letter.replayed` operational event carrying `initiator`
  * (default `'api'`) and its counts. When admission refuses a replay, the
  * event includes the `admissionDenied` count.
  */
 export function replayDeadLetter(opts?: {
 	topic?: string;
-	/** Records to replay by id, at most 1000. */
+	/** Records to replay by id, at most 1000. An empty list replays nothing. */
 	ids?: string[];
 	dryRun?: boolean;
 	/** Records to handle in this call, 1 to 1000. Default 100. Not applied when `ids` is given. */
