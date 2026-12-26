@@ -55,6 +55,16 @@ export const refund = live(async (ctx, invoiceId) => db.invoices.refund(invoiceI
 
 A `_guard` that is not a function, for example a misspelled name from `import * as guards`, refuses every call to the module, and one log line names the module.
 
+## One file for each name
+
+A guard protects the module of its name, which is the path below `src/live/` without `.js` or `.ts`. So `admin.js` and `admin.ts` in one folder would share a name, and the build and the dev server stop with an error that names both files. Nobody could tell which guard holds for which functions. Merge the two files, rename one, or delete the JavaScript that a compiler left next to its source. This also applies when one of them has no live function.
+
+When the second file appears while `vite dev` runs, the error is logged, and the functions and guards from before stay in force until one of the files is gone.
+
+Files named `admin.d.ts`, `admin.shared.js`, `admin.test.ts` or `admin.mjs` are no live modules and can stay. `admin/index.js` is a module of its own, `$live/admin/index`.
+
+In a test, `env.register()` throws when it gets a second module with the same name, another `_guard`, and without all functions of the first one.
+
 ## Public functions
 
 The build warns about a live module without a `_guard`, because everybody who can connect may call its functions. It does not look into `export * from`, so export a shared guard by name. If everyone may call a function, say so with `live.public(fn)`, for example `export const serverTime = live.public(() => Date.now())`. It also wraps streams, as in `live.public(live.stream(...))`.

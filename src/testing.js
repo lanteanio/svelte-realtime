@@ -569,6 +569,8 @@ export function createTestEnv(options) {
 
 	/** @type {Map<string, TestRegistration>} */
 	const registrations = new Map();
+	/** @type {Map<string, { own: any[], names: string[] }>} The guard, when there is one, and the functions of each module name */
+	const modules = new Map();
 	let suspended = false;
 	/** @param {TestKind} kind @param {Map<string, any>} map @param {Function} add */
 	function track(kind, map, add) {
@@ -894,6 +896,15 @@ export function createTestEnv(options) {
 		if (moduleExports === null || typeof moduleExports !== 'object') {
 			throw new TypeError('[svelte-realtime] env.register(moduleName, moduleExports) expects an object containing the module exports');
 		}
+		// A build refuses two files with one name. Here the later guard would
+		// replace the one that protects the functions of the first module.
+		const names = Object.keys(moduleExports).filter((name) => name !== '_guard' && /^(?:function|object)$/.test(typeof moduleExports[name]));
+		const own = '_guard' in moduleExports ? [moduleExports._guard] : [];
+		const known = modules.get(moduleName);
+		if (known && (known.own.length !== own.length || known.own[0] !== own[0]) && known.names.some((name) => !names.includes(name))) {
+			throw new Error(`[svelte-realtime] env.register() got two modules with the name '${moduleName}' and different guards. A build refuses two live files with one name: merge them, or register them under different names`);
+		}
+		modules.set(moduleName, { own: own.length ? own : known?.own ?? own, names: [...new Set([...(known?.names ?? []), ...names])] });
 		resume();
 		const exported = new Set();
 		for (const value of Object.values(moduleExports)) {

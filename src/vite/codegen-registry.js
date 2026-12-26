@@ -750,11 +750,40 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 }
 
 /**
- * Recursively find all .js/.ts files in the live directory.
+ * Find all live modules, the .js and .ts files in the live directory. A module
+ * is known by its path without the extension, and so is its guard. Of two
+ * files with one path a page would get the functions of one and the server the
+ * guard of the other, so nothing is generated until one of them is gone.
+ * @param {string} liveDir
+ * @returns {string[]}
+ */
+export function _findLiveFiles(liveDir) {
+	const files = _walkLiveFiles(liveDir);
+	/** @type {Map<string, string>} */
+	const names = new Map();
+	/** @type {string[]} */
+	const twins = [];
+	for (const file of files) {
+		const name = relative(liveDir, file).replace(/\\/g, '/').replace(/\.[jt]s$/, '');
+		const other = names.get(name);
+		if (other) twins.push(`  ${other} and ${file}`);
+		else names.set(name, file);
+	}
+	if (twins.length > 0) {
+		throw new Error(
+			`[svelte-realtime] Two files for one live module:\n${twins.join('\n')}\n` +
+			'  A _guard protects the module of its name, so only one file can have the name. Merge the two, rename one, or delete it if it is compiled output.\n' +
+			'  See: https://svti.me/guard'
+		);
+	}
+	return files;
+}
+
+/**
  * @param {string} dir
  * @returns {string[]}
  */
-export function _findLiveFiles(dir) {
+function _walkLiveFiles(dir) {
 	/** @type {string[]} */
 	const results = [];
 	if (!existsSync(dir)) return results;
@@ -763,7 +792,7 @@ export function _findLiveFiles(dir) {
 		const entry = item.name;
 		const full = resolve(dir, entry);
 		if (item.isDirectory() || (item.isSymbolicLink() && statSync(full).isDirectory())) {
-			results.push(..._findLiveFiles(full));
+			results.push(..._walkLiveFiles(full));
 		} else if (/\.[jt]s$/.test(entry) && !entry.endsWith('.d.ts') && !_isTestFile(entry) && !/\.shared\.[jt]s$/.test(entry)) {
 			results.push(full);
 		}
