@@ -174,7 +174,7 @@ function _sendSubscribeRange(conn, requests, start, end) {
  * connection the adapter counts them, so rows hydrated by then are not shown
  * to whoever signs in next.
  */
-const _sessionEpoch = () => clientState.countSessions ? closedSessions() : clientState.closedEpoch;
+const _sessionEpoch = () => clientState.bindEpoch ? closedSessions() : clientState.closedEpoch;
 
 /** @type {number} Streams whose last subscriber left and whose cleanup microtask has not run yet */
 let _cleanupsPending = 0;
@@ -476,7 +476,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 	const view = { value: undefined, index: null };
 	// Take over the adapter's count when the client starts to follow the
 	// connection. It counts a close that it finds there once more itself.
-	clientState.countSessions ??= () => { clientState.closedEpoch = Math.max(0, closedSessions() - +_explicitlyClosed()); };
+	clientState.bindEpoch ??= () => { clientState.closedEpoch = Math.max(0, closedSessions() - +_explicitlyClosed()); };
 	let sessionEpoch = clientState.closedEpoch;
 	const store = writable(undefined);
 	let currentVersion = 0;
@@ -2935,7 +2935,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 			const hydration = _hydration ??= _part(parts.hydrate, 'hydrate')(core());
 			// close() can run inside another store notification, before the
 			// adapter delivers its terminal status to the client listener.
-			_switchSession(_sessionEpoch() + (!clientState.terminated && _closedForGoodNow() ? 1 : 0));
+			_switchSession(_sessionEpoch() + +(!clientState.terminated && _closedForGoodNow()));
 			// Dev-only shape check: keyed and array-shaped merge strategies
 			// (crud, latest, presence, cursor) hand later code an array; if a
 			// load() callsite returns the wrong shape (a forgotten `.data`

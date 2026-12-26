@@ -108,7 +108,7 @@ export function mergeKeyField(merge, defaultKey) {
 }
 
 /** A whole number, or its text. Above 2^53 a number is no longer exact. @param {any} version */
-const digitsOnly = (version) => Number.isSafeInteger(version) || (typeof version === 'string' && /^\d+$/.test(version));
+const digitsOnly = (version) => /^\d+$/.test(version) && (version === version + '' || Number.isSafeInteger(version));
 
 /**
  * Whether a crud row is older than the row held at its key, by the stream's

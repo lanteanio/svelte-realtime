@@ -13,7 +13,7 @@ import { randomFloat } from '../client-runtime.js';
  *   batchCollector: { calls: Array<{ rpc: string, id: string, args: any[] }>, error: RpcError | null, timer: any, remaining: number } | null,
  *   terminated: boolean,
  *   closedEpoch: number,
- *   countSessions?: any,
+ *   bindEpoch?: any,
  *   config: any,
  *   isOffline: boolean,
  *   socketUp: boolean,
