@@ -19,7 +19,9 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const files = [...documentationFiles(root), 'src/server.d.ts', 'src/server.js', 'src/server/cron-engine.js'];
 
 // The names the examples use for the lookup an application brings along.
-const LOOKUPS = ['validateSession', 'validateToken'];
+const LOOKUPS = ['validateSession', 'validateToken', 'findUser'];
+// What else the hook of the revocation guide waits for.
+const AROUND = { starting: Promise.resolve(), registry: { ready: async () => true } };
 const known = { userId: 'u1', id: 'u1', name: 'Ann', tenantId: 't1' };
 
 /** Every node of a syntax tree. */
@@ -109,7 +111,7 @@ describe.each(examples.filter((example) => example.hook))('the upgrade hook prin
 	async function start() {
 		if (server) return server;
 		expect(LOOKUPS.filter((name) => hook.includes(name)), 'the hook reads the request, so it asks a lookup this test knows').not.toEqual([]);
-		const upgrade = new Function(...LOOKUPS, 'return ' + hook)(...LOOKUPS.map(() => (key) => lookup(key)));
+		const upgrade = new Function(...LOOKUPS, ...Object.keys(AROUND), 'return ' + hook)(...LOOKUPS.map(() => (key) => lookup(key)), ...Object.values(AROUND));
 		server = await createTestServer({ handler: { upgrade } });
 		servers.push(server);
 		return server;

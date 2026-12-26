@@ -88,7 +88,7 @@ export async function init(ctx) {
 export async function upgrade({ cookies }) {
   await starting;
   await registry.ready();
-  return findUser(cookies.session);
+  return (await findUser(cookies.session)) || false;
 }
 
 export function open(ws, ctx) {
