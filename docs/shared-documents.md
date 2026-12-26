@@ -273,7 +273,7 @@ export const labels = live.map({
 
 Validation runs synchronously on an isolated Yjs document. Returning `false` refuses the edit with `VALIDATION`. Return `true` or no value to accept. Throw a `LiveError` for an application refusal.
 
-Keep the callback pure and do not retain the candidate. Its third argument identifies the tenant-qualified topic and the source. A `persist.load` snapshot uses a null context and source `load`. If it is refused there, the document stays closed and `lastRefusal` has the code `VALIDATION`, with the message and `params` of your `LiveError`. An edit uses the writer's context and source `client`.
+Keep the callback pure and do not retain the candidate. Its third argument identifies the tenant-qualified topic and the source. A `persist.load` snapshot uses a null context and source `load`. If it is refused there, the document stays closed and `lastRefusal` has the code `VALIDATION`, with the message and `params` of your `LiveError`. Only `UNAVAILABLE` and `OVERLOADED` keep their code, and the page asks again after a second. `onError` gets the error you threw. An edit uses the writer's context and source `client`.
 
 The server combines a mount's waiting edits into one candidate per turn. Rapid bursts can commit together without dropping frames. After 20 ms the other writers of the document get their turn, so a long burst can take several commits.
 

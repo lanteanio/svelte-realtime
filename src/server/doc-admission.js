@@ -1014,6 +1014,19 @@ async function combine(rec, name, updates) {
 }
 
 /**
+ * What `validate` said about a stored document, under one code, so that the
+ * page and the log know that the content was refused. The error of the
+ * application is its cause.
+ */
+export class RefusedContent extends LiveError {
+	/** @param {LiveError & { params?: any }} error */
+	constructor(error) {
+		super('VALIDATION', error.message, error.params && { params: error.params });
+		this.cause = error;
+	}
+}
+
+/**
  * Check a snapshot from `persist.load` before any mount is served from it.
  * The authority's bounded decoder runs before Yjs sees the bytes.
  * @param {any} rec @param {any} config @param {string} name @param {Uint8Array | number[] | null | undefined} bytes
@@ -1033,9 +1046,9 @@ export async function validateLoadedDoc(rec, config, name, bytes) {
 		if (doc.store.pendingStructs || doc.store.pendingDs) throw missingEdits();
 		try { checkResult(config.validate(null, doc, { topic: name, source: 'load' })); }
 		catch (error) {
-			// Under one code, so that the page and the log know that the content was refused.
-			if (!(error instanceof LiveError) || error.code === 'VALIDATION') throw error;
-			throw Object.assign(new LiveError('VALIDATION', error.message, error.params && { params: error.params }), { cause: error });
+			// With these two the application asks for another try.
+			if (!(error instanceof LiveError) || error.code === 'UNAVAILABLE' || error.code === 'OVERLOADED') throw error;
+			throw new RefusedContent(error);
 		}
 		return bytes;
 	} finally {

@@ -620,7 +620,8 @@ describe('live.doc structural refusals on real server and client', () => {
 			expect([synced(), loads]).toEqual([1, 2]);
 
 			// The application hears of both, the log names the declaration and the cure once.
-			expect(errors).toEqual([[code, 'load'], [code, 'load']]);
+			const thrown = message === 'Too many labels' ? 'TOO_MANY_LABELS' : code;
+			expect(errors).toEqual([[thrown, 'load'], [thrown, 'load']]);
 			const lines = records.filter((record) => record.event === 'doc.persist.failed');
 			expect(lines).toHaveLength(1);
 			expect(lines[0].message).toContain(`live.doc() "${topic}" refused a stored document with ${code}. `);
@@ -642,6 +643,28 @@ describe('live.doc structural refusals on real server and client', () => {
 			expect(lines).toHaveLength(1);
 			expect(lines[0].message).toContain("'board-1'");
 		} finally { restore(); }
+	});
+
+	it.each(['UNAVAILABLE', 'OVERLOADED'])('asks again by itself when validate throws %s at load', async (code) => {
+		let calls = 0;
+		const base = declare({ validate: () => { if (++calls === 1) throw new LiveError(code, 'The rules are loading'); }, persist: { load: async () => Y.encodeStateAsUpdate(new Y.Doc({ gc: true })), store: async () => {} } });
+		const { view } = await mountDoc(base);
+		expect([calls, view.lastRefusal]).toEqual([2, null]);
+	});
+
+	it('gives onError the error of the load hook, also when that has a cause', async () => {
+		const thrown = Object.assign(new LiveError('VALIDATION', 'No such board'), { cause: new LiveError('NOT_FOUND', 'inner') });
+		const errors = [];
+		await connectPeer(declare({ validate: () => true, persist: { load: async () => { throw thrown; }, store: async () => {} }, onError: (error) => { errors.push(error); } }));
+		expect(errors).toEqual([thrown]);
+		expect(errors[0]).toBe(thrown);
+	});
+
+	it('gives onError the code that validate threw', async () => {
+		const codes = [];
+		const base = declare({ validate: () => { throw new LiveError('TOO_MANY_LABELS', 'Too many labels'); }, persist: { load: async () => Y.encodeStateAsUpdate(new Y.Doc()), store: async () => {} }, onError: (error) => { codes.push(error.code); } });
+		expect((await connectPeer(base)).reply).toMatchObject({ ok: false, code: 'VALIDATION' });
+		expect(codes).toEqual(['TOO_MANY_LABELS']);
 	});
 
 	it('asks again by itself when the storage fails for a moment', async () => {

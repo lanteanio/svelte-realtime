@@ -6,7 +6,7 @@ import { _acceptsIngressRpcBinding, _executeIngressRpc, _runDocGuard } from './d
 import { registry, state, _closedWs as _crdtClosedWs } from './state.js';
 import { _validPathRe } from './validate.js';
 import { monotonicNow, wallEpoch, randomBytes as runtimeRandomBytes, setTimer, clearTimer } from '../shared/runtime.js';
-import { cameTooEarly, closeDocAdmissions, decideDocEdit, issueDocWrite, loadYjs, queueDocEdit, refreshDoc, renewDocAdmissions, validateLoadedDoc } from './doc-admission.js';
+import { cameTooEarly, closeDocAdmissions, decideDocEdit, issueDocWrite, loadYjs, queueDocEdit, RefusedContent, refreshDoc, renewDocAdmissions, validateLoadedDoc } from './doc-admission.js';
 import { erasureDone, isBeforeErasure, isErasing, lastErasure, learnDocErasure, markDocsErased, sharesDocErasures, syncTime, _resetDocErasures, distrustFor } from './doc-erasure.js';
 import { CALL_ONE_WAY, ON_CALL_REFUSED } from './registration.js';
 import { LiveError } from './live-error.js';
@@ -1473,7 +1473,7 @@ export function _crdtRegister(kind, config) {
 						message: realtimeErrorMessage(REALTIME_ERROR_IDS.DOC_PERSIST, ' check the persistence hooks.'),
 						attributes: { op: info.op === 'load' ? 'load' : 'store' }
 					}, { error: err, topic: info.topic });
-					_report(current, 'onError', err, info);
+					_report(current, 'onError', err instanceof RefusedContent ? err.cause : err, info);
 				}
 			});
 			_crdtDecls.set(declKey, rec);
