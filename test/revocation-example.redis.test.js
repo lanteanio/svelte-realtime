@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
+import { adapterNewerThan } from './helpers/adapter-features.js';
 import { findExample, runExample } from './helpers/doc-example.js';
 import { clear, receive, stop } from './helpers/replica-process.mjs';
 
@@ -73,7 +74,11 @@ it.skipIf(!process.env.REDIS_URL)('closes every tab of a user on two servers wit
 		for (const tab of [here, there]) {
 			await expect.poll(() => tab.revoked, { timeout: 10000 }).toMatchObject({ code: 4403, reason: 'user_banned' });
 		}
-		expect(await firstClose(urls[1], 'ann')).toEqual({ code: 4403, reason: 'user_banned' });
+		if (adapterNewerThan('0.6.0-next.99')) {
+			// Only an upgrade that had begun before the command is refused. This one is for the upgrade hook to judge.
+			const again = await open(1, 'ann');
+			await expect.poll(() => again.status, { timeout: 10000 }).toBe('open');
+		} else expect(await firstClose(urls[1], 'ann')).toEqual({ code: 4403, reason: 'user_banned' });
 		expect([other.status, other.revoked, numbered.status, numbered.revoked]).toEqual(['open', null, 'open', null]);
 
 		const second = receive(workers[0]);

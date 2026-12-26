@@ -44,7 +44,7 @@ A server that is reconnecting when the command is published keeps its connection
 | Stay connected | `excludeSessionId` | `keep`, a socket on this worker |
 | Workers of one server | Built in | Through Redis, each with its own `workerId` |
 | Other servers | Through your transport, once and without a retry | Through Redis, also after a lost connection |
-| Connection that opens just after the command | Check the credentials at open | Refused for `windowMs` |
+| Connection that opens just after the command | Check the credentials at open | Refused if its upgrade had begun before. End the session in your store first: a later upgrade is only as strict as your `upgrade` hook. Versions up to `0.6.0-next.66` refuse the user for `windowMs` |
 
 ```js
 // src/lib/server/revocations.js
