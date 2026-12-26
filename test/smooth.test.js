@@ -3801,6 +3801,27 @@ describe('live.smooth hitTest validation (lag compensation)', () => {
 		expect(() => live.smooth({ ...base, hitTest: { shot, onHit, hitbox: { shape: 'circle' } } })).toThrow('positive radius');
 		expect(() => live.smooth({ ...base, hitTest: { shot, onHit, hitbox: { shape: 'aabb', w: 0, h: 10 } } })).toThrow('positive w and h');
 	});
+	it('warns about a rewind limit below the delay with which views draw the others', () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const declare = (options, maxRewindMs) => {
+			warn.mockClear();
+			live.smooth({ ...base, ...options, topic: () => 'late', hitTest: { shot, onHit, hitbox: { shape: 'circle', radius: 10 }, maxRewindMs } });
+			return warn.mock.calls.flat().filter((text) => text.includes('hitTest.maxRewindMs'));
+		};
+		try {
+			expect(declare({ tickMs: 50, broadcastHz: 10 })).toEqual([expect.stringMatching(/maxRewindMs \(100\) is shorter than the 200 ms .* interpolationMs/)]);
+			expect(declare({ tickMs: 50, broadcastHz: 10 }, 199)).toHaveLength(1);
+			expect(declare({ tickMs: 50, broadcastHz: 10 }, 200)).toEqual([]);
+			expect(declare({ tickMs: 16, broadcastHz: 20 })).toEqual([]);
+			expect(declare({ tickMs: 50 })).toEqual([]);
+			expect(declare({ tickMs: 100 })).toHaveLength(1);
+			// A view never waits longer than 250 ms.
+			expect(declare({ tickMs: 50, broadcastHz: 1 }, 250)).toEqual([]);
+			live.smooth({ ...base, topic: () => 'late', tickMs: 50, broadcastHz: 10 });
+			expect(warn).not.toHaveBeenCalled();
+		} finally { warn.mockRestore(); }
+	});
+
 	it('rejects a malformed maxRewindMs / teleportThreshold / broadphase', () => {
 		expect(() => live.smooth({ ...base, hitTest: { shot, onHit, hitbox: { shape: 'circle', radius: 10 }, maxRewindMs: 0 } })).toThrow('maxRewindMs');
 		expect(() => live.smooth({ ...base, hitTest: { shot, onHit, hitbox: { shape: 'circle', radius: 10 }, teleportThreshold: -1 } })).toThrow('teleportThreshold');

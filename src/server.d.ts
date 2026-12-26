@@ -5419,7 +5419,9 @@ export interface SmoothHitTestConfig {
 	/**
 	 * The furthest back any shot may rewind, in milliseconds - the security-critical
 	 * defender-protection cap (a latency-faker can at most look like a real player at
-	 * this latency). Keep it at or above one interpolation delay (~`2 x tickMs`).
+	 * this latency). Keep it above the delay with which views draw the others:
+	 * `2 x tickMs`, or `2000 / broadcastHz` with `broadcastHz`. Below it,
+	 * development warns at the declaration.
 	 * @default 100
 	 */
 	maxRewindMs?: number;

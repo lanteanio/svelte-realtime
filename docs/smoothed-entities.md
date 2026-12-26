@@ -98,6 +98,8 @@ Choose one mode per view. The default push mode schedules frames for you and exp
   The default `interpolationMs: 'auto'` tracks twice the measured update interval. As updates approach display rate, the delay approaches its minimum.
 - **Broadcast rate.** By default every tick broadcasts. Lower `broadcastHz` to send motion less often while the simulation keeps ticking at `tickMs`. Each broadcast combines skipped updates and sends the current state. Interpolation covers the gap. Events and removals still go out each tick.
 
+  A view draws the others late by twice the time between two broadcasts, about 100 ms at 20 Hz and 200 ms at 10 Hz. With [hit detection](#set-a-rewind-limit), set `maxRewindMs` above that. For a shorter delay, set `interpolationMs` on the view; the others then jump more often when an update is late.
+
   For example, a 60 Hz simulation broadcasting at 20 Hz sends continuous motion every third tick. This cuts motion traffic to about a third when bandwidth limits the number of viewers.
 - **Spread publication work** with `stagger: true` alongside a lower `broadcastHz` on broadcast or cell rooms. A 60 Hz simulation broadcasting at 20 Hz spreads continuous motion over three ticks, with 50 ms between samples of each entity. Cell arrivals and crossings publish immediately. Set `interpolationMs: 100` on the client for this example, twice the interval between samples. Automatic interpolation measures the shorter gap between frames across all entities and can render too early.
 
@@ -428,7 +430,7 @@ How it behaves:
 
 The one knob to understand is **`maxRewindMs`** (default `100`): the furthest back any shot may rewind, i.e. the worst-case "shot around the corner" a defender can eat. It is the security-critical setting - a latency-faker can at most look like a real player at this latency.
 
-The default is competitive and defender-friendly for a ~60Hz topic (it fully compensates a good connection - uplink plus interpolation - while bounding the peeker's advantage to about one body-width at speed); raise it to favor the shooter or support a high-ping community (the casual value is `1000`), but keep it at or above one interpolation delay (~`2 x tickMs`) or honest players whose interp buffer alone exceeds it clamp every shot.
+The default is competitive and defender-friendly for a ~60Hz topic (it fully compensates a good connection - uplink plus interpolation - while bounding the peeker's advantage to about one body-width at speed); raise it to favor the shooter or support a high-ping community (the casual value is `1000`), but keep it above the delay with which views draw the others, or honest players are clamped on every shot. That delay is twice the time between two broadcasts: `2 x tickMs`, or `2000 / broadcastHz` with `broadcastHz`. A room with `broadcastHz: 10` needs 200 ms plus the time on the network. In development, `live.smooth()` warns when `maxRewindMs` is below the delay. It does not see an `interpolationMs` that your views set.
 
 Other knobs (all optional): `teleportThreshold` (position units - abort the rewind for a candidate whose path jumps more than this across the rewind bracket; off by default, since the always-on gap guard already covers respawns), `broadphase: { maxDist, cone }` (tune the distance / cone-of-fire cull; `cone` is a cosine in `[-1, 1]`), `position` (the function the rewind and candidate gate read; defaults to `interest.position`), and `detectionHook`.
 

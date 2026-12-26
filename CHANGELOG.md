@@ -596,6 +596,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - [Delta sync](docs/delta-sync.md#more-topics-than-the-buffer-holds) names the 100 topics that a replay buffer holds by default, what happens beyond that, and how to raise `maxTopics`.
 - [Multiplayer selections](docs/multiplayer.md#selections) say how a caret and a range given backwards behave with `selections: 'crdt'`. With `svelte-adapter-uws` later than 0.6.0-next.99 a caret no longer turns into a selection of the text that others type there.
 - [Failure modes](docs/failure-modes.md#send-buffer-overflow) say what happens to a page that reads too slowly. With `svelte-adapter-uws` later than 0.6.0-next.99 its streams load again. Before, it kept old rows.
+- [Smoothed entities](docs/smoothed-entities.md#set-a-rewind-limit) say how late a view draws the others with `broadcastHz`, and that `maxRewindMs` has to be above that. In development, `live.smooth()` warns when it is not. With `svelte-adapter-uws` later than 0.6.0-next.99 the views of players who move keep that delay too. They used a shorter one, and the others jumped. For a shorter delay, set `interpolationMs`.
 
 ## [0.6.0-next.93] - 2026-12-11
 

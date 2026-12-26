@@ -552,6 +552,13 @@ function _smoothBudgetOf(rec, budget) {
  * the whole check in production (a single boolean read; a bundler that inlines
  * NODE_ENV drops it entirely), so the per-command path pays nothing.
  */
+/** How many ticks pass between two broadcasts. @param {{ tickMs: number, broadcastHz?: number }} cfg */
+function _broadcastEvery(cfg) {
+	return cfg.broadcastHz
+		? Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.round(1000 / cfg.tickMs / cfg.broadcastHz)))
+		: 1;
+}
+
 let _warnedLegacyFanout = false;
 
 /** Test seam: re-arm the legacy-fan-out dev warning. @internal */
@@ -1001,9 +1008,7 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 		const cellCodecOptions = useNumericCellIds
 			? (codecOptions ? { ...codecOptions, numericIds: true } : { numericIds: true })
 			: codecOptions;
-		const broadcastEvery = cfg.broadcastHz
-			? Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.round(1000 / cfg.tickMs / cfg.broadcastHz)))
-			: 1;
+		const broadcastEvery = _broadcastEvery(cfg);
 		// Personal interest uses a single catalog and cadence for all viewers.
 		const sharedCells = cfg.interest?.cells && !cfg.interest.perViewer;
 		const phased = cfg.stagger && broadcastEvery > 1 && (!cfg.interest || sharedCells);
@@ -7060,6 +7065,17 @@ export const _smoothRegister = function smooth(config) {
 	};
 	if (config.onAction !== undefined && typeof config.onAction !== 'function') {
 		throw new Error('live.smooth() onAction must be a function');
+	}
+	if (_IS_DEV && hitTest) {
+		const interval = tickMs * _broadcastEvery(cfg);
+		const delay = targetDelayMs(interval);
+		if (hitTest.maxRewindMs < delay) {
+			console.warn(
+				'[svelte-realtime] live.smooth() hitTest.maxRewindMs (' + hitTest.maxRewindMs + ') is shorter than the ' + delay + ' ms by which a view draws the others late ' +
+				'with ' + interval + ' ms between two broadcasts. Shots are then tested against newer positions than the player saw. ' +
+				'Raise maxRewindMs, or set interpolationMs on the views to less than maxRewindMs. If they set it already, ignore this.\n  See: https://svti.me/smooth'
+			);
+		}
 	}
 	const onAction = config.onAction;
 	const guard = config.guard;
