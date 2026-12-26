@@ -110,10 +110,14 @@ it.each(['reject', 'close'])('ties the deadline to live calls on %s', async mode
 			expect(pending.size).toBe(0);
 			return;
 		}
-		const result = batch(() => [echo(1), batch(() => [echo({ invalid: 1n })]), echo(2)]);
-		await expect(result).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		let nested;
+		const result = batch(() => [echo(1), nested = batch(() => [echo({ invalid: 1n })]), echo(2)]);
+		result.catch(() => {});
+		await expect(nested).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
 		expect(timers.size).toBe(1);
-		await vi.waitFor(() => expect(pending.size).toBe(0));
+		// The batch itself settles after its last call.
+		await expect(result).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		expect(pending.size).toBe(0);
 		expect(timers.size).toBe(0);
 		expect(calls).toEqual([1, 2]);
 	} finally {

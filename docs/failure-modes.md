@@ -27,8 +27,9 @@ On reconnect the client sends its retained sequence and version when available. 
 ## Send buffer overflow
 
 The adapter's `maxBackpressure` limits each WebSocket send buffer to 1 MB
-by default. A full buffer can silently drop messages. In development,
-`handleRpc` logs a warning if sending a response returns `0` or throws.
+by default. Events for a client whose buffer is full are skipped. A stream
+whose rows do not fit [asks again](batching.md#receiving-answers), and the
+answer of a call is lost. Development builds warn when an answer is refused.
 
 The connection stays open. As soon as the page reads again, it gets a
 [gap notice](delta-sync.md#external-change-source-gaps) for each topic it

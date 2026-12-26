@@ -17,6 +17,7 @@ import { clientState, RpcError, _isConnectionLoss, _IS_DEV, _useRAF, _nextId, Pe
 import { _addInFlight, _removeInFlight } from './quiescence.js';
 import { _onTopic } from './adapter-topics.js';
 import { _conn, _closedForGoodNow, _explicitlyClosed, ensureListener, ensureDisconnectListener, ensureDenialsListener, _getTimeout, _getResumeGraceMs, _getResumeMaxCursorAgeMs, _registerTopicErrorSetter, _unregisterTopicErrorSetter } from './connection.js';
+import { closedSessions } from './adapter-link.js';
 import { _maybeHintPublishRate } from './rpc.js';
 
 /**
@@ -167,6 +168,13 @@ function _sendSubscribeRange(conn, requests, start, end) {
 	conn.sendQueued(end - start === 1 ? requests[start]
 		: { batch: start === 0 && end === requests.length ? requests : requests.slice(start, end) });
 }
+
+/**
+ * How many sessions ended before this moment. Until the client follows the
+ * connection the adapter counts them, so rows hydrated by then are not shown
+ * to whoever signs in next.
+ */
+const _sessionEpoch = () => clientState.bindEpoch ? closedSessions() : clientState.closedEpoch;
 
 /** @type {number} Streams whose last subscriber left and whose cleanup microtask has not run yet */
 let _cleanupsPending = 0;
@@ -466,6 +474,9 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 
 	/** What the stream shows, and for keyed merge strategies where each key is. @type {{ value: any, index: any }} */
 	const view = { value: undefined, index: null };
+	// Take over the adapter's count when the client starts to follow the
+	// connection. It counts a close that it finds there once more itself.
+	clientState.bindEpoch ??= () => { clientState.closedEpoch = Math.max(0, closedSessions() - +_explicitlyClosed()); };
 	let sessionEpoch = clientState.closedEpoch;
 	const store = writable(undefined);
 	let currentVersion = 0;
@@ -2358,7 +2369,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 	}
 
 	function _staleSession() {
-		return sessionEpoch < clientState.closedEpoch &&
+		return sessionEpoch < _sessionEpoch() &&
 			(!clientState.terminated || sessionEpoch + 1 < clientState.closedEpoch || (subCount === 0 && _explicitlyClosed()));
 	}
 
@@ -2943,7 +2954,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 			const hydration = _hydration ??= _part(parts.hydrate, 'hydrate')(core());
 			// close() can run inside another store notification, before the
 			// adapter delivers its terminal status to the client listener.
-			_switchSession(clientState.closedEpoch + (!clientState.terminated && _closedForGoodNow() ? 1 : 0));
+			_switchSession(_sessionEpoch() + +(!clientState.terminated && _closedForGoodNow()));
 			// Dev-only shape check: keyed and array-shaped merge strategies
 			// (crud, latest, presence, cursor) hand later code an array; if a
 			// load() callsite returns the wrong shape (a forgotten `.data`

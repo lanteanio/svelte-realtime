@@ -21,7 +21,10 @@
 
 	$effect(() => {
 		// @ts-ignore -- test-only API
-		window.__mp = { goto: (url) => goto(url), lock: (on) => { locking = on; }, select: (range) => view.setSelection(range) };
+		window.__mp = {
+			goto: (url) => goto(url), lock: (on) => { locking = on; }, select: (range) => view.setSelection(range),
+			move: (sample) => view.move(sample), viewport: (bounds) => view.reportViewport(bounds), cursors: () => $state.snapshot(view.cursors)
+		};
 	});
 
 	// An effect that only sends: on a board switch its cleanup releases the
