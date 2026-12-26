@@ -54,9 +54,10 @@ function sendBatch(conn, env, calls) {
 }
 
 function batchResponse(wire, userId) {
-	const frame = wire.find((w) => w.kind === 'send' && w.to === userId && w.topic === '__rpc' && w.event === '__batch');
 	const byId = {};
-	if (frame) for (const r of frame.data.batch) byId[r.id] = r;
+	for (const w of wire) {
+		if (w.kind === 'send' && w.to === userId && w.topic === '__rpc' && w.event === '__batch') for (const r of w.data.batch) byId[r.id] = r;
+	}
 	return byId;
 }
 
@@ -98,10 +99,11 @@ describe('presence join window (real dispatch, batched subscribe)', () => {
 		const alice = openConn(env, { id: 'alice', name: 'Alice' }, wire);
 		sendBatch(alice, env, joinBatch('board/room', roomId, attach));
 		await settle();
-		// Alice's :presence item is past its subscribe and its roster read; her
-		// batch is parked on the data-join's init.
+		// Alice's :presence item is answered, while her data-join is parked in
+		// its init.
 		expect(alice.topics.has(wireTopic)).toBe(true);
-		expect(batchResponse(wire, 'alice').p).toBeUndefined();
+		expect(batchResponse(wire, 'alice').p.ok).toBe(true);
+		expect(batchResponse(wire, 'alice').d).toBeUndefined();
 
 		const bob = openConn(env, { id: 'bob', name: 'Bob' }, wire);
 		sendBatch(bob, env, joinBatch('board/room', roomId, attach));
@@ -111,32 +113,31 @@ describe('presence join window (real dispatch, batched subscribe)', () => {
 
 		aliceGate.resolve([]);
 		await settle();
+		expect(batchResponse(wire, 'alice').d.ok).toBe(true);
 		return { alice, bob, wireTopic, aliceRes: batchResponse(wire, 'alice') };
 	}
 
-	it('the peer join is published into the open window and the snapshot lacks it (the drop this fix routes around)', async () => {
+	it('the peer join follows the roster of a joiner whose own room is still loading', async () => {
 		const { aliceRes, wireTopic } = await runWindow(false);
-		// Bob's join went out while alice was subscribed and before her batch
-		// response left: exactly the frame a client without a store drops.
+		// Bob's join reaches alice after the answer that names the topic, so a
+		// client without attach frames has a store for it too.
 		const join = wire.findIndex((w) => w.kind === 'publish' && w.topic === wireTopic && w.event === 'join' && w.data.key === 'bob');
 		const response = wire.findIndex((w) => w.kind === 'send' && w.to === 'alice' && w.event === '__batch');
-		expect(join).toBeGreaterThan(-1);
-		expect(response).toBeGreaterThan(join);
+		expect(response).toBeGreaterThan(-1);
+		expect(join).toBeGreaterThan(response);
 		expect(aliceRes.p.data.map((e) => e.key)).toEqual(['alice']);
 		// Without the opt-in no attach frame is sent (an older client keeps its wire).
 		expect(wire.some((w) => w.kind === 'send' && w.data && w.data.attach === true)).toBe(false);
 	});
 
-	it('with attach requested, the attach frame for :presence precedes the peer join and the response', async () => {
+	it('with attach requested, the attach frame for :presence precedes the response and the peer join', async () => {
 		const { aliceRes, wireTopic } = await runWindow(true);
 		const attach = wire.findIndex((w) => w.kind === 'send' && w.to === 'alice' && w.event === 'p' && w.data.attach === true && w.data.topic === wireTopic);
 		const join = wire.findIndex((w) => w.kind === 'publish' && w.topic === wireTopic && w.event === 'join' && w.data.key === 'bob');
 		const response = wire.findIndex((w) => w.kind === 'send' && w.to === 'alice' && w.event === '__batch');
 		expect(attach).toBeGreaterThan(-1);
-		expect(join).toBeGreaterThan(attach);
-		expect(response).toBeGreaterThan(join);
-		// The response itself is unchanged: the snapshot still carries what the
-		// roster held when it was read; the buffered join fills the rest client-side.
+		expect(response).toBeGreaterThan(attach);
+		expect(join).toBeGreaterThan(response);
 		expect(aliceRes.p.ok).toBe(true);
 		expect(aliceRes.p.data.map((e) => e.key)).toEqual(['alice']);
 		// The attach frame names the topic and nothing else, and the pending

@@ -247,49 +247,76 @@ it('a reload during a successful-subscribe hook cannot return an old snapshot', 
 	expect(ws.isSubscribed('reload:private')).toBe(false);
 });
 
-it.each([false, true])('a batch cannot send an older completed result while waiting for a sibling (sequential: %s)', async sequential => {
-	let started = false, finish;
+/**
+ * Run `fn` when the calls that need no I/O have ended and their answers are
+ * not sent yet: a batch sends them in a later turn of the event loop.
+ */
+async function beforeAnswers(fn) {
+	for (let i = 0; i < 200; i++) await null;
+	fn();
+}
+
+it.each([false, true])('a batch cannot send an older completed result after a reload (sequential: %s)', async sequential => {
+	let finish;
 	const platform = mockPlatform();
 	const ws = mockWs({ id: 'test' });
 	__register('reload/fast', live(() => 'private snapshot'));
-	__register('reload/slow', live(async () => { started = true; await new Promise(resolve => { finish = resolve; }); return 'slow value'; }));
+	const reload = () => {
+		_prepareHmr();
+		__register('reload/fast', live(() => 'new public value'));
+	};
+	__register('reload/slow', live(async () => { await beforeAnswers(reload); await new Promise(resolve => { finish = resolve; }); return 'slow value'; }));
 	handleRpc(ws, toArrayBuffer({ batch: [{ rpc: 'reload/fast', id: 'fast' }, { rpc: 'reload/slow', id: 'slow' }], sequential }), platform);
-	await expect.poll(() => started).toBe(true);
-	await new Promise(resolve => setImmediate(resolve));
-	_prepareHmr();
-	__register('reload/fast', live(() => 'new public value'));
+	await expect.poll(() => finish).toBeTruthy();
 	finish();
 	await expect.poll(() => platform.sent.find(entry => entry.data?.batch)?.data).toBeTruthy();
 	const answer = platform.sent.find(entry => entry.data?.batch).data;
 	expect(answer.batch.find(result => result.id === 'fast')).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
-	expect(JSON.stringify(answer)).not.toContain('private snapshot');
+	expect(JSON.stringify(platform.sent)).not.toContain('private snapshot');
+});
+
+it('a batch keeps the answer that left before a reload and rejects the call that ran across it', async () => {
+	let finish;
+	const platform = mockPlatform();
+	const ws = mockWs({ id: 'test' });
+	const answers = () => platform.sent.flatMap(entry => entry.data?.batch ?? []);
+	__register('reload/fast', live(() => 'fast value'));
+	__register('reload/slow', live(async () => { await new Promise(resolve => { finish = resolve; }); return 'old value'; }));
+	handleRpc(ws, toArrayBuffer({ batch: [{ rpc: 'reload/fast', id: 'fast' }, { rpc: 'reload/slow', id: 'slow' }] }), platform);
+	await expect.poll(answers).toMatchObject([{ id: 'fast', ok: true, data: 'fast value' }]);
+	_prepareHmr();
+	finish();
+	await expect.poll(() => answers()[1]).toMatchObject({ id: 'slow', ok: false, code: 'UNAVAILABLE' });
+	expect(answers()).toHaveLength(2);
 });
 
 it.each([false, true])('a batch releases a completed stream when reload rejects its result (sequential: %s)', async sequential => {
-	let started = false, finish, loaded = false;
+	let finish, member;
 	const onUnsubscribe = vi.fn();
 	const onSubscribeSuccess = vi.fn();
 	const onUnsubscribePublic = vi.fn();
 	const platform = mockPlatform();
 	const ws = mockWs({ id: 'test' });
-	const stream = live.stream('reload:private', () => { loaded = true; return 'private snapshot'; }, { onUnsubscribe });
+	const stream = live.stream('reload:private', () => 'private snapshot', { onUnsubscribe });
 	stream.__onSubscribeSuccess = onSubscribeSuccess;
 	stream.__onUnsubscribePublic = onUnsubscribePublic;
 	__register('reload/fast', stream);
-	__register('reload/slow', live(async () => { started = true; await new Promise(resolve => { finish = resolve; }); return 'slow value'; }));
+	const reload = () => {
+		member = ws.isSubscribed('reload:private');
+		_prepareHmr();
+		__register('reload/fast', live.stream('reload:public', () => 'public snapshot'));
+		__registerGuard('reload', () => { throw new Error('denied'); });
+	};
+	__register('reload/slow', live(async () => { await beforeAnswers(reload); await new Promise(resolve => { finish = resolve; }); return 'slow value'; }));
 	handleRpc(ws, toArrayBuffer({ batch: [{ rpc: 'reload/fast', id: 'fast', stream: true }, { rpc: 'reload/slow', id: 'slow' }], sequential }), platform);
-	await expect.poll(() => started && loaded).toBe(true);
-	await new Promise(resolve => setImmediate(resolve));
-	expect(ws.isSubscribed('reload:private')).toBe(true);
+	await expect.poll(() => finish).toBeTruthy();
+	expect(member).toBe(true);
 	expect(onSubscribeSuccess).toHaveBeenCalledTimes(1);
-	_prepareHmr();
-	__register('reload/fast', live.stream('reload:public', () => 'public snapshot'));
-	__registerGuard('reload', () => { throw new Error('denied'); });
 	finish();
 	await expect.poll(() => platform.sent.find(entry => entry.data?.batch)?.data).toBeTruthy();
 	const answer = platform.sent.find(entry => entry.data?.batch).data;
 	expect(answer.batch.find(result => result.id === 'fast')).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
-	expect(JSON.stringify(answer)).not.toContain('private snapshot');
+	expect(JSON.stringify(platform.sent)).not.toContain('private snapshot');
 	expect(ws.isSubscribed('reload:private')).toBe(false);
 	await expect.poll(() => onUnsubscribe.mock.calls.length).toBe(1);
 	expect(onUnsubscribe).toHaveBeenCalledWith(expect.anything(), 'reload:private', 0);
@@ -297,7 +324,7 @@ it.each([false, true])('a batch releases a completed stream when reload rejects 
 });
 
 it.each(['same handler', 'new handler'])('a rejected batch stream preserves an accepted %s on the same topic', async overlap => {
-	let started = false, finish, loads = 0;
+	let finish, loads = 0;
 	const onUnsubscribe = vi.fn();
 	const onUnsubscribePublic = vi.fn();
 	const acceptedUnsubscribe = vi.fn();
@@ -307,16 +334,18 @@ it.each(['same handler', 'new handler'])('a rejected batch stream preserves an a
 	stream.__onSubscribeSuccess = vi.fn();
 	stream.__onUnsubscribePublic = onUnsubscribePublic;
 	__register('reload/fast', stream);
-	__register('reload/slow', live(async () => { started = true; await new Promise(resolve => { finish = resolve; }); return 'slow value'; }));
+	const reload = () => {
+		_prepareHmr();
+		__registerGuard('reload', () => { throw new Error('denied'); });
+	};
+	__register('reload/slow', live(async () => { await beforeAnswers(reload); await new Promise(resolve => { finish = resolve; }); return 'slow value'; }));
 	if (overlap === 'same handler') {
 		handleRpc(ws, toArrayBuffer({ rpc: 'reload/fast', id: 'accepted', stream: true }), platform);
 		await expect.poll(() => platform.sent.find(entry => entry.event === 'accepted')?.data.ok).toBe(true);
 	}
 	handleRpc(ws, toArrayBuffer({ batch: [{ rpc: 'reload/fast', id: 'fast', stream: true }, { rpc: 'reload/slow', id: 'slow' }] }), platform);
-	await expect.poll(() => started && loads === (overlap === 'same handler' ? 2 : 1)).toBe(true);
-	await new Promise(resolve => setImmediate(resolve));
-	_prepareHmr();
-	__registerGuard('reload', () => { throw new Error('denied'); });
+	await expect.poll(() => finish).toBeTruthy();
+	expect(loads).toBe(overlap === 'same handler' ? 2 : 1);
 	if (overlap === 'new handler') {
 		__register('public/accepted', live.stream('reload:shared', () => 'accepted snapshot', { onUnsubscribe: acceptedUnsubscribe }));
 		handleRpc(ws, toArrayBuffer({ rpc: 'public/accepted', id: 'accepted', stream: true }), platform);
@@ -340,13 +369,17 @@ it.each(['same handler', 'new handler'])('a rejected batch stream preserves an a
 it.each([false, true])('a native rejected batch stream releases only its own membership (accepted overlap: %s)', async overlap => {
 	const { createTestServer, WS_SUBSCRIPTIONS } = await import('svelte-adapter-uws/testing');
 	_resetLifecycle();
-	let started = false, finish, loaded = false, serverSocket, server, socket;
+	let finish, serverSocket, server, socket;
 	const frames = [];
 	const onUnsubscribe = vi.fn();
 	const acceptedUnsubscribe = vi.fn();
 	const topic = 'reload:native-private';
-	__register('reload/fast', live.stream(topic, ctx => { serverSocket = ctx.ws; loaded = true; return 'private snapshot'; }, { onUnsubscribe }));
-	__register('reload/slow', live(async () => { started = true; await new Promise(resolve => { finish = resolve; }); return 'slow value'; }));
+	__register('reload/fast', live.stream(topic, ctx => { serverSocket = ctx.ws; return 'private snapshot'; }, { onUnsubscribe }));
+	const reload = () => {
+		_prepareHmr();
+		__registerGuard('reload', () => { throw new Error('denied'); });
+	};
+	__register('reload/slow', live(async () => { await beforeAnswers(reload); await new Promise(resolve => { finish = resolve; }); return 'slow value'; }));
 	try {
 		server = await createTestServer({ handler: realtime() });
 		socket = new WebSocket(server.wsUrl);
@@ -356,10 +389,8 @@ it.each([false, true])('a native rejected batch stream releases only its own mem
 			socket.addEventListener('error', reject, { once: true });
 		});
 		socket.send(JSON.stringify({ batch: [{ rpc: 'reload/fast', id: 'fast', stream: true }, { rpc: 'reload/slow', id: 'slow' }] }));
-		await expect.poll(() => started && loaded).toBe(true);
-		await new Promise(resolve => setImmediate(resolve));
-		_prepareHmr();
-		__registerGuard('reload', () => { throw new Error('denied'); });
+		await expect.poll(() => finish).toBeTruthy();
+		expect(serverSocket).toBeDefined();
 		if (overlap) {
 			__register('public/accepted', live.stream(topic, () => 'accepted snapshot', { onUnsubscribe: acceptedUnsubscribe }));
 			socket.send(JSON.stringify({ rpc: 'public/accepted', id: 'accepted', stream: true }));
@@ -369,7 +400,7 @@ it.each([false, true])('a native rejected batch stream releases only its own mem
 		await expect.poll(() => frames.find(frame => frame.data?.batch)?.data).toBeTruthy();
 		const answer = frames.find(frame => frame.data?.batch).data;
 		expect(answer.batch.find(result => result.id === 'fast')).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
-		expect(JSON.stringify(answer)).not.toContain('private snapshot');
+		expect(JSON.stringify(frames)).not.toContain('private snapshot');
 		expect(serverSocket.isSubscribed(topic)).toBe(overlap);
 		expect(serverSocket.getUserData()[WS_SUBSCRIPTIONS].has(topic)).toBe(overlap);
 		expect(server.platform.subscribers(topic)).toBe(overlap ? 1 : 0);

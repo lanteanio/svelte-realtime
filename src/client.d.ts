@@ -568,7 +568,8 @@ export function __bindCursorRpc<T extends (...args: any[]) => any>(rpc: T, kind:
 
 /**
  * Group multiple RPC calls into a single WebSocket frame.
- * All calls are sent together and responses come back in one frame.
+ * All calls are sent together. Each settles when its own answer arrives, and
+ * the returned promise after the last one.
  *
  * @param fn - Function that returns an array of RPC call promises
  * @param options - Optional: `{ sequential: true }` to run in order on the server

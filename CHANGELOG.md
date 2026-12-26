@@ -299,6 +299,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Streams that a page opens together, and all of them after a reconnect, show their rows as soon as each is ready. They waited for the slowest loader, and above 1 MiB together none of them loaded or stayed live. Calls in a `batch()` settle one by one too. See [receiving answers](docs/batching.md#receiving-answers).
+- A stream whose rows a slow connection has no room for asks again. It ended in `TIMEOUT` after 30 seconds.
 - The [cluster erasure](docs/erasure-jobs.md#cluster-erasure) example passes the ioredis client to `createRedisForgetClusterStore`. With the client of the extensions, as printed before, the server did not start.
 - [Batching](docs/batching.md) and the types of the publish helpers now say when a publish reads its data. `ctx.publish` does not copy the object: with one worker it is read when the publishes of the turn are sent, so a field that a handler adds after the call, for example a token meant only for the caller, reaches every subscriber. Check handlers that go on changing an object they published, and publish a copy there.
 - A page that was open while the server went from one worker thread to several no longer shows events of a `delta.fromSeq` stream twice after each reconnect. It loads the stream again once an event without a number has arrived. This also covers events that an application sends to such a stream with `{ seq: false }`.

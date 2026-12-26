@@ -1,6 +1,6 @@
 # Batching
 
-Group multiple RPC calls into a single WebSocket frame to reduce round trips.
+Group multiple RPC calls into a single WebSocket frame to save request frames.
 
 ```svelte
 <script>
@@ -26,7 +26,7 @@ const [board, column] = await batch(() => [
 ], { sequential: true });
 ```
 
-Each sent call resolves or rejects independently. Both the client and the server enforce a limit of 50 calls per batch.
+Each sent call resolves or rejects when its own answer arrives, so you can use the result of a fast call while a slow one runs. The promise of `batch()` settles after the last of them, with the results in your order or with the first error. Both the client and the server enforce a limit of 50 calls per batch.
 
 Promise-returning RPCs reject with `RpcError` code `INVALID_REQUEST` if the arguments cannot be serialized as JSON. Common causes include a nested `BigInt`, a cycle or a throwing `toJSON`.
 
@@ -45,6 +45,12 @@ The server sends one `INVALID_REQUEST` on `__rpc` / `__batch` without inspecting
 Valid batches retain a result for each call. Stream subscriptions created in one turn split automatically at that shared count and a conservative 64 KiB coalescing budget, preserving order.
 
 Complex arguments travel separately so sizing never invokes application serialization hooks. This is a batching budget: individual requests retain the transport's payload limit, including a primitive request larger than the coalescing budget.
+
+## Receiving answers
+
+The server answers each member of a batch when it is ready. The same holds for the streams a page opens in one turn, which the client also sends in one frame. Small answers that are ready at the same moment share a frame. An answer of about 16 KiB or more gets a frame of its own, so several large lists together do not reach the 1 MiB at which the browser client drops a message. One answer above that size is still dropped: load such a list [in pages](pagination.md).
+
+A connection that reads too slowly can have no room for an answer, see [`maxBackpressure`](production-limits.md#maxbackpressure-default-1mb). A stream is then refused with `OVERLOADED` as soon as there is room again, and [asks again by itself](reconnection.md#when-the-server-refuses-a-subscription). The answer of a call is lost, and the call ends in `TIMEOUT`, because asking again would run it twice.
 
 ## Server-side batching
 

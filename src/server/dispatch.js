@@ -5,10 +5,12 @@
 // (subscription bookkeeping, registry/guard/lazy resolvers, middleware, shared
 // validators) lives in server.js and is injected once at init via installDispatch.
 import { MAX_RPC_BATCH_CALLS } from '../shared/rpc-limits.js';
+import { _answerSize } from './answer-size.js';
+import { _refuseLater } from './refused-answers.js';
 import { isPage } from '../shared/merge.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
 import { printDevStack } from './runtime-failure.js';
-import { getRuntimeEnv, monotonicNow, randomUuid } from '../shared/runtime.js';
+import { getRuntimeEnv, monotonicNow, randomUuid, setImmediateTimer } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { _handlerOf } from './stream-declaration.js';
 import { CALL_HANDLER, CALL_ONE_WAY, CALL_PATH, ON_CALL_REFUSED, _assertRegistrationRevision } from './registration.js';
@@ -363,6 +365,7 @@ function _isFailureEnvelope(v) {
  * @property {string} [requestId]
  * @property {any} [ctx]
  * @property {any} [fn]
+ * @property {boolean} [stream] - A stream subscribe, which the client asks again
  * @property {{ topic: any, isActive?: () => boolean }} [opened]
  */
 
@@ -1346,7 +1349,7 @@ function _reportUnexpected(path, requestId, ctx, options, err) {
  */
 function _executeRpc(ws, msg, platform, options) {
 	if (_tryExecutePlainRpc(ws, msg, platform, options)) return;
-	const track = (msg.stream === true || options?.onError) ? {} : undefined;
+	const track = (msg.stream === true || options?.onError) ? { stream: msg.stream === true } : undefined;
 	_executeSingleRpc(ws, msg, platform, options, track).then(result => {
 		try {
 			_respond(ws, platform, msg.id, result, undefined, msg.rpc, false, options, undefined, track);
@@ -1623,49 +1626,107 @@ async function _executeBatch(ws, msg, platform, options) {
 	const registrationRevision = state.registrationRevision;
 
 	/** @type {Array<{ id: string, ok: boolean, data?: any, code?: string, error?: string }>} */
-	let results;
+	const results = new Array(batch.length);
 	/** @type {RpcTrack[] | undefined} */
 	let streamTracks;
+	/** @type {number[]} Entries that are done and not answered yet */
+	let ready = [];
+	let left = batch.length;
+	let scheduled = false;
+
+	// Each entry is answered when it is done, so none waits for a slower one.
+	// What is done in the same turn of the event loop leaves together.
+	const flush = () => {
+		const indexes = ready.sort((a, b) => a - b);
+		ready = [];
+		if (indexes.length === 0) return;
+		if (state.registrationRevision !== registrationRevision) {
+			for (const i of indexes) {
+				const result = results[i];
+				if (result.ok !== true) continue;
+				// The client never accepts this stream result. Give up only the
+				// ownership this entry admitted; another call can keep the topic.
+				_rollbackOpened(ws, streamTracks?.[i]);
+				results[i] = { id: result.id, ok: false, code: 'UNAVAILABLE', error: 'Live handlers changed; retry the request', requestId: /** @type {any} */ (result).requestId };
+			}
+		}
+		_answerEntries(ws, platform, options, batch, results, streamTracks, indexes);
+	};
+	const flushScheduled = () => {
+		scheduled = false;
+		try { flush(); } catch (err) { _dispatchFailed(err); } finally { _exitInFlight(); }
+	};
+	/** @param {number} i @param {any} result */
+	const done = (i, result) => {
+		results[i] = result;
+		ready.push(i);
+		if (--left === 0) flush();
+		else if (!scheduled) {
+			scheduled = true;
+			// A shutdown waits for answers that are on their way.
+			_enterInFlight();
+			setImmediateTimer(flushScheduled);
+		}
+	};
 
 	if (sequential) {
-		results = new Array(batch.length);
 		for (let i = 0; i < batch.length; i++) {
 			const call = batch[i];
 			const invalid = _invalidBatchEntry(call, _batchMetricsStart);
 			if (invalid) {
-				results[i] = invalid;
+				done(i, invalid);
 				continue;
 			}
 			// An entry a middleware answered early may still be running; the
 			// next entry starts only after it ends.
 			/** @type {RpcTrack} */
-			const track = {};
-			if (call.stream === true || options?.onError) (streamTracks ||= [])[i] = track;
-			results[i] = await _executeSingleRpc(ws, call, platform, options, track, undefined, false, msg);
+			const track = { stream: call.stream === true };
+			if (track.stream || options?.onError) (streamTracks ||= [])[i] = track;
+			done(i, await _executeSingleRpc(ws, call, platform, options, track, undefined, false, msg));
 			if (track.pending) await track.pending;
 		}
 	} else {
-		results = await Promise.all(batch.map((call, i) => {
+		await Promise.all(batch.map((call, i) => {
 			const invalid = _invalidBatchEntry(call, _batchMetricsStart);
-			if (invalid) return invalid;
-			const track = (call.stream === true || options?.onError) ? {} : undefined;
+			if (invalid) return done(i, invalid);
+			const track = (call.stream === true || options?.onError) ? { stream: call.stream === true } : undefined;
 			if (track) (streamTracks ||= [])[i] = track;
-			return _executeSingleRpc(ws, call, platform, options, track, undefined, false, msg);
+			return _executeSingleRpc(ws, call, platform, options, track, undefined, false, msg).then(result => done(i, result));
 		}));
 	}
+}
 
-	if (state.registrationRevision !== registrationRevision) {
-		results = results.map((result, i) => {
-			if (result.ok !== true) return result;
-			// The client never accepts this stream result. Give up only the
-			// ownership this entry admitted; another call can keep the topic.
-			_rollbackOpened(ws, streamTracks?.[i]);
-			return { id: result.id, ok: false, code: 'UNAVAILABLE', error: 'Live handlers changed; retry the request', requestId: result.requestId };
-		});
+/** Small answers share a frame up to about this many characters. */
+const _SHARED_ANSWER_MAX = 256 * 1024;
+
+/**
+ * Send the answers of some entries of a batch. Small ones share a frame and a
+ * large one gets its own: the browser client drops a message above 1 MiB, and
+ * with it every answer inside.
+ * @param {any} ws @param {any} platform @param {any} options @param {any[]} batch
+ * @param {any[]} results @param {RpcTrack[] | undefined} tracks @param {number[]} indexes
+ */
+function _answerEntries(ws, platform, options, batch, results, tracks, indexes) {
+	/** @param {number[]} part */
+	const send = part => {
+		const whole = part.length === batch.length;
+		const calls = whole ? batch : part.map(i => batch[i]);
+		_respond(ws, platform, '__batch', { batch: whole ? results : part.map(i => results[i]) }, undefined,
+			state.metricsInstruments ? calls.map(call => typeof call?.id === 'string' ? call.rpc : null) : undefined, true,
+			options, calls, whole ? tracks : tracks && part.map(i => tracks[i]));
+	};
+	if (indexes.length === 1) return send(indexes);
+	/** @type {number[]} */
+	let shared = [];
+	let size = 0;
+	for (const i of indexes) {
+		const own = _answerSize(results[i]);
+		if (own === Infinity) { send([i]); continue; }
+		if (size + own > _SHARED_ANSWER_MAX) { send(shared); shared = []; size = 0; }
+		shared.push(i);
+		size += own;
 	}
-	_respond(ws, platform, '__batch', { batch: results }, undefined,
-		state.metricsInstruments ? batch.map(call => typeof call?.id === 'string' ? call.rpc : null) : undefined, true,
-		options, batch, streamTracks);
+	if (shared.length > 0) send(shared);
 }
 
 /** @param {any} ws @param {any} platform @param {any} options @param {number} started */
@@ -2119,12 +2180,13 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// (possibly tenant-scoped) topic. Sent only when the request opts in, so an
 	// older client never sees a non-ok frame.
 	_assertRegistrationRevision(registrationRevision);
-	if (msg.attach === true && typeof topic === 'string') {
-		_respond(ws, platform, id, { attach: true, topic });
-	}
+	const unnamed = msg.attach === true && typeof topic === 'string' && _respond(ws, platform, id, { attach: true, topic });
 	subscribedRef.isActive = _trackStreamSub(ws, topic, fn, ctx, msg.rpc);
 	subscribedRef.topic = topic;
 	subscribedRef.owner = subscribedRef.isActive.owner;
+	// Without the attach frame the page cannot see events of the topic while the
+	// loader runs, so a connection that has no room for it is refused.
+	if (unnamed) throw new LiveError('OVERLOADED', 'The connection has no room for more data');
 
 	_assertRegistrationRevision(registrationRevision);
 	if (/** @type {any} */ (fn).__onSubscribe) {
@@ -3046,6 +3108,24 @@ function _safeFallbackId(payload, correlationId) {
 	}
 }
 
+/**
+ * Tell the client about streams whose answer the connection had no room for.
+ * The answer of a plain call cannot be asked for again without running it twice.
+ * @param {any} ws @param {any} platform @param {string} id @param {any} answer @param {RpcTrack | undefined} track
+ */
+function _refuseUnsentStream(ws, platform, id, answer, track) {
+	if (!track?.stream) return;
+	_rollbackOpened(ws, track);
+	const failed = answer?.ok === false;
+	_refuseLater(ws, platform, {
+		id, ok: false,
+		code: failed ? answer.code : 'OVERLOADED',
+		error: failed ? answer.error : 'The connection has no room for more data',
+		requestId: answer?.requestId ?? track.requestId ?? _operationRequestId(id)
+	});
+}
+
+/** Returns true when the open connection refused the frame, because too much waits in its send buffer. */
 function _respond(ws, platform, correlationId, payload, requestId, paths, isBatch = false, options = undefined, ctxOrBatch = undefined, trackOrTracks = undefined) {
 	const source = payload;
 	if (requestId && payload && payload.ok === false && payload.requestId === undefined) {
@@ -3081,6 +3161,7 @@ function _respond(ws, platform, correlationId, payload, requestId, paths, isBatc
 	}
 	const trackDelivery = state.metricsInstruments !== null && paths !== undefined;
 	const closedBefore = trackDelivery ? platform.closedWsAborts : undefined;
+	let refused = false;
 	/** @type {'delivered' | 'backpressure' | 'closed' | 'exception'} */
 	let outcome = 'exception';
 	/** @type {Array<'delivered' | 'backpressure' | 'closed' | 'exception'> | undefined} */
@@ -3094,15 +3175,22 @@ function _respond(ws, platform, correlationId, payload, requestId, paths, isBatc
 			outcome = _rpcClosedSockets.has(ws) || platform.closedWsAborts > closedBefore ? 'closed'
 				: result === 0 || result === 2 ? 'backpressure' : 'delivered';
 		}
-		if (result === 0 && _IS_DEV) {
-			console.warn(formatDiagnostic({
-				source: 'svelte-realtime',
-				component: 'server.rpc',
-				event: 'rpc.response.undelivered',
-				severity: 'warn',
-				message: 'An RPC response was not delivered.',
-				attributes: { correlationId, reason: 'backpressure-or-closed' }
-			}));
+		// 0 is accepted and waits in the buffer. 2 is refused, also by a closed socket.
+		if (result === 2 && !_closedWs.has(ws) && !_rpcClosedSockets.has(ws) && !(trackDelivery && platform.closedWsAborts > closedBefore)) {
+			refused = true;
+			if (isBatch) {
+				for (let i = 0; i < payload.batch.length; i++) _refuseUnsentStream(ws, platform, payload.batch[i]?.id, payload.batch[i], trackOrTracks?.[i]);
+			} else _refuseUnsentStream(ws, platform, correlationId, payload, trackOrTracks);
+			if (_IS_DEV) {
+				console.warn(formatDiagnostic({
+					source: 'svelte-realtime',
+					component: 'server.rpc',
+					event: 'rpc.response.undelivered',
+					severity: 'warn',
+					message: 'An RPC response was not delivered.',
+					attributes: { correlationId, reason: 'backpressure' }
+				}));
+			}
 		}
 	} catch (err) {
 		let handled = false;
@@ -3238,6 +3326,7 @@ function _respond(ws, platform, correlationId, payload, requestId, paths, isBatc
 			} else _recordRpcDelivery(paths, outcome);
 		}
 	}
+	return refused;
 }
 
 /**

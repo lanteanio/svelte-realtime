@@ -917,8 +917,8 @@ function _runBatch(fn, options) {
 		else _parkPendingFrame(conn, payload, collected.map(call => call.id));
 	} catch (cause) { for (const call of collected) _rejectSend(call.id, cause); }
 
-	// Return promise that resolves when all individual promises resolve
-	return Promise.all(promises);
+	// The answers arrive one by one. Settle after the last one, also when one failed.
+	return Promise.allSettled(promises).then(() => Promise.all(promises));
 }
 
 function _endBatchCall(collector, id, ok, value) {
