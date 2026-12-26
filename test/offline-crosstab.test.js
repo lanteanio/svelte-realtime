@@ -499,6 +499,57 @@ describe('cross-tab IndexedDB offline queue isolation and coordination', () => {
 		expect([...idb.map.keys()].filter((k) => k.startsWith('q:'))).toEqual([]);
 	});
 
+	it.each([
+		['a replay', true],
+		['a drain that has sent nothing yet', false]
+	])('sends the call again when the connection drops during %s and is back before the lock is released', async (_name, sends) => {
+		const idb = createSharedIndexedDb();
+		idb.map.set('q:default:000000000001:t111111111111', {
+			seq: 1,
+			path: 'payments/charge',
+			args: [{ amount: 50 }],
+			queuedAt: Date.now(),
+			idempotencyKey: 'off-charge-1'
+		});
+		// The browser reports the end of the request some time after the drain is done.
+		let tab, done = false, release;
+		const released = new Promise((resolve) => { release = resolve; });
+		vi.stubGlobal('indexedDB', idb);
+		vi.stubGlobal('navigator', { locks: { async request(_lock, _options, run) {
+			if (!sends && !done) tab.setStatus('disconnected');
+			await run({});
+			done = true;
+			await released;
+		} } });
+
+		const sent = [];
+		tab = await spawnTab(sent);
+		let pending, uploading;
+		tab.mod.configure({ offline: { queue: true, persist: true } });
+		tab.mod.pendingMutations.subscribe((n) => { pending = n; });
+		tab.mod.uploading.subscribe((v) => { uploading = v; });
+		tab.setStatus('disconnected');
+		await until(() => tab.mod.offlinePersistence().status === 'ready' && pending === 1);
+
+		tab.setStatus('open');
+		if (sends) {
+			await until(() => sent.length === 1);
+			tab.setStatus('disconnected');
+		}
+		await until(() => done);
+		expect(sent).toHaveLength(sends ? 1 : 0);
+		tab.setStatus('open');
+		release();
+		const calls = sends ? 2 : 1;
+		await until(() => sent.length === calls);
+
+		expect(sent).toHaveLength(calls);
+		expect(new Set(sent.map(({ msg }) => msg.idempotencyKey))).toEqual(new Set(['off-charge-1']));
+		sent[calls - 1].reply({ ok: true, data: { charged: 50 } });
+		await until(() => pending === 0 && !uploading);
+		expect([pending, uploading]).toEqual([0, false]);
+	});
+
 	it('serializes concurrent replay via BroadcastChannel fallback when navigator.locks is absent', async () => {
 		const idb = createSharedIndexedDb();
 		idb.map.set('q:default:000000000001:t222222222222', {
