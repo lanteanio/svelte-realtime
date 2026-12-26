@@ -12,10 +12,11 @@ import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createCrdtCluster } from 'svelte-adapter-uws-extensions/redis/crdt';
 import { __rpc, status } from '../../src/client.js';
 import { __register, _resetCrdt, createRedisDocAdmissionStore, live, realtime } from '../../src/server.js';
+import { _crdtDecls } from '../../src/server/crdt.js';
 
 const src = file => pathToFileURL(resolve(import.meta.dirname, '../../src', file)).href;
 const [name, json] = process.argv.slice(2);
-const { storage = 'persist', binary = true, reconcile = 0, document = {}, guardMs = 0 } = JSON.parse(json ?? '{}');
+const { storage = 'persist', binary = true, reconcile = 0, document = {}, guardMs = 0, storeMs = 0, leaseMs } = JSON.parse(json ?? '{}');
 const path = 'rooms/board';
 const updatePath = path + '/__doc/update';
 
@@ -36,9 +37,9 @@ async function loadRunes() {
 const errors = [];
 
 const redis = createRedisClient({ url: process.env.REDIS_URL, keyPrefix: name + ':', autoShutdown: false });
-const coordinator = createCrdtCluster(redis);
+const coordinator = createCrdtCluster(redis, leaseMs ? { persistLeaseMs: leaseMs } : {});
 const store = createRedisDocAdmissionStore(redis, { namespace: 'documents' });
-const traffic = { loads: 0, commits: 0, conflicts: 0 };
+const traffic = { stores: 0, loads: 0, commits: 0, conflicts: 0 };
 const admissionStore = {
 	async load(...args) {
 		traffic.loads++;
@@ -52,7 +53,11 @@ const admissionStore = {
 };
 const persist = {
 	load: topic => redis.redis.getBuffer(redis.key('snapshot:' + topic)),
-	store: async (topic, bytes) => { await redis.redis.set(redis.key('snapshot:' + topic), Buffer.from(bytes)); }
+	store: async (topic, bytes) => {
+		traffic.stores++;
+		if (storeMs) await new Promise(done => setTimeout(done, storeMs));
+		await redis.redis.set(redis.key('snapshot:' + topic), Buffer.from(bytes));
+	}
 };
 
 const board = live.map({
@@ -108,7 +113,7 @@ async function until(check, what) {
 
 const state = () => ({
 	keys: view.size, synced: view.synced, degraded: view.degraded, lastRefusal: view.lastRefusal?.code ?? null,
-	mounts, errors, traffic
+	mounts, errors, traffic, loaded: _crdtDecls.get('topic:board')?.authority.has('board') ?? false
 });
 
 const actions = {

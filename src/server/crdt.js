@@ -889,7 +889,11 @@ const DEFAULT_MAX_DOCUMENT_BYTES = 1048576;
 
 // Only rejection keeps an empty replica for retry. The current lease holder
 // may never have seen the last edit, even if the relay accepted it.
-const LEASE_BUSY = new Error('Document persist lease unavailable');
+// Once nobody has the document open, the adapter asks again after `retryAfterMs`
+// instead of `debounceMaxWait`. A stopping server has a faster loop of its own.
+const LEASE_BUSY = Object.defineProperty(new Error('Document persist lease unavailable'), 'retryAfterMs', {
+	get: () => _isShuttingDown() ? undefined : 1000
+});
 
 // A renewed lease does not run out while storage is silent. Give it back after
 // this long, so that one stuck call cannot keep every other worker from saving.

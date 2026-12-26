@@ -297,7 +297,7 @@ Message patterns show the literal text the runtime prints. `<name>` stands for a
 - Event: `doc.persist.failed`
 - Message prefix: `[svelte-realtime] document persistence failed:`
 - Cause: A document persistence hook threw or rejected. The `op` attribute identifies `load` or `store`. The topic and error use private references scoped to this worker.
-- Consequence: A failed store leaves the document dirty in memory: it is not durable until a store succeeds, and the replica is not unloaded meanwhile. A failed load opens nothing: the replica forgets the topic, and every waiting sync receives INTERNAL_ERROR with the generic message `Internal server error`. Backend details stay in server-side error observers.
+- Consequence: A failed store leaves the document dirty in memory: it is not durable until a store succeeds, and the replica is not unloaded meanwhile, unless documents that nobody has open take too much memory. The error then says that the edits were dropped. A failed load opens nothing: the replica forgets the topic, and every waiting sync receives INTERNAL_ERROR with the generic message `Internal server error`. Backend details stay in server-side error observers.
 - Automatic recovery: A failed store is retried on the `debounceMaxWait` cadence, emitting an event on every failed attempt. A failed load is retried by the next sync call for that topic.
 - Next action: Check the storage backend and the failing hook. Use the document `onError` callback to inspect the original failure privately.
 - Runtime help: `https://github.com/lanteanio/svelte-realtime/blob/main/docs/errors.md#realtime-err-doc-persist`
@@ -1234,7 +1234,7 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Delivered to: operational event sink
 - Message patterns: <code>[svelte-realtime] document persistence failed:</code>
 - Cause: A document persistence hook threw or rejected. The `op` attribute identifies `load` or `store`. The topic and error use private references scoped to this worker.
-- Consequence: A failed store leaves the document dirty in memory: it is not durable until a store succeeds, and the replica is not unloaded meanwhile. A failed load opens nothing: the replica forgets the topic, and every waiting sync receives INTERNAL_ERROR with the generic message `Internal server error`. Backend details stay in server-side error observers.
+- Consequence: A failed store leaves the document dirty in memory: it is not durable until a store succeeds, and the replica is not unloaded meanwhile, unless documents that nobody has open take too much memory. The error then says that the edits were dropped. A failed load opens nothing: the replica forgets the topic, and every waiting sync receives INTERNAL_ERROR with the generic message `Internal server error`. Backend details stay in server-side error observers.
 - Automatic recovery: A failed store is retried on the `debounceMaxWait` cadence, emitting an event on every failed attempt. A failed load is retried by the next sync call for that topic.
 - Next action: Check the storage backend and the failing hook. Use the document `onError` callback to inspect the original failure privately.
 - Owning sources: [src/server/crdt.js](../src/server/crdt.js)

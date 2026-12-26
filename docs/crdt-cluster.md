@@ -107,5 +107,8 @@ renewed through the following calls and release it when they settle.
 Older coordinators can return `{ acquired, fresh }` from
 `acquirePersistDetailed(topic)` to trigger the merge on a new lease.
 The `acquirePersist(topic)` boolean cannot signal that handover.
-With any of these methods, a refusal keeps the replica for retry. Every
-waiting worker eventually needs a turn to save its own edits and unload.
+With any of these methods, a refusal keeps the replica for retry. Once nobody
+has the document open, Realtime asks again every second with
+`svelte-adapter-uws` releases after `0.6.0-next.99`, and after
+`debounceMaxWait` with older ones. Every waiting worker eventually needs a
+turn to save its own edits and unload.

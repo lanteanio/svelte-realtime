@@ -331,7 +331,9 @@ Each worker serves its own replica and relays edits to peers. With `persist` and
 
 `load` and `store` have 60 seconds together. After that their signal aborts, another worker can take the lease, and the failure is reported and retried like any other.
 
-If another worker holds the lease, the replica stays in memory even after the last subscriber leaves. It can still answer sync requests and retries quietly after `max(1000, debounceMaxWait)` ms. A lost lease or failed storage call also keeps the replica for retry and reports the failure through `onError`. Unsaved edits in memory can still be lost if the process exits.
+If another worker holds the lease, the replica stays in memory even after the last subscriber leaves. It can still answer sync requests and retries quietly after `max(1000, debounceMaxWait)` ms. With `svelte-adapter-uws` releases after `0.6.0-next.99` it asks again every second once nobody has the document open, so the last edit of somebody who left is stored about a second after the lease is free. A lost lease or failed storage call also keeps the replica for retry and reports the failure through `onError`. A server that [stops gracefully](graceful-shutdown.md) saves these documents first. A crash can still lose edits that only it had.
+
+With the same adapter releases, documents that cannot be stored do not fill the memory. Those that nobody has had open for a minute take at most a 128th of the heap limit, counted encoded and over all declarations of a worker: 32 MiB of 4 GB. If twice the largest one is more, that is the limit. Past it the adapter drops the largest documents with their unsaved edits and reports each through `onError` and the [`doc.persist.failed`](errors.md#diagnostic-doc.persist.failed) event. Raise the heap limit (`node --max-old-space-size`) to keep more.
 
 ### Protecting a snapshot from late writes
 
