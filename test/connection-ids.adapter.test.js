@@ -68,7 +68,7 @@ describe.each([['user_id', 'userId'], ['userId', 'userId'], ['session_id', 'sess
 		['a double quote', 'al"ice', /contains invalid character/],
 		['300 characters', 'x'.repeat(300), /exceeds maximum length 256/],
 		['true', true, /must be a string, a finite number, .* \(got boolean\)/],
-		['a promise', Promise.resolve(7), /\(got object\)/],
+		['a promise', Promise.resolve(7), /dentify returned a promise/],
 		['NaN', NaN, /\(got number\)/],
 		['65 bytes', new Uint8Array(65), /up to 64 bytes/]
 	])('is closed for good because of %s, and the server says why', async (_label, id, rule) => {

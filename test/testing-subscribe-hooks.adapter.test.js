@@ -23,7 +23,8 @@ async function until(check, what) {
 const tenant = (user) => user.organization;
 const { trackedSubscribe } = subscriptions;
 const nativeTenantGate = typeof Reflect.get(subscriptions, 'hasPrefixSubscribeGate') === 'function';
-const refusedAnswer = { res: { ok: false, code: 'INTERNAL_ERROR' }, subscribers: 0 };
+// The hook decided nothing, so a stream may ask again.
+const refusedAnswer = { res: { ok: false, code: 'UNAVAILABLE' }, subscribers: 0 };
 const missingWrapper = { res: { ok: false, code: 'TENANT_GUARD_REQUIRED' }, subscribers: 0 };
 const wire = '@t/acme/board';
 let seq = 0;

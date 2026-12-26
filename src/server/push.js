@@ -12,7 +12,7 @@ import { state, _closedWs } from './state.js';
 import { _isTenancyEnabled, _resolveTenant } from './tenant.js';
 import { _armWireSubscribe } from './reactive.js';
 import { hasPlatformCapability } from './platform-contract.js';
-import { _assertPlainOption, _plainValue } from './plain-value.js';
+import { _assertPlainOption, _isPromised, _plainValue } from './plain-value.js';
 import { _ensureTopicBroadcastWired, _tryTopicBroadcast } from './topic-broadcast.js';
 import { close } from '../server.js';
 
@@ -97,7 +97,9 @@ function _idText(value) {
  */
 function _idRefusal(value, text, field) {
 	if (_noId(value)) return null;
-	const rule = text === null
+	const rule = _isPromised(value)
+		? 'live.configurePush: ' + (field === 'userId' ? 'identify' : 'sessionIdentify') + ' returned a promise, and its result is used at once'
+		: text === null
 		? field + ' must be a string, a finite number, a bigint, a binary id of up to 64 bytes or an object with its own toString() (got ' + (Array.isArray(value) ? 'array' : typeof value) + ')'
 		: _validIdReason(text, field);
 	return rule === null ? null : { field, rule };
@@ -282,11 +284,12 @@ export function _openPushConnection(ws, ctx) {
 
 	// Resolve and validate every identity before changing either registry. A
 	// failed session or tenant lookup must not replace a working user route.
-	const rawUser = _plainValue(_getPushIdentify()(ws), 'live.configurePush: identify');
-	const rawSession = _plainValue(_getPushSessionIdentify()(ws), 'live.configurePush: sessionIdentify');
+	const rawUser = _getPushIdentify()(ws);
+	const rawSession = _getPushSessionIdentify()(ws);
 	const userId = _idText(rawUser);
 	const sessionId = _idText(rawSession);
-	const refusal = _idRefusal(rawUser, userId, 'userId') ?? _idRefusal(rawSession, sessionId, 'sessionId');
+	const refusals = [_idRefusal(rawUser, userId, 'userId'), _idRefusal(rawSession, sessionId, 'sessionId')];
+	const refusal = refusals[0] ?? refusals[1];
 	if (refusal !== null) {
 		_refuseConnectionId(ws, refusal);
 		// The app's own open hook must not go on with a closed socket.

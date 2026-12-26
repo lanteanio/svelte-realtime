@@ -38,6 +38,7 @@ If you pass a subscription policy to `realtime()`, export the returned
 - Return `false` or a reason string to refuse a topic, and `true`, `null` or
   nothing to allow it. Any other answer, such as `403` or `{ allowed: false }`,
   refuses with `INTERNAL_ERROR` and [is reported](errors.md#diagnostic-subscribe.answer.unreadable).
+  A stream, document or Smooth view gets `UNAVAILABLE` then.
 - `subscribeBatch` returns a plain object with a verdict for each topic, or
   nothing to allow them all. Topics you leave out are allowed. Any other
   answer refuses the whole call, `false` included.
