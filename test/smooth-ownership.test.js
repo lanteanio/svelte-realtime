@@ -757,7 +757,7 @@ describe('a coordinator without ownershipVersion', () => {
 		for (let i = 0; i < 2; i++) {
 			const result = await rpc('sync');
 			expect(result.ok).toBe(false);
-			expect(result.code).toBe('INTERNAL');
+			expect(result.code).toBe('INTERNAL_ERROR');
 			expect(rec.owned).toBe(false);
 		}
 		expect(platform.smooth.acquireOwner).toHaveBeenCalledTimes(3);
@@ -794,7 +794,7 @@ describe('a coordinator without ownershipVersion', () => {
 		for (let i = 0; i < 2; i++) {
 			const result = await rpc('sync');
 			expect(result.ok).toBe(false);
-			expect(result.code).toBe('INTERNAL');
+			expect(result.code).toBe('INTERNAL_ERROR');
 			expect(result.error).toContain('acquireOwner resolved ' + type + ' [REALTIME-ERR-SMOOTH-LEASE-ANSWER]');
 		}
 		expect(_smoothTopics.get(topic)?.owned ?? false).toBe(false);

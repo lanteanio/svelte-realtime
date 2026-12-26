@@ -50,7 +50,7 @@ it('delivers an actual circuit-breaker refusal as a warn event to the shared sin
 	const restore = setOperationalEventSink(record => records.push(record));
 	try {
 		const guarded = live.breaker({ name: 'catalog', breaker: { guard() { throw Object.assign(new Error('open'), { name: 'CircuitBrokenError' }); } } }, async () => 'available');
-		await expect(guarded({})).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' });
+		await expect(guarded({})).rejects.toMatchObject({ code: 'UNAVAILABLE' });
 		expect(records).toEqual([expect.objectContaining({ source: 'svelte-realtime', event: 'breaker.open', severity: 'warn', attributes: expect.objectContaining({ name: 'catalog' }) })]);
 	} finally { restore(); }
 });

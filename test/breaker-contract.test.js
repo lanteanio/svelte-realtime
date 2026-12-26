@@ -79,7 +79,7 @@ describe('circuit breaker integration', () => {
 		handleRpc(ws, new TextEncoder().encode(JSON.stringify({ rpc: 'availability/work', id: 'request', args: [] })).buffer, platform);
 		await flush();
 		const response = platform.sent.find(item => item.data?.id === 'request').data;
-		expect(response).toMatchObject({ ok: false, code: 'SERVICE_UNAVAILABLE', error: 'Service is temporarily unavailable, try again shortly' });
+		expect(response).toMatchObject({ ok: false, code: 'UNAVAILABLE', error: 'Service is temporarily unavailable, try again shortly' });
 		expect(JSON.stringify(response)).not.toMatch(/private-database|circuit|openObservedAt/);
 	});
 
@@ -294,6 +294,21 @@ describe('circuit breaker integration', () => {
 		await expect(wrapped({})).rejects.toThrow();
 		expect(cb.failures).toBe(1);
 		expect(cb.state).toBe('broken');
+	});
+
+	it('counts the refusal of an open breaker inside it, and no other UNAVAILABLE', async () => {
+		const inner = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
+		const outer = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 60000 });
+		cleanups.push(() => { inner.destroy(); outer.destroy(); });
+		let error = new LiveError('UNAVAILABLE', 'stopping');
+		const nested = live.breaker({ breaker: outer }, live.breaker({ breaker: inner }, async () => { throw error; }));
+
+		await expect(nested({})).rejects.toBe(error);
+		expect([inner.failures, outer.failures]).toEqual([0, 0]);
+		error = new LiveError('CONFLICT', 'caller refusal');
+		inner.failure();
+		await expect(nested({})).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+		expect(outer.failures).toBe(1);
 	});
 
 	it('keeps rate-limit table saturation neutral for the default identity key', async () => {

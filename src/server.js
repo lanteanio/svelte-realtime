@@ -3786,7 +3786,7 @@ live.cron = function cron(schedule, topic, fn, options) {
 function _publishSharedFromPlatform(topic, event, data, options) {
 	const platform = state.derivedPlatform || state.cronPlatform;
 	if (!platform) {
-		throw reportDeploymentFault('shared-platform', new LiveError('INTERNAL', 'live.shared.publish requires an active server platform; call it after the realtime server is wired (inside a handler use ctx.shared.publish instead).'));
+		throw reportDeploymentFault('shared-platform', new LiveError('INTERNAL_ERROR', 'live.shared.publish requires an active server platform; call it after the realtime server is wired (inside a handler use ctx.shared.publish instead).'));
 	}
 	const { publishScoped } = _getCtxHelpers(platform);
 	// The topic is the sender: a batch shared with another topic would share its egress decision.
@@ -5871,7 +5871,7 @@ live.tenant = function tenant(id, config) {
 			// ctx.tenant(id).publish, which carries the connection's own platform.
 			const platform = state.derivedPlatform || state.cronPlatform;
 			if (!platform) {
-				throw reportDeploymentFault('tenant-platform', new LiveError('INTERNAL', 'live.tenant(...).publish requires an active server platform; call it after the realtime server is wired (inside a handler use ctx.tenant(id).publish instead).'));
+				throw reportDeploymentFault('tenant-platform', new LiveError('INTERNAL_ERROR', 'live.tenant(...).publish requires an active server platform; call it after the realtime server is wired (inside a handler use ctx.tenant(id).publish instead).'));
 			}
 			const { publishScoped } = _getCtxHelpers(platform);
 			// The tenant is the sender: a batch shared with another tenant would share its egress decision.

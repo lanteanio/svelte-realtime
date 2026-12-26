@@ -697,7 +697,7 @@ describe('live.doc structural refusals on real server and client', () => {
 		}
 		_setCrdtRuntime({ ...buildStructuralRuntime(), samePositionInsertLimit: false });
 		try {
-			expect((await connectPeer(declare({ maxSamePositionInserts: 512 }))).reply).toMatchObject({ ok: false, code: 'INTERNAL' });
+			expect((await connectPeer(declare({ maxSamePositionInserts: 512 }))).reply).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
 			expect((await connectPeer(declare())).reply).toMatchObject({ ok: true });
 		} finally { _setCrdtRuntime(buildStructuralRuntime()); }
 	});

@@ -285,7 +285,7 @@ Edits that wait for their decision take up to 2 MiB for each writer and 4 MiB fo
 
 | Result | What the writer sees |
 | --- | --- |
-| Unexpected exception | The error stays on the server. The writer receives `INTERNAL`. |
+| Unexpected exception | The error stays on the server. The writer receives `INTERNAL_ERROR`. |
 | Transient admission failures (`OVERLOADED`, `UNAVAILABLE`) or missing earlier edits | A state-vector resync preserves local edits. An application `LiveError` with the same code still refuses the edit. |
 | `VALIDATION`, `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `ROOT_TYPES_LIMIT_EXCEEDED`, `UPDATE_TOO_COMPLEX` or `MALFORMED_UPDATE` | The client discards optimistic changes, reloads the accepted version and exposes `lastRefusal`. |
 

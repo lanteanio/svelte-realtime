@@ -326,7 +326,7 @@ it('passes an application refusal through and reports an unexpected validator fa
 	const a = await editor(board, mockPlatform(), 1);
 	await expect(a.set('locked')).rejects.toMatchObject({ code: 'CARD_LOCKED', message: 'Card is locked' });
 	const b = await editor(board, a.ctx.platform, 2);
-	await expect(b.set('broken')).rejects.toMatchObject({ code: 'INTERNAL', message: 'Document admission failed' });
+	await expect(b.set('broken')).rejects.toMatchObject({ code: 'INTERNAL_ERROR', message: 'Document admission failed' });
 	expect(onError.mock.calls).toEqual([[failure, { topic, op: 'validate' }]]);
 	const c = await editor(board, a.ctx.platform, 3);
 	await c.set('fine');

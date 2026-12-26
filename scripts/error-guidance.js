@@ -107,17 +107,11 @@ export const CODE_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None.',
 		nextAction: 'Use a new idempotency key for each distinct request, and resend exactly the same payload when you retry one. Check any `keyFrom` function for keys that collide.'
 	}),
-	INTERNAL: Object.freeze({
-		cause: 'A server capability is missing or misconfigured: the adapter lacks the CRDT or smooth plugin or a required feature, the `platform.smooth` coordinator does not meet the contract its `ownershipVersion` declares (an unknown version, a missing lease method, or a lease answer outside the contract), or `live.tenant(...).publish` ran before the server platform was wired.',
-		consequence: 'The `live.doc`, `live.smooth` or tenant publish call throws an INTERNAL LiveError, and the client receives it as RpcError INTERNAL. The document or smooth topic does not attach.',
-		automaticRecovery: 'A failed plugin load is attempted again on the next call, and after a lease answer outside the contract the coordinator\'s next valid answer is used as usual. Version and wiring errors, an unknown `ownershipVersion` and a missing lease method persist until the deployment changes.',
-		nextAction: 'Upgrade svelte-adapter-uws to the version named in the message, fix the coordinator as the message says, or publish only after the realtime server is wired. Inside handlers, use `ctx.tenant(id).publish`.'
-	}),
 	INTERNAL_ERROR: Object.freeze({
-		cause: 'An RPC, binary RPC or upload handler throws something that is not a LiveError, or a document load or unexpected adapter-plugin import fails.',
-		consequence: 'The client receives RpcError INTERNAL_ERROR with the message \'Internal server error\'. The original error is hidden from the client, passed to `onError` and reported in an operational event.',
-		automaticRecovery: 'None.',
-		nextAction: 'Correlate the operational event and `onError` log by request ID and path. For a document load or plugin failure, inspect the server error cause and fix the storage backend or deployment. Throw a LiveError with a specific code for application failures the client is expected to handle.'
+		cause: 'An RPC, binary RPC or upload handler throws something that is not a LiveError, or a document load or unexpected adapter-plugin import fails. Also when a server capability is missing or misconfigured: the adapter lacks the CRDT or smooth plugin or a required feature, the `platform.smooth` coordinator does not meet the contract its `ownershipVersion` declares (an unknown version, a missing lease method, or a lease answer outside the contract), or `live.tenant(...).publish` ran before the server platform was wired.',
+		consequence: 'The client receives RpcError INTERNAL_ERROR with the message \'Internal server error\'. The original error is hidden from the client, passed to `onError` and reported in an operational event. A missing capability is named in the message instead, and the document or smooth topic does not attach.',
+		automaticRecovery: 'None for a handler. A failed plugin load is attempted again on the next call, and after a lease answer outside the contract the coordinator\'s next valid answer is used as usual. Version and wiring errors persist until the deployment changes.',
+		nextAction: 'Correlate the operational event and `onError` log by request ID and path. For a document load or plugin failure, inspect the server error cause and fix the storage backend or deployment. Throw a LiveError with a specific code for application failures the client is expected to handle. For a missing capability, upgrade svelte-adapter-uws to the version named in the message, fix the coordinator as the message says, or publish only after the realtime server is wired. Inside handlers, use `ctx.tenant(id).publish`.'
 	}),
 	INVALID_ARG: Object.freeze({
 		cause: '`ctx.skip(key, ms)` received a key that is not a string, or `ctx.skip`, `ctx.publishThrottled` or `ctx.publishDebounced` received an `ms` value that no timer can hold: not a number, negative or above 2147483647. `ctx.skip` also refuses 0.',
@@ -251,12 +245,6 @@ export const CODE_GUIDANCE = Object.freeze({
 		automaticRecovery: 'The mounted writer discards the refused local replica and reloads accepted state. A persisted snapshot above the limit cannot open until reduced within the limit.',
 		nextAction: 'Store rows inside one shared root map keyed by id (for example `doc.map(\'rows\').set(id, row)`) instead of creating a separate root container per row.'
 	}),
-	SERVICE_UNAVAILABLE: Object.freeze({
-		cause: 'A function wrapped with `live.breaker` is called while its circuit breaker is open and no `fallback` is configured.',
-		consequence: 'The call throws a SERVICE_UNAVAILABLE LiveError without running the wrapped function, and the client receives an RpcError. A `breaker.open` operational event is emitted once per open period.',
-		automaticRecovery: 'None for calls; they pass again once the breaker itself closes on its own reset schedule. A refused stream asks again while its view is open.',
-		nextAction: 'Check the dependency named in the `breaker.open` event. Consider a `fallback` for degraded responses, and retry after a delay.'
-	}),
 	SOURCE_ERROR: Object.freeze({
 		cause: 'The upload source fails while being read on the client, for example a Blob read error or a ReadableStream that errors, with no server response yet.',
 		consequence: 'The upload handle rejects with a SOURCE_ERROR RpcError carrying the original error message. A cancel frame is sent so the server discards the partial upload.',
@@ -300,10 +288,10 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Sign the user in and reconnect so the connection carries an identity with `id`, `user_id` or `userId`. Check the guard and the auth wiring in the upgrade hook.'
 	}),
 	UNAVAILABLE: Object.freeze({
-		cause: 'The server is draining for graceful shutdown, the subscribe hook of the app threw or gave an answer that cannot be read, a smooth owner lease expires while preparing a sync reply, a development reload changes the live handlers or their guards during a call, a live module that calls `live.middleware()` could not be loaded, a room enumeration snapshot exceeds its work, size, or authorization deadline, or the server publishes before `realtime().init` has loaded the modules that declare stream policies.',
+		cause: 'A function wrapped with `live.breaker` is called while its circuit breaker is open and no `fallback` is configured, the server is draining for graceful shutdown, the subscribe hook of the app threw or gave an answer that cannot be read, a smooth owner lease expires while preparing a sync reply, a development reload changes the live handlers or their guards during a call, a live module that calls `live.middleware()` could not be loaded, a room enumeration snapshot exceeds its work, size, or authorization deadline, or the server publishes before `realtime().init` has loaded the modules that declare stream policies.',
 		consequence: 'The call gets an error reply (RpcError on the client), or a server-side direct call throws a LiveError unless a `fallback` is configured. A smooth sync does not return an expired owner basis. A call crossing a development reload does not execute a stale handler or return a stale result. A room snapshot is refused before it can return a partially authorized list.',
-		automaticRecovery: 'None for the rejected call. The client reconnects in the normal way once a draining server closes the socket; a refused stream asks again while its view is open and a document syncs again. A smooth view syncs again on the next connection, or when more commands wait than it can hold. A call refused during a development reload can be made again after the reload settles.',
-		nextAction: 'Retry against a healthy instance. For repeated smooth sync expiry, check coordinator latency and slow application callbacks. Pass a `fallback` for direct calls so pages render degraded during deploys. Retry a development call after its reload settles; use idempotent operations when a completed call lost its result. Await `realtime().init(ctx)` before publishing during startup.'
+		automaticRecovery: 'None for the rejected call. Calls pass a breaker again once it closes on its own reset schedule. The client reconnects in the normal way once a draining server closes the socket; a refused stream asks again while its view is open and a document syncs again. A smooth view syncs again on the next connection, or when more commands wait than it can hold. A call refused during a development reload can be made again after the reload settles.',
+		nextAction: 'Retry after a delay or against a healthy instance. For an open breaker, check the dependency named in the `breaker.open` event and consider a `fallback`. For repeated smooth sync expiry, check coordinator latency and slow application callbacks. Pass a `fallback` for direct calls so pages render degraded during deploys. Retry a development call after its reload settles; use idempotent operations when a completed call lost its result. Await `realtime().init(ctx)` before publishing during startup.'
 	}),
 	UNKNOWN: Object.freeze({
 		cause: 'An RPC, batch, stream or upload error reply arrives with no `code` field, for example from an incompatible server or a custom handler that writes raw replies.',
@@ -579,7 +567,7 @@ export const EVENT_GUIDANCE = Object.freeze({
 	}),
 	'breaker.open': Object.freeze({
 		cause: 'A `live.breaker` wrapper finds its breaker open: `guard()` throws `CircuitBrokenError`, or `isOpen()` returns true. This is logged once per open period.',
-		consequence: 'The wrapped operation is not run. The caller gets the configured `fallback`, or a SERVICE_UNAVAILABLE error when no fallback is set.',
+		consequence: 'The wrapped operation is not run. The caller gets the configured `fallback`, or an UNAVAILABLE error when no fallback is set.',
 		automaticRecovery: 'The breaker library decides when to let calls through again. The first call that passes resets the report, so the next open period is logged again.',
 		nextAction: 'Investigate the failing dependency behind the breaker named in the `name` attribute. Check that the fallback is acceptable for users while the breaker stays open.'
 	}),
@@ -729,7 +717,7 @@ export const EVENT_GUIDANCE = Object.freeze({
 	}),
 	'deployment.capability.missing': Object.freeze({
 		cause: 'The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, shared-platform, shared-replay-store, push-topic-platform, crdt-plugin, crdt-document-budget, crdt-same-position-inserts, crdt-admission-store, smooth-plugin, smooth-command-drain, smooth-cluster-ownership, room-owner-workers, lock-workers, idempotency-workers or crdt-workers.',
-		consequence: 'The operation returns its typed error (INTERNAL, UNAVAILABLE for clustered document validation without admissionStore, VALIDATION for a shared stream with replay whose store has no forgetTenantId, or VALIDATION for live.push({ topic }) without requestTopic; fire-and-forget live.notify({ topic }) resolves without delivering). With room-owner-workers no room has a host and ownerOnly actions answer FORBIDDEN. With lock-workers, live.lock calls answer UNAVAILABLE. With idempotency-workers, live.idempotent calls with a key do. With crdt-workers no document opens, and the page gets UNAVAILABLE. Requests with the same configuration fault share one operator report in this runtime.',
+		consequence: 'The operation returns its typed error (INTERNAL_ERROR, UNAVAILABLE for clustered document validation without admissionStore, VALIDATION for a shared stream with replay whose store has no forgetTenantId, or VALIDATION for live.push({ topic }) without requestTopic; fire-and-forget live.notify({ topic }) resolves without delivering). With room-owner-workers no room has a host and ownerOnly actions answer FORBIDDEN. With lock-workers, live.lock calls answer UNAVAILABLE. With idempotency-workers, live.idempotent calls with a key do. With crdt-workers no document opens, and the page gets UNAVAILABLE. Requests with the same configuration fault share one operator report in this runtime.',
 		automaticRecovery: 'After fixing the configuration, retry the operation. Restart the server when changing an installed dependency or a cached authority factory.',
 		nextAction: 'Read the capability and version requirement in the message and update the named component, or initialize the server platform before publishing or pushing. For room-owner-workers, set platform.redis or run one I/O worker. For lock-workers, pass the lock option as described in `docs/concurrency.md`, or run one worker. For idempotency-workers, pass the store option as described in `docs/idempotency.md`, or run one I/O worker. For crdt-workers, set platform.crdt as described in `docs/shared-documents.md`, or run one I/O worker.'
 	}),

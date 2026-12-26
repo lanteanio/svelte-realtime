@@ -487,12 +487,8 @@ describe('live.smooth without the adapter smooth plugin', () => {
 		}
 		const res = platform.sent[0]?.data;
 		expect(res).toBeDefined();
-		expect(res.ok).toBe(false);
-		if (res.code === 'INTERNAL') {
-			expect(res.error).toContain('could not load the smooth plugin');
-		} else {
-			expect(res).toMatchObject({ code: 'INTERNAL_ERROR', error: 'Internal server error' });
-		}
+		// Vite gives the failed import a code that hides the message, Node does not.
+		expect(res).toMatchObject({ ok: false, code: 'INTERNAL_ERROR', error: expect.stringMatching(/could not load the smooth plugin|^Internal server error$/) });
 		expect(res.error).not.toContain('__smooth_absent__');
 	});
 
@@ -536,7 +532,7 @@ describe('smooth load-error classification', () => {
 		for (const code of ['ERR_MODULE_NOT_FOUND', 'ERR_PACKAGE_PATH_NOT_EXPORTED']) {
 			const e = _smoothLoadError(Object.assign(new Error('not found'), { code }));
 			expect(e).toBeInstanceOf(LiveError);
-			expect(e.code).toBe('INTERNAL');
+			expect(e.code).toBe('INTERNAL_ERROR');
 			expect(e.message).toContain('could not load the smooth plugin');
 		}
 	});

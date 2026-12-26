@@ -275,7 +275,7 @@ export function _smoothLoadError(err) {
 	try { code = err?.code; } catch {}
 	if (code === 'ERR_MODULE_NOT_FOUND' || code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
 		return reportDeploymentFault('smooth-plugin', new LiveError(
-			'INTERNAL',
+			'INTERNAL_ERROR',
 			'live.smooth() could not load the smooth plugin. Check the svelte-adapter-uws installation.'
 		));
 	}
@@ -978,7 +978,7 @@ function _requireSmoothBudget(rt) {
 		_smoothBudgetSupport.set(factory, supported);
 	}
 	if (!supported) {
-		throw reportDeploymentFault('smooth-command-drain', new LiveError('INTERNAL', 'live.smooth() maxCommandsPerTick requires an adapter with command drain limits; upgrade svelte-adapter-uws before enabling this option'));
+		throw reportDeploymentFault('smooth-command-drain', new LiveError('INTERNAL_ERROR', 'live.smooth() maxCommandsPerTick requires an adapter with command drain limits; upgrade svelte-adapter-uws before enabling this option'));
 	}
 }
 
@@ -5602,7 +5602,7 @@ function _ensureSmoothCluster(smooth) {
 	if (!smooth) return;
 	const preV1 = smooth.ownershipVersion === undefined;
 	if ((smooth.ownershipVersion !== 1 && !preV1) || typeof smooth.acquireOwner !== 'function' || typeof smooth.renewOwner !== 'function' || typeof smooth.releaseOwner !== 'function') {
-		throw reportDeploymentFault('smooth-cluster-ownership', new LiveError('INTERNAL', 'Smooth cluster requires ownershipVersion: 1 and fenced lease methods; upgrade the coordinator to the SmoothCluster contract'));
+		throw reportDeploymentFault('smooth-cluster-ownership', new LiveError('INTERNAL_ERROR', 'Smooth cluster requires ownershipVersion: 1 and fenced lease methods; upgrade the coordinator to the SmoothCluster contract'));
 	}
 	if (preV1 && !_smoothPreV1Warned.has(smooth)) {
 		_smoothPreV1Warned.add(smooth);

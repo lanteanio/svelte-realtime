@@ -4381,7 +4381,7 @@ export namespace live {
 
 	/**
 	 * Wrap a stream initFn or RPC handler with a circuit breaker.
-	 * When the breaker is open, returns the fallback value or throws SERVICE_UNAVAILABLE.
+	 * When the breaker is open, returns the fallback value or throws UNAVAILABLE.
 	 *
 	 * When `live.validated(schema, handler)` is passed directly to `live.breaker`,
 	 * the schema runs before admission so invalid input rejects with `VALIDATION`
@@ -6086,7 +6086,8 @@ export function guard(
  *   under pressure.
  * - `CONFLICT` - a request with the same idempotency key is already
  *   in flight (multi-instance store only).
- * - `SERVICE_UNAVAILABLE` - circuit breaker open.
+ * - `UNAVAILABLE` - circuit breaker open, or the server is stopping,
+ *   starting or reloading.
  * - `NOT_FOUND` - live function not registered (`maskNotFound: false`),
  *   or `live.push({ userId })` cannot find an active connection.
  * - `TIMEOUT` - `live.push` did not receive a reply within `timeoutMs`.

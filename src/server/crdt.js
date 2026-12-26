@@ -141,7 +141,7 @@ export function _crdtLoadError(err) {
 	try { code = err?.code; } catch {}
 	if (code === 'ERR_MODULE_NOT_FOUND' || code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
 		return reportDeploymentFault('crdt-plugin', new LiveError(
-			'INTERNAL',
+			'INTERNAL_ERROR',
 			'live.doc() could not load the CRDT replica plugin. Check the svelte-adapter-uws installation.'
 		));
 	}
@@ -1394,13 +1394,13 @@ export function _crdtRegister(kind, config) {
 	function _record(rt) {
 		if (!rt.documentBudget) {
 			throw reportDeploymentFault('crdt-document-budget', new LiveError(
-				'INTERNAL',
+				'INTERNAL_ERROR',
 				label + ' byte limits require an adapter CRDT authority with features.documentBudget'
 			));
 		}
 		if (maxSamePositionInserts !== undefined && !rt.samePositionInsertLimit) {
 			throw reportDeploymentFault('crdt-same-position-inserts', new LiveError(
-				'INTERNAL',
+				'INTERNAL_ERROR',
 				label + ' maxSamePositionInserts requires an adapter CRDT authority with features.samePositionInsertLimit'
 			));
 		}

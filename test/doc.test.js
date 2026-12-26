@@ -1907,7 +1907,7 @@ describe('crdt load-error classification', () => {
 		for (const code of ['ERR_MODULE_NOT_FOUND', 'ERR_PACKAGE_PATH_NOT_EXPORTED']) {
 			const e = _crdtLoadError(Object.assign(new Error('not found'), { code }));
 			expect(e).toBeInstanceOf(LiveError);
-			expect(e.code).toBe('INTERNAL');
+			expect(e.code).toBe('INTERNAL_ERROR');
 			expect(e.message).toContain('could not load the CRDT replica plugin');
 		}
 	});
