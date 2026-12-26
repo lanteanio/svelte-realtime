@@ -445,14 +445,14 @@ describe('replayDeadLetter - bounded calls', () => {
 			const answer = await post(body);
 			expect([body, answer.status, (await answer.json()).error]).toEqual([body, 400, 'bad request']);
 		}
-		for (const address of ['?dryRun=true', '?dryrun=true', '?limit=1', '?ids=1', '?dry-run=true', '?dry_run=true', '?id=1', '?ids[]=1', '?token=x&dryRun']) {
+		for (const address of ['?dryRun=true', '?dryrun=true', '?limit=1', '?ids=1', '?dry-run=true', '?dry_run=true', '?id=1', '?ids[]=1', '?ids[0]=1', '?token=x&dryRun']) {
 			const answer = await post(undefined, address);
 			expect([address, answer.status]).toEqual([address, 400]);
 			expect((await answer.json()).message).toContain('belongs in the JSON body');
 		}
 		expect(await (await post('{"ids":[]}')).json()).toMatchObject({ total: 0 });
 		expect(store.count()).toBe(3);
-		expect(await (await post('{"dryRun":true}', '?token=x&a=b')).json()).toMatchObject({ dryRun: true, total: 3 });
+		expect(await (await post('{"dryRun":true}', '?token=x&a=b&id2=1')).json()).toMatchObject({ dryRun: true, total: 3 });
 		expect(store.count()).toBe(3);
 		expect(await (await post(JSON.stringify({ ids: [ids[0]], dryRun: null, limit: null }))).json()).toMatchObject({ dryRun: false, replayed: 1 });
 		expect(await (await post('{"ids":null,"limit":1}')).json()).toMatchObject({ replayed: 1 });

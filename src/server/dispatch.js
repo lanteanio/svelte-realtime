@@ -1018,16 +1018,13 @@ function _refusePlainCall(fn, path, ctx) {
 	return _maskedPathReply(ctx.user);
 }
 
-const _LEVELS = 'a number of levels above 0, such as 64,';
-
 /**
- * Refuse a depth that every comparison is false with, such as 'deep'. This
- * runs for each message and a throw closes the connection, so what limits
- * goes on to work, and NaN or 0 goes on to mean the default.
- * @param {any} depth
+ * Refuse a depth that every comparison is false with, such as 'deep'. What
+ * limits goes on to work, and NaN or 0 goes on to mean the default.
+ * @param {string} option @param {any} depth
  */
-function _checkEnvelopeDepth(depth) {
-	if (typeof depth !== 'number' && depth && Number.isNaN(Number(depth))) _limitOption('handleRpc: maxEnvelopeDepth', depth, _LEVELS);
+function _checkDepth(option, depth) {
+	if (typeof depth !== 'number' && depth && Number.isNaN(Number(depth))) _limitOption(option, depth, 'a number of levels above 0, such as 64,');
 }
 
 /**
@@ -1040,7 +1037,7 @@ function _checkEnvelopeDepth(depth) {
  * @returns {boolean} true if the message was an RPC request
  */
 export function handleRpc(ws, data, platform, options) {
-	if (options) _checkEnvelopeDepth(options.maxEnvelopeDepth);
+	if (options) _checkDepth('handleRpc: maxEnvelopeDepth', options.maxEnvelopeDepth);
 	// An app's own message hook may route frames here without realtime's
 	// `init`, `open` or `message` hook; arm wire-subscribe authorization until
 	// the platform or socket has a confirmed answer, and close with 1011 when
@@ -3528,7 +3525,8 @@ export function createMessage(options) {
 	if (!options) return message;
 
 	const { platform: transformPlatform, beforeExecute, onError, onJsonMessage, onUnhandled } = options;
-	const maxJsonDepth = _limitOption('createMessage: maxJsonDepth', options.maxJsonDepth, _LEVELS) ?? _DEFAULT_MAX_ENVELOPE_DEPTH;
+	_checkDepth('createMessage: maxJsonDepth', options.maxJsonDepth);
+	const maxJsonDepth = options.maxJsonDepth || _DEFAULT_MAX_ENVELOPE_DEPTH;
 
 	/** @type {any} */
 	const rpcOpts = {};

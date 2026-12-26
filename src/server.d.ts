@@ -1576,8 +1576,8 @@ export interface CreateMessageOptions {
 	/**
 	 * Maximum nesting depth allowed in a parsed `onJsonMessage` envelope.
 	 * Frames deeper than this fall through to `onUnhandled` unparsed.
-	 * Mirrors `handleRpc`'s `maxEnvelopeDepth` semantics; same default. A wrong
-	 * value, also `0` and `NaN`, throws in `createMessage()`.
+	 * Mirrors `handleRpc`'s `maxEnvelopeDepth` semantics; same default. A
+	 * value that is no number throws in `createMessage()`.
 	 *
 	 * @default 64
 	 */

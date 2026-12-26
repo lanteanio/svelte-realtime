@@ -168,7 +168,7 @@ export function _createAdminHandler(adminConfig) {
 			// The list next to this command reads its options from the address.
 			// Here one of them would go unseen, and everything would be sent.
 			for (const name of url.searchParams.keys()) {
-				if (['dryrun', 'ids', 'id', 'limit'].includes(name.toLowerCase().replace(/[^a-z]/g, ''))) {
+				if (['dryrun', 'ids', 'id', 'limit'].includes(name.toLowerCase().replace(/\[.*|[^a-z0-9]/g, ''))) {
 					return _json({ error: 'bad request', message: name + ' belongs in the JSON body, not in the address' }, 400);
 				}
 			}

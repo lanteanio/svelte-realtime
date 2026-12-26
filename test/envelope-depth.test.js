@@ -48,6 +48,13 @@ describe('RPC envelope depth', () => {
 		expect(seen).toEqual([deep(3), 'unhandled']);
 	});
 
+	it.each([undefined, null, NaN, 0, '', false])('limits custom JSON messages to 64 levels with %j', (maxJsonDepth) => {
+		const seen = [];
+		const hook = createMessage({ maxJsonDepth, onJsonMessage: () => { seen.push('json'); }, onUnhandled: () => { seen.push('unhandled'); } });
+		for (const levels of [64, 65]) hook(mockWs({ id: 'alice' }), { data: bytes(deep(levels)), platform: mockPlatform() });
+		expect(seen).toEqual(['json', 'unhandled']);
+	});
+
 	const form = 'must be a number of levels above 0, such as 64, or Infinity, got ';
 
 	it.each(['deep', '64 levels', {}, [1, 2]])('refuses a depth for handleRpc that limits nothing: %j', (depth) => {
@@ -59,7 +66,7 @@ describe('RPC envelope depth', () => {
 		expect(handleRpc(mockWs({ id: 'alice' }), bytes({ rpc: 'depth/negative', id: '1', args: [] }), mockPlatform(), { maxEnvelopeDepth: -1 })).toBe(false);
 	});
 
-	it.each(['deep', '', NaN, 0, -1, true, {}])('refuses a wrong depth in createMessage: %j', (depth) => {
+	it.each(['deep', '64 levels', {}, [1, 2]])('refuses a depth for createMessage that limits nothing: %j', (depth) => {
 		expect(() => createMessage({ maxJsonDepth: depth })).toThrow('createMessage: maxJsonDepth ' + form);
 	});
 
