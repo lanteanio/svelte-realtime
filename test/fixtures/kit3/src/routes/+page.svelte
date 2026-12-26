@@ -1,5 +1,6 @@
 <script>
 	import { onMount } from 'svelte';
+	import '../lib/keys.js';
 	import { page } from '$app/state';
 	import { counter, echo, increment } from '$live/counter';
 	onMount(() => {

@@ -53,9 +53,14 @@ describe('the helper in a browser build', () => {
 		expect(await plugin.transform.call(browser, named, '/app/node_modules/helper/index.js')).not.toBeNull();
 	});
 
-	it('requires the part in a CommonJS module', async () => {
-		const code = 'exports.add = function (todos) { return todos.mutate(call, change); };';
-		expect((await started().plugin.transform.call(browser, code, '/app/node_modules/old/index.js')).code).toBe(code + '\n;require("virtual:svelte-realtime/stream-edits");');
+	it('requires the part in a script or a CommonJS module, but only where the bundler resolves that', async () => {
+		const { plugin } = started();
+		const rolldown = { ...browser, meta: { rolldownVersion: '1.2.0', rollupVersion: '4.0.0' } }, rollup = { ...browser, meta: { rollupVersion: '4.60.0' } };
+		for (const code of ['exports.add = function (todos) { return todos.mutate(call, change); };', '(function () { this.keys = { z: "mutate" }; }).call(this); // no export']) {
+			expect((await plugin.transform.call(rolldown, code, '/app/node_modules/old/index.js')).code).toBe(code + '\n;require("virtual:svelte-realtime/stream-edits");');
+			expect((await plugin.transform.call(rollup, code, '/app/node_modules/old/index.js')).code).toBe(code + '\nimport "virtual:svelte-realtime/stream-edits";');
+		}
+		expect((await plugin.transform.call(rolldown, 'export const z = "mutate";', '/app/src/keys.js')).code).toContain('import "virtual:');
 	});
 
 	it('leaves Svelte, SvelteKit, this package, styles and the server build alone', async () => {

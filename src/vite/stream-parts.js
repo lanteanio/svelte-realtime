@@ -76,14 +76,17 @@ export function _namedStreamParts(code) {
 }
 
 /**
- * Bring the parts into a module. A CommonJS file, which only a bundler that
- * reads it natively still sees as one, cannot hold an import statement.
+ * Bring the parts into a module. Rollup reads every file as an ES module and
+ * keeps a `require` as it is, which no browser has. Rolldown knows scripts and
+ * CommonJS, resolves `require` there, and an import statement would turn the
+ * file into an ES module with another `this` and strict mode.
  * @param {string} code
  * @param {string[]} parts
+ * @param {boolean} rolldown
  */
-function withParts(code, parts) {
+function withParts(code, parts, rolldown) {
 	let script = false;
-	if (!/\b(?:import|export)\b/.test(code)) {
+	if (rolldown) {
 		try { script = parse(code, { sourceType: 'unambiguous', errorRecovery: true }).program.sourceType === 'script'; } catch { /* the bundler reports it */ }
 	}
 	return code + parts.map((part) => script ? '\n;require("' + PUBLIC_PREFIX + part + '");' : '\nimport "' + PUBLIC_PREFIX + part + '";').join('');
@@ -133,7 +136,7 @@ export function _streamPartsHelper() {
 				if (RUNTIME.test(file)) return null;
 				const parts = _namedStreamParts(code);
 				// Added at the end, so every line keeps its place in the source map.
-				return parts.length > 0 ? { code: withParts(code, parts), map: null } : null;
+				return parts.length > 0 ? { code: withParts(code, parts, !!this.meta?.rolldownVersion), map: null } : null;
 			}
 		},
 		/** Vite 5 has no environments: whether this is the server build. */
