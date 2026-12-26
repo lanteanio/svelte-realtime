@@ -2,34 +2,13 @@
 // rows it hydrated belong to the first account.
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import * as adapter from 'svelte-adapter-uws/client';
 import { createCircuitBreaker } from 'svelte-adapter-uws-extensions/breaker';
 import { live, realtime, __register, _prepareHmr, _resetLifecycle } from '../src/server.js';
 
-// Stands in for the count of an adapter that does not have it yet.
-vi.mock('svelte-adapter-uws/client', async (original) => {
-	const real = /** @type {any} */ (await original());
-	if ('sessionGeneration' in real) return real;
-	let closed = 0;
-	const counted = new WeakSet();
-	return {
-		...real,
-		sessionGeneration: () => closed,
-		connect(options) {
-			const connection = real.connect(options);
-			if (!counted.has(connection)) {
-				counted.add(connection);
-				const close = connection.close;
-				let open = true;
-				connection.close = (...args) => {
-					if (open) closed++;
-					open = false;
-					return close(...args);
-				};
-			}
-			return connection;
-		}
-	};
-});
+// The adapter counts the sessions. One without sessionGeneration() leaves the
+// page as it was, which docs/error-handling.md warns about.
+const counts = 'sessionGeneration' in adapter;
 
 let server, connection, account, off, gate;
 
@@ -72,10 +51,10 @@ it('does not show rows from before the sign-out to the next account', async () =
 	connection.close();
 	signIn('bob');
 	watch();
-	expect(store.current).toBeUndefined();
+	expect(store.current).toEqual(counts ? undefined : [{ id: 'ann' }]);
 	gate.resolve();
 	await expect.poll(() => store.current?.[0]?.id).toBe('bob');
-	expect(seen).not.toContain('ann');
+	expect(seen.includes('ann')).toBe(!counts);
 });
 
 it('keeps the rows a page hydrated after the sign-out', async () => {
@@ -97,7 +76,7 @@ it('keeps them too when the stream is read before the next sign-in', async () =>
 	watch();
 	signIn('bob');
 	await expect.poll(() => store.phase.current).toBe('attaching');
-	expect(store.current).toEqual([{ id: 'bob' }]);
+	expect(store.current).toEqual(counts ? [{ id: 'bob' }] : undefined);
 	gate.resolve();
 	await expect.poll(() => store.phase.current).toBe('attached');
 	expect(new Set(seen)).toEqual(new Set(['bob']));

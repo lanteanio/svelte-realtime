@@ -190,6 +190,11 @@ app. If you keep the page open, take these steps in the browser.
    server answers. You can supply the new user's rows with `hydrate()`
    between the close and the new connection.
 
+With an adapter that does not export `sessionGeneration()`, which includes
+svelte-adapter-uws up to `0.6.0-next.99`, reload the page on account changes
+if the app used the adapter directly before Realtime first subscribed. A
+stream hydrated by then cannot observe an earlier change of account.
+
 A dropped connection keeps its rows during retries. If the server names a
 different topic, a channel discards the old rows and a stream needs a full
 snapshot. A refused subscription or a shared topic cannot identify a change
