@@ -1681,8 +1681,12 @@ async function _executeBatch(ws, msg, platform, options) {
 		results[i] = result;
 		if (ready.length > 0 && ready[ready.length - 1] > i) inOrder = false;
 		ready.push(i);
-		if (--left === 0) flush();
-		else if (!scheduled) {
+		if (--left === 0) {
+			// One turn later, when a call sent alone is answered: an answer must
+			// not overtake that of a call which arrived before it.
+			if (sequential) flush();
+			else _settled.then(flush).catch(_dispatchFailed);
+		} else if (!scheduled) {
 			scheduled = true;
 			// A shutdown waits for answers that are on their way.
 			_enterInFlight();
