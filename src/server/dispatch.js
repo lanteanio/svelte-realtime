@@ -1021,14 +1021,13 @@ function _refusePlainCall(fn, path, ctx) {
 const _LEVELS = 'a number of levels above 0, such as 64,';
 
 /**
- * The options of one `handleRpc` call. There is no declaration to check them
- * at, so a depth that is no number is looked at here.
- * @param {any} options
+ * Refuse a depth that every comparison is false with, such as 'deep'. This
+ * runs for each message and a throw closes the connection, so what limits
+ * goes on to work, and NaN or 0 goes on to mean the default.
+ * @param {any} depth
  */
-function _rpcOptions(options) {
-	const depth = options.maxEnvelopeDepth;
-	if (depth === undefined || (typeof depth === 'number' && depth > 0)) return options;
-	return Object.create(options, { maxEnvelopeDepth: { value: _limitOption('handleRpc: maxEnvelopeDepth', depth, _LEVELS) } });
+function _checkEnvelopeDepth(depth) {
+	if (typeof depth !== 'number' && depth && Number.isNaN(Number(depth))) _limitOption('handleRpc: maxEnvelopeDepth', depth, _LEVELS);
 }
 
 /**
@@ -1041,7 +1040,7 @@ function _rpcOptions(options) {
  * @returns {boolean} true if the message was an RPC request
  */
 export function handleRpc(ws, data, platform, options) {
-	if (options) options = _rpcOptions(options);
+	if (options) _checkEnvelopeDepth(options.maxEnvelopeDepth);
 	// An app's own message hook may route frames here without realtime's
 	// `init`, `open` or `message` hook; arm wire-subscribe authorization until
 	// the platform or socket has a confirmed answer, and close with 1011 when
