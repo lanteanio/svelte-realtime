@@ -35,8 +35,12 @@ const _LAST_TRY_MARGIN_MS = 5000;
 /** Connections so far. A drain that is still running at the next one does not start another. */
 let _reconnects = 0;
 
-/** A queued call set aside until its `retryAt`, or for the next connection. */
-const _waiting = (entry, at) => (entry.retryAt !== undefined && entry.retryAt > at) || entry.refusedOn === _reconnects;
+/**
+ * A queued call set aside until its `retryAt`, or, refused for a guest, until
+ * the app resumes the page. A reconnect that happens by itself does not count:
+ * somebody else can have signed in on the device meanwhile.
+ */
+const _waiting = (entry, at) => (entry.retryAt !== undefined && entry.retryAt > at) || entry.refusedOn === clientState.resumed;
 
 /**
  * Whether a queued call is past its retention at `at`.
@@ -398,7 +402,7 @@ async function _drainOfflineQueue() {
 		 * @type {Map<OfflineEntry, { path: string, args: any[] }>}
 		 */
 		const overrides = new Map();
-		/** Functions that refused a call again that waited for this connection. */
+		/** Functions that refused a call again after the app resumed the page. */
 		const signedOut = new Set();
 
 		/** @param {OfflineEntry} entry @param {any} result */
@@ -422,7 +426,7 @@ async function _drainOfflineQueue() {
 		/**
 		 * Set a call aside: reported like a failure and counted as a hole in the
 		 * upload order, but kept with its stored copy and pending caller. Without
-		 * `retryAt` it waits for the next connection.
+		 * `retryAt` it waits until the app resumes the page.
 		 * @param {OfflineEntry} entry @param {any} err @param {number} [retryAt]
 		 */
 		function defer(entry, err, retryAt) {
@@ -472,9 +476,9 @@ async function _drainOfflineQueue() {
 					cut = true;
 					return;
 				}
-				const connection = _reconnects;
+				const resumed = clientState.resumed;
 				if (entry.refusedOn !== undefined && signedOut.has(path)) {
-					entry.refusedOn = connection;
+					entry.refusedOn = resumed;
 					setAside(entry);
 					return;
 				}
@@ -497,7 +501,7 @@ async function _drainOfflineQueue() {
 					// go out as the next user.
 					if (err?.code === 'UNAUTHENTICATED' && offlineOpts?.persistKey !== undefined) {
 						if (entry.refusedOn !== undefined) signedOut.add(path);
-						entry.refusedOn = connection;
+						entry.refusedOn = resumed;
 						defer(entry, err);
 						return;
 					}
@@ -855,7 +859,7 @@ async function _drainOfflineQueue() {
 		floorAt = _floorOf(scope);
 		let wakeAt = Infinity, urgentAt = Infinity, waitsForFloor = false;
 		for (const entry of _offlineQueue) {
-			if (!eligible(entry) || entry.refusedOn === _reconnects) continue;
+			if (!eligible(entry) || entry.refusedOn === clientState.resumed) continue;
 			if (entry.retryAt !== undefined && _urgent(entry, entry.retryAt, floorAt, maxAge)) urgentAt = Math.min(urgentAt, entry.retryAt);
 			else if (entry.retryAt !== undefined && entry.retryAt > at) wakeAt = Math.min(wakeAt, entry.retryAt);
 			else waitsForFloor = true;

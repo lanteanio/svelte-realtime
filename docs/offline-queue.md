@@ -41,7 +41,7 @@ A call made while disconnected returns a promise. It resolves when the call is r
 | A call is older than `maxAge` at replay | It rejects with `STALE`. |
 | `beforeReplay` returns a falsy value | It rejects with `STALE`. |
 | `beforeReplay` throws or returns a promise | It rejects with `STALE` and development builds warn once per replay. The filter must answer synchronously. A thrown error is the rejection's `cause`. |
-| The server refuses it with `UNAUTHENTICATED` and the queue has a `persistKey` | It [waits for the next connection](#when-the-session-has-ended). `onReplayError` is called. |
+| The server refuses it with `UNAUTHENTICATED` and the queue has a `persistKey` | It [waits for the sign-in](#when-the-session-has-ended). `onReplayError` is called. |
 | The server refuses it for another reason | It rejects with that error and `onReplayError` is called. [A busy server](#retrying-a-busy-server) is the exception. |
 | The connection [closed for good](error-handling.md#connection-closed-for-good) | The promise rejects. `onReplayError` is not called. |
 
@@ -153,13 +153,13 @@ configure({
 });
 ```
 
-The edits go out on the next connection:
+The page cannot see who is signed in, and somebody else can sign in on the same device in another tab. So a reconnect that happens by itself never sends these edits, also not when the same person is back. It takes one of these steps:
 
-- With `persist`, a page load after the sign-in sends them.
-- On an open page, call `simulateOffline()` and `resumeOnline()` after the sign-in. If somebody else signed in, call `configure()` with their `persistKey` between the two. The edits then stay stored under the first key. Renewing the connection before that sends them as the new user.
+- With `persist`, a page load after the sign-in sends them. Another tab with the same key that loads then does it too, and the callers of the first tab get their answers.
+- On an open page, call `simulateOffline()` and `resumeOnline()` after the sign-in. If somebody else signed in, call `configure()` with their `persistKey` between the two. The edits then stay stored under the first key. Without that, `resumeOnline()` sends them as the new user.
 - `close()` and `connect()` do not help. They keep stored edits back until the next page load and reject the ones in memory.
 
-A guest who reconnects costs one call per function, or up to ten with `replay: 'concurrent'`. Retention, `maxAge`, `beforeReplay` and `clearOffline()` still end the wait.
+If the page is still a guest after one of these steps, `resumeOnline()` costs one call per function, or up to ten with `replay: 'concurrent'`, and a page load costs one per edit. Retention, `maxAge`, `beforeReplay` and `clearOffline()` still end the wait.
 
 Without a `persistKey` nothing says whose edit it is, so it rejects. `FORBIDDEN` rejects as well. A guard that throws a plain error answers it to a guest who has an ID, so let it throw `new LiveError('UNAUTHENTICATED')` for guests.
 

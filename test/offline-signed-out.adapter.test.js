@@ -5,7 +5,7 @@ import { createTestServer } from 'svelte-adapter-uws/testing';
 import { live, LiveError, realtime, __register, _prepareHmr, _resetLifecycle } from '../src/server.js';
 
 const poll = (read, timeout = 5000) => expect.poll(read, { timeout, interval: 5 });
-let server, account, saved, asked, dropAfter, socket, pages;
+let server, account, saved, asked, dropAfter, socket, sockets, pages;
 
 function register(name, allow = (user) => !!user?.id, code = 'UNAUTHENTICATED') {
 	__register('edits/' + name, live.public(live((ctx, value) => {
@@ -22,12 +22,14 @@ beforeEach(async () => {
 	saved = [];
 	asked = [];
 	pages = [];
+	sockets = new Set();
 	dropAfter = 0;
 	account = 'ann';
 	const rt = realtime();
 	server = await createTestServer({ handler: {
 		...rt, upgrade: () => account ? { id: account } : {},
-		open(ws, ctx) { socket = ws; return rt.open?.(ws, ctx); }
+		open(ws, ctx) { socket = ws; sockets.add(ws); return rt.open?.(ws, ctx); },
+		close(ws, ctx) { sockets.delete(ws); return rt.close?.(ws, ctx); }
 	} });
 	register('save');
 	register('title');
@@ -38,6 +40,14 @@ afterEach(async () => {
 	await server?.close();
 	_prepareHmr();
 });
+
+/** Every page loses its connection and comes back by itself. */
+async function dropAll(code) {
+	const before = [...sockets];
+	for (const ws of before) ws.end(code, 'gone');
+	await poll(() => sockets.size === before.length && before.every((ws) => !sockets.has(ws))).toBe(true);
+	await new Promise((r) => setTimeout(r, 100));
+}
 
 /** A tab of its own: the client modules are loaded anew. */
 async function page(offline) {
@@ -177,6 +187,67 @@ describe('an edit that a guest connection is refused for', () => {
 		await new Promise((r) => setTimeout(r, 50));
 		expect(saved).toEqual([]);
 		expect([...await persist.getAll('q:ann:')]).toHaveLength(1);
+	});
+});
+
+describe('a page that reconnects by itself', () => {
+	/** The page of ann, a guest now, with one edit that waits. */
+	async function leftBehind(offline) {
+		const tab = await page({ persistKey: 'ann', ...offline });
+		await tab.leave();
+		const call = tab.save('a');
+		await tab.back(null);
+		await poll(() => tab.errors).toEqual(['a UNAUTHENTICATED']);
+		return { tab, call };
+	}
+
+	it.each([1001, 1012])('never sends the edit as somebody else who signed in on the device (%i)', async (code) => {
+		const { tab } = await leftBehind();
+		account = 'bob';
+		const other = await page({ persistKey: 'bob' });
+		await other.save('mine');
+		for (let i = 0; i < 3; i++) await dropAll(code);
+		expect(saved).toEqual(['bob:mine']);
+		expect(asked).toEqual(['a', 'mine']);
+		expect(tab.waiting).toBe(1);
+	});
+
+	it('keeps waiting for ann as well, and sends the edit once the app resumes the page', async () => {
+		const { tab, call } = await leftBehind();
+		account = 'ann';
+		await dropAll(1012);
+		expect(saved).toEqual([]);
+		await tab.leave();
+		await tab.back('ann');
+		expect(await call).toBe('saved a');
+		expect(saved).toEqual(['ann:a']);
+	});
+
+	it('answers the waiting page when ann loads another one', async () => {
+		const { createMemoryStore } = await import('../src/client.js');
+		const persist = createMemoryStore();
+		const { tab } = await leftBehind({ persist });
+		account = 'bob';
+		await page({ persist, persistKey: 'bob' });
+		await dropAll(1012);
+		expect(saved).toEqual([]);
+		account = 'ann';
+		await page({ persist, persistKey: 'ann' });
+		await poll(() => saved).toEqual(['ann:a']);
+		await dropAll(1012);
+		await tab.leave();
+		await tab.back('ann');
+		await new Promise((r) => setTimeout(r, 50));
+		expect(saved.filter((entry) => entry !== 'ann:a')).toEqual([]);
+	});
+
+	it('sends the edit after the resume also when that connection drops before the answer', async () => {
+		const { tab, call } = await leftBehind();
+		dropAfter = 1;
+		await tab.leave();
+		await tab.back('ann');
+		expect(await call).toBe('saved a');
+		expect(new Set(saved)).toEqual(new Set(['ann:a']));
 	});
 });
 

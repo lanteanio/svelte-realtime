@@ -296,7 +296,7 @@ export const CODE_GUIDANCE = Object.freeze({
 	UNAUTHENTICATED: Object.freeze({
 		cause: 'A guard (`{ authenticated: true }` or a guard that throws a plain error) rejects a connection without an authenticated identity, a document or smooth topic subscribe is denied as unauthenticated, or `maskNotFound` masks an unknown path.',
 		consequence: 'The call or subscribe is refused before application code. The caller receives an UNAUTHENTICATED RpcError or LiveError, and streams enter their error state.',
-		automaticRecovery: 'None, except for the offline queue: with a `persistKey`, a queued call waits for the next connection. Other calls are not retried after sign-in.',
+		automaticRecovery: 'None, except for the offline queue: with a `persistKey`, a queued call waits until the page loads again or `resumeOnline()` follows `simulateOffline()`. Other calls are not retried after sign-in.',
 		nextAction: 'Sign the user in and reconnect so the connection carries an identity with `id`, `user_id` or `userId`. Check the guard and the auth wiring in the upgrade hook.'
 	}),
 	UNAVAILABLE: Object.freeze({

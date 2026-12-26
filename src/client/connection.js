@@ -600,6 +600,7 @@ export function simulateOffline() {
  */
 export function resumeOnline() {
 	_conn();
+	if (_offlinePaused) clientState.resumed++;
 	_offlinePaused = false;
 	_bound.resumeOnline?.();
 }
