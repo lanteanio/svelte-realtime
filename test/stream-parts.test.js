@@ -1,0 +1,196 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import svelteRealtime from '../src/vite.js';
+import { _generateClientStubs } from '../src/vite/codegen-client.js';
+import { _declaredStreams, _namedStreamParts, _streamPartsHelper } from '../src/vite/stream-parts.js';
+
+describe('names that bring a part of the stream client into a page', () => {
+	it.each([
+		['todos.mutate(call, change)', ['edits']],
+		['todos?.optimistic("created", row)', ['edits']],
+		['const { mutate } = todos;', ['edits']],
+		['todos["mutate"](call, change)', ['edits']],
+		['send.createOptimistic(todos, [1], change)', ['edits']],
+		['const methods = "loadMore,undo".split(",");', ['paging', 'undo']],
+		['todos\n\t.when(visible)', ['when']],
+		['const { /* only while shown */ when } = todos;', ['when']],
+		['this will not parse ((( mutate', ['edits']]
+	])('finds the method in %j', (code, parts) => {
+		expect(_namedStreamParts(code)).toEqual(parts);
+	});
+
+	it.each([
+		'// mutate() is not used here\nshow();',
+		'/* undo, redo */ show();',
+		'show("Tell me when you are ready");',
+		'todos.mutated();',
+		'import * as $ from "svelte/internal/client";\n$.mutate(items, $.get(items).length = 0);'
+	])('finds none in %j', (code) => {
+		expect(_namedStreamParts(code)).toEqual([]);
+	});
+
+	it('still sees a stream method next to the $.mutate() of Svelte', () => {
+		expect(_namedStreamParts('import * as $ from "svelte/internal/client";\n$.mutate(a, 1); todos.mutate(call, change);')).toEqual(['edits']);
+	});
+});
+
+describe('the helper in a browser build', () => {
+	const browser = { environment: { config: { consumer: 'client' } } };
+	const server = { environment: { config: { consumer: 'server' } } };
+	const started = () => {
+		const helper = _streamPartsHelper();
+		helper.plugin.buildStart.call(browser);
+		return helper;
+	};
+
+	it('adds an import to the module that names a method and to no other', () => {
+		const { plugin } = started();
+		const named = 'export const add = (todos) => todos.mutate(call, change); // last line';
+		expect(plugin.transform.call(browser, named, '/app/src/add.js')).toEqual({ code: named + '\nimport "virtual:svelte-realtime/stream-edits";', map: null });
+		expect(plugin.transform.call(browser, 'export const add = (todos) => todos.current;', '/app/src/read.js')).toBeNull();
+		expect(plugin.transform.call(browser, named, '/app/node_modules/helper/index.js')).not.toBeNull();
+	});
+
+	it('requires the part in a CommonJS module', () => {
+		const code = 'exports.add = function (todos) { return todos.mutate(call, change); };';
+		expect(started().plugin.transform.call(browser, code, '/app/node_modules/old/index.js').code).toBe(code + '\n;require("virtual:svelte-realtime/stream-edits");');
+	});
+
+	it('leaves Svelte, SvelteKit, this package, styles and the server build alone', () => {
+		const { plugin } = started();
+		const code = 'export function mutate() {}';
+		for (const id of ['/app/node_modules/svelte/src/internal/client/runtime.js', 'C:\\app\\node_modules\\@sveltejs\\kit\\src\\runtime\\client.js', '/app/node_modules/svelte-realtime/src/client/rpc.js', '/app/src/a.css']) {
+			expect(plugin.transform.call(browser, code, id)).toBeNull();
+		}
+		expect(plugin.transform.call(server, code, '/app/src/a.js')).toBeNull();
+	});
+
+	it('registers a part straight from its own file, next to the client the app resolves', async () => {
+		const { plugin } = started();
+		const id = plugin.resolveId('virtual:svelte-realtime/stream-edits');
+		const load = (/** @type {any} */ client) => plugin.load.call({ resolve: async () => client }, id);
+		expect(await load({ id: '/app/node_modules/svelte-realtime/src/client.js' })).toEqual({ code: 'import { __addEdits } from "/app/node_modules/svelte-realtime/src/client/stream-edits.js";\n__addEdits();', moduleSideEffects: true });
+		// An app that puts something else in the place of the client gets the part from there.
+		for (const other of [null, { id: '/app/src/my-client.ts' }]) expect((await load(other)).code).toContain('from "svelte-realtime/client"');
+		expect(plugin.resolveId('./stream-edits.js')).toBeNull();
+	});
+
+	it('leaves a library alone, whose streams are used by code outside its build', () => {
+		const helper = started();
+		expect(helper.active(browser)).toBe(true);
+		helper.library = true;
+		expect(helper.active(browser)).toBe(false);
+		expect(helper.plugin.transform.call(browser, 'todos.mutate();', '/app/src/add.js')).toBeNull();
+	});
+
+	it('counts as present only in the build it was started in', () => {
+		const helper = _streamPartsHelper();
+		expect(helper.active(browser)).toBe(false);
+		helper.plugin.buildStart.call(server);
+		expect(helper.active(server)).toBe(false);
+		helper.plugin.buildStart.call(browser);
+		expect(helper.active(browser)).toBe(true);
+	});
+
+	it('is handed to the bundler for builds only, under the key the app uses', () => {
+		const find = (config) => (config?.build?.rollupOptions ?? config?.build?.rolldownOptions)?.plugins?.[0]?.name;
+		const config = (user, command, context = {}) => svelteRealtime().config.call(context, user, { command });
+		expect(find(config({}, 'build'))).toBe('svelte-realtime:stream-parts');
+		expect(config({}, 'serve')).toBeUndefined();
+		expect(Object.keys(config({ build: { rollupOptions: {} } }, 'build', { meta: { rolldownVersion: '1' } }).build)).toEqual(['rollupOptions']);
+		expect(Object.keys(config({ build: { rolldownOptions: {} } }, 'build', { meta: { rolldownVersion: '1' } }).build)).toEqual(['rolldownOptions']);
+	});
+});
+
+describe('what a live file declares about a stream', () => {
+	it.each([
+		["live.stream('a', load)", 'crud'],
+		["live.stream('a', load, { merge: 'latest', max: 5 })", 'latest'],
+		["live.stream((ctx, id) => 'a:' + id, load, { 'merge': 'set' as const })", 'set'],
+		["live.channel('a')", 'set'],
+		["live.channel('a', { merge: 'cursor' })", 'cursor'],
+		["live.derived(['a'], count)", 'set'],
+		["live.room({ topic: (ctx, id) => 'a:' + id, init: load, presence: who })", 'crud'],
+		["live.stream('a', load, { replay: false })", 'crud'],
+		["live.stream('a', load, { replay: true })", 'crud', true],
+		["live.stream('a', load, { replay })", 'crud', true],
+		["live.stream('a', load, { merge: 'set', delta: { fromSeq } })", 'set', true],
+		["live.aggregate('a', reducers, { topic: 'b', replay: { size: 5 } })", 'set', true]
+	])('reads %s', (call, merge, replay = false) => {
+		expect(_declaredStreams(`export const rows = ${call};`).get('rows')).toEqual({ merge, replay });
+	});
+
+	it.each([
+		"live.stream('a', load, options)",
+		"live.stream('a', load, { ...shared })",
+		"live.stream('a', load, { [name]: 'set' })",
+		"live.stream('a', load, { merge })",
+		"live.stream('a', load, { merge: fast ? 'set' : 'crud' })",
+		'live.stream(...parts)',
+		"live.derived(['a'], count, withMerge())",
+		"other.stream('a', load)"
+	])('does not guess for %s', (call) => {
+		expect(_declaredStreams(`export const rows = ${call};`).has('rows')).toBe(false);
+	});
+
+	it('hands each generated stream its own kind, and all kinds where it cannot tell', () => {
+		const folder = mkdtempSync(join(tmpdir(), 'realtime-merge-kinds-'));
+		try {
+			const file = join(folder, 'orders.js');
+			writeFileSync(file, `// realtime-allow-public
+export const create = live.public(() => 1);
+export const orders = live.stream('orders', load);
+export const total = live.stream((ctx, id) => 'total:' + id, load, { merge: 'set' });
+export const shared = live.stream('shared', load, options);
+export const board = live.room({ topic: (ctx, id) => 'board:' + id, init: load, presence: who, cursors: true });
+export const log = live.stream('log', load, { merge: 'latest', replay: true });
+export const maintenance = live.flag('maintenance', false);`);
+			const code = _generateClientStubs(file, 'orders', 'src/live', undefined, undefined, true);
+			expect(code).toContain('export const orders = __stream("orders/orders", {"merge":"crud","key":"id"}, false, { crud: __mergeCrud });');
+			expect(code).toContain('export const total = __stream("orders/total", {"merge":"set"}, true, { set: __mergeSet });');
+			expect(code).toContain('export const shared = __stream("orders/shared", {"merge":"crud","key":"id"}, false, __allMerges);');
+			expect(code).toContain('presence: /* @__PURE__ */ __stream("orders/board/__presence", {"merge":"presence"}, true, { presence: __mergePresence }),');
+			expect(code).toContain('cursors: /* @__PURE__ */ __stream("orders/board/__cursors", {"merge":"cursor"}, true, { cursor: __mergeCursor }),');
+			expect(code).toContain('export const log = __stream("orders/log", {"merge":"latest","replay":true}, false, { latest: __mergeLatest, replay: __replay });');
+			expect(code).toContain('export const maintenance = __stream("orders/maintenance", {"merge":"set"}, false, { set: __mergeSet, replay: __replay });');
+			const names = /^import \{ ([^}]*) \} from 'svelte-realtime\/client';$/m.exec(code)[1].split(', ').sort();
+			expect(names).toEqual(['__allMerges', '__mergeCrud', '__mergeCursor', '__mergeLatest', '__mergePresence', '__mergeSet', '__pageStream as __stream', '__replay', '__rpc']);
+			expect(_generateClientStubs(file, 'orders', 'src/live')).toContain('export const orders = __stream("orders/orders", {"merge":"crud","key":"id"});');
+		} finally {
+			rmSync(folder, { recursive: true, force: true });
+		}
+	});
+});
+
+describe('a stream without its parts', () => {
+	beforeEach(() => vi.resetModules());
+	afterEach(() => vi.resetModules());
+
+	it.each([
+		['mutate', '__addEdits'], ['optimistic', '__addEdits'], ['createOptimistic', '__addEdits'], ['loadMore', '__addPaging'],
+		['enableHistory', '__addUndo'], ['undo', '__addUndo'], ['redo', '__addUndo'], ['pauseHistory', '__addUndo'], ['resumeHistory', '__addUndo'], ['hydrate', '__addHydrate'], ['when', '__addWhen']
+	])('says why %s() cannot work, and has it once the part is there', async (method, add) => {
+		const client = await import('../src/client.js');
+		const rows = client.__pageStream('a/rows', { merge: 'crud', key: 'id' }, false, { crud: client.__mergeCrud });
+		expect(() => rows[method]()).toThrow('[svelte-realtime] .' + method + '() is missing from this build, because no module of the app names it.');
+		expect([rows.canUndo, rows.canRedo, rows.hasMore, rows.cursor]).toEqual([false, false, false, null]);
+		client[add]();
+		let message = '';
+		try { await rows[method](true); } catch (error) { message = error.message; }
+		expect(message).not.toContain('missing from this build');
+	});
+
+	it('are all in the stream of a direct import', async () => {
+		const { __stream } = await import('../src/client.js');
+		const rows = __stream('a/rows', { merge: 'crud', key: 'id' });
+		rows.enableHistory();
+		rows.optimistic('created', { id: 1 });
+		rows.optimistic('created', { id: 2 });
+		rows.undo();
+		expect(rows.current).toEqual([{ id: 1 }]);
+		expect(await rows.loadMore()).toBe(false);
+		expect(rows.when(false).current).toBeUndefined();
+	});
+});

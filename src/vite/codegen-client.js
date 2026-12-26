@@ -2,6 +2,7 @@
 import { _readCached } from './source-cache.js';
 import { _isDynamicExport } from './extract-types.js';
 import { _liveSource, _extractFunctionTimeout, _extractStreamOptions, _extractChannelOptions, _extractAggregateWindows, _extractRoomInfo, _extractMultiplayerInfo } from './extract-options.js';
+import { _declaredStreams, MERGE_KINDS } from './stream-parts.js';
 import { _warnUnsafeExports } from './scanner.js';
 import { _exportsName } from './hooks-exports.js';
 import { RPC_EXPORT_PATTERNS, STREAM_EXPORT_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, PUBLIC_COMMENT_RE } from './patterns.js';
@@ -24,9 +25,11 @@ export const _NOOP_RPC = `function $noopRpc() {
  * @param {string} dir
  * @param {number} [reconcileIntervalMs]
  * @param {Set<string>} [reported] - exports whose missing stub is already explained
+ * @param {boolean} [lean] - use the stream client without the parts that a build
+ *   adds by name, with only the merge kind each stream declares
  * @returns {string}
  */
-export function _generateClientStubs(filePath, modulePath, dir, reconcileIntervalMs, reported) {
+export function _generateClientStubs(filePath, modulePath, dir, reconcileIntervalMs, reported, lean = false) {
 	// Declarations are found in `scan` and read from `source` (see _liveSource).
 	const { scan, text: source, publicMarked, hasDefault } = _liveSource(_readCached(filePath), `${dir}/${modulePath}`);
 
@@ -47,6 +50,24 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 	// JSON.stringify closes that path-injection break-out.
 	/** @param {string} name */
 	const safeModulePath = (name) => JSON.stringify(modulePath + '/' + name);
+	const declared = lean ? _declaredStreams(source) : null;
+	const streamImport = lean ? '__pageStream as __stream' : '__stream';
+	/**
+	 * A stream of the module.
+	 * @param {string} path @param {any} options @param {boolean} dynamic
+	 * @param {{ merge: string, replay: boolean }} [known] - missing when its options could not be read
+	 */
+	const stream = (path, options, dynamic, known) => {
+		imports.add(streamImport);
+		let kinds = '';
+		if (lean) {
+			const merge = known?.merge === options.merge ? MERGE_KINDS[/** @type {keyof typeof MERGE_KINDS} */ (options.merge)] : undefined;
+			imports.add(merge ?? '__allMerges');
+			if (merge && known?.replay) imports.add('__replay');
+			kinds = ', ' + (merge ? `{ ${options.merge}: ${merge}${known?.replay ? ', replay: __replay' : ''} }` : '__allMerges');
+		}
+		return `__stream(${JSON.stringify(path)}, ${JSON.stringify(options)}${dynamic ? ', true' : lean ? ', false' : ''}${kinds})`;
+	};
 	/** @param {string} name */
 	const timeoutArgument = (name) => {
 		const timeout = _extractFunctionTimeout(source, name);
@@ -81,17 +102,12 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 		const name = match[1];
 		if (!/^\w+$/.test(name)) continue;
 		exportedNames.add(name);
-		imports.add('__stream');
 		const streamOptions = { ..._extractStreamOptions(source, name) };
 		const timeout = _extractFunctionTimeout(source, name);
 		if (timeout !== undefined) streamOptions.timeout = timeout;
+		// A dynamic topic gives a function that passes its args.
 		const isDynamic = _isDynamicExport(source, name, 'live\\.stream');
-		if (isDynamic) {
-			// Dynamic topic: generate a function wrapper that passes args
-			lines.push(`export const ${name} = __stream(${safeModulePath(name)}, ${JSON.stringify(streamOptions)}, true);`);
-		} else {
-			lines.push(`export const ${name} = __stream(${safeModulePath(name)}, ${JSON.stringify(streamOptions)});`);
-		}
+		lines.push(`export const ${name} = ${stream(modulePath + '/' + name, streamOptions, isDynamic, declared?.get(name))};`);
 	}
 
 	// Detect live.channel() exports - treated as streams on the client
@@ -101,14 +117,9 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 		if (!/^\w+$/.test(name)) continue;
 		if (!exportedNames.has(name)) {
 			exportedNames.add(name);
-			imports.add('__stream');
 			const channelOpts = _extractChannelOptions(source, name);
 			const isDynamic = _isDynamicExport(source, name, 'live\\.channel');
-			if (isDynamic) {
-				lines.push(`export const ${name} = __stream(${safeModulePath(name)}, ${JSON.stringify(channelOpts)}, true);`);
-			} else {
-				lines.push(`export const ${name} = __stream(${safeModulePath(name)}, ${JSON.stringify(channelOpts)});`);
-			}
+			lines.push(`export const ${name} = ${stream(modulePath + '/' + name, channelOpts, isDynamic, declared?.get(name))};`);
 		}
 	}
 
@@ -143,13 +154,8 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 		if (!/^\w+$/.test(name)) continue;
 		if (!exportedNames.has(name)) {
 			exportedNames.add(name);
-			imports.add('__stream');
 			const isDynamic = _isDynamicExport(source, name, 'live\\.derived');
-			if (isDynamic) {
-				lines.push(`export const ${name} = __stream(${safeModulePath(name)}, ${JSON.stringify({ merge: 'set' })}, true);`);
-			} else {
-				lines.push(`export const ${name} = __stream(${safeModulePath(name)}, ${JSON.stringify({ merge: 'set' })});`);
-			}
+			lines.push(`export const ${name} = ${stream(modulePath + '/' + name, { merge: 'set' }, isDynamic, declared?.get(name))};`);
 		}
 	}
 
@@ -267,7 +273,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 		if (!/^\w+$/.test(name)) continue;
 		if (!exportedNames.has(name)) {
 			exportedNames.add(name);
-			imports.add('__stream');
+			imports.add(streamImport);
 			imports.add('__rpc');
 			imports.add('status');
 			imports.add('__mpFields');
@@ -300,15 +306,15 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			// board.room(...) hosts the live surfaces; the members below add the
 			// data / presence / cursor streams and the send-path RPCs.
 			mpLines.push(`  ...__mpFields(),`);
-			mpLines.push(`  data: __stream(${JSON.stringify(modulePath + '/' + name + '/__data')}, ${JSON.stringify(mpInfo.dataOpts)}, true),`);
+			mpLines.push(`  data: ${stream(modulePath + '/' + name + '/__data', mpInfo.dataOpts, true, declared?.get(name))},`);
 			if (mpInfo.hasPresence) {
-				mpLines.push(`  presence: __stream(${JSON.stringify(modulePath + '/' + name + '/__presence')}, ${JSON.stringify({ merge: 'presence' })}, true),`);
+				mpLines.push(`  presence: ${stream(modulePath + '/' + name + '/__presence', { merge: 'presence' }, true, { merge: 'presence', replay: false })},`);
 			}
 			if (mpInfo.hasCursors) {
-				mpLines.push(`  cursors: __stream(${JSON.stringify(modulePath + '/' + name + '/__cursors')}, ${JSON.stringify({ merge: 'cursor' })}, true),`);
+				mpLines.push(`  cursors: ${stream(modulePath + '/' + name + '/__cursors', { merge: 'cursor' }, true, { merge: 'cursor', replay: false })},`);
 			}
 			if (mpInfo.hasOwner) {
-				mpLines.push(`  owner: __stream(${JSON.stringify(modulePath + '/' + name + '/__owner')}, ${JSON.stringify({ merge: 'set' })}, true),`);
+				mpLines.push(`  owner: ${stream(modulePath + '/' + name + '/__owner', { merge: 'set' }, true, { merge: 'set', replay: true })},`);
 			}
 			// The presence-field send path (typing / selections / locks) and the
 			// reactions stream are emitted only when the export declares a field
@@ -318,7 +324,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 				mpLines.push(`  _setField: __rpc(${JSON.stringify(modulePath + '/' + name + '/__presence/update')}),`);
 			}
 			if (mpInfo.reactions) {
-				mpLines.push(`  reactions: __stream(${JSON.stringify(modulePath + '/' + name + '/__reactions')}, ${JSON.stringify({ merge: 'latest' })}, true),`);
+				mpLines.push(`  reactions: ${stream(modulePath + '/' + name + '/__reactions', { merge: 'latest' }, true, { merge: 'latest', replay: false })},`);
 				mpLines.push(`  _emitReaction: __rpc(${JSON.stringify(modulePath + '/' + name + '/__reaction/emit')}),`);
 			}
 			mpLines.push(`  status: status,`);
@@ -450,7 +456,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 		if (!/^\w+$/.test(name)) continue;
 		if (!exportedNames.has(name)) {
 			exportedNames.add(name);
-			imports.add('__stream');
+			imports.add(streamImport);
 			imports.add('__rpc');
 			// Room generates a namespace object with data, presence, cursors, and actions
 			// Extract room config to determine which sub-streams exist
@@ -462,21 +468,21 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			}
 			const roomLines = [];
 			roomLines.push(`export const ${name} = {`);
-			roomLines.push(`  data: __stream(${JSON.stringify(modulePath + '/' + name + '/__data')}, ${JSON.stringify(roomInfo.dataOpts)}, true),`);
+			roomLines.push(`  data: ${stream(modulePath + '/' + name + '/__data', roomInfo.dataOpts, true, declared?.get(name))},`);
 			if (roomInfo.hasPresence) {
-				roomLines.push(`  presence: __stream(${JSON.stringify(modulePath + '/' + name + '/__presence')}, ${JSON.stringify({ merge: 'presence' })}, true),`);
+				roomLines.push(`  presence: ${stream(modulePath + '/' + name + '/__presence', { merge: 'presence' }, true, { merge: 'presence', replay: false })},`);
 			}
 			if (roomInfo.hasCursors) {
-				roomLines.push(`  cursors: __stream(${JSON.stringify(modulePath + '/' + name + '/__cursors')}, ${JSON.stringify({ merge: 'cursor' })}, true),`);
+				roomLines.push(`  cursors: ${stream(modulePath + '/' + name + '/__cursors', { merge: 'cursor' }, true, { merge: 'cursor', replay: false })},`);
 			}
 			if (roomInfo.hasOwner) {
-				roomLines.push(`  owner: __stream(${JSON.stringify(modulePath + '/' + name + '/__owner')}, ${JSON.stringify({ merge: 'set' })}, true),`);
+				roomLines.push(`  owner: ${stream(modulePath + '/' + name + '/__owner', { merge: 'set' }, true, { merge: 'set', replay: true })},`);
 			}
 			// Lobby-browser view (opt-in): a per-export enumeration stream of the
 			// active rooms, wrapped in the RoomsList rune. `game.rooms()` takes no
 			// args (it lists the whole export); `.list()` is the one-shot snapshot.
 			if (roomInfo.isEnumerable) {
-				roomLines.push(`  rooms: () => new RoomsList({ stream: __stream(${JSON.stringify(modulePath + '/' + name + '/__rooms')}, ${JSON.stringify({ merge: 'crud', key: 'topic' })}, true)(), list: __rpc(${JSON.stringify(modulePath + '/' + name + '/__roomsSync')}) }),`);
+				roomLines.push(`  rooms: () => new RoomsList({ stream: ${stream(modulePath + '/' + name + '/__rooms', { merge: 'crud', key: 'topic' }, true, { merge: 'crud', replay: false })}(), list: __rpc(${JSON.stringify(modulePath + '/' + name + '/__roomsSync')}) }),`);
 			}
 			// Actions are RPCs
 			for (const action of roomInfo.actions) {
@@ -494,7 +500,6 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 		if (!/^\w+$/.test(name)) continue;
 		if (!exportedNames.has(name)) {
 			exportedNames.add(name);
-			imports.add('__stream');
 			const windowKeys = _extractAggregateWindows(source, name);
 			if (windowKeys && windowKeys.length > 0) {
 				// Windowed: emit a namespace object with one __stream per
@@ -505,12 +510,12 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 				aggLines.push(`export const ${name} = {`);
 				for (const wn of windowKeys) {
 					const safeWn = JSON.stringify(wn);
-					aggLines.push(`  ${safeWn}: __stream(${JSON.stringify(modulePath + '/' + name + '/__window/' + wn)}, ${JSON.stringify({ merge: 'set' })}),`);
+					aggLines.push(`  ${safeWn}: ${stream(modulePath + '/' + name + '/__window/' + wn, { merge: 'set' }, false, declared?.get(name))},`);
 				}
 				aggLines.push(`};`);
 				lines.push(aggLines.join('\n'));
 			} else {
-				lines.push(`export const ${name} = __stream(${safeModulePath(name)}, ${JSON.stringify({ merge: 'set' })});`);
+				lines.push(`export const ${name} = ${stream(modulePath + '/' + name, { merge: 'set' }, false, declared?.get(name))};`);
 			}
 		}
 	}
@@ -522,8 +527,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 		if (!/^\w+$/.test(name)) continue;
 		if (!exportedNames.has(name)) {
 			exportedNames.add(name);
-			imports.add('__stream');
-			lines.push(`export const ${name} = __stream(${safeModulePath(name)}, ${JSON.stringify({ merge: 'set' })});`);
+			lines.push(`export const ${name} = ${stream(modulePath + '/' + name, { merge: 'set' }, false, { merge: 'set', replay: true })};`);
 		}
 	}
 
@@ -613,7 +617,11 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 	// strips it from the production bundle.
 	const hmrAccept = `if (import.meta.hot) import.meta.hot.accept();\n`;
 
-	return importLine + reexport + lines.join('\n') + '\n' + hmrAccept;
+	let body = lines.join('\n') + '\n';
+	// Vite 8 drops an unused object only when each call in it says it is pure,
+	// so the streams of a room would stay on pages that do not show the room.
+	if (lean) body = body.replace(/^(  \w+: )(?=__(?:rpc|stream)\()/gm, '$1/* @__PURE__ */ ');
+	return importLine + reexport + body + hmrAccept;
 }
 
 /**

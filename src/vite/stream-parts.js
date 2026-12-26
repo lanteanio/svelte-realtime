@@ -1,0 +1,175 @@
+// @ts-check
+import { parse } from '@babel/parser';
+import { fileURLToPath } from 'node:url';
+
+// Some methods of a stream need code that most pages never run. A build puts
+// that code on exactly the pages that can call the method: every browser
+// module that names one gets an import which adds the part to the stream
+// client before the module itself runs. Development and test runs keep the
+// whole client, and so does a build in which the helper below did not run.
+
+/** Names that need a part, as an app writes them on a stream. */
+const PARTS = {
+	edits: ['mutate', 'optimistic', 'createOptimistic'],
+	paging: ['loadMore'],
+	undo: ['enableHistory', 'undo', 'redo', 'pauseHistory', 'resumeHistory'],
+	hydrate: ['hydrate'],
+	when: ['when']
+};
+
+const PUBLIC_PREFIX = 'virtual:svelte-realtime/stream-';
+/** @type {Map<string, string>} */
+const PART_OF = new Map(Object.entries(PARTS).flatMap(([part, names]) => names.map((name) => /** @type {[string, string]} */ ([name, part]))));
+const NAMES = new RegExp('(?<![\\w$])(?:' + [...PART_OF.keys()].join('|') + ')(?![\\w$])', 'g');
+
+// These define the names or use them for something else, and never call them
+// on a stream of the app: the framework, the adapter and this package.
+const RUNTIME = /[\\/]node_modules[\\/](?:svelte|@sveltejs[\\/]kit|svelte-adapter-uws|svelte-realtime)[\\/]/;
+const OWN = fileURLToPath(new URL('..', import.meta.url)).replaceAll('\\', '/');
+
+/**
+ * The parts a browser module can need, judged by the names in its code. A name
+ * counts wherever it could lead to the method: as an identifier, a property or
+ * inside a string. Comments do not, and neither does the English word "when"
+ * inside a sentence.
+ * @param {string} code
+ * @returns {string[]}
+ */
+export function _namedStreamParts(code) {
+	const parts = new Set(Array.from(code.matchAll(NAMES), ([name]) => PART_OF.get(name)));
+	if (parts.size === 0) return [];
+	/** @type {any} */
+	let tokens;
+	// Code that Babel cannot read counts with every word in it.
+	try { ({ tokens } = parse(code, { sourceType: 'unambiguous', errorRecovery: true, tokens: true, plugins: ['jsx'] })); } catch { return /** @type {string[]} */ ([...parts]); }
+	parts.clear();
+	// A compiled component calls Svelte's own `$.mutate()`.
+	const compiled = /import \* as \$ from ['"]svelte\/internal\/client['"]/.test(code);
+	tokens.forEach((/** @type {any} */ token, /** @type {number} */ i) => {
+		if (typeof token.value !== 'string' || token.type === 'CommentBlock' || token.type === 'CommentLine') return;
+		if (compiled && token.value === 'mutate' && tokens[i - 2]?.value === '$') return;
+		for (const [name] of token.value.matchAll(NAMES)) if (name !== 'when' || token.value === name) parts.add(PART_OF.get(name));
+	});
+	return /** @type {string[]} */ ([...parts]);
+}
+
+/**
+ * Bring the parts into a module. A CommonJS file, which only a bundler that
+ * reads it natively still sees as one, cannot hold an import statement.
+ * @param {string} code
+ * @param {string[]} parts
+ */
+function withParts(code, parts) {
+	let script = false;
+	if (!/\b(?:import|export)\b/.test(code)) {
+		try { script = parse(code, { sourceType: 'unambiguous', errorRecovery: true }).program.sourceType === 'script'; } catch { /* the bundler reports it */ }
+	}
+	return code + parts.map((part) => script ? '\n;require("' + PUBLIC_PREFIX + part + '");' : '\nimport "' + PUBLIC_PREFIX + part + '";').join('');
+}
+
+/**
+ * The helper runs after Svelte has compiled the components, which the plugin
+ * itself does not: Vite places the bundler's own plugins there.
+ */
+export function _streamPartsHelper() {
+	/** Builds of a browser bundle the helper takes part in. @type {WeakSet<object>} */
+	const running = new WeakSet();
+	/** @param {any} context @param {{ ssr?: boolean } | undefined} [options] */
+	const browser = (context, options) => context?.environment ? context.environment.config?.consumer !== 'server' : options?.ssr !== true;
+	const state = {
+		/** @param {any} context */
+		active(context) { return !state.library && running.has(context?.environment ?? state); },
+		plugin: {
+			name: 'svelte-realtime:stream-parts',
+			/** @param {string} id */
+			resolveId(id) {
+				return id.startsWith(PUBLIC_PREFIX) ? '\0' + id : null;
+			},
+			/** @this {any} @param {string} id */
+			async load(id) {
+				if (!id.startsWith('\0' + PUBLIC_PREFIX)) return null;
+				const part = id.slice(PUBLIC_PREFIX.length + 1);
+				const add = '__add' + part[0].toUpperCase() + part.slice(1);
+				// Straight from its own file: what a CommonJS module requires is kept
+				// whole, and through the client that would be every part of it.
+				const client = (await this.resolve('svelte-realtime/client', id))?.id ?? '';
+				const file = /[\\/]client\.js$/.test(client) ? client.slice(0, -3) + '/stream-' + part + '.js' : 'svelte-realtime/client';
+				return { code: `import { ${add} } from ${JSON.stringify(file)};\n${add}();`, moduleSideEffects: true };
+			},
+			/** @this {any} */
+			buildStart() {
+				if (browser(this, { ssr: state.ssr })) running.add(this.environment ?? state);
+			},
+			/** @this {any} @param {string} code @param {string} id @param {{ ssr?: boolean }} [options] */
+			transform(code, id, options) {
+				if (!state.active(this) || !browser(this, options) || id.startsWith('\0' + PUBLIC_PREFIX)) return null;
+				if (/\.(?:css|s[ac]ss|less|styl(?:us)?|json)(?:\?|$)/.test(id)) return null;
+				const file = id.replaceAll('\\', '/');
+				if (RUNTIME.test(file) || file.startsWith(OWN)) return null;
+				const parts = _namedStreamParts(code);
+				// Added at the end, so every line keeps its place in the source map.
+				return parts.length > 0 ? { code: withParts(code, parts), map: null } : null;
+			}
+		},
+		/** Vite 5 has no environments: whether this is the server build. */
+		ssr: false,
+		library: false
+	};
+	return state;
+}
+
+/** The client export for each merge kind. */
+export const MERGE_KINDS = { crud: '__mergeCrud', latest: '__mergeLatest', set: '__mergeSet', presence: '__mergePresence', cursor: '__mergeCursor' };
+
+/** Where each kind of declaration takes its options, and its merge kind without them. */
+const DECLARATIONS = new Map([['stream', { options: 2, merge: 'crud' }], ['channel', { options: 1, merge: 'set' }], ['derived', { options: 2, merge: 'set' }], ['aggregate', { options: 2, merge: 'set' }],
+	['room', { options: 0, merge: 'crud' }], ['multiplayer', { options: 0, merge: 'crud' }]]);
+const TRANSPARENT = new Set(['ParenthesizedExpression', 'TSAsExpression', 'TSSatisfiesExpression', 'TSNonNullExpression']);
+
+/** @param {any} node */
+const plain = (node) => {
+	while (node && TRANSPARENT.has(node.type)) node = node.expression;
+	return node;
+};
+
+/**
+ * What the options of every exported stream say about the code it needs: its
+ * merge kind, and whether its events can be numbered (`replay`, `delta`). Only
+ * options written in the call itself count, without a spread or a computed
+ * name, and `merge` as a string or not at all. A stream whose options come
+ * from a variable, a call or a wrapper is left out and gets everything.
+ * @param {string} source - a live file, wrappers around its streams removed
+ * @returns {Map<string, { merge: string, replay: boolean }>}
+ */
+export function _declaredStreams(source) {
+	const streams = new Map();
+	/** @type {any[]} */
+	let body;
+	try { body = parse(source, { sourceType: 'module', plugins: ['typescript', 'decorators-legacy'] }).program.body; } catch { return streams; }
+	for (const { type, declaration } of body) {
+		if (type !== 'ExportNamedDeclaration' || declaration?.type !== 'VariableDeclaration' || declaration.kind !== 'const') continue;
+		for (const { id, init } of declaration.declarations) {
+			const call = plain(init);
+			if (id.type !== 'Identifier' || call?.type !== 'CallExpression' || call.callee.type !== 'MemberExpression' || call.callee.computed || call.callee.object.name !== 'live') continue;
+			const kind = DECLARATIONS.get(call.callee.property.name);
+			if (!kind || call.arguments.some((/** @type {any} */ argument) => argument.type === 'SpreadElement')) continue;
+			const options = plain(call.arguments[kind.options]);
+			let { merge } = kind;
+			let replay = false;
+			if (options) {
+				if (options.type !== 'ObjectExpression' || options.properties.some((/** @type {any} */ member) => member.type === 'SpreadElement' || member.computed)) continue;
+				/** @param {string} name */
+				const written = (name) => options.properties.findLast((/** @type {any} */ member) => (member.key.name ?? member.key.value) === name);
+				const value = written('merge');
+				if (value) {
+					if (plain(value.value)?.type !== 'StringLiteral') continue;
+					merge = plain(value.value).value;
+				}
+				const buffer = plain(written('replay')?.value);
+				replay = !!written('delta') || (!!written('replay') && !(buffer?.type === 'BooleanLiteral' && buffer.value === false));
+			}
+			streams.set(id.name, { merge, replay });
+		}
+	}
+	return streams;
+}

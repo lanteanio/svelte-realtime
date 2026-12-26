@@ -13,6 +13,7 @@ import { _holdInit } from './hooks-exports.js';
 import { _moduleExports, _liveSource } from './extract-options.js';
 import { _generateServerCalls, _serverVariant, KIT_SERVER, SERVER_VARIANTS } from './codegen-server-calls.js';
 import { _generateClientStubs, _separateCalls } from './codegen-client.js';
+import { _streamPartsHelper } from './stream-parts.js';
 import { _reportUnreadExports } from './unread-exports.js';
 import { _guardStoreCalls } from './store-calls.js';
 import { _routeNames } from './route-names.js';
@@ -106,6 +107,7 @@ export default function svelteRealtime(options) {
 	let topics;
 	let watchingTopics = false;
 	const enqueueRegistry = _createRegistryQueue();
+	const streamParts = _streamPartsHelper();
 	// How long the first requests of a dev server wait for the live handlers.
 	const STARTUP_HOLD_MS = 10000;
 	/**
@@ -363,6 +365,9 @@ export default function svelteRealtime(options) {
 			}
 			liveDir = resolve(root, dir);
 			isSsr = !!config.build?.ssr;
+			streamParts.ssr = isSsr;
+			// Who uses the streams a library exports is not part of its build.
+			streamParts.library = !!config.build?.lib;
 			isDev = config.command === 'serve';
 			isBuild = config.command === 'build';
 			testing = _isVitest(config.plugins);
@@ -590,7 +595,8 @@ export default function svelteRealtime(options) {
 					return parts ? { code: from === 'calls' ? parts.calls : parts.rest, moduleSideEffects: false } : code;
 				};
 				// Code gen cache: avoid re-parsing when source content hasn't changed
-				const cacheKey = (ssr ? 'ssr:' + from + ':' : 'client:') + filePath;
+				const lean = !ssr && streamParts.active(this);
+				const cacheKey = (ssr ? 'ssr:' + from + ':' : lean ? 'lean:' : 'client:') + filePath;
 				const source = _readCached(filePath);
 				const cached = _codeCache.get(cacheKey);
 				if (cached && cached.content === source && (ssr || cached.reconcileIntervalMs === reconcileIntervalMs)) {
@@ -626,7 +632,7 @@ export default function svelteRealtime(options) {
 				}
 				/** @param {Set<string>} [reported] */
 				const generate = (reported) => {
-					const code = _generateClientStubs(filePath, modulePath, dir, reconcileIntervalMs, reported);
+					const code = _generateClientStubs(filePath, modulePath, dir, reconcileIntervalMs, reported, lean);
 					const runeError = _runeSubpathError(code, modulePath, svelteVersion);
 					if (runeError) {
 						this.error(runeError);
@@ -746,14 +752,19 @@ export default function svelteRealtime(options) {
 					// creating a separate module instance with its own registry Map.
 					if (!alternate) _externalizeRealtime(config.build.rollupOptions);
 				}
+				// The bundler's own plugins run after Svelte has compiled the components.
+				const named = 'rolldownOptions' in (config.build ?? {}) || (this?.meta?.rolldownVersion && !config.build?.rollupOptions) ? 'rolldownOptions' : 'rollupOptions';
+				const build = command === 'build' ? { build: { [named]: { plugins: [streamParts.plugin] } } } : undefined;
 				if (alternate) {
 					// Let Vite resolve both browser and server imports. Externalizing
 					// Realtime would leave Node to resolve the default provider.
 					return {
+						...build,
 						resolve: { alias: [{ find: /^svelte-adapter-uws(?=\/|$)/, replacement: alternate }] },
 						ssr: { noExternal: ['svelte-realtime'], optimizeDeps: { exclude: ['svelte-realtime'] } }
 					};
 				}
+				return build;
 			};
 			return plugins.some(p => p?.then) ? flattenPlugins(plugins).then(configure) : configure(plugins);
 		},
