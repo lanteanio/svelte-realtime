@@ -3,7 +3,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
-import { __register, _prepareHmr, live, LiveError, realtime } from '../src/server.js';
+import { __register, _prepareHmr, handleRpc, live, LiveError, realtime } from '../src/server.js';
 import { inFlightCount } from '../src/server/lifecycle.js';
 import { _refuseLater } from '../src/server/refused-answers.js';
 import { getRuntimeEnv, setRuntimeEnv } from '../src/shared/runtime.js';
@@ -151,6 +151,25 @@ describe('members of a batch', () => {
 		gate.resolve();
 		expect(await waiting).toEqual([-1, 20, 21]);
 		expect([turns, seen.length]).toEqual([1, 3]);
+	});
+
+	it('does not overtake a call that arrived before it, whenever its members end', async () => {
+		await start();
+		__register('answers/turns', live.public(live(async (_ctx, turns) => { for (let i = 0; i < turns; i++) await null; return turns; })));
+		await client.__rpc('answers/turns')(0);
+		const send = vi.spyOn(server.platform, 'send');
+		const answered = () => send.mock.calls.filter((c) => c[1] === '__rpc').flatMap((c) => c[3].batch?.map((a) => a.id) ?? [c[2]]);
+		const early = [];
+		// The call and the last member take equally long, the other members end before.
+		for (let last = 0; last < 12; last++) for (let first = 0; first <= last; first++) {
+			send.mockClear();
+			const frame = (data) => handleRpc(socket, new TextEncoder().encode(JSON.stringify(data)).buffer, server.platform);
+			frame({ rpc: 'answers/turns', id: 'alone', args: [last] });
+			frame({ batch: [{ rpc: 'answers/turns', id: 'last', args: [last] }, { rpc: 'answers/turns', id: 'first', args: [first] }] });
+			await poll(() => answered().length).toBe(3);
+			if (answered().indexOf('last') < answered().indexOf('alone')) early.push([first, last]);
+		}
+		expect(early).toEqual([]);
 	});
 
 	it('closes a shared frame far below the limit of the browser client', async () => {

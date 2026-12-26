@@ -1673,8 +1673,11 @@ async function _executeBatch(ws, msg, platform, options) {
 	// Members that end a few microtasks apart need no turn of the event loop.
 	const flushSoon = async () => {
 		for (let i = 0; i < 4 && left > 0; i++) await _settled;
-		if (left > 0) setImmediateTimer(flushScheduled);
-		else flushScheduled();
+		if (left > 0) return void setImmediateTimer(flushScheduled);
+		// The last member asked for the flush one turn after itself. Going first
+		// here would overtake a call which arrived before the batch.
+		await _settled;
+		flushScheduled();
 	};
 	/** @param {number} i @param {any} result */
 	const done = (i, result) => {
