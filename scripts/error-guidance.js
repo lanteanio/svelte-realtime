@@ -884,10 +884,10 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'For `connection` or `options`, check that `open` and `message` come from the same realtime configuration. Pass the fixed `createMessage(options)` as its `message` option for binary commands, or keep the generated view on JSON. Reconnect after a development hook reload. For `platform`, check the configured platform transform.'
 	}),
 	'publish.order.unrelayed': Object.freeze({
-		cause: 'With `CLUSTER_WORKERS` above 1, a stream with `merge: \'set\'`, or with `merge: \'crud\'` and no `rowVersion`, was declared. Events of two workers can reach a page in another order than they were published, and in these streams the last one stays. A bus does not change that.',
+		cause: 'With `CLUSTER_WORKERS` above 1, a stream with `merge: \'set\'`, or with `merge: \'crud\'` and no `rowVersion`, was declared. A `live.flag` is a `set` stream. Events of two workers can reach a page in another order than they were published, and in these streams the last one stays. A bus alone does not change that.',
 		consequence: 'If two workers change the same value at the same moment, some pages keep the older one until they load the stream again. Nothing is wrong while each value changes in one place at a time.',
 		automaticRecovery: 'None. Each worker reports this once, for the first such stream. The next event for the value or a reconnect puts the page right.',
-		nextAction: 'Set `rowVersion` to a number that only grows, and make a value a row of a `crud` stream with one entry. The guide on [several workers](clustering.md#two-workers-at-the-same-moment) shows it and says what to do about deletes. If only one worker changes each value, nothing is to be done.'
+		nextAction: 'Set `rowVersion` to a number that only grows, make a value a row of a `crud` stream with one entry, and publish each save as `created`. The guide on [several workers](clustering.md#two-workers-at-the-same-moment) shows it and says what to do about deletes. Nothing is to be done if only one worker changes each value, or if the stream is a flag and the workers have a bus and share a replay store.'
 	}),
 	'publish.sequence.unrelayed': Object.freeze({
 		cause: 'With `CLUSTER_WORKERS` above 1, an application published with `{ seq: number }` or `{ seq: true }`, or a replay store is set, and there is no `realtime({ bus })` or the workers do not share the store. Several workers publish at the same time, and the relay between them keeps no common order.',

@@ -998,7 +998,9 @@ export interface StreamOptions<
 	 * revision); a `created` or `updated` row whose version is not greater
 	 * than the held row's is dropped, and a `deleted` below it is ignored.
 	 * Versions compare as numbers or as strings; a row without a comparable
-	 * version applies. Without it, crud applies writes in arrival order, and
+	 * version applies. An `updated` for a row the page does not have is
+	 * ignored, so publish saves that can meet another server or worker as
+	 * `created`. Without it, crud applies writes in arrival order, and
 	 * `seq` cannot order them: it numbers delivery per subscriber.
 	 */
 	rowVersion?: string;
