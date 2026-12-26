@@ -202,24 +202,28 @@ it('refuses calls while init takes long, and answers them once it has ended', as
 
 it('lets no call pass whose wait ends in the moment in which init does', async () => {
 	vi.useFakeTimers();
-	const platform = mockPlatform(), load = members('members-moment');
-	const ran = vi.fn(async () => load.mock.calls.length);
-	__register('members-moment/ping', live.public(live(ran)));
-	__registerStreamPolicy(load, true, 'src/live/members.js');
+	const platform = mockPlatform();
+	let isLoaded = false;
+	__register('members-moment/ping', live.public(live(async () => isLoaded)));
+	__registerStreamPolicy(async () => { await new Promise((done) => setTimeout(done, 50)); isLoaded = true; }, true, 'src/live/members.js');
 	let finish;
 	const running = __holdForInit(async () => { setCronPlatform(platform); await new Promise((done) => { finish = done; }); })();
 	await vi.advanceTimersByTimeAsync(31_000);
-	for (let ticks = 0; ticks < 12; ticks++) handleRpc(mockWs(), toArrayBuffer({ rpc: 'members-moment/ping', id: 'tick-' + ticks, args: [] }), platform);
+	// One in every microtask, before and after the ones in which init ends.
+	const calls = (async () => {
+		for (let id = 0; id < 24; id++) {
+			handleRpc(mockWs(), toArrayBuffer({ rpc: 'members-moment/ping', id: 'call-' + id, args: [] }), platform);
+			await null;
+		}
+	})();
 	finish();
-	for (let ticks = 12; ticks < 24; ticks++) {
-		handleRpc(mockWs(), toArrayBuffer({ rpc: 'members-moment/ping', id: 'tick-' + ticks, args: [] }), platform);
-		await null;
-	}
+	await calls;
+	await vi.advanceTimersByTimeAsync(50);
 	await running;
 	await vi.advanceTimersByTimeAsync(0);
 	const answers = platform.sent.filter(({ topic }) => topic === '__rpc').map(({ data }) => data.ok ? data.data : data.code);
 	expect(answers).toHaveLength(24);
-	expect(new Set(answers)).toEqual(new Set(['OVERLOADED', 1]));
+	expect(new Set(answers)).toEqual(new Set(['OVERLOADED', true]));
 });
 
 it('goes on after 5 minutes, and an init that ends later still fails with the file', async () => {
