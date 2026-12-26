@@ -216,7 +216,7 @@ describe('large shared document sync', () => {
 	});
 
 	it('opens a document right at the 1 MiB default limit, survives reconnect, and recovers after a refused edit', async () => {
-		const target = 1048576 - 256; // leave ~256 bytes of headroom for a small valid edit at the 1 MiB limit
+		const target = 1048576 - 1024; // the last 512 bytes can be kept free for other instances, a small edit fits before them
 		const built = buildMapSnapshot(target);
 		expect(built.snapshot.byteLength).toBeGreaterThan(1020 * 1024);
 		expect(built.snapshot.byteLength).toBeLessThanOrEqual(1048576);

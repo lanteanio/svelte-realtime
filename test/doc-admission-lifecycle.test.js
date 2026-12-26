@@ -265,6 +265,32 @@ it('does not open a view on a document that was erased while the one before it c
 	expect(await read(board, writer, 22)).toEqual({});
 });
 
+it('keeps the document of a new view when the one before it closes a second time', async () => {
+	const writer = client('writer'), first = Promise.withResolvers(), second = Promise.withResolvers();
+	let answer = true;
+	const board = live.doc({ topic, guard: () => answer });
+	await read(board, writer, 21);
+	/** An edit that waits for its guard, and the close behind it. */
+	const leave = (decision, key) => {
+		answer = decision.promise;
+		const calls = [board.__docUpdate(writer, edit(key), 21), board.__docClose(writer, 21)];
+		answer = true;
+		return Promise.allSettled(calls);
+	};
+	const left = leave(first, 'one');
+	const next = read(board, writer, 22);
+	for (let i = 0; i < 5; i++) await nextTurn();
+	const leftAgain = leave(second, 'two');
+	first.resolve(true);
+	await left;
+	await next;
+	// The second close belongs to a document this connection has let go of.
+	second.resolve(false);
+	await leftAgain;
+	await board.__docUpdate(writer, edit('new'), 22);
+	expect(await read(board, client('reader', writer.platform), 24)).toEqual({ one: true, new: true });
+});
+
 it.each([['a guard', {}], ['a guard and a validator', { validate: () => true }]])('answers a sync and closes a view although a guard never does, with %s', async (_kind, options) => {
 	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 	try {

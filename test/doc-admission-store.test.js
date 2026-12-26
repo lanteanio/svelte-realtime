@@ -252,7 +252,7 @@ it('preserves persistence and reports local peer refusals with a fixed set of me
 		expect(refused).toHaveLength(2);
 		expect(JSON.stringify(refused)).not.toContain(topic);
 		expect(refused[0].attributes).toMatchObject({ code: 'DOCUMENT_TOO_LARGE', source: 'update' });
-		const larger = edit('remote', 'z'.repeat(160));
+		const larger = edit('remote', 'z'.repeat(300_000));
 		handlers.onUpdate('topic:' + topic, topic, larger);
 		handlers.onSyncReply('topic:' + topic, topic, larger);
 		expect(inc).toHaveBeenCalledTimes(4);
