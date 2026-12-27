@@ -136,7 +136,7 @@ The wait starts at refusal. Concurrent and batch modes also wait for calls sent 
 
 If a wait exceeds 30 seconds or would exhaust the remaining budget before it ends, the queue sets that call aside. `onReplayError` reports it and later calls proceed. The row and pending caller stay in place. The saved due time survives a reload.
 
-Further refusals double the backoff up to five minutes. The backoff itself lives in memory. After a reload a repeated refusal can hold the queue again for about 15 seconds before the call is set aside.
+The backoff for refusals without `retryAfter` lives only in memory and starts over after a reload.
 
 ## When the session has ended
 
