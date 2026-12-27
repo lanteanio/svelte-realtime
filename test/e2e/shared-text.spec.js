@@ -112,7 +112,7 @@ test('keeps the caret when composition is cancelled during a remote edit', async
 		await input.send('Input.imeSetComposition', { text: 'n', selectionStart: 1, selectionEnd: 1 });
 		await select(note.ann.field, 9);
 		await note.ann.page.keyboard.type('!');
-		await expect(note.ann.field).toHaveValue('start end!');
+		await expect(note.ben.page.locator('output')).toHaveText('start end!');
 		await expect(note.ben.field).toHaveValue('stnart end');
 		await input.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 });
 		await note.shows('start end!');
