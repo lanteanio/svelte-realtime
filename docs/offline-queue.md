@@ -42,6 +42,7 @@ A call made while disconnected returns a promise. It resolves when the call is r
 | `beforeReplay` returns a falsy value | It rejects with `STALE`. |
 | `beforeReplay` throws or returns a promise | It rejects with `STALE` and development builds warn once per replay. The filter must answer synchronously. A thrown error is the rejection's `cause`. |
 | The server refuses it with `UNAUTHENTICATED` and the queue has a `persistKey` | It [waits for the sign-in](#when-the-session-has-ended). `onReplayError` is called. |
+| The server answers `RATE_LIMITED` or `UNAVAILABLE` with `retryAfter` | The queue [waits and retries](#retrying-a-busy-server). |
 | The server refuses it for another reason | It rejects with that error and `onReplayError` is called. [A busy server](#retrying-a-busy-server) is the exception. |
 | The connection [closed for good](error-handling.md#connection-closed-for-good) | The promise rejects. `onReplayError` is not called. |
 
@@ -127,7 +128,9 @@ Each persisted call carries an idempotency key. The queue creates one if needed.
 
 `IDEMPOTENCY_IN_PROGRESS`, `IDEMPOTENCY_CAPACITY` and an `OVERLOADED` from [RPC admission](rpc-admission.md) keep the stored row, key and pending caller. An `OVERLOADED` that a handler throws itself fails the call.
 
-The queue pauses without invoking a conflict or replay-error callback. It waits for `retryAfter` with a one-second minimum. Without a hint, the delay starts at one second and doubles up to five minutes. A reconnect retries immediately.
+A `RATE_LIMITED` or `UNAVAILABLE` answer with `retryAfter` also keeps the call. For example, replay can reach a [rate limit](rate-limiting.md) after only a few edits. The queue waits and continues in order with the default replay setting. Without `retryAfter` these refusals fail the call. `FORBIDDEN` and `VALIDATION` always fail it. [Retention](#when-retention-runs-out), `maxAge` and `clearOffline()` still end the wait.
+
+The queue pauses without invoking a conflict or replay-error callback. It waits for `retryAfter` with a one-second minimum. For admission and idempotency refusals without a hint, the delay starts at one second and doubles up to five minutes. A reconnect retries immediately.
 
 The wait starts at refusal. Concurrent and batch modes also wait for calls sent alongside the refused call. Each refusal checks a total hold budget of 30 seconds. A slow companion call can take a round past that budget.
 

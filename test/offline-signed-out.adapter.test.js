@@ -77,6 +77,73 @@ async function page(offline) {
 	return self;
 }
 
+describe('replay after a temporary refusal', () => {
+	it('drains a burst in order through a rate limit', async () => {
+		__register('edits/limited', live.public(live.rateLimit({ points: 10, window: 500 }, async (_ctx, value) => {
+			saved.push(value);
+			return value;
+		})));
+		const tab = await page({});
+		await tab.leave();
+		const values = Array.from({ length: 25 }, (_, i) => i);
+		const calls = values.map(value => tab.save(value, 'limited'));
+		await tab.back('ann');
+		expect(await Promise.all(calls)).toEqual(values);
+		expect(saved).toEqual(values);
+		expect(tab.errors).toEqual([]);
+	}, 10_000);
+
+	it.each([0, 1200])('waits for the server hint (%i ms) or the one-second minimum', async retryAfter => {
+		__register('edits/busy', live.public(live(() => {
+			asked.push(Date.now());
+			if (asked.length === 1) throw new LiveError('UNAVAILABLE', 'Try again', { retryAfter });
+			return 'saved';
+		})));
+		const tab = await page({});
+		await tab.leave();
+		const call = tab.save('a', 'busy');
+		await tab.back('ann');
+		expect(await call).toBe('saved');
+		expect(asked).toHaveLength(2);
+		expect(asked[1] - asked[0]).toBeGreaterThanOrEqual(Math.max(1000, retryAfter));
+		expect(tab.errors).toEqual([]);
+	});
+
+	it('gives up permanent refusals even with a hint, and temporary ones without one', async () => {
+		const codes = ['FORBIDDEN', 'VALIDATION', 'RATE_LIMITED', 'UNAVAILABLE'];
+		__register('edits/refused', live.public(live((_ctx, i) => {
+			asked.push(i);
+			throw new LiveError(codes[i], 'Refused', i < 2 ? { retryAfter: 2000 } : {});
+		})));
+		const tab = await page({});
+		await tab.leave();
+		const calls = codes.map((_, i) => tab.save(i, 'refused'));
+		const next = tab.save('next');
+		await tab.back('ann');
+		for (const [i, call] of calls.entries()) await expect(call).rejects.toMatchObject({ code: codes[i] });
+		expect(await next).toBe('saved next');
+		expect(asked).toEqual([0, 1, 2, 3, 'next']);
+	});
+
+	it('expires a call that cannot wait and lets clearOffline() cancel the next wait', async () => {
+		__register('edits/wait', live.public(live((_ctx, value) => {
+			asked.push(value);
+			throw new LiveError('UNAVAILABLE', 'Try again', { retryAfter: value === 'late' ? 10000 : 1500 });
+		})));
+		const tab = await page({ maxAge: 5000 });
+		await tab.leave();
+		const late = tab.save('late', 'wait');
+		const waiting = tab.save('waiting', 'wait');
+		await tab.back('ann');
+		await expect(late).rejects.toMatchObject({ code: 'STALE', cause: { code: 'UNAVAILABLE' } });
+		await poll(() => asked).toEqual(['late', 'waiting']);
+		await poll(() => [tab.waiting, tab.client.uploading.current]).toEqual([1, false]);
+		await tab.client.clearOffline();
+		await expect(waiting).rejects.toMatchObject({ code: 'OFFLINE_CLEARED' });
+		expect(tab.waiting).toBe(0);
+	});
+});
+
 describe('an edit that a guest connection is refused for', () => {
 	it('waits on the open page and arrives once after the sign-in', async () => {
 		const tab = await page({ persistKey: 'ann' });
