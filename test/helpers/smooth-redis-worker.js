@@ -10,7 +10,11 @@ const cfg = JSON.parse(process.argv[2]);
 _setSmoothRuntime(smoothRuntime);
 
 const redis = createRedisClient({ url: cfg.redisUrl, keyPrefix: cfg.keyPrefix, autoShutdown: false });
-const cluster = createSmoothCluster(redis, { leaseMs: cfg.leaseMs ?? 10000 });
+let subscriber;
+const client = cfg.controlSubscriber
+	? { ...redis, duplicate: options => (subscriber = redis.duplicate(options)) }
+	: redis;
+const cluster = createSmoothCluster(client, { leaseMs: cfg.leaseMs ?? 10000 });
 
 const empties = [];
 const interest = cfg.mode === 'interest'
@@ -57,6 +61,12 @@ const erasure = cfg.forget && await startForgetCluster({
 });
 
 process.on('message', async (msg) => {
+	if (msg.type === 'hold' || msg.type === 'resume') {
+		if (msg.type === 'hold') subscriber.stream.pause();
+		else subscriber.stream.resume();
+		process.send({ id: msg.id });
+		return;
+	}
 	if (msg.type === 'inspect') {
 		const rec = _smoothTopics.get(msg.topic);
 		process.send({

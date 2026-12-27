@@ -1084,6 +1084,7 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 			syncPending: 0,
 			surrogates: new Map(),
 			pendingSync: new Map(),
+			joiningRosters: null, // owner replies still waiting for the local sync to resume
 			joiningSockets: null, // identity -> sockets awaiting the remote sync outcome
 			eventSeq: _smoothSeqFloor,
 			// Outbound correlation id for events emitted by the shoot RPC's onHit (a
@@ -5861,7 +5862,9 @@ function _ensureSmoothCluster(smooth) {
 					if (accepted === rec.lastSeenEpoch && !rec.owned) rec.cells.sleepers.set(key, entry?.key ?? 'all');
 				}
 			}
-			pending.resolve({ payload, epoch: accepted });
+			const reply = { payload, epoch: accepted, identity: pending.identity };
+			if (!rec.cells) (rec.joiningRosters ??= new Set()).add(reply);
+			pending.resolve(reply);
 		},
 		// Every instance: the owner relayed a broadcast. Drop older epochs and
 		// seen/regressing sequences; only a higher epoch resets the counter.
@@ -5945,6 +5948,17 @@ function _ensureSmoothCluster(smooth) {
 					if (rec.handovers?.get(data.key)?.localEdge) _smoothCancelHandover(rec, data.key);
 				}
 				return;
+			}
+			if (rec.joiningRosters && !rec.owned && typeof data?.key === 'string' && (event === 'update' || event === 'remove')) {
+				// A single Redis read can contain an owner's roster followed by
+				// newer changes. Local subscribers see those before the awaiting
+				// sync can answer. Keep its roster current across that gap too.
+				for (const reply of rec.joiningRosters) {
+					if (reply.epoch !== accepted || data.key === reply.identity) continue;
+					const rows = reply.rows ??= new Map(reply.payload.states.map(s => [s?.key, s]));
+					if (event === 'remove') rows.delete(data.key);
+					else rows.set(data.key, { key: data.key, state: data.data });
+				}
 			}
 			if (rec.interest !== null && !rec.owned) {
 				if (event === 'update' && data && rec.registry.size > 0) {
@@ -7420,6 +7434,7 @@ export const _smoothRegister = function smooth(config) {
 						joining.push(ctx.ws);
 					}
 					received = await _smoothRequestSync(rec, cluster, key, remoteCorr, ctx.ws, assertActive);
+					if (rec.joiningRosters?.delete(received) && !rec.joiningRosters.size) rec.joiningRosters = null;
 					if (received === _SMOOTH_SYNC_DROPPED) throw new LiveError('UNAVAILABLE', 'Smooth topic reloaded during sync; retry');
 					assertActive();
 					if (!received) throw new LiveError('UNAVAILABLE', 'Smooth owner did not answer sync; retry');
@@ -7471,7 +7486,9 @@ export const _smoothRegister = function smooth(config) {
 					_setResponseFence(ctx, () => _smoothTopics.get(name) === rec && rec.ownerGeneration === generation && _smoothOwnerValid(rec, epoch));
 					return { topic: name, t: wallEpoch(), you: key, ack, states, ...(rec.lagComp !== null && { lc: 1 }), ...(rec.cells && { cells: 1 }) };
 				}
-				const reply = received.payload;
+				const reply = received.rows
+					? { ...received.payload, states: [...received.rows.values()] }
+					: received.payload;
 				const valid = () => _smoothTopics.get(name) === rec && received.epoch === rec.lastSeenEpoch;
 				if (!valid()) throw new LiveError('UNAVAILABLE', 'Smooth owner changed during sync; retry');
 				// Scope and pack before committing any local subscriber state.
