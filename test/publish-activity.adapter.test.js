@@ -49,4 +49,3 @@ it('records each local publish once and still records independent deliveries', a
 	expect(writes).toBe(5);
 	await expect.poll(() => rows.value.at(-1)).toEqual({ id: 4 });
 });
-

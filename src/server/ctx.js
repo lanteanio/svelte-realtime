@@ -424,6 +424,10 @@ export function _publishTransformedAndRedacted(platform, topic, event, data, opt
 		_assertPublishNames(topic, event);
 		return _wait(topic, _publishTransformedAndRedacted, [platform, topic, event, data, options], 3);
 	}
+	if (options === undefined && !_hasReplayRouting() && !_hasTransforms() && !_hasRedactors() && event !== 'refreshed') {
+		if (data === REDACT_DROP) return false;
+		return _afterPublish(topic, event, _platformPublish(platform, topic, event, data));
+	}
 	const wire = _projectEvent(topic, event, data, false);
 	if (wire === REDACT_DROP) return false;
 	return _publishApplicationEvent(platform, topic, event, wire, options);
