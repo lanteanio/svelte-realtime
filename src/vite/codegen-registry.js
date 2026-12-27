@@ -4,6 +4,7 @@ import { existsSync, readdirSync, statSync, readFileSync } from 'node:fs';
 import { resolve, relative, dirname, sep, posix } from 'node:path';
 import { _readCached } from './source-cache.js';
 import { _canonicalLiveFile, _isTestFile, _respellUnder } from './paths.js';
+import { _bindingNames, _isPackageImport, _references } from './references.js';
 import { _runtimeExports } from './hooks-exports.js';
 import { _checkDeclarationOptions } from './check-options.js';
 import { _readStringLiteral, _skipStringContent, _findMatchingBrace, _extractTemplatePattern, _parseArrowReturnTemplate, _warnUnsafeExports, _locate, _findInCode } from './scanner.js';
@@ -247,11 +248,13 @@ const _plans = new Map();
 /** Stream options that decide how a publish from any module is sent. */
 const POLICY_OPTIONS = new Set(['transform', 'piiRedact', 'replay']);
 
-/** @param {any} call */
-function _sensitiveStreamOptions(call) {
-	if (!call?.arguments?.[2]) return false;
+/** Names the stream whose policy would be lost, for the message. @param {any} call @returns {string | null} */
+function _sensitiveStream(call) {
+	if (!call?.arguments?.[2]) return null;
 	const options = _policyOptions(call.arguments[2]);
-	return options === null || options.includes('piiRedact') || options.includes('transform');
+	if (options === null) return 'a stream with options the build cannot read';
+	if (options.includes('piiRedact')) return 'a piiRedact stream';
+	return options.includes('transform') ? 'a stream with a transform' : null;
 }
 
 const _sensitivePolicyCalls = new Map();
@@ -259,9 +262,10 @@ const _sensitivePolicyCalls = new Map();
 function _policyCalls(source, filePath) {
 	const cached = _sensitivePolicyCalls.get(filePath);
 	if (cached?.source === source) return cached.calls;
-	const calls = new Set();
+	const calls = new Map();
 	_liveCallInSource(source, filePath, 'stream', call => {
-		if (_sensitiveStreamOptions(call)) calls.add(call.start);
+		const stream = _sensitiveStream(call);
+		if (stream) calls.set(call.start, stream);
 		return false;
 	});
 	_sensitivePolicyCalls.delete(filePath);
@@ -284,70 +288,17 @@ function _policyBody(source, filePath) {
 	return body;
 }
 
-/** @param {any} node @param {Set<number>} calls */
+/** @param {any} node @param {Map<number, string>} calls @returns {string | null} */
 function _containsSensitiveStream(node, calls) {
-	if (!node || typeof node !== 'object') return false;
-	if ((node.type === 'CallExpression' || node.type === 'OptionalCallExpression') && calls.has(node.start)) return true;
+	if (!node || typeof node !== 'object') return null;
+	if ((node.type === 'CallExpression' || node.type === 'OptionalCallExpression') && calls.has(node.start)) return /** @type {string} */ (calls.get(node.start));
 	for (const value of Object.values(node)) {
-		if (Array.isArray(value)) {
-			if (value.some(item => _containsSensitiveStream(item, calls))) return true;
-		} else if (value && typeof value === 'object' && _containsSensitiveStream(value, calls)) return true;
-	}
-	return false;
-}
-
-/** @param {any} node @param {Set<string>} names @param {Set<string>} [shadowed] */
-function _references(node, names, shadowed = new Set()) {
-	if (!node || typeof node !== 'object') return;
-	if (node.type === 'Identifier') { if (!shadowed.has(node.name)) names.add(node.name); return; }
-	if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression' || node.type === 'ObjectMethod' || node.type === 'ClassMethod' || node.type === 'ClassPrivateMethod') {
-		const local = new Set(shadowed);
-		_bindingNames(node.id, local);
-		for (const param of node.params) _bindingNames(param, local);
-		_references(node.body, names, local);
-		return;
-	}
-	if (node.type === 'BlockStatement') {
-		const local = new Set(shadowed);
-		for (const item of node.body) {
-			const declaration = item.type === 'ExportNamedDeclaration' ? item.declaration : item;
-			if (declaration?.type === 'VariableDeclaration') for (const variable of declaration.declarations) _bindingNames(variable.id, local);
-			if (declaration?.type === 'FunctionDeclaration' || declaration?.type === 'ClassDeclaration') _bindingNames(declaration.id, local);
+		for (const item of Array.isArray(value) ? value : [value]) {
+			const stream = _containsSensitiveStream(item, calls);
+			if (stream) return stream;
 		}
-		for (const item of node.body) _references(item, names, local);
-		return;
 	}
-	if (node.type === 'CatchClause') {
-		const local = new Set(shadowed);
-		_bindingNames(node.param, local);
-		_references(node.body, names, local);
-		return;
-	}
-	if (node.type === 'ForOfStatement' || node.type === 'ForInStatement' || node.type === 'ForStatement') {
-		const local = new Set(shadowed);
-		const binding = node.type === 'ForStatement' ? node.init : node.left;
-		if (binding?.type === 'VariableDeclaration') for (const item of binding.declarations) _bindingNames(item.id, local);
-		if (node.type === 'ForStatement') {
-			_references(node.init, names, local);
-			_references(node.test, names, local);
-			_references(node.update, names, local);
-		} else _references(node.right, names, shadowed);
-		_references(node.body, names, local);
-		return;
-	}
-	for (const [key, value] of Object.entries(node)) {
-		if (key === 'id' || key === 'params' || (key === 'key' && !node.computed)) continue;
-		if (Array.isArray(value)) for (const item of value) _references(item, names, shadowed);
-		else if (value && typeof value === 'object') _references(value, names, shadowed);
-	}
-}
-
-/** @param {any} pattern @param {Set<string>} names */
-function _bindingNames(pattern, names) {
-	if (pattern?.type === 'Identifier') names.add(pattern.name);
-	else if (pattern?.type === 'AssignmentPattern' || pattern?.type === 'RestElement') _bindingNames(pattern.left ?? pattern.argument, names);
-	else if (pattern?.type === 'ObjectPattern') for (const item of pattern.properties) _bindingNames(item.value ?? item.argument, names);
-	else if (pattern?.type === 'ArrayPattern') for (const item of pattern.elements) _bindingNames(item, names);
+	return null;
 }
 
 /** @param {any[]} body */
@@ -381,29 +332,30 @@ function _retainedBindings(body) {
 	return exported;
 }
 
-/** A bare policy declaration can be removed by the server bundler. */
-function _discardedRedaction(source, filePath) {
-	if (!source.includes('stream')) return false;
+/** A bare policy declaration can be removed by the server bundler. @returns {string | null} what it declares */
+function _discardedPolicy(source, filePath) {
+	if (!source.includes('stream')) return null;
 	const body = _policyBody(source, filePath);
-	if (!body) return false;
+	if (!body) return null;
 	const calls = _policyCalls(source, filePath);
-	if (!calls.size) return false;
+	if (!calls.size) return null;
 	const exported = _retainedBindings(body);
 	for (const statement of body) {
-		if (statement.type === 'ExpressionStatement' && _containsSensitiveStream(statement.expression, calls)) return true;
 		if (statement.type !== 'VariableDeclaration') {
-			if (statement.type !== 'ExportNamedDeclaration' && statement.type !== 'ExportDefaultDeclaration' && statement.type !== 'FunctionDeclaration' && statement.type !== 'ClassDeclaration' && _containsSensitiveStream(statement, calls)) return true;
+			if (statement.type === 'ExportNamedDeclaration' || statement.type === 'ExportDefaultDeclaration' || statement.type === 'FunctionDeclaration' || statement.type === 'ClassDeclaration') continue;
+			const stream = _containsSensitiveStream(statement, calls);
+			if (stream) return stream;
 			continue;
 		}
 		for (const item of statement.declarations) {
 			const names = new Set();
 			_bindingNames(item.id, names);
 			if (names.size && [...names].every(name => exported.has(name))) continue;
-			const init = _unwrapTypedExpression(item.init);
-			if (_containsSensitiveStream(init, calls)) return true;
+			const stream = _containsSensitiveStream(item.init, calls);
+			if (stream) return stream;
 		}
 	}
-	return false;
+	return null;
 }
 
 /** @param {string} filePath @param {string} specifier */
@@ -450,7 +402,11 @@ export async function _resolvePolicyImports(liveDir, resolveImport) {
 			const specifier = statement.type === 'ImportDeclaration' || statement.type === 'ExportNamedDeclaration' || statement.type === 'ExportAllDeclaration' ? statement.source?.value : null;
 			if (!specifier || specifier === 'svelte-realtime/server') continue;
 			const target = specifier.startsWith('.') ? _relativePolicyImport(filePath, specifier) : await resolveImport(specifier, filePath);
-			if (!target || !/\.(?:m?[jt]s)$/.test(target) || !existsSync(target) || !statSync(target).isFile() || target.split(sep).includes('node_modules')) continue;
+			if (!target) continue;
+			if (!/\.(?:m?[jt]s)$/.test(target) || !existsSync(target) || !statSync(target).isFile() || /[\\/]node_modules[\\/]/.test(target)) {
+				paths.set(`${filePath}\0${specifier}`, '');
+				continue;
+			}
 			paths.set(`${filePath}\0${specifier}`, target);
 			await inspect(target);
 		}
@@ -464,7 +420,8 @@ function _hiddenRedaction(source, filePath, liveDir, watch, resolvedImports, see
 	if (seen.has(filePath)) return false;
 	seen.add(filePath);
 	if (!source.includes('stream') && !source.includes('import') && !source.includes('from')) return false;
-	if (_discardedRedaction(source, filePath)) throw new Error(`[svelte-realtime] ${relative(resolve(liveDir, '../..'), filePath).replace(/\\/g, '/')} declares a piiRedact stream without a direct export. The build would discard its policy; export the live.stream(...) declaration.`);
+	const discarded = _discardedPolicy(source, filePath);
+	if (discarded) throw new Error(`[svelte-realtime] ${relative(resolve(liveDir, '../..'), filePath).replace(/\\/g, '/')} declares ${discarded} without a direct export. The build would discard its policy; export the live.stream(...) declaration.`);
 	const body = _policyBody(source, filePath);
 	if (!body) return source.includes('stream');
 	let found = _policyCalls(source, filePath).size > 0;
@@ -474,6 +431,8 @@ function _hiddenRedaction(source, filePath, liveDir, watch, resolvedImports, see
 		if (!specifier) continue;
 		if (specifier === 'svelte-realtime/server') continue;
 		const target = resolvedImports.get(`${filePath}\0${specifier}`) ?? (specifier.startsWith('.') ? _relativePolicyImport(filePath, specifier) : null);
+		// Only a file of the app declares streams, not a package or an asset.
+		if (target === '' || (target === null && _isPackageImport(specifier))) continue;
 		if (!target) {
 			if (statement.type !== 'ImportDeclaration' || !statement.specifiers.length || statement.specifiers.some(item => retained.has(item.local.name))) found = true;
 			continue;
@@ -636,7 +595,8 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		const file = relative(liveDir, filePath).replace(/\\/g, '/');
 		const rel = file.replace(/\.[jt]s$/, '');
 		const raw = _readCached(filePath);
-		if (_discardedRedaction(raw, filePath)) throw new Error(`[svelte-realtime] ${dir}/${file} declares a piiRedact stream without a direct export. The build would discard its policy; export the live.stream(...) declaration.`);
+		const discarded = _discardedPolicy(raw, filePath);
+		if (discarded) throw new Error(`[svelte-realtime] ${dir}/${file} declares ${discarded} without a direct export. The build would discard its policy; export the live.stream(...) declaration.`);
 		if (!development) _checkDeclarationOptions(raw, filePath, `${dir}/${file}`);
 		const { scan, text: source } = _liveSource(raw, `${dir}/${rel}`);
 		let known = _plans.get(filePath);

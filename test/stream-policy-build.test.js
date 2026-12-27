@@ -100,6 +100,18 @@ describe('which live modules a build loads at startup', () => {
 	])('names an unexported policy that the build would discard: %s', (source) => {
 		expect(() => policies({ 'hidden.js': source })).toThrow(/src\/live\/hidden\.js.*piiRedact.*export/i);
 	});
+	it('does not take a package import for a stream policy', () => {
+		expect(policies({
+			'schema.js': "import { z } from 'zod'; import pg from '@scope/pg'; import { env } from '$env/dynamic/private'; import { query } from '../db.js'; export const Message = z.object({}); export const pool = pg(env.URL); export const rows = query('x');",
+			'../db.js': "import { Pool } from 'pg'; import { readFileSync } from 'node:fs'; const pool = new Pool(); export const query = text => pool.query(text, readFileSync);"
+		})).toEqual({});
+	});
+	it.each([
+		['a transform', '{ transform: row => row }', 'a stream with a transform'],
+		['options from elsewhere', 'globalThis.options', 'a stream with options the build cannot read']
+	])('says what the build would discard: %s', (_name, options, named) => {
+		expect(() => policies({ 'hidden.js': `live.stream('private', () => [], ${options});` })).toThrow(`src/live/hidden.js declares ${named} without a direct export`);
+	});
 	it('keeps a plain re-export and a policy mention in a comment lazy', () => {
 		const files = {
 			'helper.js': "export { value } from '../helper-source.js';",
