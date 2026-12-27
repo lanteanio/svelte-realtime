@@ -26,6 +26,10 @@ installs Chromium itself. Svelte 4 peer jobs also run on Node 26 and use
 Chromium installed at the repository root. Pin Playwright to the same exact
 version in both manifests so the browser builds match.
 
+The Kit 2 fixture bundles `devalue` before the first page opens. Otherwise
+Vite can replace the module while that page loads. A failed import in either
+tab fails the run.
+
 The Kit 2 compatibility fixtures still exercise Vite 5 and 6.4.6. The two
 Vite 5 fixtures override only Vite's esbuild dependency. Keep the cookie
 override local to Kit 2, since Kit 3 needs the cookie 2 API.
