@@ -326,7 +326,6 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
-- The Redis worker test now checks the first push both before and after the connection registry opens, so a fast registration can no longer make it fail.
 
 - A direct local `publish()` without replay, a bus or a custom wrapper no longer reads the clock twice for a stream with [`staleAfterMs`](docs/stream-lifecycle.md#staleness-watchdog-and-per-stream-onerror).
 - The cursor and presence routing example now shows how to select the uWS socket type with [multiple adapters installed](docs/compatibility.md).
