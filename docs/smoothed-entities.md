@@ -553,11 +553,43 @@ Use `tickMs` for fixed simulation steps and the hook's `t` for wall-clock deadli
 
 Three things to know. Ticking stays demand-armed: when every entity rests, ticks - and `onTick` - stop within about half a second until the next command or sync; return `true` from `onTick` to request the next tick anyway (the heartbeat for time-based logic like respawn timers - return it while timers are pending, and the topic goes fully idle when you stop).
 
+#### Wait for a moment
+
+When the room has nothing to do before a certain moment, return the milliseconds until then instead of `true`. It rests in between, and a tick starts when the time is over:
+<!-- doc-code: ambient names="live" -->
+```js
+const turns = new Map(); // room topic -> { player, endsAt }
+
+export const match = live.smooth({
+  topic: (ctx, matchId) => `match:${matchId}`,
+  topicArgs: 1,
+  apply: (state, cmd) => ({ ...state, x: state.x + cmd.dx }),
+  initial: { x: 0, y: 0 },
+  onTick(world, t) {
+    let turn = turns.get(world.topic);
+    if (turn === undefined) turns.set(world.topic, turn = { player: 0, endsAt: t + 20000 });
+    if (t >= turn.endsAt) {
+      turn.player = 1 - turn.player;
+      turn.endsAt = t + 20000;
+      world.ensure('turn');
+      world.set('turn', { x: turn.player, y: 0 }); // everybody sees whose turn it is
+    }
+    return turn.endsAt - t;
+  },
+  onEmpty: (topic) => { turns.delete(topic); }
+});
+```
+
+- Everything that starts a tick in a resting room starts one here too, at the normal `tickMs`: a command, a join, a shot, a camera. The room also ticks on while an entity moves. `onTick` runs on each of these ticks and its latest answer counts, so return the time that is left and not a fixed number.
+- A number up to `tickMs` means the next tick, also 0 and a negative one, so a moment that has just passed is not missed. `Infinity` and `NaN` name no moment, and the room rests as after `false`. `Math.min(...deadlines) - t` therefore works with an empty list.
+- The tick after a wait is one normal tick, like the first one of a room that was at rest. The wait is no lag and is not caught up, and `achievedHz` starts at `null` again. Use `t` for the time that has passed.
+- With `platform.smooth` the server that runs the room keeps ticking every `tickMs`, because the tick renews its lease on the room. `onTick` runs on each of these ticks whatever it returns, so compare with `t` as above.
+
 In a cluster only the topic owner runs `onTick`. Server entities live with that tick. After a handoff, call `ensure` again on the new owner's first tick. With `snapshot: true`, server entities recover through the same warm handoff as client entities.
 
 Reserve a key prefix such as `npc:` for server entities. Client identities share the same key space. A matching identity takes control of the entity on sync.
 
-A throwing `onTick` never kills the tick. It is synchronous: only a returned `true` requests the next tick, and a rejection is reported like a throw. Off by default.
+A throwing `onTick` never kills the tick. It is synchronous: only a returned `true` or number requests another tick, and a rejection is reported like a throw. Off by default.
 
 Free per-room state in `onEmpty(topic)`. The hook runs once after the instance discards the room when its last entity or local subscriber leaves. A hook that throws or rejects cannot interrupt cleanup and is reported as `smooth.empty.failed`.
 

@@ -17,6 +17,7 @@ const client = cfg.controlSubscriber
 const cluster = createSmoothCluster(client, { leaseMs: cfg.leaseMs ?? 10000 });
 
 const empties = [];
+let ticks = 0;
 const interest = cfg.mode === 'interest'
 	? { radius: 500, position: (s) => ({ x: s.x, y: s.y }) }
 	: cfg.mode === 'cells'
@@ -31,6 +32,7 @@ const shape = live.smooth({
 	apply: (state, cmd) => ({ x: state.x + (cmd.dx || 0), y: state.y + (cmd.dy || 0) }),
 	...(cfg.onMissing && { onMissing: (state) => ({ x: state.x + 1, y: state.y }) }),
 	...(interest && { interest }),
+	...(cfg.nextTick !== undefined && { onTick: () => { ticks++; return cfg.nextTick; } }),
 	...(cfg.snapshot && { snapshot: true, snapshotDebounceMs: 100 }),
 	onEmpty: (topic) => { empties.push(topic); }
 });
@@ -79,7 +81,8 @@ process.on('message', async (msg) => {
 			standbySize: rec?.standby?.size ?? 0,
 			handoversSize: rec?.handovers?.size ?? 0,
 			entityState: msg.key ? rec?.authority.get(msg.key)?.state ?? null : null,
-			empties: empties.slice()
+			empties: empties.slice(),
+			ticks
 		});
 		return;
 	}
