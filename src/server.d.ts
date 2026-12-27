@@ -7414,7 +7414,7 @@ export interface ClusterBus {
 	 * its own, so do not hand on one that relays nothing. Streams with
 	 * `coalesceBy` need `relayCoalesced` on it to reach other servers.
 	 * A custom bus may return a promise from any of the three publish methods.
-	 * Keep the adapter's admission result; rejected promises are reported.
+	 * Keep the adapter's admission result; rejected promises from queued and list publishes are reported.
 	 */
 	wrap(platform: Platform): WrappedClusterPlatform<Platform>;
 	/** Recover a logical value for local observers. Return other values unchanged. */
