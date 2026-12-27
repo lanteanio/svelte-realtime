@@ -53,6 +53,8 @@ export const myOrders = live.stream(
 | `live.access.any(...predicates)` | OR: any predicate returning true allows the subscription |
 | `live.access.all(...predicates)` | AND: all predicates must return true (with no predicates it denies) |
 
+The `from` function of `live.access.org()` and `live.access.user()` must extract the ID synchronously. An `async` function is refused at declaration; a function that returns a promise fails that subscription. Use a custom async `access` predicate if the ID needs a lookup.
+
 ### What counts as an ID
 
 | Value | `owner()`, `team()` | `org()`, `user()` |

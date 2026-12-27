@@ -4513,7 +4513,7 @@ export namespace live {
 		 */
 		org(opts?: { orgField?: string; from?: never }): (ctx: AccessContext, ...args: any[]) => boolean;
 		org<C extends AccessContext = LiveContext>(opts?: {
-			/** Extract the value to compare against. Default: arg 0. */
+			/** Extract the value to compare against synchronously. Default: arg 0. An async function is refused. */
 			from?: (ctx: C, ...args: any[]) => any;
 			/** Field on `ctx.user` that holds the org id. Default: `'organization_id'`. */
 			orgField?: string;
@@ -4536,7 +4536,7 @@ export namespace live {
 		 */
 		user(opts?: { userField?: string; from?: never }): (ctx: AccessContext, ...args: any[]) => boolean;
 		user<C extends AccessContext = LiveContext>(opts?: {
-			/** Extract the value to compare against. Default: arg 0. */
+			/** Extract the value to compare against synchronously. Default: arg 0. An async function is refused. */
 			from?: (ctx: C, ...args: any[]) => any;
 			/** Field on `ctx.user` to compare to. Default: `'user_id'`. */
 			userField?: string;

@@ -14760,6 +14760,35 @@ describe('live.access.all() / .any() composition with org/user', () => {
 });
 
 describe('live.access.org() integrated with live.stream({ access })', () => {
+	it.each([
+		['org', 'organization_id'],
+		['user', 'user_id']
+	])('refuses an async %s extractor at declaration', (kind) => {
+		expect(() => live.access[kind]({ from: async (_ctx, id) => id }))
+			.toThrow(new RegExp(`live\\.access\\.${kind}: from must be a synchronous function`));
+	});
+
+	it.each([
+		['org', 'organization_id', () => Promise.resolve('bad')],
+		['org', 'organization_id', () => Promise.reject(new Error('org lookup failed'))],
+		['user', 'user_id', () => Promise.resolve('bad')],
+		['user', 'user_id', () => Promise.reject(new Error('user lookup failed'))]
+	])('returns an error to one %s subscriber when from returns a promise', async (kind, field, badFrom) => {
+		const access = live.access[kind]({ from: (_ctx, id) => id === 'bad' ? badFrom() : id });
+		__register('sc/async-from-' + kind, live.stream(
+			(_ctx, id) => `async-from:${kind}:${id}`,
+			async (_ctx, id) => [{ id }],
+			{ merge: 'crud', key: 'id', access }
+		));
+		const platform = mockPlatform();
+		for (const [id, user] of [['bad', 'bad'], ['good', 'good']]) {
+			handleRpc(mockWs({ [field]: user, id: user }), toArrayBuffer({ rpc: 'sc/async-from-' + kind, id, args: [id], stream: true }), platform);
+			await vi.waitFor(() => expect(platform.sent.some((frame) => frame.data.id === id)).toBe(true));
+		}
+		expect(platform.sent.find((frame) => frame.data.id === 'bad').data).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(platform.sent.find((frame) => frame.data.id === 'good').data).toMatchObject({ ok: true, data: [{ id: 'good' }] });
+	});
+
 	it('rejects subscribe with FORBIDDEN when org mismatches', async () => {
 		const stream = live.stream(
 			(ctx, orgId) => `audit:${orgId}`,

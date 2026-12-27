@@ -25,7 +25,7 @@ import { request as httpsRequest } from 'node:https';
 import { lookup as nodeDnsLookup } from 'node:dns';
 import { taggedContextField, topicInput } from './server/topic-input.js';
 import { LiveError } from './server/live-error.js';
-import { _assertPlainOption, _isPromised } from './server/plain-value.js';
+import { _assertPlainOption, _isPromised, _plainValue } from './server/plain-value.js';
 import { LIVE_ERROR_BRAND, hasErrorBrand } from './shared/error-brand.js';
 import { reportDeploymentFault } from './server/deployment-error.js';
 import { emitOperationalEvent, formatDiagnostic } from './shared/diagnostic.js';
@@ -3448,6 +3448,7 @@ live.access = {
 	org(opts) {
 		const orgField = (opts && opts.orgField) || 'organization_id';
 		const from = (opts && opts.from) || ((_ctx, ...args) => args[0]);
+		_assertPlainOption(from, 'live.access.org: from', 'Extract the ID synchronously, or use an async access predicate.');
 		return (ctx, ...args) => {
 			const expected = ctx && ctx.user && ctx.user[orgField];
 			// Must identify an org, not merely be present: `''` is the no-session
@@ -3456,7 +3457,7 @@ live.access = {
 			// `expected` is what gets compared below, so a numeric org id still needs
 			// a numeric argument - this validates, it does not coerce.
 			if (!_isIdentityValue(expected)) return false;
-			const actual = from(ctx, ...args);
+			const actual = _plainValue(from(ctx, ...args), 'live.access.org: from');
 			return actual != null && actual === expected;
 		};
 	},
@@ -3475,11 +3476,12 @@ live.access = {
 	user(opts) {
 		const userField = (opts && opts.userField) || 'user_id';
 		const from = (opts && opts.from) || ((_ctx, ...args) => args[0]);
+		_assertPlainOption(from, 'live.access.user: from', 'Extract the ID synchronously, or use an async access predicate.');
 		return (ctx, ...args) => {
 			const expected = ctx && ctx.user && ctx.user[userField];
 			// Same rule as `org()` above - validates, does not coerce.
 			if (!_isIdentityValue(expected)) return false;
-			const actual = from(ctx, ...args);
+			const actual = _plainValue(from(ctx, ...args), 'live.access.user: from');
 			return actual != null && actual === expected;
 		};
 	},
