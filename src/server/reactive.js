@@ -14,6 +14,7 @@ import { releaseWatcherSource, refreshWatcherSources } from './watcher-sources.j
 import { _isReloading, _noteReloadEvent } from './reload-events.js';
 import { _getCtxHelpers, _buildCtx } from './ctx.js';
 import { _carriesLock, _outsideLocks } from './lock-signal.js';
+import { _canDeferOptions, _publishRefusal, _reportDeferredPublish, _takeQueued } from './publish-guard.js';
 import { CALL_PATH } from './registration.js';
 import { _submitWebhookOut } from './webhook-out.js';
 import { _currentHops, _reactiveDepth, _stack, mayBeWatched, _wireCopy } from './reactive-hops.js';
@@ -1202,6 +1203,8 @@ function _wrapPlatformPublish(platform) {
 	let _busPublish = null;
 	/** @type {((batch: any) => any) | null} */
 	let _busPublishBatched = null;
+	/** The bus publish, when the bus has no publishBatched of its own. @type {((topic: string, event: string, data: any, opts?: any) => any) | null} */
+	let _busPublishEach = null;
 	/** @type {((messages: any, options?: any) => any) | null} */
 	let _busBatch = null;
 	/** @type {((topic: string, event: string, data: any, coalesceKey?: any) => any) | null} */
@@ -1214,6 +1217,7 @@ function _wrapPlatformPublish(platform) {
 		const bus = _getBus();
 		_busPublish = null;
 		_busPublishBatched = null;
+		_busPublishEach = null;
 		_busBatch = null;
 		_busRelayCoalesced = null;
 		if (!bus) {
@@ -1239,6 +1243,7 @@ function _wrapPlatformPublish(platform) {
 			: derivedPublishBatchedLocal;
 		const localBatch = resolve ? (messages, opts) => derivedBatchLocal(messages, opts, resolve) : derivedBatchLocal;
 		if (originalBatch) surrogate.batch = localBatch;
+		const localPublish = surrogate.publish, localPublishBatched = surrogate.publishBatched;
 		const hasNativeRelay = originalRelayCoalesced !== null
 			&& (/** @type {any} */ (platform).relayCoalesced === originalRelayCoalescedRaw || _replacedRelay !== undefined);
 		surrogate.relayCoalesced = hasNativeRelay ? originalRelayCoalesced : undefined;
@@ -1246,8 +1251,11 @@ function _wrapPlatformPublish(platform) {
 		try {
 			const wrapped = bus.wrap(surrogate);
 			const publish = typeof wrapped.publish === 'function' ? wrapped.publish.bind(wrapped) : null;
-			const batched = typeof /** @type {any} */ (wrapped).publishBatched === 'function'
-				? /** @type {any} */ (wrapped).publishBatched.bind(wrapped)
+			// A bus that wraps publish alone can still hand the local
+			// publishBatched on, which relays nothing.
+			const wrappedBatched = /** @type {any} */ (wrapped).publishBatched;
+			const batched = typeof wrappedBatched === 'function' && wrappedBatched !== localPublishBatched
+				? wrappedBatched.bind(wrapped)
 				: null;
 			const wrappedRelay = /** @type {any} */ (wrapped).relayCoalesced;
 			const relay = typeof wrappedRelay === 'function' && wrappedRelay !== originalRelayCoalesced
@@ -1259,6 +1267,7 @@ function _wrapPlatformPublish(platform) {
 			_busBatch = typeof wrappedBatch === 'function' && wrappedBatch !== localBatch ? wrappedBatch.bind(wrapped) : null;
 			_busPublish = publish;
 			_busPublishBatched = batched;
+			_busPublishEach = batched === null && wrapped.publish !== localPublish ? publish : null;
 			_busRelayCoalesced = relay;
 			_cachedBusEpoch = epoch;
 		} finally {
@@ -1675,6 +1684,53 @@ function _wrapPlatformPublish(platform) {
 		return results;
 	}
 
+	/**
+	 * Publish a batch through a bus that relays single events only. Like the
+	 * adapter, refuse a list with an entry it cannot send before the first one
+	 * leaves, and send the last entry of each `coalesceKey`. Every entry is
+	 * tried. The caller of a list then gets the first failure. The queue behind
+	 * ctx.publish has nobody to tell and would send the events again, so there
+	 * a failure is reported, as is a relay that fails later.
+	 * @param {any[]} batch @param {any} options
+	 * @param {(topic: string, event: string, data: any, options?: any) => any} publish
+	 */
+	function relayEach(batch, options, publish) {
+		const queued = _takeQueued(), alone = batch.length === 1, last = new Map();
+		batch.forEach((item, i) => { if (item.coalesceKey !== undefined) last.set(item.coalesceKey, i); });
+		if (last.size > 0) batch = batch.filter((item, i) => item.coalesceKey === undefined || last.get(item.coalesceKey) === i);
+		if (!queued && !alone) for (const item of batch) {
+			const refusal = _publishRefusal(null, item.topic, item.event, item.data);
+			if (refusal !== null) throw refusal;
+			const opts = item.options;
+			if (opts != null && !_canDeferOptions(typeof opts.seq === 'bigint' && opts.seq > 0n ? { ...opts, seq: true } : opts)) throw new LiveError('VALIDATION', 'A publish has an invalid seq, epoch or onCommit option');
+		}
+		const compress = options?.compress === true;
+		/** @type {{ topic: string, error: unknown }[]} */
+		const failures = [];
+		/** @type {{ topic: string, sent: PromiseLike<unknown> }[]} */
+		const later = [];
+		/** @type {{ error: unknown } | null} */
+		let commit = null;
+		try {
+			_publishBatchEntries(batch, options, (topic, event, data, opts) => {
+				try {
+					const sent = publish(topic, event, data, compress ? { ...opts, compress } : opts);
+					if (sent !== null && typeof sent === 'object' && typeof sent.then === 'function') later.push({ topic, sent });
+					return sent;
+				} catch (error) { failures.push({ topic, error }); }
+			});
+		} catch (error) { commit = { error }; }
+		if (later.length > 0) Promise.allSettled(later.map(({ sent }) => sent)).then((results) => {
+			const lost = later.flatMap(({ topic }, i) => results[i].status === 'rejected' ? [{ topic, error: /** @type {PromiseRejectedResult} */ (results[i]).reason }] : []);
+			if (lost.length > 0) _reportDeferredPublish('batch', lost[0].topic, lost[0].error, lost.length, lost.length + failures.length < batch.length);
+		});
+		if (failures.length > 0) {
+			if (alone || !queued) throw failures[0].error;
+			_reportDeferredPublish('batch', failures[0].topic, failures[0].error, failures.length, failures.length < batch.length);
+		}
+		if (commit !== null) throw commit.error;
+	}
+
 	// Outbound user-facing publish. When a bus is configured, routes
 	// through the wrapped surrogate so the publish both broadcasts
 	// locally (with watchers) and relays to the cluster in one step.
@@ -1711,6 +1767,7 @@ function _wrapPlatformPublish(platform) {
 			batch = captureBatchGaps(batch);
 			if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
 			if (_busPublishBatched) return _busPublishBatched(batch, opts);
+			if (_busPublishEach && Array.isArray(batch)) return relayEach(batch, opts, _busPublishEach);
 			return derivedPublishBatchedLocal(batch, opts);
 		}, true, receivesHere);
 	}

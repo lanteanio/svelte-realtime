@@ -12,7 +12,7 @@ import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScope
 import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _transformRow, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED, _hasRedactors, _sendProjected, _sendProjectedBatch, _sendProjectedBatched, _projectEvent, _isPageEvent, _pageOf, _noteTopicPublish, _watchesSilence, _wait } from './publish-helpers.js';
 import { heldPublishes } from './held-publishes.js';
 import { WRAPPED_FOR_REPLAY, _observeWrapperPublish } from './replay-outcome.js';
-import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendRemaining } from './publish-guard.js';
+import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendQueued, _sendRemaining } from './publish-guard.js';
 import { _reactiveHops, _runAtHop, _wireCopy, mayBeWatched } from './reactive-hops.js';
 import { _validUserIdReason } from './validate.js';
 import { _shouldShed } from './admission.js';
@@ -554,8 +554,9 @@ export function _getCtxHelpers(platform) {
 		const _sendBatched = (entries) => { _sendProjectedBatched(platform, entries); };
 		// The calls that queued these events have returned, so nothing may
 		// throw out of here.
+		const _sendQueuedBatch = (/** @type {any[]} */ batch) => { _sendQueued(_sendBatched, batch); };
 		const _sendPlain = (batch) => {
-			try { _sendBatched(batch); } catch (err) { _sendRemaining(batch, err, _sendBatched); }
+			try { _sendQueuedBatch(batch); } catch (err) { _sendRemaining(batch, err, _sendQueuedBatch); }
 		};
 		/** @param {PublishRun} run */
 		const _sendRun = (run) => {
