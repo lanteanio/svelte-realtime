@@ -56,3 +56,33 @@ export function _plainValue(value, option) {
 	}
 	return value;
 }
+
+/**
+ * Refuse a generator function where a check is declared. Calling one returns
+ * an iterator and runs nothing, so the check would let everybody in.
+ * @param {unknown} fn
+ * @param {string} check - the check with its owner, as the message names it
+ */
+export function _assertCheck(fn, check) {
+	if (typeof fn === 'function' && Object.prototype.toString.call(fn).endsWith('GeneratorFunction]')) {
+		throw new TypeError('[svelte-realtime] ' + check + ' must not be a generator function: a call returns an iterator without running the check. Use a plain or an async function.');
+	}
+}
+
+/**
+ * Whether a value is what a generator function returned.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function _isIterator(value) {
+	return value !== null && typeof value === 'object' && Object.prototype.toString.call(value).endsWith('Generator]');
+}
+
+/**
+ * Whether a check admits that admits with any truthy value.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function _passed(value) {
+	return !!value && !_isIterator(value);
+}

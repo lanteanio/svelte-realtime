@@ -25,7 +25,7 @@ import { request as httpsRequest } from 'node:https';
 import { lookup as nodeDnsLookup } from 'node:dns';
 import { taggedContextField, topicInput } from './server/topic-input.js';
 import { LiveError } from './server/live-error.js';
-import { _assertPlainOption, _isPromised, _plainValue } from './server/plain-value.js';
+import { _assertCheck, _assertPlainOption, _isPromised, _passed, _plainValue } from './server/plain-value.js';
 import { LIVE_ERROR_BRAND, hasErrorBrand } from './shared/error-brand.js';
 import { reportDeploymentFault } from './server/deployment-error.js';
 import { emitOperationalEvent, formatDiagnostic } from './shared/diagnostic.js';
@@ -3130,6 +3130,7 @@ live.stream = function stream(topic, initFn, options) {
 	if (onUnsubscribe) /** @type {any} */ (initFn).__onUnsubscribe = onUnsubscribe;
 	// Subscribe-time access predicate: (ctx) => boolean
 	const filterFn = access || filter;
+	_assertCheck(filterFn, access ? 'live.stream: access' : 'live.stream: filter');
 	if (scopedLoaderChecks.length > 0) {
 		// A loader wrapped in live.scoped: its predicates run at subscribe, after
 		// `access`, like live.scoped around the stream. Inside the loader alone
@@ -4874,6 +4875,7 @@ live.gate = function gate(predicate, fn) {
 	if (typeof predicate !== 'function') {
 		throw new LiveError('VALIDATION', '[svelte-realtime] live.gate(predicate, fn) requires a predicate function');
 	}
+	_assertCheck(predicate, 'live.gate: the predicate');
 	const wrapper = async function gatedWrapper(ctx, ...args) {
 		return fn(ctx, ...args);
 	};
@@ -4883,8 +4885,8 @@ live.gate = function gate(predicate, fn) {
 	const prior = _streamGatePredicate(fn);
 	_setStreamGate(wrapper, prior
 		? async function composedGatePredicate(ctx, ...args) {
-			if (!(await predicate(ctx, ...args))) return false;
-			return Boolean(await prior(ctx, ...args));
+			if (!_passed(await predicate(ctx, ...args))) return false;
+			return _passed(await prior(ctx, ...args));
 		}
 		: predicate);
 	_markLayer(wrapper);
@@ -5010,6 +5012,7 @@ live.scoped = function scoped(predicate, fn) {
 	if (typeof fn !== 'function') {
 		throw new Error('[svelte-realtime] live.scoped(predicate, fn) requires a handler function');
 	}
+	_assertCheck(predicate, 'live.scoped: the predicate');
 	const isStream = !!(/** @type {any} */ (fn).__isStream);
 	// A stream's subscribe runs the predicate as its access filter, then calls
 	// the loader with the same ctx and args. The filter records that admission
@@ -5025,8 +5028,7 @@ live.scoped = function scoped(predicate, fn) {
 		if (ctx !== null && typeof ctx === 'object' && _takeStreamAdmission(ctx, wrapper, args)) {
 			return fn(ctx, ...args);
 		}
-		const ok = await predicate(ctx, ...args);
-		if (!ok) {
+		if (!_passed(await predicate(ctx, ...args))) {
 			// Authenticated-identity semantics, not a ctx.user null check: the
 			// adapter always upgrades with a non-null userData, so `ctx.user`
 			// alone would classify every anonymous connection as FORBIDDEN.
@@ -5080,9 +5082,9 @@ live.scoped = function scoped(predicate, fn) {
  */
 function _scopedStreamFilter(access, checks) {
 	const filter = async function scopedStreamFilter(ctx, ...args) {
-		if (access && !(await access(ctx, ...args))) return false;
+		if (access && !_passed(await access(ctx, ...args))) return false;
 		for (const check of checks) {
-			if (!(await check.predicate(ctx, ...args))) return false;
+			if (!_passed(await check.predicate(ctx, ...args))) return false;
 		}
 		if (ctx !== null && typeof ctx === 'object') {
 			for (const check of checks) _recordStreamAdmission(ctx, check.owner, args);

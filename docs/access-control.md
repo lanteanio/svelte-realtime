@@ -140,6 +140,8 @@ A refusal reaches the client as `UNAUTHENTICATED` for an anonymous caller and as
 
 A guard that returns nothing admits, so that one that only throws or only fills `ctx` works. A lookup that gives `undefined` for "not a member" therefore admits as well: write `return row != null`, or throw.
 
+A check cannot be a generator function (`function*`): a call returns an iterator without running the body. Realtime refuses one where it is declared, and refuses the caller when a plain function returns such an iterator.
+
 In development, one log line per guard says when its return value refused a caller, and one when it admitted with a value other than `true`. A guard whose last expression happens to be falsy, such as `(ctx) => ctx.user.banned && deny()`, needs braces around its body.
 
 `live.room({ guard })` works the same way. A room guard runs **before** the subscription, so a refused visitor never appears in the room list or the presence roster.
