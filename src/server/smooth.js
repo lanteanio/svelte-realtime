@@ -1329,8 +1329,10 @@ function _smoothResolveInitial(cfg, key) {
  * @param {Function} fn @param {string} option
  */
 function _smoothPlain(fn, option) {
-	/** @this {any} @param {...any} args */
-	function plain(...args) { return _plainValue(fn.apply(this, args), 'live.smooth: ' + option); }
+	const label = 'live.smooth: ' + option;
+	// Runs for every entity of every tick. None of these takes more than two arguments.
+	/** @this {any} @param {any} a @param {any} b */
+	function plain(a, b) { return _plainValue(fn.call(this, a, b), label); }
 	return plain;
 }
 
