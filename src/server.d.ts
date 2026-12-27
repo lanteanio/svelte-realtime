@@ -7391,6 +7391,17 @@ export function close(
 // Cluster wiring + realtime() convenience factory
 // ---------------------------------------------------------------------------
 
+type DeferredClusterMethod<F extends (...args: any[]) => any> =
+	(...args: Parameters<F>) => ReturnType<F> | PromiseLike<Awaited<ReturnType<F>>>;
+
+type WrappedClusterPlatform<P extends Platform> = P extends Platform
+	? Omit<P, 'publish' | 'publishBatched' | 'batch'> & {
+		publish: DeferredClusterMethod<P['publish']>;
+		publishBatched?: DeferredClusterMethod<P['publishBatched']>;
+		batch?: DeferredClusterMethod<P['batch']>;
+	}
+	: never;
+
 /**
  * Cluster bus contract. Any object exposing `wrap(platform)` matches.
  * The canonical implementation is `createPubSubBus(redis)` from
@@ -7403,8 +7414,10 @@ export interface ClusterBus {
 	 * through `publish` one by one when the result has no `publishBatched` of
 	 * its own, so do not hand on one that relays nothing. Streams with
 	 * `coalesceBy` need `relayCoalesced` on it to reach other servers.
+	 * A custom bus may return a promise from any of the three publish methods.
+	 * Keep the adapter's admission result; rejected promises are reported.
 	 */
-	wrap(platform: Platform): Platform;
+	wrap(platform: Platform): WrappedClusterPlatform<Platform>;
 	/** Recover a logical value for local observers. Return other values unchanged. */
 	resolvePublishData?(data: unknown): unknown;
 	/** Start the inbound subscriber. A rejection fails adapter startup. */
