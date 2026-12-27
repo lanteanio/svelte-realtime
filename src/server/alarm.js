@@ -12,7 +12,7 @@
 
 import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
 import { REALTIME_ERROR_IDS, ALARM_STORE_MIN_EXTENSIONS_VERSION, realtimeErrorMessage } from '../error-registry.js';
-import { state, registry } from './state.js';
+import { state, registry, modulePathFor } from './state.js';
 import { _IS_DEV } from './env.js';
 import { _assertPlainOption, _plainValue } from './plain-value.js';
 import { wallEpoch, monotonicNow, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
@@ -749,7 +749,7 @@ async function _loadLazyDeclarations() {
 	for (const [path, value] of registry) {
 		const entry = /** @type {any} */ (value);
 		if (!entry?.__lazy) continue;
-		const module = entry.__modulePathHint || path.slice(0, path.lastIndexOf('/'));
+		const module = modulePathFor(path);
 		if (skip.has(module)) continue;
 		if (_alarmHungLoaders.has(entry)) { skip.add(module); continue; }
 		const load = /** @type {(path: string) => Promise<any>} */ (_resolveRegistryEntry)(path);

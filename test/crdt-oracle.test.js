@@ -1,6 +1,9 @@
 import { expect, it, vi } from 'vitest';
 import { runCrdtConvergence } from 'svelte-realtime/sim';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { __register, __registerGuard, _unregisterForTest, guard, live } from '../src/server.js';
+import { createTestEnv } from '../src/testing.js';
+import { _resetLifecycle } from '../src/server/lifecycle.js';
 
 vi.mock('svelte-adapter-uws/testing', async importOriginal => {
 	const actual = await importOriginal();
@@ -28,6 +31,25 @@ it('restricts the actual native oracle route to loopback peers at a fresh opaque
 	const second = await runCrdtConvergence({ seed: 'route-isolation', replicas: 2, operations: 2 });
 	expect(createTestServer.mock.calls.at(-1)[0].wsPath).not.toBe(options.wsPath);
 	expect(second).toEqual(first);
+});
+
+it('restores a prior route and its guard after the native oracle finishes', async () => {
+	__registerGuard('private/oracle', guard({ authenticated: true }));
+	__register('crdt-oracle/sync', live.public(live(() => 'secret')), 'private/oracle');
+	try {
+		const result = await runCrdtConvergence({ seed: 'restore-guard', replicas: 2, operations: 2 });
+		expect(result.ok).toBe(true);
+		_resetLifecycle();
+		const env = createTestEnv();
+		try {
+			await expect(env.connect({}).call('crdt-oracle/sync')).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+		} finally {
+			env.cleanup();
+		}
+	} finally {
+		_unregisterForTest('crdt-oracle/sync', 'live');
+		_unregisterForTest('private/oracle', 'guard');
+	}
 });
 
 it('runs the public no-configuration composition with actual native work', async () => {

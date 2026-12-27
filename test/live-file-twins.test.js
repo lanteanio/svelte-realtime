@@ -180,6 +180,93 @@ it('files that only look alike build, and each guard holds for its own file', as
 		.toEqual(['UNAUTHENTICATED', 'other', 'other', 'other', 'other']);
 }, 30_000);
 
+describe('one function exported by two live files', () => {
+	it.each([
+		['public', 'pub/a'],
+		['public', 'adm/a'],
+		['deprecate', 'pub/a'],
+		['deprecate', 'adm/a']
+	])('%s keeps each file guard when %s loads first', async (wrapper, first) => {
+		const exportLine = 'live.public(shared)';
+		const shared = wrapper === 'public'
+			? "live.public(live(() => 'row'))"
+			: "live.deprecate(live.public(live(() => 'row')), { since: '0.6' })";
+		const imported = "import { live, guard } from 'svelte-realtime/server';\nimport { shared } from '../shared.js';\n";
+		app({
+			'pub.js': imported + `export const a = ${exportLine};\n`,
+			'adm.js': imported + `export const _guard = guard({ authenticated: true });\nexport const a = ${exportLine};\n`
+		});
+		writeFileSync(join(root, 'src/shared.js'), `import { live } from 'svelte-realtime/server';\nexport const shared = ${shared};\n`);
+		await buildApp();
+		const runtime = await nativeImport(pathToFileURL(join(root, 'dist/index.js')).href);
+		await nativeImport(pathToFileURL(join(root, 'dist/__live-registry.js')).href);
+		const env = runtime.createTestEnv();
+		try {
+			const client = env.connect({});
+			const answer = path => client.call(path).catch(error => error.code);
+			const second = first === 'pub/a' ? 'adm/a' : 'pub/a';
+			const expected = path => path === 'pub/a' ? 'row' : 'UNAUTHENTICATED';
+			expect(await answer(first)).toBe(expected(first));
+			expect(await answer(second)).toBe(expected(second));
+			expect(await answer(first)).toBe(expected(first));
+		} finally {
+			env.cleanup();
+		}
+	}, 30_000);
+
+	it.each(['pub', 'adm'])('keeps test registrations distinct when %s registers first', async first => {
+		const env = createTestEnv();
+		try {
+			const shared = live.public(live(() => 'row'));
+			const modules = {
+				pub: { a: shared },
+				adm: { _guard: guard({ authenticated: true }), a: shared }
+			};
+			for (const name of [first, first === 'pub' ? 'adm' : 'pub']) env.register(name, modules[name]);
+			const visitor = env.connect({});
+			expect(await visitor.call('pub/a')).toBe('row');
+			await expect(visitor.call('adm/a')).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+		} finally {
+			env.cleanup();
+		}
+	});
+
+	it.each(['pub', 'adm'])('uses each file guard for an upload when %s registers first', async first => {
+		const env = createTestEnv();
+		try {
+			const shared = live.public(live.upload(async ctx => {
+				for await (const _chunk of ctx.stream) { /* consume the input */ }
+				return 'row';
+			}));
+			const modules = {
+				pub: { up: shared },
+				adm: { _guard: guard({ authenticated: true }), up: shared }
+			};
+			for (const name of [first, first === 'pub' ? 'adm' : 'pub']) env.register(name, modules[name]);
+			const visitor = env.connect({});
+			await expect(visitor.upload('pub/up', new Uint8Array([1]))).resolves.toBe('row');
+			await expect(visitor.upload('adm/up', new Uint8Array([1]))).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+		} finally {
+			env.cleanup();
+		}
+	});
+
+	it('uses a room action parent module for its guard', async () => {
+		const env = createTestEnv();
+		try {
+			const check = vi.fn(() => false);
+			env.register('adm', {
+				_guard: guard(check),
+				board: live.room({ topic: (_ctx, id) => 'board:' + id, topicArgs: 1, init: () => [], actions: { act: () => 'row' } })
+			});
+			await expect(env.connect({}).call('adm/board/__action/act', 'one')).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+			expect(check).toHaveBeenCalledTimes(1);
+		} finally {
+			env.cleanup();
+		}
+	});
+});
+
 describe('createTestEnv with two modules of one name', () => {
 	const all = () => guard({ authenticated: true }, () => {});
 	const row = () => live(() => 'row');

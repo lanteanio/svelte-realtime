@@ -6,7 +6,7 @@ import { _runtimeRandom, _localHlc } from './server/runtime-fallbacks.js';
 import { _compensateUnavailable } from './server/history-compensation.js';
 import { _makeTenantScope } from './server/tenant.js';
 import { __register as registerLive, __registerGuard as registerGuard, __registerCron as registerCron, __registerDerived as registerDerived, __registerEffect as registerEffect, __registerAggregate as registerAggregate, __registerWebhookOut as registerWebhookOut, handleRpc, LiveError, _unregisterForTest, _declaredExport, _nameRoutes, _activateDerived, close, _cleanupTestConnection, unsubscribe } from './server.js';
-import { registry, guards, derivedRegistry, effectRegistry, webhookOutRegistry, aggregateRegistry, cronRegistry, state as serverState, _closedWs } from './server/state.js';
+import { registry, modulePathFor, guards, derivedRegistry, effectRegistry, webhookOutRegistry, aggregateRegistry, cronRegistry, state as serverState, _closedWs } from './server/state.js';
 import { _reopenCursorSocket } from './server/presence.js';
 import { _unretireEnumSocket } from './server/rooms-gate.js';
 import { _rpcClosedSockets } from './server/metrics.js';
@@ -78,7 +78,7 @@ function _processOwner({ key, kind, path, map }) {
 		return [{ ...owner, fn: value.fn, install: () => { _restoreCronEntry(path, value); if (active) _ensureCronInterval(); } }];
 	}
 	if (kind === 'live') {
-		const modulePath = value.__lazy ? value.__modulePathHint : value.__modulePath;
+		const modulePath = modulePathFor(path);
 		return [{ ...owner, fn: value, modulePath, install: () => registerLive(path, value, modulePath) }];
 	}
 	if (kind === 'guard') return [{ ...owner, fn: value, install: () => registerGuard(path, value) }];

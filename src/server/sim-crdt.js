@@ -4,7 +4,7 @@ import { dirname, join, parse } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as Y from 'yjs';
 import { live, realtime, __register, _resetLifecycle } from '../server.js';
-import { registry } from './state.js';
+import { registry, registryModulePaths } from './state.js';
 import { monotonicNow, setTimer } from '../shared/runtime.js';
 import { _crdtCurrentConfigs, _crdtDecls } from './crdt.js';
 import { adapterPackage } from './platform-contract.js';
@@ -107,6 +107,7 @@ export async function runCrdtConvergence(config = {}) {
 	const topic = 'crdt-oracle:' + sha256(seed).slice(0, 16);
 	const paths = ['sync', 'update', 'close'].map(name => 'crdt-oracle/' + name);
 	const saved = paths.map(path => registry.get(path));
+	const savedModulePaths = paths.map(path => registryModulePaths.get(path));
 	const key = 'topic:' + topic;
 	const peers = [], updates = [], model = [], trace = [];
 	let server, registeredConfig, executed = 0, requests = 0, faulted = 0;
@@ -227,6 +228,8 @@ export async function runCrdtConvergence(config = {}) {
 			} finally {
 				for (let index = 0; index < paths.length; index++) {
 					if (saved[index]) registry.set(paths[index], saved[index]); else registry.delete(paths[index]);
+					if (savedModulePaths[index] !== undefined) registryModulePaths.set(paths[index], savedModulePaths[index]);
+					else registryModulePaths.delete(paths[index]);
 				}
 				running = false;
 			}

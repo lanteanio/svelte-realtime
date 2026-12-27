@@ -539,6 +539,30 @@ describe('alarm recovery lazy registry invariants', () => {
 		expect(store.rows.has('broken:1')).toBe(false);
 	});
 
+	it('keeps failure groups separate when two modules reuse one lazy loader', async () => {
+		hmrSnap = _prepareHmr();
+		const fired = [];
+		let attempts = 0;
+		const loader = Object.assign(async () => {
+			if (++attempts === 1) throw new Error('first module unavailable');
+			return live.stream('shared:recovery', () => [], {
+				alarm: { id: 'shared-id', onAlarm: () => { fired.push('shared-id'); } }
+			});
+		}, { __lazy: true });
+		__register('first/stream', loader, 'first');
+		__register('second/stream', loader, 'second');
+
+		const store = createDurableStore();
+		setCronPlatform({ publish() {}, send() {}, authorizeWireSubscribe() { return true; } });
+		configureAlarm({ store, leader: () => true, pollMs: 60000 });
+		store.seed('shared:recovery', Date.now() - 100, { path: 'second/stream', alarmId: 'shared-id', tenantId: null });
+
+		await _pollAlarms();
+		expect(attempts).toBe(2);
+		expect(fired).toEqual(['shared-id']);
+		expect(store.rows.has('shared:recovery')).toBe(false);
+	});
+
 	it('fires the other alarms when a module never finishes loading', async () => {
 		hmrSnap = _prepareHmr();
 		const events = [], fired = [];
