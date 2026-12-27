@@ -63,6 +63,22 @@ function removeFirst(entry, count) {
 }
 
 /**
+ * Drop what has waited too long. A notice takes the place of an answer, before
+ * those that came after it.
+ * @param {Waiting} entry @param {number} now
+ */
+function expire(entry, now) {
+	const { items } = entry;
+	entry.items = [];
+	for (const item of items) {
+		if (now <= item.until) { entry.items.push(item); continue; }
+		entry.size -= item.text.length + ITEM_COST;
+		total -= item.text.length + ITEM_COST;
+		if (item.kept) add(entry, item.answer, JSON.stringify(item.answer), false);
+	}
+}
+
+/**
  * Send what waits for a connection, in the order it was put away.
  * Returns true when nothing waits any more.
  * @param {any} ws @param {Waiting} entry
@@ -77,11 +93,7 @@ function sendItems(ws, entry) {
 	entry.sending = true;
 	try {
 		const now = monotonicNow();
-		while (entry.items.length > 0 && now > entry.items[0].until) {
-			const { answer, kept } = entry.items[0];
-			removeFirst(entry, 1);
-			if (kept) add(entry, answer, JSON.stringify(answer), false);
-		}
+		if (entry.items.some(({ until }) => now > until)) expire(entry, now);
 		// An empty frame asks for room, so a page that never reads costs a few
 		// bytes a turn, however much waits. The adapter answers 2 for a refusal.
 		if (entry.items.length > 0 && entry.platform.send(ws, '__rpc', '__batch', { batch: [] }) === 2) return false;

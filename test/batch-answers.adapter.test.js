@@ -430,6 +430,22 @@ describe('calls that ran while the connection takes no more', () => {
 		expect(inFlightCount()).toBe(0);
 	});
 
+	it('sends the notice of a forgotten answer before the answers that came after it', async () => {
+		const env = getRuntimeEnv();
+		let now = 0;
+		setRuntimeEnv({ clock: { ...env.clock, monotonic: () => now } });
+		undo.push(() => setRuntimeEnv(env));
+		const page = fake();
+		for (const id of ['first', 'second', 'third']) { page.keep(id, 10); now += 1000; }
+		// Each is forgotten in a turn of its own, the third is still kept.
+		for (now of [30_500, 31_500]) await sleep(120);
+		page.platform.room = true;
+		await poll(() => page.seen.length).toBe(3);
+		const forgotten = { ok: false, code: 'TIMEOUT' };
+		expect(page.seen).toEqual([{ id: 'first', ...forgotten }, { id: 'second', ...forgotten }, { id: 'third', ok: true, data: 'x'.repeat(10) }]);
+		expect(inFlightCount()).toBe(0);
+	});
+
 	it('bounds what all connections keep together, and gives the room back', async () => {
 		const MB = 1024 * KB;
 		const pages = Array.from({ length: 20 }, fake);
