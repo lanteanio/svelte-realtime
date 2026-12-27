@@ -567,10 +567,11 @@ async function prepareCopies(rec, name, state, config, accepted, ws) {
 		built(state, started);
 	}
 	if (config.validate && !state.candidate) {
+		const { MergingDoc } = await import('./merging-doc.js');
 		while (resting) await resting;
 		if (state.closed) throw retry('UNAVAILABLE', 'Document was released');
 		const started = monotonicNow();
-		state.candidate = new Y.Doc({ gc: rec.limits.gc ?? true });
+		state.candidate = new MergingDoc({ gc: rec.limits.gc ?? true });
 		fill(rec, state.candidate, pieces === undefined
 			? wholeDocument(rec, state.scratch, name)
 			: { diff: state.scratch.diff(name, null), pieces });
