@@ -1240,7 +1240,14 @@ describe('SmoothEntity shoot', () => {
 
 			// Tab 1 uses the real compiled createSmoothView + real adapter channel (binary wire)
 			connection = network.connect({ url: server.wsUrl + '?id=ann' });
-			const factory = generatedFactory(createSmoothView, adapter, client.status, client.__rpc, network, client.__events);
+			let subscriptions = 0;
+			const status = {
+				subscribe(fn) {
+					subscriptions++;
+					return client.status.subscribe(fn);
+				}
+			};
+			const factory = generatedFactory(createSmoothView, adapter, status, client.__rpc, network, client.__events);
 			view = factory.smooth('arena', {
 				mode: 'pull',
 				cmdRate: 0,
@@ -1276,6 +1283,12 @@ describe('SmoothEntity shoot', () => {
 				expect(bobFrames.slice(bobBefore).some((f) => f.event === 'update' && f.data?.key === 'ann' && f.data?.data?.x === 25)).toBe(true);
 			});
 			expect(bobFrames.slice(bobBefore).filter((f) => f.event === 'remove' && f.data?.key === 'ann')).toEqual([]);
+
+			// A pending leave keeps the same connection listener until it is sent or cancelled.
+			const beforeLeave = subscriptions;
+			view.destroy();
+			view = null;
+			expect(subscriptions).toBe(beforeLeave);
 		} finally {
 			view?.destroy();
 			if (tab2 && tab2.readyState !== WebSocket.CLOSED) tab2.close();
