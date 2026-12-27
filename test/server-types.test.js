@@ -662,6 +662,12 @@ live.access.role({ admin: ctx => { ctx.signal('id', 'event', {}); return true; }
 live.scoped(live.access.role({ admin: (ctx: import('svelte-realtime/server').UploadContext) => !!ctx.upload.id }), opaque);
 live.scoped(live.access.org({ from: (_ctx, id) => id }), opaque);
 live.scoped(live.access.user({ from: (_ctx, id) => id }), opaque);
+// @ts-expect-error an access extractor must return its ID synchronously
+live.access.org({ from: async () => 'org' });
+// @ts-expect-error an access extractor must return its ID synchronously
+live.access.user({ from: async () => 'user' });
+// @ts-expect-error a migration must return its row synchronously
+live.stream('typed-migration', async () => [], { version: 2, migrate: { 1: async (item) => item } });
 live.scoped(live.access.any(live.access.owner(), live.access.team()), opaque);
 live.scoped(live.access.all(live.access.owner(), live.access.user()), opaque);
 const members = live.access.all(live.access.owner(), live.access.team());

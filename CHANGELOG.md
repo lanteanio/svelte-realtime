@@ -329,6 +329,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Fixed
 
 
+- TypeScript now flags an access ID extractor or stream migration that returns a promise when its return type is known.
 - Synchronous callback options also refuse native async generators, whose iterator cannot supply an immediate value.
 - `live.stream` rejects asynchronous migration functions when declared and fails only the affected subscription if a migration returns a promise. Other subscribers continue to receive their rows. See [schema evolution](docs/schema-evolution.md).
 - `live.access.org()` and `live.access.user()` now reject asynchronous `from` functions when declared and fail only the affected subscription if an extractor returns a promise. Use a custom async `access` predicate for lookups. See [access control](docs/access-control.md).

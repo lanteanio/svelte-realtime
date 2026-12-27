@@ -886,6 +886,9 @@ export interface RoomHistoryConfig {
 	maxTopics?: number;
 }
 
+/** Values a callback can return when the server needs its result immediately. */
+type SynchronousOptionValue = string | number | boolean | bigint | symbol | void | null | (object & { then?: never });
+
 /**
  * Options for `live.stream()`.
  */
@@ -1108,7 +1111,7 @@ export interface StreamOptions<
 	 * Each function must return a row synchronously. An async function is refused
 	 * at declaration; a returned promise fails that subscriber's answer.
 	 */
-	migrate?: Record<number, (item: any) => any>;
+	migrate?: Record<number, (item: any) => SynchronousOptionValue>;
 
 	/**
 	 * Delta sync configuration for efficient reconnection. Two orthogonal modes:
@@ -4516,7 +4519,7 @@ export namespace live {
 		org(opts?: { orgField?: string; from?: never }): (ctx: AccessContext, ...args: any[]) => boolean;
 		org<C extends AccessContext = LiveContext>(opts?: {
 			/** Extract the value to compare against synchronously. Default: arg 0. An async function is refused. */
-			from?: (ctx: C, ...args: any[]) => any;
+			from?: (ctx: C, ...args: any[]) => SynchronousOptionValue;
 			/** Field on `ctx.user` that holds the org id. Default: `'organization_id'`. */
 			orgField?: string;
 		}): (ctx: C, ...args: any[]) => boolean;
@@ -4539,7 +4542,7 @@ export namespace live {
 		user(opts?: { userField?: string; from?: never }): (ctx: AccessContext, ...args: any[]) => boolean;
 		user<C extends AccessContext = LiveContext>(opts?: {
 			/** Extract the value to compare against synchronously. Default: arg 0. An async function is refused. */
-			from?: (ctx: C, ...args: any[]) => any;
+			from?: (ctx: C, ...args: any[]) => SynchronousOptionValue;
 			/** Field on `ctx.user` to compare to. Default: `'user_id'`. */
 			userField?: string;
 		}): (ctx: C, ...args: any[]) => boolean;
