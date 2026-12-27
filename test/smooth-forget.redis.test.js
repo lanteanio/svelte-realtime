@@ -106,6 +106,34 @@ describe.skipIf(!url)('live.forget and a live.smooth room on two servers', () =>
 		await until(async () => !(await state(owner)).hasTopic && !(await state(edge)).hasTopic);
 	}, 30_000);
 
+	it('includes peers who joined or left while the room roster was on its way', async () => {
+		const name = 'smjoin' + randomUUID().replaceAll('-', '');
+		const options = { redisUrl: url, keyPrefix: name + ':', topicPrefix: name, mode: 'plain' };
+		const owner = await launch('a', options);
+		const edge = await launch('b', { ...options, controlSubscriber: true });
+		const witness = await launch('c', options);
+		const ann = await open(owner, 'ann');
+		const leaving = await open(owner, 'leaving');
+		const watching = await open(witness, 'watching');
+		await open(edge, 'waiting');
+		// Hold only the edge's Redis reader. Its request still reaches the
+		// owner, which snapshots the room before the next join and departure.
+		await edge.ask({ type: 'hold' });
+		const saw = (page, event, key) => page.frames.some(f => f.event === event && f.data?.key === key);
+		async function changeRoom() {
+			try {
+				await until(() => saw(ann, 'update', 'bob'));
+				await open(owner, 'cat');
+				await leaving.close();
+				await until(() => saw(watching, 'update', 'cat') && saw(watching, 'remove', 'leaving'));
+			} finally {
+				await edge.ask({ type: 'resume' });
+			}
+		}
+		const [bob] = await Promise.all([open(edge, 'bob'), changeRoom()]);
+		expect(bob.states).toEqual(['ann', 'bob', 'cat', 'waiting', 'watching']);
+	}, 30_000);
+
 	it('players resume when their server stops and another one runs the room', async () => {
 		const name = 'smforget' + randomUUID().replaceAll('-', '');
 		const options = { redisUrl: url, keyPrefix: name + ':', topicPrefix: name, mode: 'plain', snapshot: true };

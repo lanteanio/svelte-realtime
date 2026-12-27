@@ -1,5 +1,5 @@
 // @ts-check
-import { clearTimer, randomUuid, setTimer } from './client-runtime.js';
+import { clearTimer, microtask, randomUuid, setTimer } from './client-runtime.js';
 import { _setSmoothDegraded } from './client/health.js';
 import { _devtoolsSmoothRegister } from './client/devtools-instrument.js';
 import { cellKeys } from './client/smooth-cell-keys.js';
@@ -554,13 +554,13 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 	let syncGeneration = 0;
 	let everSynced = false;
 	let inFlightSync = null;
+	let frames;
 	let wireTopic = null;
 	let phase = 'idle';
 	let wasUp = false;
 	let pendingCenterAfterSync = false;
 	let leaveTimer = null;
 	let leaveCancelled = false;
-	let stopLeaveStatus = null;
 	const syncArgs = commands ? { ...identity, commandIngress: 2 } : identity;
 	const transport = {
 		async sync() {
@@ -571,9 +571,42 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 			const run = rpc._sync(...room, syncArgs);
 			inFlightSync = run;
 			try {
-				const basis = await run;
+				let basis = await run;
 				if (!disposed && generation === syncGeneration) {
-					if (typeof basis?.topic === 'string' && basis.topic) wireTopic = '__smooth:' + basis.topic;
+					if (typeof basis?.topic === 'string' && basis.topic) {
+						wireTopic = '__smooth:' + basis.topic;
+						if (frames?.length > 1 && Array.isArray(basis.states)) {
+							// A full read can hold multiple syncs. Wait for this exact
+							// roster before decoding its room's peer changes.
+							let arrived;
+							const states = [...basis.states];
+							const removed = new Map();
+							function apply(key, state, remove) {
+								if (typeof key !== 'string' || key === basis.you) return;
+								if (remove) removed.set(key, states.length);
+								else try {
+									states.push({
+										key,
+										state: state?.bytes instanceof Uint8Array && state.constructor !== Object
+											? opts.decodeBinary(state.bytes)
+											: state
+									});
+								} catch { /* Drop a bad binary state just as the channel does. */ }
+							}
+							for (const { topic, event, data } of frames) {
+								if (data?.data === basis) arrived = true;
+								if (!arrived || topic !== wireTopic) continue;
+								if (event === 'update' || event === 'remove') apply(data?.key, data?.data, event === 'remove');
+								if (event === 'update-batch' && Array.isArray(data?.updates)) {
+									for (const item of data.updates) apply(item?.key, item?.data, item?.remove === true);
+								}
+							}
+							// The channel unpacks each row once and skips bad states.
+							// A removal discards only rows before it, including any
+							// earlier changes for a peer that just joined again.
+							basis = { ...basis, states: states.filter((row, i) => i >= (removed.get(row?.key) ?? 0)) };
+						}
+					}
 					keys?.sync(basis);
 					commands?.afterSync(ticket, basis);
 					if (pendingCenterAfterSync && basis != null) {
@@ -595,7 +628,7 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 		...(binaryCommands === true && { ingress: { ...target, view } })
 	};
 	function triggerResync() {
-		if (disposed || inFlightSync !== null) return;
+		if (disposed || inFlightSync) return;
 		if (phase !== 'open' && phase !== 'suspended' && phase !== 'idle') return;
 		pendingCenterAfterSync = true;
 		const before = syncGeneration;
@@ -604,8 +637,8 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 		// channel.resync(). Send the sync directly so the server keeps the
 		// entity alive until the tab comes to the front.
 		if (phase === 'suspended') {
-			Promise.resolve().then(() => {
-				if (!disposed && inFlightSync === null && syncGeneration === before && phase === 'suspended') {
+			microtask(() => {
+				if (!disposed && !inFlightSync && syncGeneration === before && phase === 'suspended') {
 					transport.sync().catch(() => {});
 				}
 			});
@@ -616,6 +649,8 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 			if (s === 'disconnected' || s === 'failed' || (wasUp && s === 'connecting')) {
 				everSynced = false;
 				wasUp = false;
+				// A view can be waiting to leave while its last sync completes.
+				if (disposed) cancelLeave();
 			} else if (s === 'open' || s === 'suspended') {
 				wasUp = true;
 			}
@@ -625,12 +660,18 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 	let resyncEventsLive = false;
 	const stopResyncEvents = events && typeof events.subscribe === 'function'
 		? events.subscribe((ev) => {
-			if (!resyncEventsLive || disposed || ev === null || typeof ev !== 'object') return;
-			if (ev.event !== 'resync' || typeof ev.topic !== 'string') return;
+			if (!resyncEventsLive || disposed || !ev) return;
+			if (!frames && inFlightSync && !channel?.topic && ev.topic === '__rpc') {
+				// The RPC can resolve just before or just after this listener
+				// returns. Discard the read after its promise callbacks run.
+				frames = [];
+				microtask(() => microtask(() => { frames = null; }));
+			}
+			frames?.push(ev);
+			if (ev.event !== 'resync' || !ev.topic || ev.topic !== (channel?.topic || wireTopic)) return;
 			// An older server passes the event for one user on to the whole room.
 			if (ev.data?.key !== undefined && ev.data.key !== channel?.self) return;
-			const targetTopic = channel?.topic || wireTopic;
-			if (targetTopic && ev.topic === targetTopic) triggerResync();
+			triggerResync();
 		})
 		: null;
 	resyncEventsLive = true;
@@ -640,35 +681,21 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 	function cancelLeave() {
 		leaveCancelled = true;
 		if (leaveTimer !== null) { clearTimer(leaveTimer); leaveTimer = null; }
-		stopLeaveStatus?.();
-		stopLeaveStatus = null;
+		stopStatus?.();
 	}
 	function dispose() {
 		if (disposed) return;
 		disposed = true;
 		stopResyncEvents?.();
-		stopStatus?.();
 		keys?.destroy();
 		commands?.destroy();
-		if (!everSynced || typeof rpc._leave?.send !== 'function') return;
-		if (phase === 'disconnected' || phase === 'failed') return;
-		let leaveWasUp = wasUp || phase === 'open' || phase === 'suspended';
-		let leaveLive = false;
-		if (status && typeof status.subscribe === 'function') {
-			stopLeaveStatus = status.subscribe((s) => {
-				if (!leaveLive) return;
-				if (s === 'disconnected' || s === 'failed' || (leaveWasUp && s === 'connecting')) {
-					cancelLeave();
-				} else if (s === 'open' || s === 'suspended') {
-					leaveWasUp = true;
-				}
-			});
-			leaveLive = true;
+		if (!everSynced || typeof rpc._leave?.send !== 'function' || phase === 'disconnected' || phase === 'failed') {
+			stopStatus?.();
+			return;
 		}
 		const sendLeave = () => {
 			leaveTimer = null;
-			stopLeaveStatus?.();
-			stopLeaveStatus = null;
+			stopStatus?.();
 			if (leaveCancelled) return;
 			rpc._leave.send(...room, identity);
 		};
