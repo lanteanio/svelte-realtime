@@ -329,6 +329,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Fixed
 
 
+- Synchronous callback options also refuse native async generators, whose iterator cannot supply an immediate value.
 - `live.stream` rejects asynchronous migration functions when declared and fails only the affected subscription if a migration returns a promise. Other subscribers continue to receive their rows. See [schema evolution](docs/schema-evolution.md).
 - `live.access.org()` and `live.access.user()` now reject asynchronous `from` functions when declared and fail only the affected subscription if an extractor returns a promise. Use a custom async `access` predicate for lookups. See [access control](docs/access-control.md).
 - A direct local `publish()` without replay, a bus or a custom wrapper no longer reads the clock twice for a stream with [`staleAfterMs`](docs/stream-lifecycle.md#staleness-watchdog-and-per-stream-onerror).

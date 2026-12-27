@@ -9169,6 +9169,9 @@ describe('schema evolution', () => {
 		expect(() => live.stream('schema-async', async () => [], {
 			version: 2, migrate: { 1: async (item) => item }
 		})).toThrow(/live\.stream: migrate\[1\] must be a synchronous function/);
+		expect(() => live.stream('schema-async-generator', async () => [], {
+			version: 2, migrate: { 1: async function* (item) { yield item; } }
+		})).toThrow(/live\.stream: migrate\[1\] must be a synchronous function/);
 	});
 
 	it.each([
@@ -14789,6 +14792,8 @@ describe('live.access.org() integrated with live.stream({ access })', () => {
 		['user', 'user_id']
 	])('refuses an async %s extractor at declaration', (kind) => {
 		expect(() => live.access[kind]({ from: async (_ctx, id) => id }))
+			.toThrow(new RegExp(`live\\.access\\.${kind}: from must be a synchronous function`));
+		expect(() => live.access[kind]({ from: async function* (_ctx, id) { yield id; } }))
 			.toThrow(new RegExp(`live\\.access\\.${kind}: from must be a synchronous function`));
 	});
 

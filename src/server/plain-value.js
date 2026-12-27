@@ -12,8 +12,11 @@
  * @param {string} wayOut - what to do instead
  */
 export function _assertPlainOption(fn, option, wayOut) {
-	if (typeof fn === 'function' && Object.prototype.toString.call(fn) === '[object AsyncFunction]') {
-		throw new TypeError('[svelte-realtime] ' + option + ' must be a synchronous function: its result is used at once, and an async function returns a promise. ' + wayOut);
+	if (typeof fn !== 'function') return;
+	const kind = Object.prototype.toString.call(fn);
+	if (kind === '[object AsyncFunction]' || kind === '[object AsyncGeneratorFunction]') {
+		const result = kind === '[object AsyncFunction]' ? 'a promise' : 'an async iterator';
+		throw new TypeError('[svelte-realtime] ' + option + ' must be a synchronous function: its result is used at once, and an async function returns ' + result + '. ' + wayOut);
 	}
 }
 
