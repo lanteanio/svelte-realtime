@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
 import { live, setBus, handleRpc, __register, __registerEffect, _activateDerived, _prepareHmr } from '../src/server.js';
+import { _topicCoalesce, _declaredCoalesce } from '../src/server/state.js';
 
 let server, socket;
 afterEach(async () => {
@@ -134,7 +135,7 @@ it.each(Object.keys(publishOnly))('relays every event through a bus without a pu
 });
 
 describe('a bus with publish alone that cannot relay', () => {
-  let records, restoreSink, relay, relays, options, call;
+  let records, restoreSink, relay, relays, options, call, coalescedReceived;
   const lost = [], onLost = error => { lost.push(error); };
   beforeEach(async () => {
     records = []; relays = []; options = []; lost.length = 0;
@@ -157,6 +158,15 @@ describe('a bus with publish alone that cannot relay', () => {
     __register('batch/list', live.public(live((ctx, values, opts) => { ctx.publishBatched(list(values), opts); return true; })));
     __register('batch/ctx-list', live.public(live((ctx, values) => { ctx.batch(list(values)); return true; })));
     __register('batch/collect', live.public(live((ctx, values) => { ctx.batch(() => ctx.batch(list(values))); return true; })));
+    __register('batch/coalesce-feed', live.public(live.stream('batch:coalesced', () => [], { merge: 'set', coalesceBy: data => data.id })));
+    __register('batch/coalesce-list', live.public(live((ctx, values) => {
+      ctx.batch(values.map(id => ({ topic: 'batch:coalesced', event: 'set', data: { id } })));
+      return true;
+    })));
+    __register('batch/jitter-list', live.public(live((ctx, values) => {
+      ctx.batch(list(values).map(item => ({ ...item, options: { jitterMs: 1 } })));
+      return true;
+    })));
     _activateDerived(server.platform);
     const frames = [];
     socket = new WebSocket(server.wsUrl);
@@ -164,11 +174,12 @@ describe('a bus with publish alone that cannot relay', () => {
       const frame = JSON.parse(data);
       if (frame.type === 'batch' && Array.isArray(frame.events)) frames.push(...frame.events); else frames.push(frame);
     });
+    coalescedReceived = () => frames.filter(frame => frame.topic === 'batch:coalesced').map(frame => frame.data.id);
     await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', reject, { once: true }); });
     let id = 0;
     call = async (rpc, ...args) => {
       const event = 'call' + ++id;
-      socket.send(JSON.stringify({ rpc, id: event, args, ...(rpc === 'batch/feed' && { stream: true }) }));
+      socket.send(JSON.stringify({ rpc, id: event, args, ...((rpc === 'batch/feed' || rpc === 'batch/coalesce-feed') && { stream: true }) }));
       await wait(() => frames.some(frame => frame.event === event));
       await new Promise(resolve => setTimeout(resolve, 30));
       const { ok, code } = frames.find(frame => frame.event === event).data;
@@ -235,6 +246,34 @@ describe('a bus with publish alone that cannot relay', () => {
     expect(lost).toEqual([]);
     reject = false;
     expect(await call(path, [3])).toMatchObject({ ok: true, received: [1, 2, 3] });
+    expect(failures()).toEqual([[1, false]]);
+  });
+
+  it('reports a rejected coalesced list publish and keeps the next list working', async () => {
+    expect(await call('batch/coalesce-feed')).toMatchObject({ ok: true });
+    expect(_topicCoalesce.has('batch:coalesced') || _declaredCoalesce.has('batch:coalesced')).toBe(true);
+    server.platform.relayCoalesced = undefined;
+    relay = data => data?.id === 2 ? Promise.reject(new Error('coalesced relay offline')) : undefined;
+    expect(await call('batch/coalesce-list', [1, 2, 3])).toMatchObject({ ok: true });
+    expect({ failures: failures(), relays: relays.map(data => data.id), received: coalescedReceived() })
+      .toEqual({ failures: [[1, false]], relays: [1, 3], received: [1, 2, 3] });
+    expect(lost).toEqual([]);
+    relay = () => undefined;
+    expect(await call('batch/coalesce-list', [4])).toMatchObject({ ok: true });
+    await wait(() => coalescedReceived().includes(4));
+    expect(coalescedReceived()).toEqual([1, 2, 3, 4]);
+    expect(failures()).toEqual([[1, false]]);
+  });
+
+  it('reports a rejected jittered list publish and keeps the next list working', async () => {
+    relay = data => data === 2 ? Promise.reject(new Error('jittered relay offline')) : undefined;
+    expect(await call('batch/jitter-list', [1, 2, 3])).toMatchObject({ ok: true });
+    await wait(() => failures().length === 1);
+    expect(failures()).toEqual([[1, false]]);
+    expect(lost).toEqual([]);
+    relay = () => undefined;
+    expect(await call('batch/jitter-list', [4])).toMatchObject({ ok: true });
+    await wait(() => relays.includes(4));
     expect(failures()).toEqual([[1, false]]);
   });
 

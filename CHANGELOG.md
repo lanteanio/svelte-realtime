@@ -330,6 +330,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Fixed
 
 
+- A coalesced or jittered `ctx.batch(list)` now reports a custom bus publish that rejects after the call returns.
 - A custom bus whose `batch` or `publishBatched` returns a rejected promise now reports it, including a queued publish through that bus.
 - A custom bus whose `publish` returns a rejected promise during `ctx.batch(list)` or a collected list now reports the failure and leaves other calls working.
 - TypeScript now flags an access ID extractor or stream migration that returns a promise when its return type is known.
