@@ -1813,13 +1813,14 @@ function _wrapPlatformPublish(platform) {
 			messages = captureBatchGaps(messages);
 			if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
 			if (_busBatch) return _observeBusBatchReturn(_busBatch(messages, options), messages);
-			if (_busPublish && Array.isArray(messages)) {
+			const publish = _busPublish;
+			if (publish && Array.isArray(messages)) {
 				/** @type {{ topic: string, sent: any }[]} */
 				const attempts = [];
 				let completed = false;
 				try {
 					const results = _publishBatchEntries(messages, options, (topic, event, data, opts) => {
-						const sent = _busPublish(topic, event, data, opts);
+						const sent = publish(topic, event, data, opts);
 						attempts.push({ topic, sent });
 						return sent;
 					});

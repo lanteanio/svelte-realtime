@@ -249,6 +249,31 @@ describe('a bus with publish alone that cannot relay', () => {
     expect(failures()).toEqual([[1, false]]);
   });
 
+  it('keeps one bus for a list when an onCommit callback changes the bus', async () => {
+    const first = [], second = [];
+    const bus = log => ({ wrap: platform => ({ publish(topic, event, data, opts) {
+      const { onCommit, ...rest } = opts || {};
+      const sent = platform.publish(topic, event, data, rest);
+      log.push(data);
+      onCommit?.({ topic, event });
+      return sent;
+    } }) });
+    setBus(bus(first));
+    __register('batch/switch', live.public(live(ctx => {
+      ctx.batch([
+        { topic: 'batch:feed', event: 'set', data: 1, options: { onCommit() {
+          setBus(bus(second));
+          server.platform.publish('batch:side', 'set', 0);
+        } } },
+        { topic: 'batch:feed', event: 'set', data: 2 }
+      ]);
+      return true;
+    })));
+    expect(await call('batch/switch')).toMatchObject({ ok: true, received: [1, 2] });
+    expect(first).toEqual([1, 2]);
+    expect(second).toEqual([0]);
+  });
+
   it('reports a rejected coalesced list publish and keeps the next list working', async () => {
     expect(await call('batch/coalesce-feed')).toMatchObject({ ok: true });
     expect(_topicCoalesce.has('batch:coalesced') || _declaredCoalesce.has('batch:coalesced')).toBe(true);
