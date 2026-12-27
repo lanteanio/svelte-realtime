@@ -59,6 +59,8 @@ Before SvelteKit 2.56, a call from a helper module cannot be told from one of a 
 
 Constants, helpers and `live.webhook` handlers of a live file can be imported on the server as before. A live file that uses a live function of another one, for example inside `live.rateLimit()`, imports it by its path, such as `./orders.js`; the `_guard` of that file does not run then. Server code and tests that call a handler with a `ctx` of their own import the file by its path, such as `../src/live/chat.js`. To replace a live file in a test, [mock it](testing.md#replace-a-live-file).
 
+If the build cannot tell whether an export is a live function, it stops and names the file and export. This includes a value returned by an application factory, a live function hidden in an object or destructuring, and a live function passed through a re-export. Such a value would otherwise reach server code without the refusal above. Declare the live call in a named `const` in its live file. Plain constants and helpers that the build can identify, including their re-exports, remain available. A factory result whose type the build cannot identify also gets the diagnostic, even if it is a helper.
+
 ## Dynamic streams
 
 If the topic function takes client arguments, call the stream first to get the store, then hydrate it:
