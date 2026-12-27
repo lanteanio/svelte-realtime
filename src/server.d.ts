@@ -5002,6 +5002,8 @@ export interface SmoothConfig {
 	 * back to the always-visible cell when unpositioned); pass `{ global: true }`
 	 * for a room-wide base-topic broadcast.
 	 *
+	 * This callback must return synchronously on both server and client. A
+	 * promise returned on the server is handled as a failed command.
 	 * `command` is whatever the client sent: return `state` unchanged for a
 	 * command you cannot use. A throw on the server is contained by the tick:
 	 * output committed before it is delivered once, the entity's queued
@@ -5025,7 +5027,7 @@ export interface SmoothConfig {
 			): string | undefined;
 		}
 	) => any;
-	/** Starting state for a new entity: a value, or `(key) => state`. */
+	/** Starting state for a new entity: a value, or a synchronous `(key) => state`. A promise refuses sync. */
 	initial: any | ((key: string) => any);
 	/** Run before sync and commands. Throwing or returning a falsy value other than `undefined` refuses, as in a room. */
 	guard?: (ctx: LiveContext, ...args: any[]) => void | boolean | Promise<void | boolean>;
@@ -5037,7 +5039,8 @@ export interface SmoothConfig {
 	 * `apply`'s `command`. If `onMissing` throws, the error is contained like a
 	 * throwing `apply` and the entity does not coast for a backoff (one tick,
 	 * doubling up to 30 s) while its commands still apply; after that, its next
-	 * command or `world.set` wakes it.
+	 * command or `world.set` wakes it. Return synchronously; a promise is handled
+	 * as a failed continuation.
 	 */
 	onMissing?: (state: any, lastCommand: any) => any;
 	/** Authoritative tick interval in milliseconds. @default 50 */
@@ -5154,7 +5157,8 @@ export interface SmoothConfig {
 	 * is dropped, other entities keep publishing, and the failure is reported
 	 * through `onError` (or the rate-limited `REALTIME-ERR-SMOOTH-DRAIN` line).
 	 * Sync reports and omits peers whose state fails to pack. Failure packing
-	 * the joiner's own state refuses its sync.
+	 * the joiner's own state refuses its sync. `state.pack` must return
+	 * synchronously; a promise follows the same failure path as a throw.
 	 */
 	wire?: {
 		/** Return stable packed values. A paced acknowledgement may reuse one on a later tick. */
@@ -5243,7 +5247,8 @@ export interface SmoothInterestConfig {
 	 * (a flag, an objective). Required. In cells mode, a throwing `position`
 	 * is caught and reported through `onError` (or `REALTIME-ERR-SMOOTH-DRAIN`),
 	 * treating the entity as unpositioned (`all` cell) while other entities keep
-	 * publishing.
+	 * publishing. Return synchronously; a promise is treated as an unavailable
+	 * position.
 	 */
 	position: (state: any) => SmoothPoint | null;
 	/**
@@ -5389,9 +5394,9 @@ export interface SmoothHitTestConfig {
 	/** The shot ray, resolved from the shooter's command and current state. */
 	shot: {
 		type: 'ray';
-		/** Ray origin in position units. */
+		/** Ray origin in position units. Return synchronously; a promise drops the shot. */
 		origin: (command: any, state: any) => SmoothPoint;
-		/** Ray direction: an angle in radians, or a (non-unit) `{ x, y }` vector. */
+		/** Ray direction: an angle in radians, or a (non-unit) `{ x, y }` vector. Return synchronously; a promise drops the shot. */
 		dir: (command: any, state: any) => number | SmoothPoint;
 		/** Maximum ray distance (positive). */
 		maxDist: number;
@@ -5434,7 +5439,8 @@ export interface SmoothHitTestConfig {
 	/**
 	 * Position the rewind and candidate gate read; defaults to `interest.position`.
 	 * A custom function in a different coordinate space disables the rewind-instant
-	 * candidate gate (it falls back to receipt-time membership).
+	 * candidate gate (it falls back to receipt-time membership). Return
+	 * synchronously; a promise leaves the entity out of the rewind history.
 	 */
 	position?: (state: any) => SmoothPoint | null;
 	/**

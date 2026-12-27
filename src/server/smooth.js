@@ -22,7 +22,7 @@ import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { _IS_DEV } from './env.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
-import { _dropResult } from './plain-value.js';
+import { _assertPlainOption, _dropResult, _plainValue } from './plain-value.js';
 import { state as _serverState, _closedWs as _smoothClosedWs } from './state.js';
 import { _checkOptionNames } from './option-names.js';
 import { _report } from './reporter.js';
@@ -1323,6 +1323,15 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 
 function _smoothResolveInitial(cfg, key) {
 	return typeof cfg.initial === 'function' ? cfg.initial(key) : cfg.initial;
+}
+
+/** Use a callback's result in the current turn, never a pending promise.
+ * @param {Function} fn @param {string} option
+ */
+function _smoothPlain(fn, option) {
+	/** @this {any} @param {...any} args */
+	function plain(...args) { return _plainValue(fn.apply(this, args), 'live.smooth: ' + option); }
+	return plain;
 }
 
 /**
@@ -5139,7 +5148,7 @@ let _smoothFailureReports = new WeakMap();
  * @param {Function} apply @param {boolean} stampEntity
  */
 function _smoothApply(apply, stampEntity) {
-	if (!stampEntity) return apply;
+	if (!stampEntity) return (state, command, ctx) => _plainValue(apply(state, command, ctx), 'live.smooth: apply');
 	/** @type {any} */
 	let wrappedCtx;
 	return (state, command, ctx) => {
@@ -5153,7 +5162,7 @@ function _smoothApply(apply, stampEntity) {
 				return rawEmit(type, data, stamped);
 			};
 		}
-		return apply(state, command, ctx);
+		return _plainValue(apply(state, command, ctx), 'live.smooth: apply');
 	};
 }
 
@@ -5390,7 +5399,7 @@ function _smoothValidCommands(batch) {
  * every failure. Otherwise report at most once a minute per declaration,
  * counting the failures in between. Never disclose a topic or entity key.
  * @param {any} rec @param {unknown} err @param {boolean} wrapped
- * @param {'command' | 'onMissing' | 'injection' | 'position' | 'observer' | 'pack' | 'publish' | null} phase
+ * @param {'command' | 'onMissing' | 'injection' | 'position' | 'observer' | 'pack' | 'publish' | 'shot' | null} phase
  */
 function _smoothReportFailure(rec, err, wrapped, phase) {
 	if (_serverState.serverErrorHandler) {
@@ -6134,8 +6143,12 @@ function _validateWire(wire) {
 			throw new Error('[svelte-realtime] live.smooth() wire.' + side + ' must be { pack(value), unpack(packed) }');
 		}
 	}
+	if (wire.state !== undefined) _assertPlainOption(wire.state.pack, 'live.smooth: wire.state.pack', 'Prepare the packed value synchronously.');
 	if (wire.state === undefined && wire.command === undefined) return undefined;
-	return { state: wire.state, command: wire.command };
+	return {
+		state: wire.state === undefined ? undefined : { pack: (state) => _plainValue(wire.state.pack(state), 'live.smooth: wire.state.pack'), unpack: (packed) => wire.state.unpack(packed) },
+		command: wire.command
+	};
 }
 
 /**
@@ -6160,6 +6173,7 @@ function _validateInterest(it) {
 	if (typeof it.position !== 'function') {
 		throw new Error('[svelte-realtime] live.smooth() interest.position must be a function (state) => ({ x, y }) | null');
 	}
+	_assertPlainOption(it.position, 'live.smooth: interest.position', 'Prepare positions synchronously.');
 	if (it.cell !== undefined && !(typeof it.cell === 'number' && Number.isFinite(it.cell) && it.cell > 0)) {
 		throw new Error('[svelte-realtime] live.smooth() interest.cell must be a positive number');
 	}
@@ -6237,7 +6251,7 @@ function _validateInterest(it) {
 			return { within: band.within, rate: band.rate };
 		});
 	}
-	return { radius: it.radius, position: it.position, lod, hotspot, perViewer: it.perViewer, sleepKey: it.sleepKey, cell: it.cell, budget: it.budget, cells: it.cells === true, observer: it.observer, centerPolicy: it.centerPolicy };
+	return { radius: it.radius, position: _smoothPlain(it.position, 'interest.position'), lod, hotspot, perViewer: it.perViewer, sleepKey: it.sleepKey, cell: it.cell, budget: it.budget, cells: it.cells === true, observer: it.observer, centerPolicy: it.centerPolicy };
 }
 
 /**
@@ -6285,6 +6299,10 @@ function _validateHitTest(ht, interest) {
 	if (!custom && (typeof shot.origin !== 'function' || typeof shot.dir !== 'function')) {
 		throw new Error('[svelte-realtime] live.smooth() hitTest.shot.origin and shot.dir must be functions');
 	}
+	if (!custom) {
+		_assertPlainOption(shot.origin, 'live.smooth: hitTest.shot.origin', 'Prepare the shot origin synchronously.');
+		_assertPlainOption(shot.dir, 'live.smooth: hitTest.shot.dir', 'Prepare the shot direction synchronously.');
+	}
 	if (!custom && !(typeof shot.maxDist === 'number' && Number.isFinite(shot.maxDist) && shot.maxDist > 0)) {
 		throw new Error('[svelte-realtime] live.smooth() hitTest.shot.maxDist must be a positive number');
 	}
@@ -6329,6 +6347,7 @@ function _validateHitTest(ht, interest) {
 	if (ht.position !== undefined && typeof ht.position !== 'function') {
 		throw new Error('[svelte-realtime] live.smooth() hitTest.position must be a function (state) => ({ x, y }) | null');
 	}
+	_assertPlainOption(ht.position, 'live.smooth: hitTest.position', 'Prepare hit positions synchronously.');
 	// The defender-protection cap: the furthest back any shot may rewind, i.e. the
 	// worst-case "shot around the corner" a defender can eat. This is the
 	// security-critical knob (a latency-faker can at most look like a real player at
@@ -6371,7 +6390,7 @@ function _validateHitTest(ht, interest) {
 	}
 	return {
 		hitbox,
-		shot: custom ? undefined : { type: 'ray', origin: shot.origin, dir: shot.dir, maxDist: shot.maxDist },
+		shot: custom ? undefined : { type: 'ray', origin: _smoothPlain(shot.origin, 'hitTest.shot.origin'), dir: _smoothPlain(shot.dir, 'hitTest.shot.dir'), maxDist: shot.maxDist },
 		resolveShot: custom ? ht.resolveShot : undefined,
 		onHit: ht.onHit,
 		resolve: hasResolve ? ht.resolve : undefined,
@@ -6977,7 +6996,8 @@ export async function _smoothResolveShot(rec, name, shooterKey, shooterEntity, c
 	try {
 		origin = ht.shot.origin(cmd, shooterEntity.state);
 		dir = _shotUnitDir(ht.shot.dir(cmd, shooterEntity.state));
-	} catch {
+	} catch (err) {
+		_smoothReportFailure(rec, err, false, 'shot');
 		return;
 	}
 	if (origin === null || typeof origin !== 'object' || !Number.isFinite(origin.x) || !Number.isFinite(origin.y)) return;
@@ -7163,12 +7183,15 @@ export const _smoothRegister = function smooth(config) {
 	if (typeof config.apply !== 'function') {
 		throw new Error('[svelte-realtime] live.smooth() requires an apply(state, command, ctx) function - the shared simulation step\n  See: https://svti.me/smooth');
 	}
+	_assertPlainOption(config.apply, 'live.smooth: apply', 'Keep the simulation step synchronous.');
 	if (config.initial === undefined) {
 		throw new Error('[svelte-realtime] live.smooth() requires an initial state (a value, or (key) => state)\n  See: https://svti.me/smooth');
 	}
+	_assertPlainOption(config.initial, 'live.smooth: initial', 'Prepare the initial state synchronously.');
 	if (config.onMissing !== undefined && typeof config.onMissing !== 'function') {
 		throw new Error('[svelte-realtime] live.smooth() onMissing must be a function (state, lastCommand) => state');
 	}
+	_assertPlainOption(config.onMissing, 'live.smooth: onMissing', 'Keep the simulation step synchronous.');
 	const tickMs = config.tickMs === undefined ? 50 : config.tickMs;
 	if (!(typeof tickMs === 'number' && Number.isFinite(tickMs) && tickMs > 0)) {
 		throw new Error('[svelte-realtime] live.smooth() tickMs must be a positive number');
@@ -7207,10 +7230,15 @@ export const _smoothRegister = function smooth(config) {
 	const wire = config.wire === undefined ? undefined : _validateWire(config.wire);
 	const interest = config.interest === undefined ? undefined : _validateInterest(config.interest);
 	const hitTest = config.hitTest === undefined ? undefined : _validateHitTest(config.hitTest, interest);
+	if (hitTest && config.hitTest.position !== undefined) {
+		hitTest.position = config.hitTest.position === config.interest.position
+			? interest.position
+			: _smoothPlain(config.hitTest.position, 'hitTest.position');
+	}
 	const cfg = {
 		apply: config.apply,
-		initial: config.initial,
-		onMissing: config.onMissing,
+		initial: typeof config.initial === 'function' ? _smoothPlain(config.initial, 'initial') : _plainValue(config.initial, 'live.smooth: initial'),
+		onMissing: config.onMissing === undefined ? undefined : _smoothPlain(config.onMissing, 'onMissing'),
 		queueCap: config.queueCap,
 		maxCommandsPerTick: config.maxCommandsPerTick,
 		tickMs,
