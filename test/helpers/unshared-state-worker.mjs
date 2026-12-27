@@ -24,6 +24,10 @@ setRuntimeEnv({ timers: {
 } });
 
 const { redis: url, keyPrefix, saved, escape, deadLetter, registryHooks = true } = workerData;
+// One connection per gated worker. Realtime can handle the first RPC
+// while the application's registry hook is still waiting.
+const registration = registryHooks === 'gated' ? Promise.withResolvers() : null;
+const registered = registration && Promise.withResolvers();
 const reports = [];
 setOperationalEventSink((record) => {
 	if (record.event !== 'deployment.capability.missing' && record.event !== 'deployment.workers.unshared') return;
@@ -87,7 +91,15 @@ const server = await createTestServer({
 		...hooks,
 		upgrade: (request) => ({ user_id: new URL(request.url, 'http://test').searchParams.get('user'), session_id: 's-' + new URL(request.url, 'http://test').searchParams.get('user') }),
 		init(ctx) { Object.assign(ctx.platform, shared?.platform); return hooks.init(ctx); },
-		async open(ws, ctx) { hooks.open(ws, ctx); if (registryHooks) await shared?.registry.hooks.open(ws, ctx); },
+		async open(ws, ctx) {
+			hooks.open(ws, ctx);
+			if (registration) await registration.promise;
+			if (registryHooks) {
+				const opened = shared?.registry.hooks.open(ws, ctx);
+				registered?.resolve(opened);
+				await opened;
+			}
+		},
 		async close(ws, ctx) { if (registryHooks) await shared?.registry.hooks.close(ws, ctx); return hooks.close(ws, ctx); }
 	}
 });
@@ -109,6 +121,12 @@ async function socketOf(user) {
 }
 
 const commands = {
+	async register(user) {
+		await socketOf(user);
+		registration.resolve();
+		await registered.promise;
+		return shared.registry.size();
+	},
 	async call({ user, rpc, args = [], ...extra }) {
 		const { ws, replies } = await socketOf(user);
 		const id = randomUUID();
