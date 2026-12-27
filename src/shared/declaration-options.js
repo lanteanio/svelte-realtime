@@ -107,5 +107,6 @@ export function optionProblem(kind, name) {
 	// Real words such as transport are two edits away from one of these.
 	const foreign = nearest(name, Object.keys(PROTECTIVE), 1);
 	if (foreign.best && foreign.least <= near.least) return { fatal: true, message: start + '; ' + (instead?.[foreign.best] ?? PROTECTIVE[foreign.best] ?? access) + '.\n  See: https://svti.me/guard' };
+	if (kind === 'guard') return { fatal: true, message: start + '; check other conditions with a function, for example guard({ authenticated: true }, (ctx) => ctx.user.isAdmin === true)' };
 	return { fatal: false, message: start + ' is ignored' + (near.best && !hook ? '; did you mean ' + JSON.stringify(near.best) + '?' : '.') };
 }

@@ -148,7 +148,7 @@ Streams are protected by `access` or `filter`. Rooms, multiplayer rooms, smooth 
 
 A declaration throws when it gets a protective option it does not have, such as `guard` on a stream, or a misspelled one, such as `acces`. The message names the right form. These are `access`, `filter`, `guard`, `auth`, `authorize`, `validate`, `rateLimit`, `maxSize`, `piiRedact`, `transform` and `authorizeDelivery` on every declaration, and misspellings of whatever else checks, hides or limits something where it exists, such as `ownerOnly` or `privacy`. `vite build` stops with the same message when the option is written directly into the call.
 
-Any other unknown option is ignored and named once in the development log. An option set to `undefined` counts as absent.
+`guard()` accepts only `authenticated` as an option. Other conditions go in a function, for example `guard({ authenticated: true }, (ctx) => ctx.user.role === 'admin')`. An unknown option in `guard()` throws on load, and `vite build` stops when it can read the option in source. Other declarations ignore unrelated unknown options and name them once in the development log. An option set to `undefined` counts as absent.
 
 ## Masking path existence (`maskNotFound`)
 
