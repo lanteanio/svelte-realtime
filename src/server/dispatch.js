@@ -6,6 +6,7 @@
 // validators) lives in server.js and is injected once at init via installDispatch.
 import { MAX_RPC_BATCH_CALLS } from '../shared/rpc-limits.js';
 import { _answerSize, _dataSize } from './answer-size.js';
+import { _plainValue } from './plain-value.js';
 import { _keepAnswer, _refuseLater, _sendAnswer } from './refused-answers.js';
 import { isPage } from '../shared/merge.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
@@ -3173,7 +3174,7 @@ function _migrateItem(item, fromVersion, toVersion, migrateFns) {
 	for (let v = fromVersion; v < toVersion; v++) {
 		const fn = migrateFns[v];
 		if (fn) {
-			result = fn(result);
+			result = _plainValue(fn(result), `live.stream: migrate[${v}]`);
 		} else if (_IS_DEV) {
 			console.warn(formatDiagnostic({
 				source: 'svelte-realtime',

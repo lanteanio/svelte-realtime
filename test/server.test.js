@@ -9165,6 +9165,30 @@ describe('pipe()', () => {
 // - Schema Evolution -----------------------------------------------
 
 describe('schema evolution', () => {
+	it('refuses an async migration when the stream is declared', () => {
+		expect(() => live.stream('schema-async', async () => [], {
+			version: 2, migrate: { 1: async (item) => item }
+		})).toThrow(/live\.stream: migrate\[1\] must be a synchronous function/);
+	});
+
+	it.each([
+		['resolves', (item) => Promise.resolve(item)],
+		['rejects', () => Promise.reject(new Error('migration lookup failed'))]
+	])('fails only the affected subscription when a migration %s a promise', async (_, badMigration) => {
+		const fn = live.stream('schema-isolated', async (ctx) => [{ id: 1, owner: ctx.user.id }], {
+			merge: 'crud', key: 'id', version: 2,
+			migrate: { 1: (item) => item.owner === 'alice' ? badMigration(item) : { ...item, migrated: true } }
+		});
+		__register('schema/isolation', fn);
+		const platform = mockPlatform();
+		for (const [user, id] of [['alice', 'bad'], ['bob', 'good']]) {
+			handleRpc(mockWs({ id: user }), toArrayBuffer({ rpc: 'schema/isolation', id, args: [], stream: true, schemaVersion: 1 }), platform);
+			await vi.waitFor(() => expect(platform.sent.some((frame) => frame.data.id === id)).toBe(true));
+		}
+		expect(platform.sent.find((frame) => frame.data.id === 'bad').data).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(platform.sent.find((frame) => frame.data.id === 'good').data).toMatchObject({ ok: true, data: [{ id: 1, owner: 'bob', migrated: true }] });
+	});
+
 	it('stores version and migrate metadata on stream function', () => {
 		const fn = live.stream('todos', async (ctx) => [], {
 			merge: 'crud', key: 'id',

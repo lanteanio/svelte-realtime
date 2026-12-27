@@ -2830,6 +2830,11 @@ live.stream = function stream(topic, initFn, options) {
 		}
 	}
 	const { scope: scopeOpt, merge = 'crud', replay, onSubscribe, onUnsubscribe, filter, access, delta, version, migrate, coalesceBy, classOfService, args: argsSchema, transform, transformTopic, piiRedact, volatile: volatileOpt, staleAfterMs, onError: streamOnError, invalidateOn, perRouteConcurrent, [ORDERED]: ordered, ...rest } = options || {};
+	if (migrate) {
+		for (const [fromVersion, fn] of Object.entries(migrate)) {
+			_assertPlainOption(fn, `live.stream: migrate[${fromVersion}]`, 'Transform rows synchronously before sending the answer.');
+		}
+	}
 	_assertMergeStrategy(merge, 'live.stream');
 	if (!ordered) _reportUnorderedStream(merge, rest);
 	const scope = _validateScope(scopeOpt);

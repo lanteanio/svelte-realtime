@@ -1105,6 +1105,8 @@ export interface StreamOptions<
 	/**
 	 * Migration functions keyed by the version to migrate FROM.
 	 * E.g., `{ 1: (item) => ({ ...item, newField: 'default' }) }` migrates v1 to v2.
+	 * Each function must return a row synchronously. An async function is refused
+	 * at declaration; a returned promise fails that subscriber's answer.
 	 */
 	migrate?: Record<number, (item: any) => any>;
 
