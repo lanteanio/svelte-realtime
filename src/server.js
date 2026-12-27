@@ -2,6 +2,7 @@
 import { fatal, wireAssertionMetrics } from './shared/assert.js';
 import { isPage } from './shared/merge.js';
 import { ReloadEvents, _publishRows } from './server/reload-events.js';
+import { _noteMissed, _numberBefore, _numbersReload, _rememberLeft, _resetLeft, _resumesFromBuffer, _storeNotice, _storedBetween, _takeLeft } from './server/reload-notices.js';
 import { restartSnapshots, startSnapshots } from './server/aggregate-snapshot.js';
 import {
 	monotonicNow,
@@ -179,7 +180,7 @@ import { _roomRegister, installRoom } from './server/room.js';
 import { _flagRegister, _derivedRegister, _configureDynamicDerived, _effectRegister, _aggregateRegister, installReactiveFamilies } from './server/reactive-families.js';
 import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy, _registerFixedMessageAlias, _registerPayloadHandler, _resolveWhenLoaded, _whenAllLoaded, _dropLoadingCalls } from './server/dispatch.js';
 export { handleRpc, guard, __directCall, message, createMessage };
-installDispatch({ isLazyResolved: _isLazyResolved, isHmrReloading: _isHmrReloading, trackStreamSub: _trackStreamSub, rollbackStreamSubscribe: _rollbackStreamSubscribe, abandonStreamAdmission: _abandonStreamAdmission, streamReleaseGeneration: _streamReleaseGeneration, registerStaleWatch: _registerStaleWatch, registerInvalidationWatch: _registerInvalidationWatch, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, hasModuleGuard: (/** @type {string} */ path) => guards.has(path) && guards.get(path) !== _noModuleGuard, resolveAllLazy: _resolveAllLazy, runWithMiddleware: _runWithMiddleware, hasMiddleware: () => _globalMiddleware.length > 0, validate: _validate, callTopicFn: _callTopicFn, applyInitTransform: _applyTransform });
+installDispatch({ isLazyResolved: _isLazyResolved, isHmrReloading: _isHmrReloading, trackStreamSub: _trackStreamSub, rollbackStreamSubscribe: _rollbackStreamSubscribe, abandonStreamAdmission: _abandonStreamAdmission, streamReleaseGeneration: _streamReleaseGeneration, registerStaleWatch: _registerStaleWatch, registerInvalidationWatch: _registerInvalidationWatch, watchLoad: _watchLoad, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, hasModuleGuard: (/** @type {string} */ path) => guards.has(path) && guards.get(path) !== _noModuleGuard, resolveAllLazy: _resolveAllLazy, runWithMiddleware: _runWithMiddleware, hasMiddleware: () => _globalMiddleware.length > 0, validate: _validate, callTopicFn: _callTopicFn, applyInitTransform: _applyTransform });
 installAlarms({ resolveRegistryEntry: _resolveRegistryEntry });
 export { _resetUploadAutoDiscovery };
 export { _armSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning };
@@ -1005,7 +1006,7 @@ function _releaseReloadBindings(topic, ws, owners, partial = false) {
 		const watcher = entry?.watchers.find(w => w.topic === topic && w.fn === owner.fn);
 		if (!watcher) continue;
 		_dropReloadBinding(watcher.bindings, ws, partial ? [owner] : null);
-		if (watcher.bindings.size === 0) _unregisterInvalidationWatch(topic, owner.fn);
+		if (watcher.bindings.size === 0 && watcher.loads === 0) _removeInvalidationWatcher(watcher);
 	}
 }
 
@@ -1099,19 +1100,28 @@ async function _rerunStreamLoader(topic, bindings, kind) {
  * often than that: events of the second run are put on top of its rows. When
  * that run fails or is held back, they go on top of the first result.
  *
+ * On a topic with a replay buffer the result of `invalidateOn` takes a number
+ * of the buffer, so that a page that is away knows that it missed something.
+ *
  * @param {string} topic
  * @param {Map<any, Map<any, any>>} bindings
  * @param {'invalidateOn' | 'staleAfterMs'} kind
  * @param {() => boolean} [isFollowed] Whether another reload is due after this one
  */
 async function _reloadStream(topic, bindings, kind, isFollowed) {
+	const first = kind === 'invalidateOn' ? bindings.values().next().value?.values().next().value : undefined;
+	const isNumbered = first !== undefined && _numbersReload(first.platform, topic, first.fn);
+	/** @type {import('./server/reload-notices.js').Head | null} */
+	let head = isNumbered ? await _numberBefore(first.platform, topic) : null;
 	const events = new ReloadEvents(topic);
 	// A list that something else has replaced meanwhile is not stale any more.
-	const isDone = () => kind === 'staleAfterMs' && events.replaced;
+	// The last subscriber may leave and a new watcher may load newer rows.
+	const isDone = () => kind === 'staleAfterMs' ? events.replaced : bindings.size === 0;
 	try {
 		let run = await _rerunStreamLoader(topic, bindings, kind);
 		if (!run || run.fallback) return run;
 		if (events.hasChanges(run.fn.__streamOptions.merge) && !isDone() && !isFollowed?.() && !_isShuttingDown()) {
+			const next = head && await _numberBefore(run.platform, topic);
 			const putBack = events.restart();
 			let again = null;
 			try {
@@ -1119,11 +1129,11 @@ async function _reloadStream(topic, bindings, kind, isFollowed) {
 			} catch (failure) {
 				await _reportReloadFailure(failure, null, topic);
 			}
-			if (again && !again.fallback) run = again;
+			if (again && !again.fallback) { run = again; head = next; }
 			else putBack();
 		}
 		if (!isDone()) {
-			try { _publishReload(run.fn, topic, run.platform, run.result, events); }
+			try { await _publishReload(run.fn, topic, run.platform, run.result, events, isNumbered, head, isDone); }
 			catch (error) { throw new _RerunFailure(error, run.ctx, run.fn, true); }
 		}
 		return run;
@@ -1167,8 +1177,11 @@ function _reportReloadFailure(failure, run, topic) {
  * @param {any} platform
  * @param {any} result
  * @param {ReloadEvents} events Published since the loader started, already projected and redacted
+ * @param {boolean} isNumbered Whether the replay buffer gets a notice
+ * @param {import('./server/reload-notices.js').Head | null} head The last number before the loader started
+ * @param {() => boolean} isDone Whether this reload has been superseded
  */
-function _publishReload(fn, topic, platform, result, events) {
+async function _publishReload(fn, topic, platform, result, events, isNumbered, head, isDone) {
 	const paginated = isPage(result);
 	let finalData = paginated ? result.data : result;
 	const initTransform = /** @type {any} */ (fn).__streamTransform;
@@ -1183,27 +1196,35 @@ function _publishReload(fn, topic, platform, result, events) {
 		finalData = _redactOrDrop(topic, finalData);
 		if (finalData === REDACT_DROP) return;
 	}
-	finalData = events.putOn(finalData, fn.__streamOptions);
 	// Copy only the page controls. A loader's toJSON could restore raw rows.
 	if (paginated) finalData = { data: finalData, hasMore: result.hasMore, cursor: result.cursor };
-	try { _publishRows(() => _platformPublish(platform, topic, 'refreshed', finalData, UNSEQUENCED)); } catch {}
+	/** @type {any} */
+	let options = UNSEQUENCED;
+	let stored;
+	if (isNumbered) {
+		// Stored first: a page that comes back in between is here for the rows.
+		options = _storeNotice(platform, topic);
+		if (options instanceof Promise) options = await options;
+		// The clients put numbered events in order, so one that has not come by here yet would be lost below these rows.
+		if (head !== null && options.seq !== false && events.misses(head.seq, options.seq)) stored = await _storedBetween(platform, topic, head, options.seq);
+		if (isDone()) return;
+	}
+	finalData = events.putOn(finalData, fn.__streamOptions, options.seq === false ? undefined : options.seq, stored);
+	try { _publishRows(() => _platformPublish(platform, topic, 'refreshed', finalData, options)); } catch {}
 }
 
 /**
- * Register the invalidation watchers for a stream subscriber whose loader
- * succeeded. No-op when `fn.__streamInvalidateOn` is unset. One watcher per
- * stream and resolved topic is shared by all its patterns. This gives
- * overlapping matches the same in-flight reload and each subscriber one binding.
+ * The invalidation watcher of a stream on a topic. One watcher per stream and
+ * resolved topic is shared by all its patterns. This gives overlapping matches
+ * the same in-flight reload and each subscriber one binding.
  *
  * @param {string} topic
- * @param {any} fn
+ * @param {any} fn A stream with `invalidateOn`
  * @param {any} ctx
- * @param {any[]} args
- * @param {any} platform
+ * @returns {import('./server/state.js').InvalidationWatcher}
  */
-function _registerInvalidationWatch(topic, fn, ctx, args, platform) {
+function _invalidationWatcher(topic, fn, ctx) {
 	const patterns = fn.__streamInvalidateOn;
-	if (!patterns || patterns.length === 0) return;
 	// Compile the trusted scope once; publishing keeps its existing matcher path.
 	const scope = fn.__streamScope === 'shared' ? _SHARED_TOPIC_NS : _tenantTopic(ctx.tenantId, '');
 	const exclude = scope ? 'none' : (_isTenancyEnabled() ? 'both' : 'shared');
@@ -1213,73 +1234,127 @@ function _registerInvalidationWatch(topic, fn, ctx, args, platform) {
 		let entry = _topicInvalidationWatch.get(key);
 		if (!entry) {
 			const { match, prefix, prefixOnly } = _compileInvalidatePattern(scope + p, exclude);
-			entry = { match, prefix, prefixOnly, watchers: [] };
+			entry = { match, prefix, prefixOnly, key, watchers: [], left: new Set() };
 			_topicInvalidationWatch.set(key, entry);
 		}
 		if (!watcher) {
 			watcher = entry.watchers.find(w => w.topic === topic && w.fn === fn)
-				|| { topic, fn, bindings: new Map(), token: Symbol(), reloading: false, pending: null, retryTimer: null, retries: 0 };
-			_addReloadBinding(watcher.bindings, ctx, args, platform, fn);
+				|| { topic, fn, bindings: new Map(), token: Symbol(), reloading: false, pending: null, retryTimer: null, retries: 0, loads: 0, platform: null, isGone: false };
 		}
 		if (!entry.watchers.includes(watcher)) entry.watchers.push(watcher);
 	}
+	return watcher;
 }
 
 /**
- * Drop a stream's invalidation watchers when its last subscriber
- * leaves. Removes empty pattern entries so the size-zero fast path in
- * the publish helper short-circuits cleanly.
+ * Record a stream subscriber that has its rows. No-op when
+ * `fn.__streamInvalidateOn` is unset. The first one of a topic takes over a
+ * trigger that came while it was loading.
+ *
+ * @param {string} topic
+ * @param {any} fn
+ * @param {any} ctx
+ * @param {any[]} args
+ * @param {any} platform
+ */
+function _registerInvalidationWatch(topic, fn, ctx, args, platform) {
+	if (!fn.__streamInvalidateOn?.length) return;
+	const watcher = _invalidationWatcher(topic, fn, ctx);
+	_addReloadBinding(watcher.bindings, ctx, args, platform, fn);
+	watcher.platform = platform;
+	const { pending } = watcher;
+	if (pending === null || watcher.reloading) return;
+	watcher.pending = null;
+	_invalidationReload(watcher, pending);
+}
+
+/**
+ * Watch the sources of a stream from before its first read on, because what a
+ * trigger tells about may be too late for that read.
+ *
+ * @param {string} topic
+ * @param {any} fn A stream with `invalidateOn`
+ * @param {any} ctx
+ * @param {any} platform
+ * @returns {{ run: <T>(load: () => T) => T, end: () => void }}
+ */
+function _watchLoad(topic, fn, ctx, platform) {
+	const watcher = _invalidationWatcher(topic, fn, ctx);
+	watcher.loads++;
+	// Pages were here before and can come back with a cursor.
+	if (watcher.platform === null && _takeLeft(topic, fn.__streamInvalidateOn)) watcher.platform = platform;
+	/** @type {{ path: symbol[] | null, loading?: any }} */
+	const frame = { path: _invalidationOrigin.getStore()?.path ?? null, loading: watcher };
+	return {
+		run: load => _invalidationOrigin.run(frame, load),
+		end() {
+			frame.loading = null;
+			frame.path = null;
+			watcher.loads--;
+			if (watcher.loads === 0 && watcher.bindings.size === 0) _removeInvalidationWatcher(watcher);
+		}
+	};
+}
+
+/**
+ * Drop a stream's invalidation watcher when its last subscriber leaves.
  *
  * @param {string} topic
  * @param {any} fn
  */
 function _unregisterInvalidationWatch(topic, fn) {
 	const patterns = fn.__streamInvalidateOn;
-	if (!patterns) return;
-	const scope = _invalidationScope(topic);
-	for (const p of patterns) {
-		const key = _invalidationKey(scope, p);
-		const entry = _topicInvalidationWatch.get(key);
-		if (!entry) continue;
-		const idx = entry.watchers.findIndex(w => w.topic === topic && w.fn === fn);
-		if (idx >= 0) {
-			// A running reload still holds this object after the last socket
-			// leaves. A later subscribe gets a fresh watcher and bindings.
-			entry.watchers[idx].bindings.clear();
-			_cancelRetry(entry.watchers[idx]);
-			entry.watchers.splice(idx, 1);
-		}
-		if (entry.watchers.length === 0) _topicInvalidationWatch.delete(key);
-	}
+	if (!patterns || patterns.length === 0) return;
+	const entry = _topicInvalidationWatch.get(_invalidationKey(_invalidationScope(topic), patterns[0]));
+	const watcher = entry?.watchers.find(w => w.topic === topic && w.fn === fn);
+	if (watcher) _removeInvalidationWatcher(watcher);
 }
 
 /**
- * Remove one invalidation watcher object, if it is still registered.
- * @param {{ topic: string, fn: any }} watcher
+ * Remove one invalidation watcher, if it is still registered. Removes empty
+ * pattern entries so the size-zero fast path in the publish helper
+ * short-circuits cleanly. Pages that had rows from a replay stream can come
+ * back with a cursor, so its topic is remembered.
+ * @param {import('./server/state.js').InvalidationWatcher} watcher
  */
 function _removeInvalidationWatcher(watcher) {
-	const patterns = watcher.fn.__streamInvalidateOn;
-	if (!patterns) return;
-	const scope = _invalidationScope(watcher.topic);
+	if (watcher.isGone) return;
+	// A running reload still holds this object after the last socket
+	// leaves. A later subscribe gets a fresh watcher and bindings.
+	watcher.isGone = true;
+	watcher.bindings.clear();
+	const isOwed = watcher.reloading || watcher.pending !== null || watcher.retryTimer !== null;
+	watcher.pending = null;
+	_cancelRetry(watcher);
+	const { topic, fn, platform } = watcher;
+	const patterns = fn.__streamInvalidateOn;
+	const keepsTopic = platform !== null && _resumesFromBuffer(platform, topic, fn);
+	const scope = _invalidationScope(topic);
+	const entries = [];
 	for (const p of patterns) {
 		const key = _invalidationKey(scope, p);
 		const entry = _topicInvalidationWatch.get(key);
 		if (!entry) continue;
 		const idx = entry.watchers.indexOf(watcher);
 		if (idx >= 0) entry.watchers.splice(idx, 1);
-		if (entry.watchers.length === 0) _topicInvalidationWatch.delete(key);
+		if (keepsTopic && !isOwed) entries.push(entry);
+		else if (entry.watchers.length === 0 && entry.left.size === 0) _topicInvalidationWatch.delete(key);
 	}
+	if (!keepsTopic) return;
+	if (isOwed) _noteMissed(platform, topic);
+	else _rememberLeft(topic, patterns, platform, entries);
 }
 
 /** Reset the per-topic invalidation registry. Tests only. @internal */
 export function _resetInvalidationWatch() {
 	_topicInvalidationWatch.clear();
+	_resetLeft();
 }
 
 // Opaque watcher identities keep sockets, arguments and payloads out of the
 // async context. Each nested reload copies its path, so A -> B -> A stops
 // even if A finishes before B publishes back.
-/** @type {AsyncLocalStorage<{ path: symbol[] | null }>} */
+/** @type {AsyncLocalStorage<{ path: symbol[] | null, loading?: any }>} */
 const _invalidationOrigin = new AsyncLocalStorage();
 /** @type {symbol[]} */
 const _independentPublish = [];
@@ -1298,36 +1373,49 @@ const _independentPublish = [];
  * @param {symbol[]} [pendingOrigin]
  */
 function _invalidationReload(watcher, pendingOrigin) {
+	if (watcher.pending === _independentPublish) return;
 	// Graceful shutdown: skip the publish-triggered reload during a drain
-	// (an uncounted background loader run; the socket is about to close).
-	if (watcher.pending === _independentPublish || _isShuttingDown()) return;
-	const origin = pendingOrigin ?? _invalidationOrigin.getStore()?.path ?? _independentPublish;
+	// (an uncounted background loader run; the socket is about to close). Its
+	// page comes back to another server with the cursor it has now, so one
+	// notice in the buffer has to tell it.
+	if (_isShuttingDown()) {
+		const { platform } = watcher;
+		watcher.platform = null;
+		if (_resumesFromBuffer(platform, watcher.topic, watcher.fn)) _storeNotice(platform, watcher.topic);
+		return;
+	}
+	const frame = _invalidationOrigin.getStore();
+	const origin = pendingOrigin ?? frame?.path ?? _independentPublish;
 	if (origin.includes(watcher.token)) return;
-	if (watcher.reloading) {
+	if (watcher.reloading || watcher.bindings.size === 0) {
+		// What a loader publishes does not make its own first page load again.
+		if (watcher.loads === 1 && watcher.bindings.size === 0 && frame?.loading === watcher) return;
 		if (!watcher.pending || origin === _independentPublish) watcher.pending = origin;
 		return;
 	}
 	_cancelRetry(watcher);
 	watcher.reloading = true;
 	/** @type {{ path: symbol[] | null }} */
-	const frame = { path: [...origin, watcher.token] };
-	_outsideLocks(() => _invalidationOrigin.run(frame, async () => {
+	const own = { path: [...origin, watcher.token] };
+	_outsideLocks(() => _invalidationOrigin.run(own, async () => {
 		/** @type {any} */
 		let run = null;
 		let heldBack = false;
+		let isSent = false;
 		try {
 			// What was published up to here leaves in a microtask. It is out before
 			// the loader starts, so it does not count as an event of this reload.
 			await null;
 			run = await _reloadStream(watcher.topic, watcher.bindings, 'invalidateOn', () => watcher.pending !== null);
 			heldBack = run?.fallback === true;
+			isSent = run !== null && !heldBack;
 		} catch (failure) {
 			heldBack = failure instanceof _RerunFailure && !failure.isLoaded && _retriesFailure(failure.fn, failure.err);
 			// What the reporter publishes belongs to this reload until the reporter
 			// has settled, which may be long after the reload, and until the effects
 			// of those publishes had a turn.
 			/** @type {{ path: symbol[] | null }} */
-			const reporter = { path: frame.path };
+			const reporter = { path: own.path };
 			const settled = _invalidationOrigin.run(reporter, () => _reportReloadFailure(failure, run, watcher.topic));
 			const release = () => setImmediateTimer(() => { reporter.path = null; });
 			if (settled) settled.then(release);
@@ -1335,13 +1423,16 @@ function _invalidationReload(watcher, pendingOrigin) {
 		} finally {
 			// A timer or listener created inside the loader can publish
 			// independently after the run that created it finishes.
-			frame.path = null;
+			own.path = null;
 			watcher.reloading = false;
-			const pending = watcher.pending;
-			watcher.pending = null;
-			// Leave may already have replaced this watcher. Remove by identity.
-			if (watcher.bindings.size === 0) _removeInvalidationWatcher(watcher);
-			else {
+			// Leave may already have replaced this watcher.
+			if (watcher.bindings.size === 0) {
+				// The next page that has its rows takes it over, or the ones that come back.
+				if (!isSent && !watcher.isGone) watcher.pending ??= origin;
+				if (watcher.loads === 0) _removeInvalidationWatcher(watcher);
+			} else {
+				const pending = watcher.pending;
+				watcher.pending = null;
 				if (heldBack) _scheduleRetry(watcher, () => _invalidationReload(watcher, origin));
 				else watcher.retries = 0;
 				if (pending) _invalidationReload(watcher, pending);
