@@ -159,6 +159,8 @@ function unpack(payload) {
 async function counterSmoke(pages, demo, frames) {
 	if (demo) {
 		for (const page of pages) await page.locator('[data-testid="counter"][data-hydrated="true"]').waitFor();
+		const zeros = await Promise.all(pages.map(page =>
+			page.locator('[data-testid="ledger-row"][data-value="0"]').elementHandles()));
 		const before = frames.length;
 		// Older templates use window.confirm. The current demo opens a dialog in the page.
 		let native = false;
@@ -175,7 +177,7 @@ async function counterSmoke(pages, demo, frames) {
 			return frames.slice(before)
 				.filter(frame => frame.page === 0 && frame.direction === 'sent')
 				.flatMap(frame => unpack(frame.payload))
-				.find(message => message?.rpc?.endsWith('/reset'));
+				.find(message => message?.rpc === 'demos/counter-resume/reset');
 		});
 		const reply = await waitFor(function resetConfirmation() {
 			return frames.slice(before)
@@ -193,7 +195,17 @@ async function counterSmoke(pages, demo, frames) {
 					.map(message => message.data);
 				return sawCounterRestart(reply.data.data, ticks);
 			});
-			await page.locator('[data-testid="ledger-row"][data-value="1"]').first().waitFor();
+			if (reply.data.data.generation === undefined) {
+				// The older demo clears the sender's history, including zero.
+				await page.locator('[data-testid="ledger-row"][data-value="1"]').first().waitFor();
+			} else {
+				// The second tab keeps its history. Its previous one cannot
+				// prove that the first tick of this reset reached the page.
+				await page.waitForFunction(previous => {
+					const zero = document.querySelector('[data-testid="ledger-row"][data-value="0"]');
+					return zero && !previous.includes(zero) && zero.previousElementSibling?.dataset.value === '1';
+				}, zeros[index]);
+			}
 		}
 		return;
 	}
