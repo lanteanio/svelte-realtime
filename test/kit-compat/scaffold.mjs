@@ -331,7 +331,12 @@ try {
 		const demo = template === 'demo';
 		const name = template === 'example' ? example : template;
 		const app = join(directory, name);
-		const appEnv = demo ? { DATABASE_URL: '', REDIS_URL: demoRedisUrl, DEMO_NEWS_WEBHOOK_SECRET: randomBytes(32).toString('hex') } : {};
+		const appEnv = demo ? {
+			DATABASE_URL: '',
+			REDIS_URL: demoRedisUrl,
+			DEMO_NEWS_WEBHOOK_SECRET: randomBytes(32).toString('hex'),
+			DEMO_PRIVACY_SECRET: randomBytes(32).toString('hex')
+		} : {};
 		await command(template + '-scaffold', [...invoke, name, ...(template === 'example' ? options : ['--template', template])], directory, appEnv);
 		verifyPackageGraph(app, template);
 		if (template === 'minimal') {

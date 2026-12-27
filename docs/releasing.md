@@ -73,6 +73,8 @@ Run `npm run test:kit-scaffold -- --template demo --demo-redis-url <url>`
 against a disposable Redis instance. The check confirms the shared reset
 and waits for both tabs to receive zero followed by one from that reset.
 It runs with an empty development cache, after a restart and in production.
+Each run generates separate temporary keys for the demo's webhook and
+privacy features. They stay the same across restarts of that app.
 
 ## Trusted publication workflow
 
