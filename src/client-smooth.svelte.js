@@ -560,7 +560,6 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 	let pendingCenterAfterSync = false;
 	let leaveTimer = null;
 	let leaveCancelled = false;
-	let stopLeaveStatus = null;
 	const syncArgs = commands ? { ...identity, commandIngress: 2 } : identity;
 	const transport = {
 		async sync() {
@@ -616,6 +615,8 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 			if (s === 'disconnected' || s === 'failed' || (wasUp && s === 'connecting')) {
 				everSynced = false;
 				wasUp = false;
+				// A view can be waiting to leave while its last sync completes.
+				if (disposed) cancelLeave();
 			} else if (s === 'open' || s === 'suspended') {
 				wasUp = true;
 			}
@@ -640,35 +641,21 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 	function cancelLeave() {
 		leaveCancelled = true;
 		if (leaveTimer !== null) { clearTimer(leaveTimer); leaveTimer = null; }
-		stopLeaveStatus?.();
-		stopLeaveStatus = null;
+		stopStatus?.();
 	}
 	function dispose() {
 		if (disposed) return;
 		disposed = true;
 		stopResyncEvents?.();
-		stopStatus?.();
 		keys?.destroy();
 		commands?.destroy();
-		if (!everSynced || typeof rpc._leave?.send !== 'function') return;
-		if (phase === 'disconnected' || phase === 'failed') return;
-		let leaveWasUp = wasUp || phase === 'open' || phase === 'suspended';
-		let leaveLive = false;
-		if (status && typeof status.subscribe === 'function') {
-			stopLeaveStatus = status.subscribe((s) => {
-				if (!leaveLive) return;
-				if (s === 'disconnected' || s === 'failed' || (leaveWasUp && s === 'connecting')) {
-					cancelLeave();
-				} else if (s === 'open' || s === 'suspended') {
-					leaveWasUp = true;
-				}
-			});
-			leaveLive = true;
+		if (!everSynced || typeof rpc._leave?.send !== 'function' || phase === 'disconnected' || phase === 'failed') {
+			stopStatus?.();
+			return;
 		}
 		const sendLeave = () => {
 			leaveTimer = null;
-			stopLeaveStatus?.();
-			stopLeaveStatus = null;
+			stopStatus?.();
 			if (leaveCancelled) return;
 			rpc._leave.send(...room, identity);
 		};
