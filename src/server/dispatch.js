@@ -310,7 +310,7 @@ function _withFailureRequestId(result, requestId) {
 
 // Seam: stateful staying machinery (subscription bookkeeping, registry/guard/lazy
 // resolvers, middleware, shared validators), injected once by server.js at init.
-let _isHmrReloading, _trackStreamSub, _rollbackStreamSubscribe, _streamReleaseGeneration, _registerStaleWatch, _registerInvalidationWatch, _resolveRegistryEntry, _resolveGuard, _resolveAllLazy, _runWithMiddleware, _validate, _callTopicFn, _applyInitTransform, _abandonStreamAdmission;
+let _isHmrReloading, _trackStreamSub, _rollbackStreamSubscribe, _streamReleaseGeneration, _registerStaleWatch, _registerInvalidationWatch, _watchLoad, _resolveRegistryEntry, _resolveGuard, _resolveAllLazy, _runWithMiddleware, _validate, _callTopicFn, _applyInitTransform, _abandonStreamAdmission;
 /** @type {() => boolean} */
 let _isLazyResolved;
 /** @type {() => boolean} */
@@ -326,6 +326,7 @@ export function installDispatch(seams) {
 	_streamReleaseGeneration = seams.streamReleaseGeneration;
 	_registerStaleWatch = seams.registerStaleWatch;
 	_registerInvalidationWatch = seams.registerInvalidationWatch;
+	_watchLoad = seams.watchLoad;
 	_resolveRegistryEntry = seams.resolveRegistryEntry;
 	_resolveGuard = seams.resolveGuard;
 	_hasModuleGuard = seams.hasModuleGuard;
@@ -1925,7 +1926,7 @@ function _projectDiff(rows, transform, redact, key = 'id') {
  * @param {any} ctx
  * @param {any[]} args
  * @param {{ id: string, seq?: number, epoch?: number, applicationSeq?: boolean, schemaVersion?: number, version?: any, attach?: boolean }} msg
- * @param {{ topic: any, roomClaims?: ReturnType<typeof _beginRoomClaims>, sources?: ReturnType<typeof reserveDerivedSources>, cancelled?: boolean, validate?: () => void, isActive?: () => boolean }} subscribedRef
+ * @param {{ topic: any, roomClaims?: ReturnType<typeof _beginRoomClaims>, sources?: ReturnType<typeof reserveDerivedSources>, cancelled?: boolean, validate?: () => void, isActive?: () => boolean, load?: { run: <T>(load: () => T) => T, end: () => void } }} subscribedRef
  * @returns {Promise<any>}
  */
 async function _executeStreamRpc(ws, platform, fn, ctx, args, msg, subscribedRef, registrationRevision) {
@@ -1934,6 +1935,7 @@ async function _executeStreamRpc(ws, platform, fn, ctx, args, msg, subscribedRef
 		result = await _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscribedRef, registrationRevision);
 	} finally {
 		subscribedRef.sources?.release();
+		subscribedRef.load?.end();
 		_settleClaimBarriers(ws, subscribedRef);
 		// A scoped stream's access filter records its admission for the loader;
 		// answers that never call the loader leave it, so drop it here.
@@ -2302,6 +2304,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		return { id, ok: true, data: emptyValue, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, max: streamOpts.max, channel: true };
 	}
 
+	const load = msg.cursor == null && /** @type {any} */ (fn).__streamInvalidateOn?.length ? subscribedRef.load = _watchLoad(topic, fn, ctx) : null;
+
 	// Record this subscriber for the stream's background reloads (stale
 	// watchdog, invalidation watchers) on every path that completes the
 	// subscribe, so a reload can run under any current subscriber, including
@@ -2512,7 +2516,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	const tracked = _trackFallback(fn);
 	try {
 		_assertRegistrationRevision(registrationRevision);
-		result = await _runTracked(tracked, fn, ctx, ...streamArgs);
+		result = await (load ? load.run(() => _runTracked(tracked, fn, ctx, ...streamArgs)) : _runTracked(tracked, fn, ctx, ...streamArgs));
 	} catch (err) {
 		_report(fn, '__streamOnError', err, ctx, topic);
 		throw err;

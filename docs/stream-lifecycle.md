@@ -103,7 +103,7 @@ If the topic is still busy during the second run, the server puts these events o
 
 With several servers, an event counts when it reaches the server that runs the loader before that server broadcasts the result. A change made on another server in the last moments before the broadcast can still be missing there until the row changes again or the next reload.
 
-When another server or your own `refreshed` event replaces the list during a `staleAfterMs` reload, the result of that reload is not sent.
+When another server or your own `refreshed` event replaces the list during a `staleAfterMs` reload, the result of that reload is not sent. An `invalidateOn` reload keeps the list that your app published on the same server during its last run, with the events that came after it. A list from another server does not count there: publish it before the trigger, or trigger the reload again after it.
 
 ## Topic-driven invalidation
 
@@ -128,6 +128,8 @@ Matching several patterns triggers one reload on the publishing worker, even whe
 Reloads use a current subscriber's `ctx` and arguments. As with the staleness watchdog, the server skips subscribers refused with `UNAUTHENTICATED` or `FORBIDDEN`. It applies the configured initial `transform` and publishes `refreshed` on the stream's topic. The client replaces its entire state.
 
 Several matching patterns still count as one publication per stream and topic. Matches during a reload schedule a single extra reload, even if the first one fails. The server queues no events and skips the extra read during shutdown or after the last subscriber leaves.
+
+A match while the first subscriber of a topic is still loading leads to one reload after that load, no matter how many matches there were. What the loader publishes during that load does not count.
 
 A reload cannot trigger itself, directly or through other reloads. A `refreshed` event never triggers invalidation.
 

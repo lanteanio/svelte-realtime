@@ -1,6 +1,6 @@
 // @ts-check
 import { _watchedTopics } from './state.js';
-import { changesRows, mergeEvents } from '../shared/merge.js';
+import { changesRows, isPage, mergeEvents } from '../shared/merge.js';
 
 /** The limits of what a client keeps while its first answer is due. */
 const _EVENTS_MAX = 1024;
@@ -9,6 +9,8 @@ const _BYTES_MAX = 4 * 1024 * 1024;
 /** @type {Map<string, Set<ReloadEvents>>} */
 const _running = new Map();
 let _isOwnReload = false;
+/** Whether the list that goes out comes from another server. */
+let _isReceived = false;
 
 /** The events of a topic from the start of a reload on, as they went out. */
 export class ReloadEvents {
@@ -34,10 +36,10 @@ export class ReloadEvents {
 		return this.replaced || this.#hasDropped || this.#kept.some(({ event }) => changesRows(event, merge));
 	}
 
-	/** @param {string} event @param {string | undefined} json */
+	/** @param {string} event @param {string | undefined} json Nothing for a list that another server sent */
 	add(event, json) {
 		if (event === 'refreshed') this.replaced = true;
-		else if (json !== undefined) {
+		if (json !== undefined) {
 			this.#kept.push({ event, json });
 			this.#bytes += json.length;
 			while (this.#kept.length > _EVENTS_MAX || this.#bytes > _BYTES_MAX) {
@@ -63,9 +65,18 @@ export class ReloadEvents {
 		};
 	}
 
-	/** @param {any} rows @param {any} options The options of the stream @returns {any} */
-	putOn(rows, options) {
-		return mergeEvents(rows, this.#kept, options);
+	/**
+	 * The list of a loader, or its page, with the events on top. A list that the
+	 * application published is newer than what the loader has read.
+	 * @param {any} value @param {any} options The options of the stream
+	 * @returns {any}
+	 */
+	putOn(value, options) {
+		let events = this.#kept;
+		const list = events.findLastIndex(({ event }) => event === 'refreshed');
+		if (list !== -1) value = JSON.parse(events[list].json);
+		events = events.slice(list + 1);
+		return isPage(value) ? { data: mergeEvents(value.data, events, options), hasMore: value.hasMore, cursor: value.cursor } : mergeEvents(value, events, options);
 	}
 
 	/** @param {(topic: string) => void} forget Forgets a topic without other watchers */
@@ -92,6 +103,16 @@ export function _publishRows(send) {
 	try { send(); } finally { _isOwnReload = false; }
 }
 
+/**
+ * Note a list from another server. It can be the result of a reload there, and
+ * older than the reason for the one here.
+ * @param {() => void} note
+ */
+export function _receiveList(note) {
+	_isReceived = true;
+	try { note(); } finally { _isReceived = false; }
+}
+
 /** An event went out to the viewers of this server. @param {string} topic @param {string} event @param {any} data */
 export function _noteReloadEvent(topic, event, data) {
 	const reloads = _running.get(topic);
@@ -99,5 +120,6 @@ export function _noteReloadEvent(topic, event, data) {
 	let json;
 	// The adapter could not have sent it either.
 	try { json = JSON.stringify(data); } catch { return; }
+	if (event === 'refreshed' && _isReceived) json = undefined;
 	for (const reload of reloads) reload.add(event, json);
 }
