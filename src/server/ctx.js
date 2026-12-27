@@ -11,6 +11,7 @@ import { _ctxHelpersCache, _topicVolatile, _topicInvalidationWatch, _watchedTopi
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish, _warnUnstored } from './replay-routing.js';
 import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _applyTransform, _transformRow, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED, _hasRedactors, _sendProjected, _sendProjectedBatch, _sendProjectedBatched, _projectEvent, _isPageEvent, _pageOf, _noteTopicPublish, _watchesSilence, _wait } from './publish-helpers.js';
 import { heldPublishes } from './held-publishes.js';
+import { _notifyLeft } from './reload-notices.js';
 import { WRAPPED_FOR_REPLAY, _observeWrapperPublish } from './replay-outcome.js';
 import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendQueued, _sendRemaining } from './publish-guard.js';
 import { _reactiveHops, _runAtHop, _wireCopy, mayBeWatched } from './reactive-hops.js';
@@ -373,6 +374,7 @@ export function _fireInvalidation(topic) {
 			}
 			_invalidationReload(watcher);
 		}
+		if (entry.left.size > 0) for (const left of entry.left) _notifyLeft(left);
 	}
 }
 

@@ -40,6 +40,7 @@ import { _checkProjectionOwner, _reserveRedactTopic, _resolveCoalesce, _resolveR
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
 import { _stripAnyTenantTopic, _resolveSurfaceTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
+import { SOURCE_GAP_EVENT } from '../shared/source-gap.js';
 import { _beginRoomClaims, _finishRoomClaims, _claimGateBegin, _claimGateEnd } from './room-owner.js';
 import { _DEGRADED_SNAPSHOT } from './room-instances.js';
 import { _runTracked, _trackFallback } from './breaker.js';
@@ -310,7 +311,7 @@ function _withFailureRequestId(result, requestId) {
 
 // Seam: stateful staying machinery (subscription bookkeeping, registry/guard/lazy
 // resolvers, middleware, shared validators), injected once by server.js at init.
-let _isHmrReloading, _trackStreamSub, _rollbackStreamSubscribe, _streamReleaseGeneration, _registerStaleWatch, _registerInvalidationWatch, _resolveRegistryEntry, _resolveGuard, _resolveAllLazy, _runWithMiddleware, _validate, _callTopicFn, _applyInitTransform, _abandonStreamAdmission;
+let _isHmrReloading, _trackStreamSub, _rollbackStreamSubscribe, _streamReleaseGeneration, _registerStaleWatch, _registerInvalidationWatch, _watchLoad, _resolveRegistryEntry, _resolveGuard, _resolveAllLazy, _runWithMiddleware, _validate, _callTopicFn, _applyInitTransform, _abandonStreamAdmission;
 /** @type {() => boolean} */
 let _isLazyResolved;
 /** @type {() => boolean} */
@@ -326,6 +327,7 @@ export function installDispatch(seams) {
 	_streamReleaseGeneration = seams.streamReleaseGeneration;
 	_registerStaleWatch = seams.registerStaleWatch;
 	_registerInvalidationWatch = seams.registerInvalidationWatch;
+	_watchLoad = seams.watchLoad;
 	_resolveRegistryEntry = seams.resolveRegistryEntry;
 	_resolveGuard = seams.resolveGuard;
 	_hasModuleGuard = seams.hasModuleGuard;
@@ -1851,7 +1853,8 @@ function _continuesReplay(read, seq, epoch) {
 	// A new generation may reuse an old sequence.
 	if (read.complete !== true || read.epoch !== epoch || !Array.isArray(read.events)) return false;
 	if (!Number.isSafeInteger(seq) || seq < 0 || read.seq - seq !== read.events.length) return false;
-	return read.events.every((entry, index) => entry?.seq === seq + index + 1);
+	// A notice stands for rows that are not in the buffer.
+	return read.events.every((entry, index) => entry?.seq === seq + index + 1 && entry.event !== SOURCE_GAP_EVENT);
 }
 
 // An application log may have sparse IDs. A complete read without an epoch
@@ -1925,7 +1928,7 @@ function _projectDiff(rows, transform, redact, key = 'id') {
  * @param {any} ctx
  * @param {any[]} args
  * @param {{ id: string, seq?: number, epoch?: number, applicationSeq?: boolean, schemaVersion?: number, version?: any, attach?: boolean }} msg
- * @param {{ topic: any, roomClaims?: ReturnType<typeof _beginRoomClaims>, sources?: ReturnType<typeof reserveDerivedSources>, cancelled?: boolean, validate?: () => void, isActive?: () => boolean }} subscribedRef
+ * @param {{ topic: any, roomClaims?: ReturnType<typeof _beginRoomClaims>, sources?: ReturnType<typeof reserveDerivedSources>, cancelled?: boolean, validate?: () => void, isActive?: () => boolean, load?: { run: <T>(load: () => T) => T, end: () => void } }} subscribedRef
  * @returns {Promise<any>}
  */
 async function _executeStreamRpc(ws, platform, fn, ctx, args, msg, subscribedRef, registrationRevision) {
@@ -1934,6 +1937,7 @@ async function _executeStreamRpc(ws, platform, fn, ctx, args, msg, subscribedRef
 		result = await _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscribedRef, registrationRevision);
 	} finally {
 		subscribedRef.sources?.release();
+		subscribedRef.load?.end();
 		_settleClaimBarriers(ws, subscribedRef);
 		// A scoped stream's access filter records its admission for the loader;
 		// answers that never call the loader leave it, so drop it here.
@@ -2302,6 +2306,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		return { id, ok: true, data: emptyValue, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, max: streamOpts.max, channel: true };
 	}
 
+	const load = msg.cursor == null && /** @type {any} */ (fn).__streamInvalidateOn?.length ? subscribedRef.load = _watchLoad(topic, fn, ctx, platform) : null;
+
 	// Record this subscriber for the stream's background reloads (stale
 	// watchdog, invalidation watchers) on every path that completes the
 	// subscribe, so a reload can run under any current subscriber, including
@@ -2512,7 +2518,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	const tracked = _trackFallback(fn);
 	try {
 		_assertRegistrationRevision(registrationRevision);
-		result = await _runTracked(tracked, fn, ctx, ...streamArgs);
+		result = await (load ? load.run(() => _runTracked(tracked, fn, ctx, ...streamArgs)) : _runTracked(tracked, fn, ctx, ...streamArgs));
 	} catch (err) {
 		_report(fn, '__streamOnError', err, ctx, topic);
 		throw err;

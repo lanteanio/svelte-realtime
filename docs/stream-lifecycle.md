@@ -103,7 +103,7 @@ If the topic is still busy during the second run, the server puts these events o
 
 With several servers, an event counts when it reaches the server that runs the loader before that server broadcasts the result. A change made on another server in the last moments before the broadcast can still be missing there until the row changes again or the next reload.
 
-When another server or your own `refreshed` event replaces the list during a `staleAfterMs` reload, the result of that reload is not sent.
+When another server or your own `refreshed` event replaces the list during a `staleAfterMs` reload, the result of that reload is not sent. An `invalidateOn` reload keeps the list that your app published on the same server during its last run, with the events that came after it. A list from another server does not count there: publish it before the trigger, or trigger the reload again after it.
 
 ## Topic-driven invalidation
 
@@ -128,6 +128,16 @@ Matching several patterns triggers one reload on the publishing worker, even whe
 Reloads use a current subscriber's `ctx` and arguments. As with the staleness watchdog, the server skips subscribers refused with `UNAUTHENTICATED` or `FORBIDDEN`. It applies the configured initial `transform` and publishes `refreshed` on the stream's topic. The client replaces its entire state.
 
 Several matching patterns still count as one publication per stream and topic. Matches during a reload schedule a single extra reload, even if the first one fails. The server queues no events and skips the extra read during shutdown or after the last subscriber leaves.
+
+A match while the first subscriber of a topic is still loading leads to one reload after that load, no matter how many matches there were. What the loader publishes during that load does not count.
+
+### Pages that were away
+
+A page that comes back to a stream without `replay` always loads it. With `replay`, the server stores a short notice in the buffer for each reload, not the rows. A page that has missed one loads the stream once instead of resuming. One that has missed nothing, or was there for the reload, resumes from the buffer.
+
+When the last page of a `replay` topic has left a server, that server remembers the topic for up to ten minutes. On the first match it stores the notice and forgets the topic. It runs no loader. Open pages of other servers then load the stream too. Later matches need a subscriber on the server that publishes the trigger. Each server remembers up to 10,000 topics. A match that comes later, or while that server is down after a crash, is not in the buffer. Pages resume for up to 60 seconds after they were cut off, unless you raise [`resumeMaxCursorAgeMs`](connection-hooks.md#pause-and-resume-without-re-rehydrating). With `resumeMaxCursorAgeMs: 0` they always load in full.
+
+With [`delta`](delta-sync.md), your `version`, `diff` or `fromSeq` decides what a page has missed, so let them see the change that the match tells about.
 
 A reload cannot trigger itself, directly or through other reloads. A `refreshed` event never triggers invalidation.
 

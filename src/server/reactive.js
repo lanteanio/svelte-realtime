@@ -11,7 +11,7 @@ import { WATCHERS, _earlyReceivers, _erasedUntil, _eraseEarly, _keepEarly, _keep
 import { _loadForEvents } from './lazy.js';
 import { _getBus, _registerBusRelaySync, COALESCED_RELAY_AVAILABLE } from './bus.js';
 import { releaseWatcherSource, refreshWatcherSources } from './watcher-sources.js';
-import { _isReloading, _noteReloadEvent } from './reload-events.js';
+import { _isReloading, _noteReloadEvent, _receiveList } from './reload-events.js';
 import { _getCtxHelpers, _buildCtx } from './ctx.js';
 import { _carriesLock, _outsideLocks } from './lock-signal.js';
 import { _canDeferOptions, _publishRefusal, _reportDeferredPublish, _takeQueued } from './publish-guard.js';
@@ -1331,7 +1331,7 @@ function _wrapPlatformPublish(platform) {
 		let logical;
 		try { logical = input ? input.data : resolve ? resolve(data) : data; }
 		catch (error) { return _reportWatcherFailure(topic, error); }
-		if (watched && !input && only === null) _noteReloadEvent(topic, event, logical);
+		if (watched && !input && only === null) _noteReloadEvent(topic, event, logical, publication);
 		if (waited) keepForWatchers(topic, event, logical, input?.notice);
 		if (!watched) return;
 
@@ -1586,7 +1586,8 @@ function _wrapPlatformPublish(platform) {
 				return true;
 			}
 			const result = originalDeliverReceived(topic, frame === null ? event : frame.event, data, opts);
-			fireWatchers(topic, event, data, opts);
+			if (event === 'refreshed') _receiveList(() => fireWatchers(topic, event, data, opts));
+			else fireWatchers(topic, event, data, opts);
 			return result;
 		};
 	}
@@ -1642,7 +1643,8 @@ function _wrapPlatformPublish(platform) {
 		if (Array.isArray(batch) && (_watchedTopics.size > 0 || _lazyWatchers.size > 0)) {
 			for (const item of batch) {
 				if (!item || typeof item.topic !== 'string') continue;
-				fireWatchers(item.topic, item.event, item.data, item, resolve);
+				if (item.event === 'refreshed' && deliver !== originalPublishBatched) _receiveList(() => fireWatchers(item.topic, item.event, item.data, item, resolve));
+				else fireWatchers(item.topic, item.event, item.data, item, resolve);
 			}
 		}
 		return result;
