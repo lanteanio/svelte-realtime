@@ -226,7 +226,7 @@ function _validateDebounce(label, debounce) {
  * Create a server-side computed stream that recomputes when any source topic publishes.
  *
  * Static form: sources is a string[] of topic names.
- * Dynamic form: sources is a function (...args) => string[] that resolves topics at subscribe time.
+ * Dynamic form: sources is a synchronous function (...args) => string[] that resolves topics at subscribe time.
  *
  * With `leaderOnly` (static form only) the worker elected by
  * `realtime({ bus, leader })` recomputes and publishes for all of them.
@@ -248,6 +248,7 @@ export const _derivedRegister = function derived(sources, fn, options) {
 	const baseTopic = /** @type {any} */ (fn).__derivedTopic || ('__derived:' + (_derivedIdCounter++));
 	const debounce = _validateDebounce('live.derived()', options?.debounce);
 	const dynamic = typeof sources === 'function';
+	if (dynamic) _assertPlainOption(sources, 'live.derived: sources', 'Return source topics directly; keep asynchronous work in the compute function.');
 	if (options?.scopeKey !== undefined && typeof options.scopeKey !== 'function') {
 		throw new Error('[svelte-realtime] live.derived() scopeKey must be a function');
 	}

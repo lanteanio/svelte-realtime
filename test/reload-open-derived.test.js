@@ -35,10 +35,10 @@ const left = () => [...new Set(_dynamicDerivedByFn.values())].flatMap(entry => [
 const register = fn => { __register(PATH, fn); __registerDerived(PATH, fn); };
 const declare = (value, topic = 'orders', options = undefined) => live.derived(id => [topic + ':' + id], () => value, options);
 
-async function open(ws = mockWs({ id: 'ada', role: 'admin' })) {
+async function open(ws = mockWs({ id: 'ada', role: 'admin' }), id = '1') {
 	if (!sockets.includes(ws)) sockets.push(ws);
 	const event = 'open-' + ++calls;
-	handleRpc(ws, toArrayBuffer({ rpc: PATH, id: event, args: ['1'], stream: true }), platform);
+	handleRpc(ws, toArrayBuffer({ rpc: PATH, id: event, args: [id], stream: true }), platform);
 	await expect.poll(() => platform.sent.find(f => f.event === event)?.data).toMatchObject({ ok: true });
 	platform.published.length = 0;
 	return { ws, topic: platform.sent.find(f => f.event === event).data.topic };
@@ -186,6 +186,29 @@ it('reports sources that fail and tries again with the next save', async () => {
 	register(declare('new', 'sales'));
 	await publish('sales:1');
 	expect(shown(view)).toEqual(['new']);
+});
+
+it('reports a promised source list after a reload and tries again with the next save', async () => {
+	register(declare('old'));
+	const view = await open();
+	const peer = await open(mockWs({ id: 'bob' }), '2');
+	const reports = [];
+	onError((path, error, context) => { reports.push([path, error.message, context.path]); });
+	_prepareHmr();
+	register(live.derived(id => id === '1' ? Promise.reject(new Error('source lookup failed')) : ['orders:' + id], (_ctx, id) => 'new:' + id));
+	await settle();
+	expect(reports).toEqual([['derived', expect.stringContaining('source factory returned a promise'), PATH]]);
+	expect(platform.sent.filter(frame => frame.event === '__topic_error')).toMatchObject([{ data: { topic: view.topic, code: 'INTERNAL_ERROR' } }]);
+	expect(view.ws.isSubscribed(view.topic)).toBe(false);
+	expect(shown(view)).toEqual([]);
+	expect(shown(peer)).toContain('new:2');
+	_prepareHmr();
+	register(declare('new', 'sales'));
+	await publish('sales:1');
+	expect(shown(view)).toEqual([]);
+	const rejoined = await open(view.ws);
+	await publish('sales:1');
+	expect(shown(rejoined)).toEqual(['new']);
 });
 
 it('follows a stream that comes back after a save without it', async () => {

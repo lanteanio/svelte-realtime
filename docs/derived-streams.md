@@ -96,7 +96,7 @@ export const totals = live.scoped(
 
 ## Dynamic derived streams
 
-When source topics depend on runtime arguments (e.g., an org ID, a room ID), pass a source factory function instead of a static array. The factory receives the same args the client passes at subscribe time:
+When source topics depend on runtime arguments (e.g., an org ID, a room ID), pass a source factory function instead of a static array. The factory receives the same args the client passes at subscribe time. It must synchronously return the topic array; asynchronous work belongs in the compute function. An async factory is refused when the stream is declared, and a plain function returning a promise fails that subscription.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const orgStats = live.derived(

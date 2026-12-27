@@ -2503,7 +2503,7 @@ export function _prepareDynamicDerivedSources(fn, resolvedTopic, tenantId, args)
 	if (existing) return existing.resolvedSources;
 	const factory = entry ? entry.sourceFactory : fn.__derivedSourceFactory;
 	if (typeof factory !== 'function') return undefined;
-	return _resolveDerivedSources(fn.__streamScope, tenantId, factory(...args));
+	return _resolveDerivedSources(fn.__streamScope, tenantId, _plainValue(factory(...args), 'live.derived: source factory'));
 }
 
 /**
@@ -2551,7 +2551,7 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 
 	const resolvedSources = preResolvedSources !== undefined
 		? preResolvedSources
-		: _resolveDerivedSources(streamScope, tenantId, entry.sourceFactory(...args));
+		: _resolveDerivedSources(streamScope, tenantId, _plainValue(entry.sourceFactory(...args), 'live.derived: source factory'));
 	if (!resolvedSources || resolvedSources.length === 0) {
 		emitRuntimeFailure({
 			component: 'server.reactive', event: 'reactive.derived.empty-sources', severity: 'warn',
@@ -2601,10 +2601,33 @@ export function _reopenDerived(entry, previous) {
 			// A copy, because calls of the old function that hang still count in the old instance.
 			instance = { ...instance, fn, snapshotEvent, replay, debounce, leaderOnly, timeoutMs, abandoned: 0 };
 			entry.instances.set(topic, instance);
-			try { instance.resolvedSources = _resolveDerivedSources(fn.__streamScope, instance.tenantId, entry.sourceFactory(...instance.args)) || []; }
+			let sourcePromised = false;
+			try {
+				const rawSources = entry.sourceFactory(...instance.args);
+				sourcePromised = rawSources !== null && typeof rawSources === 'object' && typeof rawSources.then === 'function';
+				instance.resolvedSources = _resolveDerivedSources(fn.__streamScope, instance.tenantId, _plainValue(rawSources, 'live.derived: source factory')) || [];
+			}
 			catch (err) {
 				instance.resolvedSources = [];
 				_reportReactiveError('derived', err, entry.id);
+				if (sourcePromised) {
+					for (const subscriber of [...instance.subscribers.values()]) {
+						const ws = subscriber.ctx.ws;
+						if (!ws || !platform) continue;
+						try { platform.send(ws, '__rpc', '__topic_error', { topic, code: 'INTERNAL_ERROR', error: 'Derived sources could not be resolved; subscribe again after the stream is fixed' }); } catch {}
+						try { _releaseStream(ws, topic, platform, null, subscriber.tenantId); }
+						catch (releaseError) { _reportReactiveError('derived', releaseError, entry.id); }
+						try {
+							if (hasPlatformCapability(platform, 'unsubscribe')) platform.unsubscribe(ws, topic);
+							else for (let i = 0; i < subscriber.count; i++) ws.unsubscribe?.(topic);
+						}
+						catch (releaseError) { _reportReactiveError('derived', releaseError, entry.id); }
+					}
+					_stopDerivedEntry(instance);
+					_unwatchDerived(instance);
+					entry.instances.delete(topic);
+					continue;
+				}
 			}
 		}
 		instance.active = true;

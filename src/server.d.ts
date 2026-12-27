@@ -4043,7 +4043,8 @@ export namespace live {
 	 * Create a server-side computed stream that recomputes when any source topic publishes.
 	 *
 	 * Static form: pass an array of topic names to watch.
-	 * Dynamic form: pass a function that receives runtime args and returns topic names.
+	 * Dynamic form: pass a synchronous function that receives runtime args and returns topic names.
+	 * A source factory must return its array directly; use the compute function for asynchronous work.
 	 * Supply the underlying compute function. A realtime declaration or lazy
 	 * wrapper throws `REALTIME-ERR-NESTED-STREAM-LOADER` at declaration.
 	 *
