@@ -330,6 +330,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Fixed
 
 
+- A custom bus whose `publish` returns a rejected promise during `ctx.batch(list)` or a collected list now reports the failure and leaves other calls working.
 - TypeScript now flags an access ID extractor or stream migration that returns a promise when its return type is known.
 - Synchronous callback options also refuse native async generators, whose iterator cannot supply an immediate value.
 - `live.stream` rejects asynchronous migration functions when declared and fails only the affected subscription if a migration returns a promise. Other subscribers continue to receive their rows. See [schema evolution](docs/schema-evolution.md).

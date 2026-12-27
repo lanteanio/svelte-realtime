@@ -155,6 +155,8 @@ describe('a bus with publish alone that cannot relay', () => {
     __register('batch/feed', live.public(live.stream('batch:feed', () => [])));
     __register('batch/send', live.public(live((ctx, values) => { for (const { topic, event, data } of list(values)) ctx.publish(topic, event, data); return true; })));
     __register('batch/list', live.public(live((ctx, values, opts) => { ctx.publishBatched(list(values), opts); return true; })));
+    __register('batch/ctx-list', live.public(live((ctx, values) => { ctx.batch(list(values)); return true; })));
+    __register('batch/collect', live.public(live((ctx, values) => { ctx.batch(() => ctx.batch(list(values))); return true; })));
     _activateDerived(server.platform);
     const frames = [];
     socket = new WebSocket(server.wsUrl);
@@ -190,6 +192,29 @@ describe('a bus with publish alone that cannot relay', () => {
     expect(await call('batch/send', [1])).toMatchObject({ ok: true, received: [1] });
     expect(failures()).toEqual([[1, false]]);
     expect(lost).toEqual([]);
+  });
+
+  it.each(['batch/ctx-list', 'batch/collect'])('reports a rejected publish from %s and keeps later calls working', async path => {
+    relay = data => data === 2 ? Promise.reject(new Error('relay offline')) : undefined;
+    expect(await call(path, [1, 2, 3])).toMatchObject({ ok: true, received: [1, 2, 3] });
+    await wait(() => failures().length === 1);
+    expect(failures()).toEqual([[1, true]]);
+    expect(lost).toEqual([]);
+    relay = () => undefined;
+    expect(await call(path, [4])).toMatchObject({ ok: true, received: [1, 2, 3, 4] });
+    expect(failures()).toEqual([[1, true]]);
+  });
+
+  it('handles an earlier rejection even when a later list entry throws synchronously', async () => {
+    relay = data => {
+      if (data === 1) return Promise.reject(new Error('late relay failure'));
+      if (data === 2) throw new Error('immediate relay failure');
+    };
+    expect(await call('batch/ctx-list', [1, 2, 3])).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+    await wait(() => failures().length === 1);
+    expect(lost).toEqual([]);
+    relay = () => undefined;
+    expect(await call('batch/ctx-list', [4])).toMatchObject({ ok: true });
   });
 
   it('refuses a list with an entry it cannot send before the first one leaves', async () => {

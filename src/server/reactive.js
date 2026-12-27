@@ -1036,6 +1036,27 @@ function _publishBatchEntries(messages, options, publishOne) {
 	return results;
 }
 
+/**
+ * Observe bus work after a list has been sent locally. Keep the original
+ * results for callers that inspect or await them, while reporting a relay
+ * that rejects after the call returns.
+ * @param {{ topic: string, sent: any }[]} attempts
+ * @param {number} total
+ * @param {boolean} completed
+ */
+function _observeBusBatch(attempts, total, completed) {
+	const later = attempts.filter(({ sent }) => sent !== null && typeof sent === 'object' && typeof sent.then === 'function');
+	if (later.length === 0) return;
+	Promise.allSettled(later.map(({ sent }) => sent)).then((results) => {
+		let failed = 0, firstError, topic;
+		for (let i = 0; i < results.length; i++) {
+			if (results[i].status !== 'rejected') continue;
+			if (failed++ === 0) { firstError = /** @type {PromiseRejectedResult} */ (results[i]).reason; topic = later[i].topic; }
+		}
+		if (failed > 0) _reportDeferredPublish('batch', topic, firstError, failed, completed && failed < total);
+	});
+}
+
 /** @param {unknown[]} errors */
 function _throwCommitErrors(errors) {
 	if (errors.length === 1) throw errors[0];
@@ -1782,7 +1803,20 @@ function _wrapPlatformPublish(platform) {
 			messages = captureBatchGaps(messages);
 			if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
 			if (_busBatch) return _busBatch(messages, options);
-			if (_busPublish && Array.isArray(messages)) return _publishBatchEntries(messages, options, _busPublish);
+			if (_busPublish && Array.isArray(messages)) {
+				/** @type {{ topic: string, sent: any }[]} */
+				const attempts = [];
+				let completed = false;
+				try {
+					const results = _publishBatchEntries(messages, options, (topic, event, data, opts) => {
+						const sent = _busPublish(topic, event, data, opts);
+						attempts.push({ topic, sent });
+						return sent;
+					});
+					completed = true;
+					return results;
+				} finally { _observeBusBatch(attempts, messages.length, completed); }
+			}
 			return derivedBatchLocal(messages, options);
 		}, true);
 	}
