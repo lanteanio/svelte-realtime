@@ -9,6 +9,10 @@ coverage changes. The matrix stays the same across calendar dates.
 
 ## Runtime jobs
 
+The scheduled documentation check runs `npm run check:links:external`.
+Requests to the same site start one second apart. If a site responds with
+HTTP 429, the link stays unchecked and the command fails.
+
 CI runs the baseline patch and the latest patch of each configured Node major
 allowed by [the package engines](../package.json). Each runtime runs the unit,
 simulation, browser and DevTools suites, scaffold checks, native smooth-stack
