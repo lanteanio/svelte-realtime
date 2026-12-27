@@ -499,25 +499,28 @@ async function _drainOfflineQueue() {
 					// it in as a guest. That says who is connected and nothing about
 					// the edit. Only a key says whose edit it is: without one it could
 					// go out as the next user.
-					if (err?.code === 'UNAUTHENTICATED' && offlineOpts?.persistKey !== undefined) {
+					const { code, retryAfter } = err ?? {};
+					if (code === 'UNAUTHENTICATED' && offlineOpts?.persistKey !== undefined) {
 						if (entry.refusedOn !== undefined) signedOut.add(path);
 						entry.refusedOn = resumed;
 						defer(entry, err);
 						return;
 					}
-					// `scope` marks a refusal by admission: the call did not run.
-					if (err && (err.code === 'IDEMPOTENCY_IN_PROGRESS' || err.code === 'IDEMPOTENCY_CAPACITY' || (err.code === 'OVERLOADED' && err.scope))) {
+					// Admission marks its own refusals with a scope. A rate limit
+					// or service outage needs an explicit invitation to retry.
+					const hinted = typeof retryAfter === 'number';
+					if (code === 'IDEMPOTENCY_IN_PROGRESS' || code === 'IDEMPOTENCY_CAPACITY' ||
+						(code === 'OVERLOADED' && err.scope) || (hinted && (code === 'RATE_LIMITED' || code === 'UNAVAILABLE'))) {
 						// The server's hint says when the call can be admitted; without
 						// one the call backs off. Holding the queue longer than the hold
 						// in all would stall every call queued behind it.
-						const hinted = typeof err.retryAfter === 'number';
 						let wait;
-						if (hinted) wait = Math.max(1000, err.retryAfter);
+						if (hinted) wait = Math.max(1000, retryAfter);
 						else wait = entry.idempotencyBackoff = entry.idempotencyBackoff ? Math.min(entry.idempotencyBackoff * 2, _IDEMPOTENCY_BACKOFF_MAX_MS) : 1000;
 						const refusedAt = now();
 						// A server that names a time past the retention can only see
 						// the call expire, and so does a refused last try.
-						const serverLate = hinted && expiredAt(entry, refusedAt + err.retryAfter);
+						const serverLate = hinted && expiredAt(entry, refusedAt + retryAfter);
 						if (serverLate || entry.idempotencyLastTry || expiredAt(entry, refusedAt)) {
 							/** @type {any} */
 							const stale = new RpcError('STALE', serverLate ? 'Offline mutation expired: the server asked to retry it after its retention ends' : 'Offline mutation expired');
@@ -530,7 +533,7 @@ async function _drainOfflineQueue() {
 						if (expiredAt(entry, refusedAt + wait)) {
 							entry.idempotencyLastTry = true;
 							// Never before the server's hint, which fits (it is not late).
-							wait = Math.max(hinted ? err.retryAfter : 0, _lastTryAt(entry, maxAge, refusedAt) - refusedAt);
+							wait = Math.max(hinted ? retryAfter : 0, _lastTryAt(entry, maxAge, refusedAt) - refusedAt);
 						}
 						// A call sent ahead of the held head is set aside again: a
 						// hold would keep it until the head's backoff ends.
@@ -541,13 +544,13 @@ async function _drainOfflineQueue() {
 						}
 						// The queue waits for the last of the waits of the calls it
 						// holds, and for the rest of the drain.
-						held.set(entry, { refusedAt, until: refusedAt + wait, notBefore: hinted ? refusedAt + err.retryAfter : refusedAt, err });
+						held.set(entry, { refusedAt, until: refusedAt + wait, notBefore: hinted ? refusedAt + retryAfter : refusedAt, err });
 						heldUntil = Math.max(heldUntil, refusedAt + wait);
 						cut = true;
 						retryIdempotency = true;
 						return;
 					}
-					if (err && err.code === 'CONFLICT' && !retried) {
+					if (code === 'CONFLICT' && !retried) {
 						const call = { path, args, queuedAt: entry.queuedAt };
 						if (conflictResolution === 'lww') {
 							retried = true;
