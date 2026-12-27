@@ -1062,8 +1062,8 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 			ticking: false,
 			overrunBursts: 0,
 			tickHealth: null,
-			// When onTick wants its next tick, null unless the last one said so and
-			// nothing else keeps the room ticking. `waiting`: the timer is that one.
+			// When a room that rests otherwise wants its next tick, because onTick
+			// said so or a stop has to be published. `waiting`: the timer is that one.
 			wakeAt: null,
 			waiting: false,
 			// Entities held off after a callback threw inside their drain
@@ -1741,7 +1741,6 @@ function _resetSmoothRate(rec, start) {
 
 function _scheduleSmoothTick(rec) {
 	rec.cullSoon = false;
-	rec.waiting = false;
 	rec.timer = setTimer(rec.onTimer, Math.max(0, Math.round(rec.tickDue - monotonicNow())));
 }
 
@@ -1756,10 +1755,11 @@ function _armSmoothTick(rec, due) {
 	if (rec.timer !== null && !rec.waiting) return;
 	const now = monotonicNow();
 	if (rec.timer !== null) {
-		// Only onTick's own deadline is pending. Keep it when it is the earlier one.
+		// The room rests until a deadline. Keep it when it is the earlier one.
 		if (rec.tickDue <= now + rec.tickMs) return;
 		clearTimer(rec.timer);
 	}
+	rec.waiting = false;
 	rec.overrunBursts = 0;
 	_resetSmoothRate(rec, now);
 	rec.tickDue = due ?? now + rec.tickMs;
@@ -1775,6 +1775,7 @@ function _waitSmoothTick(rec) {
 	rec.overrunBursts = 0;
 	_resetSmoothRate(rec, null);
 	rec.tickDue = rec.wakeAt;
+	rec.wakeAt = null;
 	rec.waiting = true;
 	_setSmoothWait(rec);
 }
@@ -1790,8 +1791,9 @@ function _setSmoothWait(rec) {
  * and the room would act a whole tick late.
  */
 function _endSmoothWait(rec) {
-	if (monotonicNow() < rec.tickDue) _setSmoothWait(rec);
-	else rec.onTimer();
+	if (monotonicNow() < rec.tickDue) return _setSmoothWait(rec);
+	rec.waiting = false;
+	rec.onTimer();
 }
 
 /** The relayed changes of one tick arrive within a few milliseconds. */
@@ -1827,7 +1829,6 @@ function _runSmoothTicks(rec) {
 	try {
 		for (let count = 1; ; count++) {
 			rec.rearm = false;
-			rec.wakeAt = null;
 			rec.sentRegularAcks = false;
 			const authoritative = _smoothTick(rec, now);
 			// The tick owns rearming: idle, removal, and lost ownership stop here.
@@ -4846,6 +4847,11 @@ function _smoothMoved(m, now, state) {
 	m.state = state;
 }
 
+/** When the last state of an entity goes out once more if it does not move on. */
+function _smoothRestDue(m, tickMs) {
+	return m.at + Math.max(2 * tickMs, m.pause + tickMs);
+}
+
 /**
  * The entities that have come to rest, as updates that repeat their last
  * state. Each one is returned once.
@@ -4858,7 +4864,7 @@ function _smoothRested(rec) {
 	for (let i = 0; i < moving.length; i++) {
 		const m = moving[i];
 		// Half a tick absorbs the rounding of a fractional tickMs.
-		if (rec.tickTime - m.at < Math.max(2 * tickMs, m.pause + tickMs) - tickMs / 2) {
+		if (rec.tickTime < _smoothRestDue(m, tickMs) - tickMs / 2) {
 			moving[kept++] = m;
 			continue;
 		}
@@ -5146,10 +5152,9 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 	// stay owned). Single-instance keeps the original demand-armed behavior.
 	if (cluster) {
 		_armSmoothTick(rec);
-	} else if (!idle || (worldRun !== null && worldRun.rearm) || rec.moving.length > 0 || rec.interest?.owed) {
+	} else if (!idle || (worldRun !== null && worldRun.rearm) || rec.interest?.owed) {
 		// World mutation, a pending world injection, or the hook returning true
-		// (its explicit heartbeat) sustains the tick like drained motion does,
-		// and so does an entity whose stop has not been published yet.
+		// (its explicit heartbeat) sustains the tick like drained motion does.
 		_armSmoothTick(rec);
 	} else if (rec.lagComp !== null && t - rec.lagCompLastActive < rec.cfg.hitTest.maxRewindMs) {
 		// hitTest grace: keep recording the still board for one rewind window after
@@ -5158,8 +5163,12 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 		// the ring's newest record is the still position and a later shot clamps to
 		// it (a still world's current state IS what the shooter saw).
 		_armSmoothTick(rec);
-	} else if (worldRun !== null) {
-		rec.wakeAt = worldRun.wakeAt;
+	} else {
+		let wakeAt = worldRun !== null && worldRun.wakeAt !== null ? worldRun.wakeAt : Infinity;
+		// An entity whose stop has not been published yet is due at a known time.
+		for (const m of rec.moving) wakeAt = Math.min(wakeAt, _smoothRestDue(m, rec.tickMs));
+		if (wakeAt <= rec.tickDue + rec.tickMs) _armSmoothTick(rec);
+		else rec.wakeAt = wakeAt < Infinity ? wakeAt : null;
 	}
 }
 

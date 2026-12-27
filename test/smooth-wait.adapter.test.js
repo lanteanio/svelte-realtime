@@ -24,7 +24,7 @@ async function until(read, what) {
 	throw new Error('Timed out waiting for ' + what);
 }
 
-it('ends each turn on time rests in between and answers commands at once', async () => {
+it('ends each turn on time, rests in between and answers commands at once', async () => {
 	const TURN = 1500;
 	const ticks = [], late = [];
 	let endsAt = 0;
@@ -55,10 +55,10 @@ it('ends each turn on time rests in between and answers commands at once', async
 	socket.send(JSON.stringify({ rpc: 'game/shape/__smooth/sync', id: 'join', args: [] }));
 	await until(() => heard.find((frame) => frame.event === 'join'), 'the sync');
 	await until(() => late.length === 1, 'the end of the first turn');
-	// The room says the new turn twice, half a second apart.
-	await wait(800);
+	await wait(100);
 
 	const rec = _smoothTopics.get('turns');
+	// The room says the new turn twice, half a second apart, and rests in between.
 	const quiet = ticks.length;
 	expect(rec.timer.hasRef(), 'a room at rest does not hold the process').toBe(false);
 	await wait(200);
@@ -72,7 +72,7 @@ it('ends each turn on time rests in between and answers commands at once', async
 	await until(() => late.length === 2, 'the end of the second turn');
 	await until(() => heard.some((frame) => frame.event === 'update' && frame.data.key === 'turn' && frame.data.data.x === 2), 'the news of it');
 	// A tick every 5 ms would be 600.
-	expect(ticks.length).toBeLessThan(400);
+	expect(ticks.length).toBeLessThan(40);
 	expect(Math.max(...late)).toBeLessThan(100);
 
 	socket.close();

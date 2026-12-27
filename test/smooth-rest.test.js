@@ -469,3 +469,66 @@ describe('a state without a numeric x and y', () => {
 		expect(seen('viewer')).toHaveLength(1);
 	});
 });
+
+describe('between the last change and its repeat', () => {
+	it.each(paths)('the room rests, whatever onTick answers (%s)', async (_name, options) => {
+		for (const answer of [undefined, false, 60000]) {
+			let ticks = 0;
+			const { start, move, seen, rec } = await room({ ...options, onTick() { ticks++; return answer; } });
+			await start();
+			ticks = 0;
+			await move(10);
+			await pass(1200);
+			expect(seen()).toEqual([10, 10]);
+			expect(ticks).toBeLessThanOrEqual(4);
+			expect(rec().timer === null).toBe(answer !== 60000);
+		}
+	});
+
+	it('rests without onTick as well, and a command starts a tick at once', async () => {
+		const { start, move, seen, rec } = await room();
+		await start();
+		await move(10);
+		await pass(TICK * 5);
+		expect(rec().tickDue - Date.now()).toBeGreaterThan(TICK * 10);
+		await move(10);
+		await pass(TICK);
+		expect(seen()).toEqual([10, 20]);
+		await pass(1200);
+		expect(seen()).toEqual([10, 20, 20]);
+		expect(rec().timer).toBe(null);
+	});
+
+	it('keeps a deadline of onTick that comes first', async () => {
+		const ticks = [];
+		let endsAt = Infinity;
+		const { start, move, seen } = await room({ onTick(_world, t) { ticks.push(t); return endsAt - t; } });
+		await start();
+		endsAt = Date.now() + 200;
+		await move(10);
+		ticks.length = 0;
+		await pass(190);
+		expect(ticks).toHaveLength(2);
+		await pass(10);
+		expect(ticks.at(-1)).toBe(endsAt);
+		endsAt = Infinity;
+		await pass(1200);
+		expect(seen()).toEqual([10, 10]);
+	});
+
+	it('repeats each of several entities at its own time', async () => {
+		const { start, move, rpc, viewer, platform, rec } = await room();
+		await start();
+		const times = [];
+		platform.published.push = (frame) => { times.push([frame.data.key, Date.now()]); return Array.prototype.push.call(platform.published, frame); };
+		const began = Date.now();
+		await move(10);
+		await pass(TICK * 6);
+		await rpc(viewer, 'command', [{ id: 1, cmd: { dx: 1 } }]);
+		await pass(1500);
+		expect(times.map(([key, at]) => [key, at - began])).toEqual([
+			['player', TICK], ['viewer', TICK * 7], ['player', TICK + 500 + TICK], ['viewer', TICK * 7 + 500 + TICK]
+		]);
+		expect(rec().timer).toBe(null);
+	});
+});

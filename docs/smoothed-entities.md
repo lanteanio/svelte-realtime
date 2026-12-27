@@ -97,7 +97,7 @@ Choose one mode per view. The default push mode schedules frames for you and exp
 
   The default `interpolationMs: 'auto'` tracks twice the measured update interval. As updates approach display rate, the delay approaches its minimum.
 
-  The server sends an entity only while it changes. When it stops, its last state goes out once more after two ticks without a change, so that viewers hold it there and do not take the silence for lost frames. The server waits longer when the entity pauses between its changes, for example because commands arrive less often than the room ticks. After a single change it waits half a second. An entity at rest costs nothing after that. A state without a numeric `x` and `y`, such as a hand of cards, goes out once: viewers do not interpolate it, so there is no motion to end.
+  The server sends an entity only while it changes. When it stops, its last state goes out once more after two ticks without a change, so that viewers hold it there and do not take the silence for lost frames. The server waits longer when the entity pauses between its changes, for example because commands arrive less often than the room ticks. After a single change it waits half a second. The room does not tick while it waits. An entity at rest costs nothing after that. A state without a numeric `x` and `y`, such as a hand of cards, goes out once: viewers do not interpolate it, so there is no motion to end.
 - **Broadcast rate.** By default every tick broadcasts. Lower `broadcastHz` to send motion less often while the simulation keeps ticking at `tickMs`. Each broadcast combines skipped updates and sends the current state. Interpolation covers the gap. Events and removals still go out each tick.
 
   A view draws the others late by twice the time between two broadcasts, about 100 ms at 20 Hz and 200 ms at 10 Hz. With [hit detection](#set-a-rewind-limit), set `maxRewindMs` above that. For a shorter delay, set `interpolationMs` on the view; the others then jump more often when an update is late.
@@ -551,7 +551,7 @@ In `onTick`, `world.tickHealth()` reports current `lagMs`, `peakLagMs`, `lateTic
 
 Use `tickMs` for fixed simulation steps and the hook's `t` for wall-clock deadlines. Catch-up ticks can share a wall timestamp.
 
-Three things to know. Ticking stays demand-armed: when every entity rests, ticks - and `onTick` - stop within about half a second until the next command or sync; return `true` from `onTick` to request the next tick anyway (the heartbeat for time-based logic like respawn timers - return it while timers are pending, and the topic goes fully idle when you stop).
+Three things to know. Ticking stays demand-armed: when every entity rests, ticks - and `onTick` - stop until the next command or sync, except for one tick that says a last state again, at most about half a second after it; return `true` from `onTick` to request the next tick anyway (the heartbeat for time-based logic like respawn timers - return it while timers are pending, and the topic goes fully idle when you stop).
 
 #### Wait for a moment
 
@@ -580,7 +580,7 @@ export const match = live.smooth({
 });
 ```
 
-- Everything that starts a tick in a resting room starts one here too, at the normal `tickMs`: a command, a join, a shot, a camera. The room also ticks on while an entity moves. `onTick` runs on each of these ticks and its latest answer counts, so return the time that is left and not a fixed number.
+- Everything that starts a tick in a resting room starts one here too, at the normal `tickMs`: a command, a join, a shot, a camera. The room also ticks on while an entity moves, and once more to say its last state again. `onTick` runs on each of these ticks and its latest answer counts, so return the time that is left and not a fixed number.
 - A number up to `tickMs` means the next tick, also 0 and a negative one, so a moment that has just passed is not missed. `Infinity` and `NaN` name no moment, and the room rests as after `false`. `Math.min(...deadlines) - t` therefore works with an empty list.
 - The tick after a wait is one normal tick, like the first one of a room that was at rest. The wait is no lag and is not caught up, and `achievedHz` starts at `null` again. Use `t` for the time that has passed.
 - With `platform.smooth` the server that runs the room keeps ticking every `tickMs`, because the tick renews its lease on the room. `onTick` runs on each of these ticks whatever it returns, so compare with `t` as above.
