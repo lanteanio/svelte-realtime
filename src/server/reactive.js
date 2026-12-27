@@ -1546,7 +1546,7 @@ function _wrapPlatformPublish(platform) {
 			return true;
 		}
 		const result = originalPublish(topic, frame === null ? event : frame.event, data, opts);
-		fireWatchers(topic, event, data, opts, resolve);
+		if (_watchedTopics.size !== 0 || _lazyWatchers.size !== 0) fireWatchers(topic, event, data, opts, resolve);
 		return result;
 	}
 
