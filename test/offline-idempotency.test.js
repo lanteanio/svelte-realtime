@@ -636,7 +636,7 @@ describe('offline backoff around the hold and retention', () => {
 		expect(sent('h')).toBe(1);
 	});
 
-	it('leaves a held call queued as it was when the connection drops', async () => {
+	it.each([undefined, 100])('keeps a short-lived companion eligible after a drop (hint %s)', async hint => {
 		const at = Date.now();
 		const row = (seq, value, expiresAt) => ({ seq, path: 'work/run', args: [{ value }], queuedAt: at, expiresAt, idempotencyKey: 'key-' + value, timeout: 600000 });
 		rows.set('q:default:000000000001', row(1, 'h', at + 600000));
@@ -645,10 +645,15 @@ describe('offline backoff around the hold and retention', () => {
 		const onReplayError = vi.fn();
 		client.configure({ offline: { queue: true, persist: persist(), onReplayError, replay: 'concurrent' } });
 		status('disconnected'); await turn(); status('open'); await turn();
-		refuse(last('h'), 25000); refuse(last('y')); await turn();
+		refuse(last('h'), 25000); refuse(last('y'), hint); await turn();
 		status('disconnected'); await turn();
 		expect(rows.get('q:default:000000000002').retryAt).toBeUndefined();
 		status('open'); await turn();
+		if (hint !== undefined) {
+			await vi.advanceTimersByTimeAsync(999); expect(sent('y')).toBe(1);
+			await vi.advanceTimersByTimeAsync(1);
+		}
+		expect(sent('h')).toBe(1);
 		expect(sent('y')).toBe(2);
 		expect(onReplayError).not.toHaveBeenCalled();
 	});
@@ -679,14 +684,22 @@ describe('offline backoff around the hold and retention', () => {
 		expect(settled).toBe(false);
 	});
 
-	it('does not count a hold that a lost connection cut short', async () => {
+	it('keeps the server wait when a companion loses the connection during the drain', async () => {
 		const { onReplayError } = await queued(['a', 'b'], { replay: 'concurrent' });
 		refuse(last('a'), 20000); await turn();
 		status('disconnected'); await turn();
 		status('open'); await turn();
-		expect(sent('a')).toBe(2);
+		await vi.advanceTimersByTimeAsync(19999); expect(sent('a')).toBe(1);
+		await vi.advanceTimersByTimeAsync(1); expect(sent('a')).toBe(2);
 		refuse(last('a'), 15000); await turn();
-		expect(onReplayError).not.toHaveBeenCalled();
+		expect(onReplayError).toHaveBeenCalledTimes(1);
+	});
+
+	it('forgets local backoff on a reconnect before the concurrent drain settles', async () => {
+		await queued(['a', 'b'], { replay: 'concurrent' });
+		refuse(last('a')); await turn();
+		status('disconnected'); status('open'); await turn();
+		expect(sent('a')).toBe(2);
 	});
 
 	it('starts the hold afresh once a call has been set aside', async () => {

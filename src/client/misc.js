@@ -75,9 +75,10 @@ let _redrain = null;
  * replays only set-aside calls that are due, so the head is never retried
  * early, and a wake comes sooner only for a set-aside call that would expire
  * by then.
- * @type {{ scope: any, at: number }}
+ * A reconnect cancels the local backoff but keeps the server deadline.
+ * @type {{ scope: any, at: number, hint: number }}
  */
-let _redrainNotBefore = { scope: null, at: 0 };
+let _redrainNotBefore = { scope: null, at: 0, hint: 0 };
 
 /** @param {any} scope */
 const _floorOf = (scope) => _redrainNotBefore.scope === scope ? _redrainNotBefore.at : 0;
@@ -110,13 +111,14 @@ function _scheduleRedrain(delay, early = false) {
 	}
 	_redrain = { at, early, handle: setTimer(() => {
 		_redrain = null;
-		if (_redrainNotBefore.at <= now()) _redrainNotBefore = { scope: null, at: 0 };
+		if (_redrainNotBefore.at <= now()) _redrainNotBefore = { scope: null, at: 0, hint: 0 };
 		void _drainOfflineQueue();
 	}, Math.min(_MAX_TIMER_MS, delay)) };
 }
 
-function _cancelRedrain() {
-	_redrainNotBefore = { scope: null, at: 0 };
+function _cancelRedrain(disconnect = false) {
+	if (disconnect && _redrainNotBefore.hint > now()) _redrainNotBefore.at = _redrainNotBefore.hint;
+	else _redrainNotBefore = { scope: null, at: 0, hint: 0 };
 	if (_redrain === null) return;
 	clearTimer(_redrain.handle);
 	_redrain = null;
@@ -291,7 +293,7 @@ export function configure(config) {
 				// first visible open.
 				if (hasBeenUp) awaitingFirstOpen = false;
 				clientState.isOffline = true;
-				_cancelRedrain();
+				_cancelRedrain(true);
 				_callConnectionHook('onDisconnect');
 			}
 		});
@@ -341,7 +343,7 @@ async function _drainOfflineQueue() {
 	// refusal; and when the last of the waits ends.
 	/** @type {Map<OfflineEntry, { refusedAt: number, until: number, notBefore: number, err: any }>} */
 	const held = new Map();
-	let heldUntil = 0;
+	let heldUntil = 0, hint = 0;
 	// Whether the drain ran before the latest backoff ended, and the drain's
 	// retention.
 	let earlyDrain = false;
@@ -738,11 +740,20 @@ async function _drainOfflineQueue() {
 
 		// A held call whose retention ends before the queue goes again is set
 		// aside instead, so its own wake still gives it its try; one that has
-		// expired already is dropped. Not when the connection went: the next
-		// open replays the queue as it was, and a last try the loss kept from
-		// going out is not used up.
-		if (closed() || clientState.isOffline) for (const entry of held.keys()) { if (!entry.settled) delete entry.idempotencyLastTry; }
-		else if (held.size) {
+		// expired already is dropped. A connection loss cuts short a local
+		// backoff, even while a companion call is still in flight.
+		for (const [entry, hold] of held) {
+			if (!entry.settled && typeof hold.err.retryAfter === 'number') hint = Math.max(hint, hold.until);
+		}
+		if (closed() || clientState.isOffline || reconnects !== _reconnects) {
+			for (const [entry, hold] of held) {
+				if (entry.settled) continue;
+				delete entry.idempotencyLastTry;
+				// Let a shorter-lived companion go first on the next open.
+				// Like the hold itself this deadline belongs to the open page.
+				if (expiredAt(entry, hint)) entry.retryAt = typeof hold.err.retryAfter === 'number' ? hold.until : hold.refusedAt;
+			}
+		} else if (held.size) {
 			const redrainAt = Math.max(now(), heldUntil);
 			heldUntil = 0;
 			for (const [entry, hold] of held) {
@@ -835,6 +846,14 @@ async function _drainOfflineQueue() {
 		// it would expire by then. A drain that returned before reading the
 		// queue leaves due calls to the next open, so this never spins.
 		const at = now();
+		if (held.size && scope === _offlineScope()) {
+			// A reconnect may already have arrived while the other calls settled.
+			// Count the time spent waiting even if the socket is still down.
+			if (closed() || clientState.isOffline || reconnects !== _reconnects) heldUntil = hint;
+			const until = Math.max(at, heldUntil);
+			_redrainNotBefore = { scope, at: Math.max(_floorOf(scope), until), hint };
+			for (const [entry, hold] of held) entry.idempotencyHeld = (entry.idempotencyHeld || 0) + Math.max(0, Math.min(until, entry.retryAt ?? Infinity) - hold.refusedAt);
+		}
 		let floorAt = _floorOf(scope);
 		let due = false;
 		for (const entry of _offlineQueue) {
@@ -847,12 +866,7 @@ async function _drainOfflineQueue() {
 		else {
 			_setUploading(false);
 			if (again && !clientState.isOffline && !clientState.terminated) {
-				// The held calls wait out the last of their waits, or the rest of
-				// the drain if that took longer, and count it toward the hold.
-				const redrainAt = Math.max(at, heldUntil);
-				_redrainNotBefore = { scope, at: Math.max(_floorOf(scope), redrainAt) };
-				for (const [entry, hold] of held) entry.idempotencyHeld = (entry.idempotencyHeld || 0) + redrainAt - hold.refusedAt;
-				_scheduleRedrain(redrainAt - at);
+				_scheduleRedrain(Math.max(0, heldUntil - at));
 			} else if (contendedRetry && !clientState.isOffline && !clientState.terminated && clientState.socketUp && _offlineQueue.length > 0) {
 				_scheduleRedrain(250);
 			}
