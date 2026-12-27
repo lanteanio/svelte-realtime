@@ -13,7 +13,7 @@ export const legacyFeed = live.deprecate(
 
 Only the wrapped export is deprecated. Reuse the original handler on a new path without a warning. The marker works in any order with `live.rateLimit`, `live.validated`, `live.idempotent`, `live.lock`, `live.breaker` and stream wrappers.
 
-A cron job or an effect stays what it is. `live.deprecate(job)` and `live.public(job)` return the job itself and do not make it callable from a page, also when the job is imported from another module. Export `live(job)` when a page should be able to run it.
+A cron job or an effect stays what it is. `live.deprecate(job)` and `live.public(job)` return the job itself and do not make it callable from a page, also when the job is imported from another module. Export `live(job)` when a page should be able to run it, or `live.volatile(job)` for a [one-way call](volatile-rpc.md). Only that export becomes callable.
 
 The server adds one small `deprecation` field to the first response for that path on each connection. Fire-and-forget calls leave the signal available for the next response.
 

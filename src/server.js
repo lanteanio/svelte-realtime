@@ -1899,7 +1899,7 @@ const _jobRouteWarned = new Set();
  * A cron job or an effect runs on its schedule or on a publish, never as a
  * call. `live.deprecate()` and `live.public()` return the job itself, so an
  * export such as `live.deprecate(importedJob)` reaches the registry as if it
- * were a route. It gets none; only `live(job)` makes a job callable.
+ * were a route. Only an explicit RPC declaration makes its own copy callable.
  * @param {string} path
  * @param {any} fn
  * @returns {boolean}
@@ -3615,6 +3615,9 @@ live.volatile = function volatileMarker(fn) {
 			throw new LiveError('VALIDATION', '[svelte-realtime] live.volatile() cannot wrap live.upload(); uploads require a response frame');
 		}
 	}
+	// Like live(job), only this export may be called. Other modules can
+	// still use the same job as a schedule or an effect.
+	if (/** @type {any} */ (fn).__isCron || /** @type {any} */ (fn).__isEffect) fn = _handlerExport(fn, false);
 	/** @type {any} */ (fn).__isLive = true;
 	/** @type {any} */ (fn).__volatileRpc = true;
 	return fn;

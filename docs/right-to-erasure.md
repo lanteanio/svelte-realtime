@@ -106,7 +106,7 @@ configureForget({ store: createForgetStore({ registry, idempotency, presence, cu
 
 With `0.6.0-next.66` or earlier the extractor has to read the owners too: `({ topic, data }) => (topic.endsWith(':owner') && data?.key) || data?.authorId`. Owners of [shared rooms](shared-surfaces.md#participant-identity-and-erasure) who belong to a tenant then stay until `size` or `ttl` drops them.
 
-PostgreSQL asks the extractor when it stores an event, so events of your own from before you set it stay.
+PostgreSQL replay records the user when it stores an event. During erasure it also scans every row without a user and asks `forgetUserId` who owns it. This removes matching events from before you set the extractor, provided it can read their old format.
 
 The in-memory webhook dead-letter store follows the same contract: `configureWebhooks({ deadLetter: createDeadLetterStore({ forgetUserId: ({ data }) => data.authorId }) })` stamps each retained event with its authoring user at capture time so forget can drop them; the purge matches only records whose topic is in the forgotten tenant's scope.
 

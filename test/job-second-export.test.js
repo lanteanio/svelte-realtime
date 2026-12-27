@@ -75,6 +75,31 @@ describe('a job exported a second time', () => {
 		expect(run).toHaveBeenCalledTimes(2);
 	});
 
+	it.each([
+		['cron', cron],
+		['effect', effect]
+	])('makes only the volatile export callable (%s)', async (_, declare) => {
+		const calls = [];
+		const job = declare(async (_ctx, word) => { calls.push(word); return word; });
+		const now = live.volatile(job);
+		expect(now.__volatileRpc).toBe(true);
+		__register('jobs/now', now);
+		__register('other/open', live.public(job));
+		__register('other/old', live.deprecate(job));
+		try {
+			const user = env.connect({ id: 'u' });
+			for (const name of ['open', 'old']) {
+				await expect(user.call('other/' + name, name)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+			}
+			await expect(user.call('jobs/now', 'run')).resolves.toBe('run');
+			expect(calls).toEqual(['run']);
+			expect(job.__isLive).toBeUndefined();
+			expect(job.__volatileRpc).toBeUndefined();
+		} finally {
+			for (const path of ['jobs/now', 'other/open', 'other/old']) _unregisterForTest(path);
+		}
+	});
+
 	it('leaves the job itself as it was', () => {
 		const nightly = cron(async () => 'swept');
 		const old = live.deprecate(nightly, { use: 'nightly' });
