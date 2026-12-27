@@ -20,6 +20,14 @@
 /** @type {Map<string, Function>} */
 export const registry = new Map();
 
+/** @type {Map<string, string>} */
+export const registryModulePaths = new Map();
+
+/** @param {string} path */
+export function modulePathFor(path) {
+	return registryModulePaths.get(path) ?? path.substring(0, path.lastIndexOf('/'));
+}
+
 /** @type {Map<string, Function>} */
 export const guards = new Map();
 

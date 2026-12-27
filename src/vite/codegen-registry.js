@@ -6,7 +6,7 @@ import { _canonicalLiveFile, _isTestFile, _respellUnder } from './paths.js';
 import { _runtimeExports } from './hooks-exports.js';
 import { _checkDeclarationOptions } from './check-options.js';
 import { _readStringLiteral, _skipStringContent, _findMatchingBrace, _extractTemplatePattern, _parseArrowReturnTemplate, _warnUnsafeExports, _locate, _findInCode } from './scanner.js';
-import { _extractAggregateWindows, _extractFlagDecl, _extractStreamScope, _liveSource, _exportInitializers, _forgetParsed, _unwrapTypedExpression } from './extract-options.js';
+import { _extractAggregateWindows, _extractFlagDecl, _extractStreamScope, _liveSource, _exportInitializers, _forgetParsed, _unwrapTypedExpression, _liveMiddlewareInSource } from './extract-options.js';
 import { RPC_EXPORT_PATTERNS, SETUP_CALL_RE, LIVE_EXPORT_RE, STREAM_EXPORT_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, SCOPED_EXPORT_RE, DEPRECATE_EXPORT_RE, BREAKER_EXPORT_RE } from './patterns.js';
 
 /**
@@ -395,20 +395,21 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 	};
 
 	const modules = files.map(filePath => {
-		const rel = relative(liveDir, filePath).replace(/\\/g, '/').replace(/\.[jt]s$/, '');
+		const file = relative(liveDir, filePath).replace(/\\/g, '/');
+		const rel = file.replace(/\.[jt]s$/, '');
 		const raw = _readCached(filePath);
-		if (!development) _checkDeclarationOptions(raw, filePath, `${dir}/${relative(liveDir, filePath).replace(/\\/g, '/')}`);
+		if (!development) _checkDeclarationOptions(raw, filePath, `${dir}/${file}`);
 		const { scan, text: source } = _liveSource(raw, `${dir}/${rel}`);
 		let known = _plans.get(filePath);
 		if (known?.raw !== raw || known.development !== development) {
 			known = { raw, development, plan: policyPlan(raw, scan, development) };
 			_plans.set(filePath, known);
 		}
-		return { filePath, rel, scan, source, plan: known.plan };
+		return { filePath, rel, scan, source, plan: known.plan, middlewareCall: _liveMiddlewareInSource(raw, `${dir}/${file}`) };
 	});
 	_forgetParsed();
 	const dynamic = modules.some(mod => mod.plan?.load === 'dynamic');
-	for (const { filePath, rel, scan, source, plan } of modules) {
+	for (const { filePath, rel, scan, source, plan, middlewareCall } of modules) {
 		const normalizedPath = filePath.split(sep).join(posix.sep);
 		const _importPath = JSON.stringify(normalizedPath);
 		const policy = plan !== null && (dynamic || plan.load !== 'owner');
@@ -428,8 +429,8 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		// first one. If a file with middleware fails to load, calls are refused.
 		// A mention in a comment only loads the file earlier.
 		const setup = _findInCode(SETUP_CALL_RE, source);
-		if (setup.length > 0) {
-			const middleware = setup.some(({ text, code }) => code && /\bmiddleware\b/.test(text));
+		if (setup.length > 0 || middlewareCall) {
+			const middleware = middlewareCall || setup.some(({ text, code }) => code && /\bmiddleware\b/.test(text));
 			register('__registerSetup', rel, `__L(() => import(${_importPath}).then(() => null)), ${middleware}`);
 		}
 

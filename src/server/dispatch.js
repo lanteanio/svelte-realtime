@@ -23,7 +23,7 @@ import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, 
 import { copyErrorIssues, copyErrorMetadata } from '../shared/error-metadata.js';
 import { _IS_DEV } from './env.js';
 import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './validate.js';
-import { state, registry, guards, cronRegistry, _pendingSubscribeHooks, _closedWs, _topicWsCounts } from './state.js';
+import { state, registry, modulePathFor, guards, cronRegistry, _pendingSubscribeHooks, _closedWs, _topicWsCounts } from './state.js';
 import { _getBus } from './bus.js';
 import { _ensureWrap, _relayUnwrapped, _armWireSubscribe, _prepareDynamicDerivedSources } from './reactive.js';
 import { followPageTopic, reserveDerivedSources } from './watcher-sources.js';
@@ -1229,7 +1229,7 @@ function _tryExecutePlainRpc(ws, msg, platform, options) {
 	if (!_validPathRe.test(path) || (args !== undefined && !Array.isArray(args))) return false;
 	const fn = registry.get(path);
 	if (!fn || /** @type {any} */ (fn).__lazy || /** @type {any} */ (fn).__isStream || _notPlain.has(fn)) return false;
-	const modulePath = /** @type {any} */ (fn).__modulePath || path.substring(0, path.lastIndexOf('/'));
+	const modulePath = modulePathFor(path);
 	if (_hasModuleGuard(modulePath)) return false;
 	if (_protocolRejection(ws, platform) || _isShuttingDown(platform)) return false;
 
@@ -1529,7 +1529,7 @@ function _trySmoothCommand(binding, platform, path, args, options, accepts, data
 		!_isLazyResolved() || _hasMiddleware() || _rateLimitConfig || _isTenancyEnabled() ||
 		options.beforeExecute || options.onError || platform.trace?.enabled || platform.smooth ||
 		state.serverProtocolPolicy || state.metricsInstruments || _isShuttingDown(platform)) return false;
-	const modulePath = fn.__modulePath || path.substring(0, path.lastIndexOf('/'));
+	const modulePath = modulePathFor(path);
 	if (_hasModuleGuard(modulePath)) return false;
 	const user = ws.getUserData();
 	if (user !== binding.user || binding.key !== _getIdentityKey(binding) || revision !== state.registrationRevision) return false;
@@ -2789,7 +2789,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 
 	try {
 		let _result = await _runRpcChain(ctx, async () => {
-		const modulePath = /** @type {any} */ (fn).__modulePath || path.substring(0, path.lastIndexOf('/'));
+		const modulePath = modulePathFor(path);
 		const guardFn = await (_hasModuleGuard(modulePath) ? _resolveGuard(modulePath) : _settled);
 		if (guardFn) await _runGuard(guardFn, ctx);
 
@@ -3067,7 +3067,7 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 
 	try {
 		let answer = await _runRpcChain(ctx, async () => {
-			const modulePath = /** @type {any} */ (fn).__modulePath || path.substring(0, path.lastIndexOf('/'));
+			const modulePath = modulePathFor(path);
 			const guardFn = await _resolveGuard(modulePath);
 			if (guardFn) await _runGuard(guardFn, ctx);
 
@@ -3604,7 +3604,7 @@ async function _runDirectCall(path, args, platform, options, execution) {
 
 	async function _directCallChain() {
 	// Run module guard
-	const modulePath = /** @type {any} */ (fn).__modulePath || path.substring(0, path.lastIndexOf('/'));
+	const modulePath = modulePathFor(path);
 	const guardFn = await _resolveGuard(modulePath);
 	if (guardFn) {
 		if (!userExplicit) {

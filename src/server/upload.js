@@ -6,7 +6,7 @@ import { _handlerOf } from './stream-declaration.js';
 import { CALL_HANDLER, CALL_PATH, _assertRegistrationRevision } from './registration.js';
 import { _IS_DEV } from './env.js';
 import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './validate.js';
-import { registry, state } from './state.js';
+import { registry, modulePathFor, state } from './state.js';
 import { _contextFailure, _getCtxHelpers, _buildCtx } from './ctx.js';
 import { _recordRpcMetrics, _recordRejectedRpc, _registeredPathLabel } from './metrics.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
@@ -1129,7 +1129,7 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 		upload._ctx = ctx;
 
 		const runChain = async () => {
-			const modulePath = /** @type {any} */ (fn).__modulePath || path.substring(0, path.lastIndexOf('/'));
+			const modulePath = modulePathFor(path);
 			const guardFn = await _resolveGuard(modulePath);
 			if (guardFn) await _runGuard(guardFn, ctx);
 			_assertRegistrationRevision(registrationRevision);

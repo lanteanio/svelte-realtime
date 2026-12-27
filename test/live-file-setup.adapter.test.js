@@ -107,7 +107,14 @@ describe('a login check in a live file of a built app', () => {
 	it.each([
 		['next to a function', { 'live/account.js': HEAD + CHECK + ACCOUNT }],
 		['in a file without exports', { 'live/account.js': HEAD + ACCOUNT, 'live/check.js': HEAD + CHECK }],
-		['taken out of live first', { 'live/account.js': HEAD + 'const { middleware } = live;\n' + CHECK.replace('live.', '') + ACCOUNT }]
+		['taken out of live first', { 'live/account.js': HEAD + 'const { middleware } = live;\n' + CHECK.replace('live.', '') + ACCOUNT }],
+		['renamed import', { 'live/account.js': HEAD + "import { live as l } from 'svelte-realtime/server';\n" + CHECK.replace('live.middleware', 'l.middleware') + ACCOUNT }],
+		['local alias', { 'live/account.js': HEAD + 'const rt = live;\n' + CHECK.replace('live.middleware', 'rt.middleware') + ACCOUNT }],
+		['helper before its alias', { 'live/account.js': HEAD + 'function install() {\n' + CHECK.replace('live.middleware', 'rt.middleware') + '}\nconst rt = live;\ninstall();\n' + ACCOUNT }],
+		['arrow before its alias', { 'live/account.js': HEAD + 'const install = () => {\n' + CHECK.replace('live.middleware', 'rt.middleware') + '};\nconst rt = live;\ninstall();\n' + ACCOUNT }],
+		['bracket access', { 'live/account.js': HEAD + CHECK.replace('live.middleware', "live['middleware']") + ACCOUNT }],
+		['TypeScript cast', { 'live/account.ts': HEAD + CHECK.replace('live.middleware', '(live as any).middleware') + ACCOUNT }],
+		['comment between object and method', { 'live/account.js': HEAD + CHECK.replace('live.middleware', 'live /* setup */ .middleware') + ACCOUNT }]
 	])('refuses a visitor without a session from the first call: %s', async (_, files) => {
 		await serve({ 'live/orders.js': ORDERS, ...files });
 		const stranger = await connect();
@@ -136,6 +143,17 @@ describe('a login check in a live file of a built app', () => {
 		expect(refusal).toEqual([expect.stringMatching(/"path":"account"/)]);
 		expect(refusal[0]).toContain('no DATABASE_URL');
 		expect(refusal[0]).toContain('loaded it before init had finished. Prepare that in init of src/hooks.server.');
+	});
+
+	it('refuses every call when an aliased middleware file cannot be loaded', async () => {
+		await serve({
+			'live/orders.js': ORDERS,
+			'live/account.js': HEAD + "throw new Error('no DATABASE_URL');\nconst rt = live;\n" + CHECK.replace('live.middleware', 'rt.middleware') + ACCOUNT
+		});
+		for (const client of [await connect(), await connect('?alice')]) {
+			expect(await client.call('orders/list')).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+		}
+		expect(warnings.join('\n')).toContain('"path":"account"');
 	});
 
 	it('says once that a check came too late when an imported file registers it', async () => {
@@ -189,6 +207,13 @@ describe('the registry', () => {
 	it.each([
 		['live.middleware(fn)', 'live.middleware(fn);', true],
 		['live\n  .middleware(fn)', 'live\n  .middleware(fn);', true],
+		['renamed import', "import { live as l } from 'svelte-realtime/server';\nl.middleware(fn);", true],
+		['local alias', 'const rt = live; rt.middleware(fn);', true],
+		['helper before its alias', 'function install() { rt.middleware(fn); } const rt = live; install();', true],
+		['arrow before its alias', 'const install = () => rt.middleware(fn); const rt = live; install();', true],
+		['bracket access', "live['middleware'](fn);", true],
+		['TypeScript cast', '(live as any).middleware(fn);', true],
+		['comment between object and method', 'live /* setup */ .middleware(fn);', true],
 		['live.rateLimits()', 'live.rateLimits({});', false],
 		['live.admission()', 'live.admission(null);', false],
 		['a piiRedact policy', "export const a = live.stream('t', fn, { piiRedact });", false],
@@ -201,8 +226,25 @@ describe('the registry', () => {
 	it.each([
 		['plain functions', ACCOUNT],
 		['a rate limit around one function', 'export const a = live.rateLimit({ points: 5, window: 1000 }, fn);'],
-		['middleware of something else', 'export const a = live(async () => app.middleware());']
+		['middleware of something else', 'export const a = live(async () => app.middleware());'],
+		['a string mentioning bracket access', 'const example = "live[\\\'middleware\\\']()";'],
+		['a shadowed live parameter', "function unused(live) { live['middleware'](fn); }"],
+		['a shadowed for-of binding', "for (const live of []) live['middleware'](fn);"],
+		['a shadowed for-in binding', "for (const live in {}) live['middleware'](fn);"],
+		['a shadowed for binding', "for (const live = null; false;) live['middleware'](fn);"],
+		['a shadowed switch binding', "switch (0) { case 1: const live = { middleware() {} }; live['middleware'](fn); }"]
 	])('stays as it is for %s', (_, source) => {
 		expect(setupLines(HEAD + source)).toEqual([]);
+	});
+
+	it('names a live file when a possible middleware call cannot be inspected', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'realtime-setup-'));
+		try {
+			mkdirSync(join(dir, 'node_modules/svelte-realtime'), { recursive: true });
+			writeFileSync(join(dir, 'account.js'), HEAD + 'live.middleware(');
+			expect(() => _generateRegistry(dir, 'src/live', null, false)).toThrow(/src\/live\/account\.js: cannot inspect a possible live\.middleware\(\) call/);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

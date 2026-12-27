@@ -40,6 +40,7 @@ import { createPiiRedactor } from './server/pii-redact.js';
 import {
 	state,
 	registry,
+	registryModulePaths,
 	guards,
 	_topicWsCounts,
 	_pendingSubscribeHooks,
@@ -1932,12 +1933,8 @@ export function __register(path, fn, modulePath) {
 	if (/** @type {any} */ (fn).__lazy) _keepLoaded(registry.get(path), fn);
 	else _replaceStreamProjection(path, registry.get(path), fn);
 	registry.set(path, fn);
-	if (/** @type {any} */ (fn).__lazy) {
-		if (modulePath) /** @type {any} */ (fn).__modulePathHint = modulePath;
-		return;
-	}
-	// Cache module path to avoid recomputing substring on every RPC call
-	/** @type {any} */ (fn).__modulePath = modulePath || path.substring(0, path.lastIndexOf('/'));
+	registryModulePaths.set(path, modulePath || path.substring(0, path.lastIndexOf('/')));
+	if (/** @type {any} */ (fn).__lazy) return;
 	_propagateWrapperPath(fn, path);
 	_rpcRoute(path, fn);
 	_registerPayloadHandler(fn);
@@ -1994,19 +1991,20 @@ async function _resolveRegistryEntry(path, bypassHmrBarrier = false) {
 	const entry = registry.get(path);
 	if (!entry) return null;
 	if (!/** @type {any} */ (entry).__lazy) return entry;
-	const hint = /** @type {any} */ (entry).__modulePathHint;
+	const modulePath = registryModulePaths.get(path) ?? path.substring(0, path.lastIndexOf('/'));
 	const { fn, fallback } = await _loadLazy(entry);
 	if (registry.get(path) !== entry) return _resolveRegistryEntry(path, bypassHmrBarrier);
 	// The module still fails to load: serve the loaded entry, keep the loader.
 	if (fallback) { _registerStreamProjection(fn); return fn; }
 	if (!fn || _isJobNotRoute(path, fn)) {
 		registry.delete(path);
+		registryModulePaths.delete(path);
 		return null;
 	}
 	_assertGateRoute(fn);
 	_replaceStreamProjection(path, entry.__loaded, fn);
 	registry.set(path, fn);
-	/** @type {any} */ (fn).__modulePath = hint || path.substring(0, path.lastIndexOf('/'));
+	registryModulePaths.set(path, modulePath);
 	_propagateWrapperPath(fn, path);
 	_rpcRoute(path, fn);
 	_registerPayloadHandler(fn);
@@ -6128,6 +6126,7 @@ export function _unregisterForTest(path, kind, previousAggregate) {
 			if (!fn) return;
 			_replaceStreamProjection(path, fn, {});
 			registry.delete(path);
+			registryModulePaths.delete(path);
 			state.registrationRevision++;
 			if (_streamsWithUnsubscribe.has(fn) && !Array.from(registry.values()).includes(fn)) {
 				_streamsWithUnsubscribe.delete(fn);
@@ -6266,6 +6265,7 @@ export function _prepareHmr() {
 		hasDynamicDerived: _hasDynamicDerived,
 		generation: ++_hmrGeneration,
 		registry: new Map(registry),
+		registryModulePaths: new Map(registryModulePaths),
 		guards: new Map(guards),
 		cron: new Map(cronRegistry),
 		derived: new Map(derivedRegistry),
@@ -6331,6 +6331,7 @@ export function _prepareHmr() {
 	_clearLoadFailureReports();
 	// Clear all registries and lookup maps
 	registry.clear();
+	registryModulePaths.clear();
 	_declaredCoalesce.clear();
 	_declaredCoalescePattern.clear();
 	_declaredStreamTopic.clear();
@@ -6428,6 +6429,7 @@ export function _restoreHmr(snap) {
 			_streamsWithUnsubscribe.add(v);
 		}
 	}
+	for (const [k, v] of snap.registryModulePaths || []) registryModulePaths.set(k, v);
 	for (const [k, v] of snap.guards) guards.set(k, v);
 
 	// Restore cron

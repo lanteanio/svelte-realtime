@@ -1,7 +1,7 @@
 // @ts-check
 import { parse } from '@babel/parser';
 import { _warnedExports } from './source-cache.js';
-import { _skipNonCode, _readStringLiteral, _hideNonCodeExports, _isStubName, _isValidExportName, _rememberScan, _locate } from './scanner.js';
+import { _skipNonCode, _readStringLiteral, _hideNonCodeExports, _isStubName, _isValidExportName, _rememberScan, _locate, _findInCode } from './scanner.js';
 import { _parseCallbackSignature, _splitParams } from './extract-types.js';
 import { _validSegmentReVite } from './patterns.js';
 import { _MULTIPLAYER_NAMESPACE_MEMBERS } from '../shared/multiplayer-members.js';
@@ -2056,6 +2056,143 @@ function _parseModule(source) {
 	} catch {}
 	_lastParsed = { source, body };
 	return body;
+}
+
+/**
+ * A middleware call in a live file has to run before any route is served.
+ * Inspect the original source so aliases, comments between tokens and TypeScript
+ * wrappers do not hide the call from the generated startup registry.
+ * @param {string} source
+ * @param {string} file
+ */
+export function _liveMiddlewareInSource(source, file) {
+	if (!source.includes('middleware')) return false;
+	const body = _parseModule(source);
+	if (!body) {
+		if (_findInCode(/\bmiddleware\b/g, source).some(match => match.code)) {
+			throw new Error(`[svelte-realtime] ${file}: cannot inspect a possible live.middleware() call. The live file must parse so its login check can run before the first call.`);
+		}
+		return false;
+	}
+	const liveNames = new Set();
+	for (const statement of body) {
+		if (statement.type !== 'ImportDeclaration' || statement.source.value !== 'svelte-realtime/server' || statement.importKind === 'type') continue;
+		for (const spec of statement.specifiers) {
+			if (spec.type === 'ImportSpecifier' && spec.importKind !== 'type' && (spec.imported.name ?? spec.imported.value) === 'live') liveNames.add(spec.local.name);
+		}
+	}
+	if (liveNames.size === 0) return false;
+
+	/** @param {any} pattern @param {Set<string>} live @param {Set<string>} methods */
+	const hide = (pattern, live, methods) => {
+		if (!pattern) return;
+		if (pattern.type === 'Identifier') { live.delete(pattern.name); methods.delete(pattern.name); }
+		else if (pattern.type === 'RestElement') hide(pattern.argument, live, methods);
+		else if (pattern.type === 'AssignmentPattern') hide(pattern.left, live, methods);
+		else if (pattern.type === 'ArrayPattern') for (const item of pattern.elements) hide(item, live, methods);
+		else if (pattern.type === 'ObjectPattern') for (const item of pattern.properties) hide(item.value ?? item.argument, live, methods);
+	};
+	/** @param {any} node @param {Set<string>} live @returns {boolean} */
+	const middlewareMember = (node, live) => {
+		const member = _unwrapTypedExpression(node);
+		if (member?.type !== 'MemberExpression' && member?.type !== 'OptionalMemberExpression') return false;
+		const property = member.computed ? member.property?.value : member.property?.name;
+		const object = _unwrapTypedExpression(member.object);
+		return property === 'middleware' && object?.type === 'Identifier' && live.has(object.name);
+	};
+	/** @param {any} item @param {Set<string>} live @param {Set<string>} methods */
+	const rememberAlias = (item, live, methods) => {
+		const init = _unwrapTypedExpression(item.init);
+		if (item.id.type === 'Identifier') {
+			if (init?.type === 'Identifier' && live.has(init.name)) live.add(item.id.name);
+			else if ((init?.type === 'Identifier' && methods.has(init.name)) || middlewareMember(init, live)) methods.add(item.id.name);
+		} else if (item.id.type === 'ObjectPattern' && init?.type === 'Identifier' && live.has(init.name)) {
+			for (const property of item.id.properties) {
+				if (property.key?.name === 'middleware' || property.key?.value === 'middleware') {
+					const name = property.value?.name;
+					if (name) methods.add(name);
+				}
+			}
+		}
+	};
+	/** @param {any[]} statements @param {Set<string>} live @param {Set<string>} methods */
+	const scopeFor = (statements, live, methods) => {
+		const insideLive = new Set(live), insideMethods = new Set(methods);
+		for (const statement of statements) {
+			const declaration = statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement;
+			if (declaration?.type === 'VariableDeclaration') {
+				for (const item of declaration.declarations) hide(item.id, insideLive, insideMethods);
+			} else if (declaration?.type === 'FunctionDeclaration' || declaration?.type === 'ClassDeclaration') {
+				hide(declaration.id, insideLive, insideMethods);
+			}
+		}
+		// Functions may refer to a const alias declared later in this scope.
+		for (const statement of statements) {
+			const declaration = statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement;
+			if (declaration?.type === 'VariableDeclaration' && declaration.kind === 'const') {
+				for (const item of declaration.declarations) rememberAlias(item, insideLive, insideMethods);
+			}
+		}
+		return { insideLive, insideMethods };
+	};
+	/** @param {any} node @param {Set<string>} live @param {Set<string>} methods @returns {boolean} */
+	const visit = (node, live, methods) => {
+		if (!node || typeof node !== 'object') return false;
+		if (node.type === 'BlockStatement') {
+			const { insideLive, insideMethods } = scopeFor(node.body, live, methods);
+			return node.body.some(statement => visit(statement, insideLive, insideMethods));
+		}
+		if (node.type === 'SwitchStatement') {
+			if (visit(node.discriminant, live, methods)) return true;
+			const statements = node.cases.flatMap(item => item.consequent);
+			const { insideLive, insideMethods } = scopeFor(statements, live, methods);
+			return node.cases.some(item => visit(item.test, insideLive, insideMethods) || item.consequent.some(statement => visit(statement, insideLive, insideMethods)));
+		}
+		if (node.params && node.body && /Function|Method/.test(node.type)) {
+			const insideLive = new Set(live), insideMethods = new Set(methods);
+			hide(node.id, insideLive, insideMethods);
+			for (const param of node.params) hide(param, insideLive, insideMethods);
+			return visit(node.body, insideLive, insideMethods);
+		}
+		if (node.type === 'CatchClause') {
+			const insideLive = new Set(live), insideMethods = new Set(methods);
+			hide(node.param, insideLive, insideMethods);
+			return visit(node.body, insideLive, insideMethods);
+		}
+		if (node.type === 'ForOfStatement' || node.type === 'ForInStatement') {
+			if (visit(node.right, live, methods)) return true;
+			const insideLive = new Set(live), insideMethods = new Set(methods);
+			if (node.left.type === 'VariableDeclaration') {
+				for (const item of node.left.declarations) hide(item.id, insideLive, insideMethods);
+			}
+			return visit(node.body, insideLive, insideMethods);
+		}
+		if (node.type === 'ForStatement') {
+			const insideLive = new Set(live), insideMethods = new Set(methods);
+			if (node.init?.type === 'VariableDeclaration') {
+				for (const item of node.init.declarations) hide(item.id, insideLive, insideMethods);
+			}
+			return visit(node.init, insideLive, insideMethods) || visit(node.test, insideLive, insideMethods) || visit(node.update, insideLive, insideMethods) || visit(node.body, insideLive, insideMethods);
+		}
+		if (node.type === 'VariableDeclaration') {
+			for (const item of node.declarations) {
+				if (visit(item.init, live, methods)) return true;
+				if (node.kind === 'const') rememberAlias(item, live, methods);
+			}
+			return false;
+		}
+		if (node.type === 'CallExpression' || node.type === 'OptionalCallExpression') {
+			const callee = _unwrapTypedExpression(node.callee);
+			if (middlewareMember(callee, live) || (callee?.type === 'Identifier' && methods.has(callee.name))) return true;
+		}
+		for (const value of Object.values(node)) {
+			if (Array.isArray(value)) {
+				for (const child of value) if (child?.type && visit(child, live, methods)) return true;
+			} else if (value?.type && visit(value, live, methods)) return true;
+		}
+		return false;
+	};
+	return visit({ type: 'BlockStatement', body }, liveNames, new Set());
 }
 
 /** @typedef {{ name: string, local: string, init: any, settled: boolean, statement: any, nameEnd: number }} ExportedValue */
