@@ -217,6 +217,27 @@ describe('a bus with publish alone that cannot relay', () => {
     expect(await call('batch/ctx-list', [4])).toMatchObject({ ok: true });
   });
 
+  it.each([
+    ['batch', 'batch/ctx-list'],
+    ['publishBatched', 'batch/list']
+  ])('reports a rejected custom bus %s result and keeps the local delivery', async (method, path) => {
+    let reject = true;
+    setBus({ wrap: platform => ({
+      publish: (...args) => platform.publish(...args),
+      [method](messages, opts) {
+        const result = platform[method](messages, opts);
+        return reject ? Promise.reject(new Error('bus relay offline')) : Promise.resolve(result);
+      }
+    }) });
+    expect(await call(path, [1, 2])).toMatchObject({ ok: true, received: [1, 2] });
+    await wait(() => failures().length === 1);
+    expect(failures()).toEqual([[1, false]]);
+    expect(lost).toEqual([]);
+    reject = false;
+    expect(await call(path, [3])).toMatchObject({ ok: true, received: [1, 2, 3] });
+    expect(failures()).toEqual([[1, false]]);
+  });
+
   it('refuses a list with an entry it cannot send before the first one leaves', async () => {
     expect(await call('batch/list', [1, 'bigint', 3])).toEqual({ ok: false, code: 'VALIDATION', received: [] });
     const feed = { topic: 'batch:feed', event: 'set', data: 1 };

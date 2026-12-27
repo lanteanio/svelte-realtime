@@ -1040,7 +1040,7 @@ function _publishBatchEntries(messages, options, publishOne) {
  * Observe bus work after a list has been sent locally. Keep the original
  * results for callers that inspect or await them, while reporting a relay
  * that rejects after the call returns.
- * @param {{ topic: string, sent: any }[]} attempts
+ * @param {{ topic: unknown, sent: any }[]} attempts
  * @param {number} total
  * @param {boolean} completed
  */
@@ -1055,6 +1055,16 @@ function _observeBusBatch(attempts, total, completed) {
 		}
 		if (failed > 0) _reportDeferredPublish('batch', topic, firstError, failed, completed && failed < total);
 	});
+}
+
+/** @param {any} result @param {any[]} messages */
+function _observeBusBatchReturn(result, messages) {
+	const perEntry = Array.isArray(result);
+	const attempts = perEntry
+		? result.map((sent, index) => ({ topic: messages?.[index]?.topic, sent }))
+		: [{ topic: messages?.[0]?.topic, sent: result }];
+	_observeBusBatch(attempts, perEntry ? messages?.length ?? 0 : 1, perEntry);
+	return result;
 }
 
 /** @param {unknown[]} errors */
@@ -1789,7 +1799,7 @@ function _wrapPlatformPublish(platform) {
 		/** @type {any} */ (platform).publishBatched = _projectingBatch(function derivedPublishBatched(batch, opts) {
 			batch = captureBatchGaps(batch);
 			if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
-			if (_busPublishBatched) return _busPublishBatched(batch, opts);
+			if (_busPublishBatched) return _observeBusBatchReturn(_busPublishBatched(batch, opts), batch);
 			if (_busPublishEach && Array.isArray(batch)) return relayEach(batch, opts, _busPublishEach);
 			return derivedPublishBatchedLocal(batch, opts);
 		}, true, receivesHere);
@@ -1802,7 +1812,7 @@ function _wrapPlatformPublish(platform) {
 		/** @type {any} */ (platform).batch = _projectingList(function derivedBatch(messages, options) {
 			messages = captureBatchGaps(messages);
 			if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
-			if (_busBatch) return _busBatch(messages, options);
+			if (_busBatch) return _observeBusBatchReturn(_busBatch(messages, options), messages);
 			if (_busPublish && Array.isArray(messages)) {
 				/** @type {{ topic: string, sent: any }[]} */
 				const attempts = [];
