@@ -130,7 +130,7 @@ Each persisted call carries an idempotency key. The queue creates one if needed.
 
 A `RATE_LIMITED` or `UNAVAILABLE` answer with `retryAfter` also keeps the call. For example, replay can reach a [rate limit](rate-limiting.md) after only a few edits. The queue waits and continues in order with the default replay setting. Without `retryAfter` these refusals fail the call. `FORBIDDEN` and `VALIDATION` always fail it. [Retention](#when-retention-runs-out), `maxAge` and `clearOffline()` still end the wait.
 
-The queue pauses without invoking a conflict or replay-error callback. It waits for `retryAfter` with a one-second minimum. For admission and idempotency refusals without a hint, the delay starts at one second and doubles up to five minutes. A reconnect retries immediately.
+The queue pauses without invoking a conflict or replay-error callback. It waits for `retryAfter` with a one-second minimum. For admission and idempotency refusals without a hint, the delay starts at one second and doubles up to five minutes. After a reconnect the page still waits for the time the server named. With no hint it retries on reconnect.
 
 The wait starts at refusal. Concurrent and batch modes also wait for calls sent alongside the refused call. Each refusal checks a total hold budget of 30 seconds. A slow companion call can take a round past that budget.
 

@@ -109,6 +109,27 @@ describe('replay after a temporary refusal', () => {
 		expect(tab.errors).toEqual([]);
 	});
 
+	it.each(['RATE_LIMITED', 'UNAVAILABLE'])('keeps the named retry wait across reconnects after %s', async code => {
+		const times = [];
+		__register('edits/busy', live.public(live((_ctx, value) => {
+			asked.push(value);
+			times.push(Date.now());
+			if (times.length === 1) throw new LiveError(code, 'Try again', { retryAfter: 3000 });
+			return value;
+		})));
+		const tab = await page({ maxAge: 10000 });
+		await tab.leave();
+		const calls = [tab.save('a', 'busy'), tab.save('b', 'busy')];
+		await tab.back('ann');
+		await poll(() => [asked.length, tab.waiting, tab.client.uploading.current]).toEqual([1, 2, false]);
+		await dropAll(1012);
+		await dropAll(1012);
+		expect(await Promise.all(calls)).toEqual(['a', 'b']);
+		expect(asked).toEqual(['a', 'a', 'b']);
+		expect(times[1] - times[0]).toBeGreaterThanOrEqual(3000);
+		expect(tab.errors).toEqual([]);
+	}, 12000);
+
 	it('gives up permanent refusals even with a hint, and temporary ones without one', async () => {
 		const codes = ['FORBIDDEN', 'VALIDATION', 'RATE_LIMITED', 'UNAVAILABLE'];
 		__register('edits/refused', live.public(live((_ctx, i) => {
@@ -138,6 +159,7 @@ describe('replay after a temporary refusal', () => {
 		await expect(late).rejects.toMatchObject({ code: 'STALE', cause: { code: 'UNAVAILABLE' } });
 		await poll(() => asked).toEqual(['late', 'waiting']);
 		await poll(() => [tab.waiting, tab.client.uploading.current]).toEqual([1, false]);
+		await dropAll(1012);
 		await tab.client.clearOffline();
 		await expect(waiting).rejects.toMatchObject({ code: 'OFFLINE_CLEARED' });
 		expect(tab.waiting).toBe(0);
