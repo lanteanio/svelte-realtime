@@ -7371,6 +7371,12 @@ export function close(
  * test buses conform to the same shape.
  */
 export interface ClusterBus {
+	/**
+	 * The platform whose publish methods also relay. Events of a batch go
+	 * through `publish` one by one when the result has no `publishBatched` of
+	 * its own, so do not hand on one that relays nothing. Streams with
+	 * `coalesceBy` need `relayCoalesced` on it to reach other servers.
+	 */
 	wrap(platform: Platform): Platform;
 	/** Recover a logical value for local observers. Return other values unchanged. */
 	resolvePublishData?(data: unknown): unknown;
