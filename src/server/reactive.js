@@ -2243,7 +2243,10 @@ async function _runDerived(entry, platform, run, frame) {
 		// Uniform piiRedact: a derived stream recomputes from sources and may
 		// carry PII; redact if its topic declared piiRedact (no-op otherwise).
 		// Clients take a page apart on `refreshed`, like the first answer.
-		const page = isPage(result), event = page ? 'refreshed' : entry.snapshotEvent;
+		// With latest, a list replaces all rows and a single value appends.
+		const page = isPage(result);
+		const list = Array.isArray(result) && (entry._declaration ?? entry.fn).__streamOptions?.merge === 'latest';
+		const event = page || list ? 'refreshed' : entry.snapshotEvent;
 		const wire = _projectEvent(entry.topic, event, page ? _pageOf(result, result.data) : result, true, !!entry.subscribers);
 		if (wire !== REDACT_DROP && !(entry.replay && _maybeReplayPublish(platform, entry.topic, event, wire))) {
 			_platformPublish(platform, entry.topic, event, wire, UNSEQUENCED);

@@ -223,6 +223,29 @@ it.each(['set', 'latest', 'crud'].flatMap(merge => [[merge, false], [merge, true
 	expect([view.hasMore, view.cursor]).toEqual([true, 12]);
 });
 
+it.each([false, true].flatMap(dynamic => [[dynamic, false], [dynamic, true]]))('replaces a derived list and appends single values with latest (dynamic: %s, replay: %s)', async (dynamic, replay) => {
+	const path = 'pages/list-' + dynamic + '-' + replay, source = 'list-source-' + dynamic + '-' + replay;
+	let result = rows(1, 2);
+	const options = { merge: 'latest', replay };
+	const fn = live.public(live.derived(dynamic ? () => [source] : [source], () => result, options));
+	__register(path, fn);
+	__registerDerived(path, fn);
+	_activateDerived(server.platform);
+	const made = __stream(path, options, dynamic);
+	const view = dynamic ? made('x') : made;
+	stops.push(() => view.detach());
+	const replies = listen('__rpc');
+	await view.attach();
+	expect(view.current).toEqual(rows(1, 2));
+	const frames = listen(replies.at(-1).data.topic);
+	for (const [i, next] of [rows(1, 2), rows(3), { id: 4 }, []].entries()) {
+		result = next;
+		publish(source, 'changed', i);
+		await poll(() => frames.length).toBe(i + 1);
+		expect(view.current).toEqual(Array.isArray(next) ? next : rows(3, 4));
+	}
+});
+
 it('runs both redactors in order, drops refused reloads and ignores a page serializer that returns raw rows', async () => {
 	const topic = 'redactors';
 	const calls = [];

@@ -159,6 +159,8 @@ export const recentOrders = live.derived(['orders'], async () => {
 
 A function that returns `{ data, hasMore, cursor }` gives clients the rows in `data`, in the first answer and after each recomputation, with every merge strategy. Recomputations then arrive as `refreshed` events.
 
+With `merge: 'latest'`, an array is the whole list. Each new array replaces the rows, even when it is empty. A single value still appends one entry.
+
 ## Activation
 
 The `init` hook from [`realtime()`](manual-setup.md#step-3-create-the-websocket-hooks-file) activates derived listeners at startup. Only call `_activateDerived` yourself if you use custom hooks without `realtime()`.
