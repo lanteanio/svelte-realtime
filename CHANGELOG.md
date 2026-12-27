@@ -187,6 +187,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - The [revocation guide](docs/revoke.md#several-servers) shows `createRevocation` of the Redis extensions for apps on several servers. With `CLUSTER_WORKERS` each worker needs an ID of its own, and the [clustering guide](docs/clustering.md#a-number-for-each-worker) shows how to get one.
 - The [delivery authorization guide](docs/delivery-authorization.md) starts with a policy that answers from memory. A policy that queries a database does so for each message and recipient.
 - The [undo guide](docs/undo-redo.md) says that undo changes only this tab and can hide the change of another user, and shows an undo that everyone sees.
+- Cancelling input method composition in the shared text example keeps the caret in place when another writer edits the note.
 - The [shared document guide](docs/shared-documents.md#text-fields) has a complete text field that keeps the caret when others type, and says that offsets count UTF-16 units: one inside an emoji destroys it for everybody.
 - The example of a list of present people in the [merge guide](docs/merge-strategies.md#presence) shows a visitor those who came before and keeps somebody who closes one of two tabs. The [lifecycle guide](docs/stream-lifecycle.md) no longer publishes a `leave` per tab.
 - The [channels guide](docs/channels.md) and the type docs no longer show a typing indicator on a channel, where it stays on when the tab closes. They point to the typing field of a room.

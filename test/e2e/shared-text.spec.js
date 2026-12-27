@@ -102,6 +102,26 @@ test('keeps caret and selection when others type in front of them', async ({ bro
 	}
 });
 
+test('keeps the caret when composition is cancelled during a remote edit', async ({ browser, browserName }) => {
+	test.skip(browserName !== 'chromium', 'Only Chromium can compose text from a test.');
+	const note = await openNote(browser);
+	try {
+		await write(note, 'start end');
+		await select(note.ben.field, 2);
+		const input = await note.ben.page.context().newCDPSession(note.ben.page);
+		await input.send('Input.imeSetComposition', { text: 'n', selectionStart: 1, selectionEnd: 1 });
+		await select(note.ann.field, 9);
+		await note.ann.page.keyboard.type('!');
+		await expect(note.ann.field).toHaveValue('start end!');
+		await expect(note.ben.field).toHaveValue('stnart end');
+		await input.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 });
+		await note.shows('start end!');
+		expect(await selection(note.ben.field)).toEqual([2, 2]);
+	} finally {
+		await note.close();
+	}
+});
+
 test('puts composed text where it was typed while others type', async ({ browser, browserName }) => {
 	test.skip(browserName !== 'chromium', 'Only Chromium can compose text from a test.');
 	const note = await openNote(browser);
