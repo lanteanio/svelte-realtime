@@ -1,5 +1,5 @@
 // @ts-check
-import { clearTimer, randomUuid, setTimer } from './client-runtime.js';
+import { clearTimer, microtask, randomUuid, setTimer } from './client-runtime.js';
 import { _setSmoothDegraded } from './client/health.js';
 import { _devtoolsSmoothRegister } from './client/devtools-instrument.js';
 import { cellKeys } from './client/smooth-cell-keys.js';
@@ -554,6 +554,7 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 	let syncGeneration = 0;
 	let everSynced = false;
 	let inFlightSync = null;
+	let afterReply = new WeakMap();
 	let wireTopic = null;
 	let phase = 'idle';
 	let wasUp = false;
@@ -570,9 +571,11 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 			const run = rpc._sync(...room, syncArgs);
 			inFlightSync = run;
 			try {
-				const basis = await run;
+				let basis = await run;
 				if (!disposed && generation === syncGeneration) {
 					if (typeof basis?.topic === 'string' && basis.topic) wireTopic = '__smooth:' + basis.topic;
+					const joined = afterReply.get(basis);
+					if (joined) basis = { ...basis, states: [...joined.values()] };
 					keys?.sync(basis);
 					commands?.afterSync(ticket, basis);
 					if (pendingCenterAfterSync && basis != null) {
@@ -582,7 +585,10 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 				}
 				return basis;
 			} finally {
-				if (inFlightSync === run) inFlightSync = null;
+				if (inFlightSync === run) {
+					inFlightSync = null;
+					afterReply = new WeakMap();
+				}
 			}
 		},
 		sendCommand(batch) {
@@ -626,12 +632,36 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 	let resyncEventsLive = false;
 	const stopResyncEvents = events && typeof events.subscribe === 'function'
 		? events.subscribe((ev) => {
-			if (!resyncEventsLive || disposed || ev === null || typeof ev !== 'object') return;
-			if (ev.event !== 'resync' || typeof ev.topic !== 'string') return;
+			if (!resyncEventsLive || disposed || !ev) return;
+			const reply = inFlightSync && ev.topic === '__rpc' && ev.data?.data;
+			if (typeof reply?.topic === 'string' && reply.topic && Array.isArray(reply.states)) {
+				let rows;
+				// A single socket read can include the reply and the next tick.
+				// Keep just the peer changes that follow this roster in that read.
+				// When the channel binds its topic it will start from the result.
+				microtask(events.subscribe(frame => {
+					if (frame?.topic !== '__smooth:' + reply.topic) return;
+					const { event, data } = frame;
+					if (event === 'update' || event === 'remove') apply(data?.key, data?.data, event === 'remove');
+					if (event === 'update-batch' && Array.isArray(data?.updates)) {
+						for (const item of data.updates) apply(item?.key, item?.data, item?.remove === true);
+					}
+					function apply(key, state, remove) {
+						if (typeof key !== 'string' || key === reply.you) return;
+						if (!rows) afterReply.set(reply, rows = new Map(reply.states.map(s => [s?.key, s])));
+						if (remove) rows.delete(key);
+						else {
+							try {
+								rows.set(key, { key, state: state?.bytes instanceof Uint8Array && state.constructor !== Object ? opts.decodeBinary(state.bytes) : state });
+							} catch { /* Drop a bad binary state just as the channel does. */ }
+						}
+					}
+				}));
+			}
+			if (ev.event !== 'resync' || !ev.topic || ev.topic !== (channel?.topic || wireTopic)) return;
 			// An older server passes the event for one user on to the whole room.
 			if (ev.data?.key !== undefined && ev.data.key !== channel?.self) return;
-			const targetTopic = channel?.topic || wireTopic;
-			if (targetTopic && ev.topic === targetTopic) triggerResync();
+			triggerResync();
 		})
 		: null;
 	resyncEventsLive = true;
