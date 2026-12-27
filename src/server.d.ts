@@ -4070,6 +4070,7 @@ export namespace live {
 		sources: Sources,
 		fn: T,
 		options?: {
+			/** For `latest`, each array replaces the rows and each single value appends one entry. */
 			merge?: StreamOptions['merge'];
 			debounce?: number;
 			/** Source-triggered recomputation deadline in ms. Default 30000. Infinity disables it. */
@@ -4093,6 +4094,7 @@ export namespace live {
 		sources: string[],
 		fn: T,
 		options?: {
+			/** For `latest`, each array replaces the rows and each single value appends one entry. */
 			merge?: StreamOptions['merge'];
 			debounce?: number;
 			/** Source-triggered recomputation deadline in ms. Default 30000. Infinity disables it. */
