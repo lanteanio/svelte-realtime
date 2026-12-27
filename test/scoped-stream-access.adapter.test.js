@@ -82,6 +82,15 @@ async function request(client, rpc, extra = {}) {
 	return client.replies.get(id);
 }
 
+/** The answers in the order of the calls. They can come in several frames. @param {any} client @param {any[]} calls */
+async function requestBatch(client, calls) {
+	const from = client.rpcFrames.length;
+	client.ws.send(JSON.stringify({ batch: calls }));
+	const answers = () => client.rpcFrames.slice(from).filter((f) => f.event === '__batch').flatMap((f) => f.data.batch);
+	await vi.waitFor(() => expect(answers()).toHaveLength(calls.length));
+	return calls.map(({ id }) => answers().find((answer) => answer.id === id));
+}
+
 /** @param {any} client @param {string} rpc @param {Record<string, any>} [extra] */
 const subscribeStream = (client, rpc, extra = {}) => request(client, rpc, { stream: true, ...extra });
 
@@ -493,12 +502,10 @@ describe('live.scoped refusals on the wire', () => {
 	it('refuses the scoped item of a batch and answers the others', async () => {
 		await start({ 'm/secret': api.live.scoped(isAdmin, api.live.channel('batch-secret')) });
 		const client = await connect(guest);
-		client.ws.send(JSON.stringify({ batch: [
+		const [secret, lobby] = await requestBatch(client, [
 			{ rpc: 'm/secret', id: 'b1', stream: true },
 			{ rpc: 'open/lobby', id: 'b2', stream: true }
-		] }));
-		await vi.waitFor(() => expect(client.replies.has('__batch')).toBe(true));
-		const [secret, lobby] = client.replies.get('__batch').batch;
+		]);
 		expect(secret).toMatchObject({ id: 'b1', ok: false, code: 'FORBIDDEN' });
 		expect(secret.topic).toBeUndefined();
 		expect(lobby).toMatchObject({ id: 'b2', ok: true, topic: 'lobby' });
@@ -1554,18 +1561,11 @@ describe('pre-filter subscribe ordering: authorization before live.gate and pure
 			'b/guard/__owner': asyncGuardRoom.__ownerStream
 		});
 
-		async function joinBatch(client, prefix, roomId) {
-			client.replies.delete('__batch');
-			client.ws.send(JSON.stringify({
-				batch: [
-					{ rpc: prefix + '/__data', id: 'd', args: [roomId], stream: true },
-					{ rpc: prefix + '/__presence', id: 'p', args: [roomId], stream: true },
-					{ rpc: prefix + '/__owner', id: 'o', args: [roomId], stream: true }
-				]
-			}));
-			await vi.waitFor(() => expect(client.replies.has('__batch')).toBe(true));
-			return client.replies.get('__batch').batch;
-		}
+		const joinBatch = (client, prefix, roomId) => requestBatch(client, [
+			{ rpc: prefix + '/__data', id: 'd', args: [roomId], stream: true },
+			{ rpc: prefix + '/__presence', id: 'p', args: [roomId], stream: true },
+			{ rpc: prefix + '/__owner', id: 'o', args: [roomId], stream: true }
+		]);
 
 		// Denied batch on asyncGuardRoom never hangs and never calls topicFn for refused items.
 		const refused = await connect(guest);
