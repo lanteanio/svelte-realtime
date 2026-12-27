@@ -6,6 +6,7 @@
 // validators) lives in server.js and is injected once at init via installDispatch.
 import { MAX_RPC_BATCH_CALLS } from '../shared/rpc-limits.js';
 import { _answerSize, _dataSize } from './answer-size.js';
+import { _assertCheck, _isIterator, _passed, _plainValue } from './plain-value.js';
 import { _keepAnswer, _refuseLater, _sendAnswer } from './refused-answers.js';
 import { isPage } from '../shared/merge.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
@@ -819,6 +820,7 @@ export function guard(...parts) {
 	const fns = [];
 	for (const part of parts) {
 		if (typeof part === 'function') {
+			_assertCheck(part, 'guard()');
 			fns.push(part);
 			continue;
 		}
@@ -912,6 +914,7 @@ function _explainGuardResult(guardFn, ctx, result, admitted) {
 function _admit(guardFn, ctx, result) {
 	if (result === undefined || result === true) return;
 	if (result instanceof Error) throw result;
+	if (_isIterator(result)) throw new TypeError('[svelte-realtime] A guard returned the iterator of a generator function, whose body has not run. Use a plain or an async function.');
 	if (_IS_DEV) _explainGuardResult(guardFn, ctx, result, !!result);
 	if (!result) throw _guardDenial(ctx);
 }
@@ -1990,7 +1993,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	let topic;
 	try {
 		const streamFilter = /** @type {any} */ (fn).__streamFilter;
-		if (streamFilter && !(await streamFilter(ctx, ...streamArgs))) {
+		if (streamFilter && !_passed(await streamFilter(ctx, ...streamArgs))) {
 			const code = _getAuthenticatedId(ctx) !== null ? 'FORBIDDEN' : 'UNAUTHENTICATED';
 			return { id, ok: false, code, error: code === 'UNAUTHENTICATED' ? 'Authentication required' : 'Access denied' };
 		}
@@ -2001,7 +2004,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			// Await the predicate so an async predicate that returns `false`
 			// is denied correctly. A sync predicate is awaited just the same
 			// (await unwraps non-Promise values transparently).
-			if (!(await predicate(ctx, ...streamArgs))) {
+			if (!_passed(await predicate(ctx, ...streamArgs))) {
 				return { id, ok: true, data: null, gated: true };
 			}
 			_assertRegistrationRevision(registrationRevision);
@@ -3173,7 +3176,7 @@ function _migrateItem(item, fromVersion, toVersion, migrateFns) {
 	for (let v = fromVersion; v < toVersion; v++) {
 		const fn = migrateFns[v];
 		if (fn) {
-			result = fn(result);
+			result = _plainValue(fn(result), `live.stream: migrate[${v}]`);
 		} else if (_IS_DEV) {
 			console.warn(formatDiagnostic({
 				source: 'svelte-realtime',
@@ -3634,7 +3637,7 @@ async function _runDirectCall(path, args, platform, options, execution) {
 		let topic;
 		let result;
 		try {
-			if (streamFilter && !(await streamFilter(ctx, ...args))) {
+			if (streamFilter && !_passed(await streamFilter(ctx, ...args))) {
 				const code = _getAuthenticatedId(ctx) !== null ? 'FORBIDDEN' : 'UNAUTHENTICATED';
 				throw new LiveError(code, code === 'UNAUTHENTICATED' ? 'Authentication required' : 'Access denied');
 			}
@@ -3644,7 +3647,7 @@ async function _runDirectCall(path, args, platform, options, execution) {
 				// that returns `false` would otherwise produce a truthy Promise
 				// here and be treated as "allow". Runs after `__streamFilter` so
 				// an unauthorized caller never learns the gate's verdict.
-				if (!(await predicate(ctx, ...args))) return null;
+				if (!_passed(await predicate(ctx, ...args))) return null;
 			}
 			// Resolve the topic once so BOTH the loader-error handler and the
 			// redaction fail-closed handler below can pass it to onError. (The

@@ -37,7 +37,7 @@ export async function POST({ request, platform }) {
 
 Return the verified event. `transform` receives it. Return `true` when `transform` does not need it.
 
-Throw to reject the request. Any falsy answer rejects it too, such as `false`, `null`, `undefined`, `0` or an empty string: the sender gets 400, `transform` does not run and nothing is published. Any other value counts as verified. If signed requests without a body are fine for you, return `true` for them instead of the empty body.
+Throw or return an `Error` to reject the request. Any falsy answer rejects it too, such as `false`, `null`, `undefined`, `0` or an empty string: the sender gets 400, `transform` does not run and nothing is published. Any other value counts as verified. If signed requests without a body are fine for you, return `true` for them instead of the empty body.
 
 `verifyWebhookSignature` checks deliveries that [`live.webhooks.outbound`](outbound-webhooks.md) signed. It returns a boolean:
 

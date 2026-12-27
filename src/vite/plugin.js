@@ -6,8 +6,9 @@ import { activeAdapter, flattenPlugins } from './adapter.js';
 import { VIRTUAL_PREFIX, REGISTRY_ID, REGISTRY_PUBLIC_ID, DEVTOOLS_ID, DEVTOOLS_PUBLIC_ID, SERVER_ID, SERVER_PUBLIC_ID, SERVER_CALLS_ID, SERVER_CALLS_PUBLIC_ID } from './constants.js';
 import { _fileCache, _codeCache, _warnedExports, _readCached, _readChangedSource } from './source-cache.js';
 import { _writeTypeDeclarations } from './codegen-types.js';
-import { _checkHooksFile, _buildTopicsRegistry, _generateRegistry, _resolveFile } from './codegen-registry.js';
+import { _checkHooksFile, _buildTopicsRegistry, _generateRegistry, _needsPolicyImportResolution, _resolvePolicyImports, _resolveFile } from './codegen-registry.js';
 import { _callNames, _generateSsrStubs, _starExportNames } from './codegen-ssr.js';
+import { _opaqueSsrExports } from './opaque-ssr-exports.js';
 import { _findInCode } from './scanner.js';
 import { _hasServerInit, _holdInit } from './hooks-exports.js';
 import { _moduleExports, _liveSource } from './extract-options.js';
@@ -583,7 +584,14 @@ export default function svelteRealtime(options) {
 				// here. Do not drop this as redundant.
 				if (!ssr) return null;
 				if (!watchingTopics || topics === undefined) topics = _buildTopicsRegistry(resolve(root, 'src'), liveDir);
-				return _generateRegistry(liveDir, dir, topics, isDev);
+				const watch = file => this.addWatchFile?.(file);
+				if (!_needsPolicyImportResolution(liveDir) || typeof this.resolve !== 'function') return _generateRegistry(liveDir, dir, topics, isDev, watch);
+				return _resolvePolicyImports(liveDir, async (specifier, importer) => {
+					try {
+						const found = await this.resolve(specifier, importer, { skipSelf: false });
+						return found && !found.external ? found.id.split('?')[0] : null;
+					} catch { return null; }
+				}).then(paths => _generateRegistry(liveDir, dir, topics, isDev, watch, paths));
 			}
 
 			// $live/ virtual module
@@ -610,7 +618,10 @@ export default function svelteRealtime(options) {
 				const cacheKey = (ssr ? 'ssr:' + from + ':' : lean ? 'lean:' : 'client:') + filePath;
 				const source = _readCached(filePath);
 				const cached = _codeCache.get(cacheKey);
-				if (cached && cached.content === source && (ssr || cached.reconcileIntervalMs === reconcileIntervalMs)) {
+				// An imported value can change without this file changing. Recheck
+				// those exports; direct declarations keep the generated-code cache.
+				const externalSource = ssr && [...source.matchAll(/\bfrom\s*(['"])([^'"]+)\1/g)].some(([, , specifier]) => specifier !== 'svelte-realtime/server');
+				if (cached && cached.content === source && (ssr ? !externalSource : cached.reconcileIntervalMs === reconcileIntervalMs)) {
 					return ssr ? cached.code : separate(cached.code);
 				}
 
@@ -627,6 +638,32 @@ export default function svelteRealtime(options) {
 				};
 
 				if (ssr) {
+					const guarded = (code) => {
+						if (typeof this.error !== 'function') {
+							_codeCache.set(cacheKey, { content: source, code, reconcileIntervalMs });
+							return code;
+						}
+						const known = new Set([...code.matchAll(/export \{ [\w$]+ as ([\w$]+) \};/g)].map(match => match[1]));
+						for (const match of code.matchAll(/export \{ ([^{}]+) \} from "\$live\/[^\"]+";/g)) {
+							for (const name of match[1].split(', ')) known.add(name);
+						}
+						const listed = _moduleExports(source);
+						if (listed.stars.length === 0 && listed.names.every(name => known.has(name))) {
+							_codeCache.set(cacheKey, { content: source, code, reconcileIntervalMs });
+							return code;
+						}
+						return _opaqueSsrExports(source, filePath, async (specifier, importer) => {
+							const target = await sourceOf(specifier, importer);
+							if (target) this.addWatchFile(target);
+							return target;
+						}).then(values => {
+							for (const [name, unsafe] of values) if (unsafe && !known.has(name)) {
+								this.error(`[svelte-realtime] ${dir}/${modulePath}: export '${name}' may be a live endpoint, but its server import has no refusal stub. Declare the live call directly in this file, in a named const.`);
+							}
+							_codeCache.set(cacheKey, { content: source, code, reconcileIntervalMs });
+							return code;
+						});
+					};
 					const { names, stars } = isDev ? _moduleExports(source) : { names: this.meta?.rolldownVersion ? [] : null, stars: [] };
 					// Names that come from other files can change without this one, so that code
 					// is not cached, and Vite asks for it again when one of these files changes.
@@ -635,11 +672,10 @@ export default function svelteRealtime(options) {
 							const path = await sourceOf(from, importer);
 							if (path) this.addWatchFile(path);
 							return path;
-						}).then(passed => _generateSsrStubs(filePath, modulePath, dir, from, [...names, ...passed]));
+						}).then(passed => guarded(_generateSsrStubs(filePath, modulePath, dir, from, [...names, ...passed])));
 					}
 					const code = _generateSsrStubs(filePath, modulePath, dir, from, names);
-					_codeCache.set(cacheKey, { content: source, code, reconcileIntervalMs });
-					return code;
+					return guarded(code);
 				}
 				/** @param {Set<string>} [reported] */
 				const generate = (reported) => {

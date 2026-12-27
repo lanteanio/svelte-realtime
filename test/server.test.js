@@ -1,4 +1,5 @@
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
+import { runInNewContext } from 'node:vm';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
 	live,
@@ -6498,7 +6499,10 @@ describe('live.webhook()', () => {
 		expect(result.status).toBe(400);
 	});
 
-	it.each([false, null, undefined, '', 0, NaN])('handle() returns 400 when verify returns %j, with and without a body', async verdict => {
+	it.each([
+		false, null, undefined, '', 0, NaN,
+		new Error('bad signature'), runInNewContext("new Error('bad signature')")
+	])('handle() returns 400 when verify returns %j, with and without a body', async verdict => {
 		const platform = mockPlatform();
 		const transform = vi.fn(() => ({ event: 'created', data: 1 }));
 		const report = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -9165,6 +9169,33 @@ describe('pipe()', () => {
 // - Schema Evolution -----------------------------------------------
 
 describe('schema evolution', () => {
+	it('refuses an async migration when the stream is declared', () => {
+		expect(() => live.stream('schema-async', async () => [], {
+			version: 2, migrate: { 1: async (item) => item }
+		})).toThrow(/live\.stream: migrate\[1\] must be a synchronous function/);
+		expect(() => live.stream('schema-async-generator', async () => [], {
+			version: 2, migrate: { 1: async function* (item) { yield item; } }
+		})).toThrow(/live\.stream: migrate\[1\] must be a synchronous function/);
+	});
+
+	it.each([
+		['resolves', (item) => Promise.resolve(item)],
+		['rejects', () => Promise.reject(new Error('migration lookup failed'))]
+	])('fails only the affected subscription when a migration %s a promise', async (_, badMigration) => {
+		const fn = live.stream('schema-isolated', async (ctx) => [{ id: 1, owner: ctx.user.id }], {
+			merge: 'crud', key: 'id', version: 2,
+			migrate: { 1: (item) => item.owner === 'alice' ? badMigration(item) : { ...item, migrated: true } }
+		});
+		__register('schema/isolation', fn);
+		const platform = mockPlatform();
+		for (const [user, id] of [['alice', 'bad'], ['bob', 'good']]) {
+			handleRpc(mockWs({ id: user }), toArrayBuffer({ rpc: 'schema/isolation', id, args: [], stream: true, schemaVersion: 1 }), platform);
+			await vi.waitFor(() => expect(platform.sent.some((frame) => frame.data.id === id)).toBe(true));
+		}
+		expect(platform.sent.find((frame) => frame.data.id === 'bad').data).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(platform.sent.find((frame) => frame.data.id === 'good').data).toMatchObject({ ok: true, data: [{ id: 1, owner: 'bob', migrated: true }] });
+	});
+
 	it('stores version and migrate metadata on stream function', () => {
 		const fn = live.stream('todos', async (ctx) => [], {
 			merge: 'crud', key: 'id',
@@ -14760,6 +14791,37 @@ describe('live.access.all() / .any() composition with org/user', () => {
 });
 
 describe('live.access.org() integrated with live.stream({ access })', () => {
+	it.each([
+		['org', 'organization_id'],
+		['user', 'user_id']
+	])('refuses an async %s extractor at declaration', (kind) => {
+		expect(() => live.access[kind]({ from: async (_ctx, id) => id }))
+			.toThrow(new RegExp(`live\\.access\\.${kind}: from must be a synchronous function`));
+		expect(() => live.access[kind]({ from: async function* (_ctx, id) { yield id; } }))
+			.toThrow(new RegExp(`live\\.access\\.${kind}: from must be a synchronous function`));
+	});
+
+	it.each([
+		['org', 'organization_id', () => Promise.resolve('bad')],
+		['org', 'organization_id', () => Promise.reject(new Error('org lookup failed'))],
+		['user', 'user_id', () => Promise.resolve('bad')],
+		['user', 'user_id', () => Promise.reject(new Error('user lookup failed'))]
+	])('returns an error to one %s subscriber when from returns a promise', async (kind, field, badFrom) => {
+		const access = live.access[kind]({ from: (_ctx, id) => id === 'bad' ? badFrom() : id });
+		__register('sc/async-from-' + kind, live.stream(
+			(_ctx, id) => `async-from:${kind}:${id}`,
+			async (_ctx, id) => [{ id }],
+			{ merge: 'crud', key: 'id', access }
+		));
+		const platform = mockPlatform();
+		for (const [id, user] of [['bad', 'bad'], ['good', 'good']]) {
+			handleRpc(mockWs({ [field]: user, id: user }), toArrayBuffer({ rpc: 'sc/async-from-' + kind, id, args: [id], stream: true }), platform);
+			await vi.waitFor(() => expect(platform.sent.some((frame) => frame.data.id === id)).toBe(true));
+		}
+		expect(platform.sent.find((frame) => frame.data.id === 'bad').data).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(platform.sent.find((frame) => frame.data.id === 'good').data).toMatchObject({ ok: true, data: [{ id: 'good' }] });
+	});
+
 	it('rejects subscribe with FORBIDDEN when org mismatches', async () => {
 		const stream = live.stream(
 			(ctx, orgId) => `audit:${orgId}`,

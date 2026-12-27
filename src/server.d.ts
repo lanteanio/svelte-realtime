@@ -886,6 +886,9 @@ export interface RoomHistoryConfig {
 	maxTopics?: number;
 }
 
+/** Values a callback can return when the server needs its result immediately. */
+type SynchronousOptionValue = string | number | boolean | bigint | symbol | void | null | (object & { then?: never });
+
 /**
  * Options for `live.stream()`.
  */
@@ -1105,8 +1108,10 @@ export interface StreamOptions<
 	/**
 	 * Migration functions keyed by the version to migrate FROM.
 	 * E.g., `{ 1: (item) => ({ ...item, newField: 'default' }) }` migrates v1 to v2.
+	 * Each function must return a row synchronously. An async function is refused
+	 * at declaration; a returned promise fails that subscriber's answer.
 	 */
-	migrate?: Record<number, (item: any) => any>;
+	migrate?: Record<number, (item: any) => SynchronousOptionValue>;
 
 	/**
 	 * Delta sync configuration for efficient reconnection. Two orthogonal modes:
@@ -4038,7 +4043,8 @@ export namespace live {
 	 * Create a server-side computed stream that recomputes when any source topic publishes.
 	 *
 	 * Static form: pass an array of topic names to watch.
-	 * Dynamic form: pass a function that receives runtime args and returns topic names.
+	 * Dynamic form: pass a synchronous function that receives runtime args and returns topic names.
+	 * A source factory must return its array directly; use the compute function for asynchronous work.
 	 * Supply the underlying compute function. A realtime declaration or lazy
 	 * wrapper throws `REALTIME-ERR-NESTED-STREAM-LOADER` at declaration.
 	 *
@@ -4513,8 +4519,8 @@ export namespace live {
 		 */
 		org(opts?: { orgField?: string; from?: never }): (ctx: AccessContext, ...args: any[]) => boolean;
 		org<C extends AccessContext = LiveContext>(opts?: {
-			/** Extract the value to compare against. Default: arg 0. */
-			from?: (ctx: C, ...args: any[]) => any;
+			/** Extract the value to compare against synchronously. Default: arg 0. An async function is refused. */
+			from?: (ctx: C, ...args: any[]) => SynchronousOptionValue;
 			/** Field on `ctx.user` that holds the org id. Default: `'organization_id'`. */
 			orgField?: string;
 		}): (ctx: C, ...args: any[]) => boolean;
@@ -4536,8 +4542,8 @@ export namespace live {
 		 */
 		user(opts?: { userField?: string; from?: never }): (ctx: AccessContext, ...args: any[]) => boolean;
 		user<C extends AccessContext = LiveContext>(opts?: {
-			/** Extract the value to compare against. Default: arg 0. */
-			from?: (ctx: C, ...args: any[]) => any;
+			/** Extract the value to compare against synchronously. Default: arg 0. An async function is refused. */
+			from?: (ctx: C, ...args: any[]) => SynchronousOptionValue;
 			/** Field on `ctx.user` to compare to. Default: `'user_id'`. */
 			userField?: string;
 		}): (ctx: C, ...args: any[]) => boolean;
@@ -4996,6 +5002,8 @@ export interface SmoothConfig {
 	 * back to the always-visible cell when unpositioned); pass `{ global: true }`
 	 * for a room-wide base-topic broadcast.
 	 *
+	 * This callback must return synchronously on both server and client. A
+	 * promise returned on the server is handled as a failed command.
 	 * `command` is whatever the client sent: return `state` unchanged for a
 	 * command you cannot use. A throw on the server is contained by the tick:
 	 * output committed before it is delivered once, the entity's queued
@@ -5019,7 +5027,7 @@ export interface SmoothConfig {
 			): string | undefined;
 		}
 	) => any;
-	/** Starting state for a new entity: a value, or `(key) => state`. */
+	/** Starting state for a new entity: a value, or a synchronous `(key) => state`. A promise refuses sync. */
 	initial: any | ((key: string) => any);
 	/** Run before sync and commands. Throwing or returning a falsy value other than `undefined` refuses, as in a room. */
 	guard?: (ctx: LiveContext, ...args: any[]) => void | boolean | Promise<void | boolean>;
@@ -5031,7 +5039,8 @@ export interface SmoothConfig {
 	 * `apply`'s `command`. If `onMissing` throws, the error is contained like a
 	 * throwing `apply` and the entity does not coast for a backoff (one tick,
 	 * doubling up to 30 s) while its commands still apply; after that, its next
-	 * command or `world.set` wakes it.
+	 * command or `world.set` wakes it. Return synchronously; a promise is handled
+	 * as a failed continuation.
 	 */
 	onMissing?: (state: any, lastCommand: any) => any;
 	/** Authoritative tick interval in milliseconds. @default 50 */
@@ -5152,7 +5161,8 @@ export interface SmoothConfig {
 	 * is dropped, other entities keep publishing, and the failure is reported
 	 * through `onError` (or the rate-limited `REALTIME-ERR-SMOOTH-DRAIN` line).
 	 * Sync reports and omits peers whose state fails to pack. Failure packing
-	 * the joiner's own state refuses its sync.
+	 * the joiner's own state refuses its sync. `state.pack` must return
+	 * synchronously; a promise follows the same failure path as a throw.
 	 */
 	wire?: {
 		/** Return stable packed values. A paced acknowledgement may reuse one on a later tick. */
@@ -5241,7 +5251,8 @@ export interface SmoothInterestConfig {
 	 * (a flag, an objective). Required. In cells mode, a throwing `position`
 	 * is caught and reported through `onError` (or `REALTIME-ERR-SMOOTH-DRAIN`),
 	 * treating the entity as unpositioned (`all` cell) while other entities keep
-	 * publishing.
+	 * publishing. Return synchronously; a promise is treated as an unavailable
+	 * position.
 	 */
 	position: (state: any) => SmoothPoint | null;
 	/**
@@ -5387,9 +5398,9 @@ export interface SmoothHitTestConfig {
 	/** The shot ray, resolved from the shooter's command and current state. */
 	shot: {
 		type: 'ray';
-		/** Ray origin in position units. */
+		/** Ray origin in position units. Return synchronously; a promise drops the shot. */
 		origin: (command: any, state: any) => SmoothPoint;
-		/** Ray direction: an angle in radians, or a (non-unit) `{ x, y }` vector. */
+		/** Ray direction: an angle in radians, or a (non-unit) `{ x, y }` vector. Return synchronously; a promise drops the shot. */
 		dir: (command: any, state: any) => number | SmoothPoint;
 		/** Maximum ray distance (positive). */
 		maxDist: number;
@@ -5432,7 +5443,8 @@ export interface SmoothHitTestConfig {
 	/**
 	 * Position the rewind and candidate gate read; defaults to `interest.position`.
 	 * A custom function in a different coordinate space disables the rewind-instant
-	 * candidate gate (it falls back to receipt-time membership).
+	 * candidate gate (it falls back to receipt-time membership). Return
+	 * synchronously; a promise leaves the entity out of the rewind history.
 	 */
 	position?: (state: any) => SmoothPoint | null;
 	/**
@@ -5741,9 +5753,9 @@ export interface WebhookConfig {
 	scope?: SurfaceScope;
 	/**
 	 * Verify the incoming request and return the verified event, or `true` when
-	 * `transform` does not need it. Throw, or return `false`, `null` or
+	 * `transform` does not need it. Throw, or return an `Error`, `false`, `null` or
 	 * `undefined`, to reject with 400 without running `transform`. An empty
-	 * string rejects a request that has a body.
+	 * string rejects even when the request has no body.
 	 */
 	verify(req: { body: string; headers: Record<string, string> }): any;
 	/** Transform the verified event. Return null to ignore. */
@@ -7383,6 +7395,16 @@ export function close(
 // Cluster wiring + realtime() convenience factory
 // ---------------------------------------------------------------------------
 
+type DeferredClusterMethod<F> = F extends (...args: infer A) => infer R
+	? (...args: A) => R | PromiseLike<Awaited<R>>
+	: never;
+
+type WrappedClusterPlatform<P extends Platform> = P extends Platform
+	? Omit<P, 'publish' | 'publishBatched' | 'batch'> & {
+		publish: DeferredClusterMethod<P['publish']>;
+	} & { [K in Extract<'publishBatched' | 'batch', keyof P>]?: DeferredClusterMethod<P[K]> }
+	: never;
+
 /**
  * Cluster bus contract. Any object exposing `wrap(platform)` matches.
  * The canonical implementation is `createPubSubBus(redis)` from
@@ -7395,8 +7417,10 @@ export interface ClusterBus {
 	 * through `publish` one by one when the result has no `publishBatched` of
 	 * its own, so do not hand on one that relays nothing. Streams with
 	 * `coalesceBy` need `relayCoalesced` on it to reach other servers.
+	 * A custom bus may return a promise from any of the three publish methods.
+	 * Keep the adapter's admission result; rejected promises from queued and list publishes are reported.
 	 */
-	wrap(platform: Platform): Platform;
+	wrap(platform: Platform): WrappedClusterPlatform<Platform>;
 	/** Recover a logical value for local observers. Return other values unchanged. */
 	resolvePublishData?(data: unknown): unknown;
 	/** Start the inbound subscriber. A rejection fails adapter startup. */

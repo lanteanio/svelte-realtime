@@ -271,6 +271,8 @@ export async function upgrade({ cookies }) {
 
 Both `setBus(bus)` and `configureCron({ bus })` set the same bus. You only need one of them.
 
+A custom `ClusterBus.wrap(platform)` can return a platform whose `publish`, `publishBatched` or `batch` method returns a promise of the adapter's admission result. Return that promise for queued `ctx.publish()` calls and list publishes so Realtime can observe a rejection. A rejected asynchronous relay on these routes is reported as [`publish.deferred.failed`](errors.md#diagnostic-publish.deferred.failed), independently of the handler result. A bus with only `publish` can omit the other two methods and Realtime sends list entries through `publish` individually. The built-in Redis buses return synchronously.
+
 For diagnostics, read the current bus and platform with `getBus()` and `getPlatform()`. To send an event from outside a framework handler, such as a `+server.js` HTTP endpoint, call the exported `publish(topic, event, data)`.
 
 No changes needed in your live modules either way. `ctx.publish` delegates to whatever composed platform reached the handler, so cluster relay is transparent to user code.

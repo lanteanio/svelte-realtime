@@ -12,8 +12,11 @@
  * @param {string} wayOut - what to do instead
  */
 export function _assertPlainOption(fn, option, wayOut) {
-	if (typeof fn === 'function' && Object.prototype.toString.call(fn) === '[object AsyncFunction]') {
-		throw new TypeError('[svelte-realtime] ' + option + ' must be a synchronous function: its result is used at once, and an async function returns a promise. ' + wayOut);
+	if (typeof fn !== 'function') return;
+	const kind = Object.prototype.toString.call(fn);
+	if (kind === '[object AsyncFunction]' || kind === '[object AsyncGeneratorFunction]') {
+		const result = kind === '[object AsyncFunction]' ? 'a promise' : 'an async iterator';
+		throw new TypeError('[svelte-realtime] ' + option + ' must be a synchronous function: its result is used at once, and an async function returns ' + result + '. ' + wayOut);
 	}
 }
 
@@ -52,4 +55,34 @@ export function _plainValue(value, option) {
 		throw new TypeError('[svelte-realtime] ' + option + ' returned a promise. Its result is used at once, so it must be synchronous.');
 	}
 	return value;
+}
+
+/**
+ * Refuse a generator function where a check is declared. Calling one returns
+ * an iterator and runs nothing, so the check would let everybody in.
+ * @param {unknown} fn
+ * @param {string} check - the check with its owner, as the message names it
+ */
+export function _assertCheck(fn, check) {
+	if (typeof fn === 'function' && Object.prototype.toString.call(fn).endsWith('GeneratorFunction]')) {
+		throw new TypeError('[svelte-realtime] ' + check + ' must not be a generator function: a call returns an iterator without running the check. Use a plain or an async function.');
+	}
+}
+
+/**
+ * Whether a value is what a generator function returned.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function _isIterator(value) {
+	return value !== null && typeof value === 'object' && Object.prototype.toString.call(value).endsWith('Generator]');
+}
+
+/**
+ * Whether a check admits that admits with any truthy value.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function _passed(value) {
+	return !!value && !_isIterator(value);
 }

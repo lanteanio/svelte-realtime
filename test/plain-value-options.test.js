@@ -59,6 +59,7 @@ describe('an async function where the option is declared', () => {
 
 	it('names the way out and leaves a plain function alone', () => {
 		expect(() => _assertPlainOption(async () => 1, 'an option', 'Do this instead.')).toThrow(/returns a promise\. Do this instead\.$/);
+		expect(() => _assertPlainOption(async function* () { yield 1; }, 'an option', 'Do this instead.')).toThrow(/returns an async iterator\. Do this instead\.$/);
 		expect(() => _assertPlainOption(() => 1, 'an option', '')).not.toThrow();
 		expect(() => _assertPlainOption(function named() { return 1; }, 'an option', '')).not.toThrow();
 		expect(() => _assertPlainOption(undefined, 'an option', '')).not.toThrow();

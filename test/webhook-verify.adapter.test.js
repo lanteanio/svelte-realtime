@@ -42,6 +42,10 @@ it('publishes a signed delivery and refuses a forged one', async () => {
 	const post = headers => orders.handle({ body, headers, platform: server.platform });
 	expect(await post({})).toEqual({ status: 400, body: 'Verification failed' });
 	expect(await post(signed(body, 'someone else'))).toEqual({ status: 400, body: 'Verification failed' });
+	const transformRejected = vi.fn(() => ({ event: 'created', data: { id: 'unverified' } }));
+	const rejected = live.webhook('orders', { verify: () => new Error('bad signature'), transform: transformRejected });
+	expect(await rejected.handle({ body, headers: signed(body), platform: server.platform })).toEqual({ status: 400, body: 'Verification failed' });
+	expect(transformRejected).not.toHaveBeenCalled();
 	expect(await post(signed(body))).toEqual({ status: 200, body: 'OK' });
 	for (const frames of pages) {
 		await vi.waitFor(() => expect(frames.some(f => f.topic === 'orders' && f.event === 'created')).toBe(true));

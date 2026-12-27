@@ -195,3 +195,46 @@ describe('guard option', () => {
 		expect(explained('rpc.guard.value')).toEqual([]);
 	});
 });
+
+describe('a generator function as a check', () => {
+	let ran;
+	beforeEach(() => { ran = false; });
+	const checks = {
+		'a generator': function* () { ran = true; throw new Error('deny'); },
+		'an async generator': async function* () { ran = true; throw new Error('deny'); }
+	};
+	const loader = () => ['secret'];
+
+	it.each(Object.keys(checks))('is refused where it is declared: %s', (name) => {
+		const check = checks[name];
+		expect(() => guard(check)).toThrow(/guard\(\) must not be a generator function/);
+		expect(() => guard({ authenticated: true }, check)).toThrow(/guard\(\) must not be a generator function/);
+		expect(() => live.stream('a', loader, { access: check })).toThrow(/live\.stream: access must not be a generator/);
+		expect(() => live.stream('a', loader, { filter: check })).toThrow(/live\.stream: filter must not be a generator/);
+		expect(() => live.scoped(check, live(loader))).toThrow(/live\.scoped: the predicate must not be a generator/);
+		expect(() => live.gate(check, live.stream('a', loader))).toThrow(/live\.gate: the predicate must not be a generator/);
+	});
+
+	it.each(Object.keys(checks))('admits nobody when a plain function returns its iterator: %s', async (name) => {
+		const check = () => checks[name]();
+		env.register('plain', { _guard: guard(check), call: live(() => 'secret'), feed: live.stream('plain:feed', loader) });
+		env.register('two', { _guard: guard({ authenticated: false }, check, () => true), call: live(() => 'secret') });
+		env.register('raw', { _guard: check, call: live(() => 'secret') });
+		env.register('own', {
+			access: live.stream('own:access', loader, { access: check }),
+			filter: live.stream('own:filter', loader, { filter: check }),
+			scoped: live.scoped(check, live(() => 'secret')),
+			scopedStream: live.scoped(check, live.stream('own:scoped', loader)),
+			both: live.scoped(() => true, live.stream('own:both', loader, { access: check })),
+			gated: live.gate(check, live.stream('own:gated', loader))
+		});
+		for (const [client, refused] of [[env.connect({}), 'UNAUTHENTICATED'], [env.connect({ id: 'm' }), 'FORBIDDEN']]) {
+			for (const path of ['plain/call', 'two/call', 'raw/call', 'own/scoped']) expect(await code(client.call(path)), path).toBe(refused);
+			for (const path of ['plain/feed', 'own/access', 'own/filter', 'own/scopedStream', 'own/both']) expect(await streamCode(client, path), path).toBe(refused);
+			const gated = client.subscribe('own/gated');
+			await new Promise(resolve => setTimeout(resolve, 20));
+			expect(gated.value ?? null).toBe(null);
+		}
+		expect(ran).toBe(false);
+	});
+});

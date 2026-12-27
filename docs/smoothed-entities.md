@@ -28,6 +28,8 @@ Use the generated `$live` factory for entities a user drives continuously, such 
 
 The local entity responds on the same frame as the input; remote entities animate between updates; clients send commands and the server owns state. Each resolved name identifies one smooth world in its tenant or untenanted scope. Give each declaration a disjoint topic range across workers and rollouts. Realtime refuses duplicate literal topics and overlaps it can detect on the worker.
 
+Callbacks whose values are used immediately must be synchronous: `initial`, `apply`, `onMissing`, `wire.state.pack`, `interest.position`, `hitTest.position`, and `hitTest.shot.origin` and `dir`. Native async functions are refused at declaration. A synchronous function that returns a promise has its rejection handled; the server treats it as a callback failure. A promised initial state or a failure packing the joining entity refuses sync. A failed simulation step enters the entity's normal tick backoff, a failed interest position uses the unpositioned fallback, a failed hit-test position leaves the entity out of the rewind history, and a failed shot origin or direction drops that shot.
+
 ## Share the update function
 
 Write a pure function in a module that both client and server import.

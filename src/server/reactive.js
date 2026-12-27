@@ -1036,6 +1036,46 @@ function _publishBatchEntries(messages, options, publishOne) {
 	return results;
 }
 
+/**
+ * Observe bus work after a list has been sent locally. Keep the original
+ * results for callers that inspect or await them, while reporting a relay
+ * that rejects after the call returns.
+ * @param {{ topic: unknown, sent: any }[]} attempts
+ * @param {number} total
+ * @param {boolean} completed
+ */
+function _observeBusBatch(attempts, total, completed) {
+	Promise.allSettled(attempts.map(({ sent }) => sent)).then((results) => {
+		let failed = 0, firstError, topic;
+		for (let i = 0; i < results.length; i++) {
+			if (results[i].status !== 'rejected') continue;
+			if (failed++ === 0) { firstError = /** @type {PromiseRejectedResult} */ (results[i]).reason; topic = attempts[i].topic; }
+		}
+		if (failed > 0) _reportDeferredPublish('batch', topic, firstError, failed, completed && failed < total);
+	});
+}
+
+/** @param {any} result @param {any[]} messages */
+function _observeBusBatchReturn(result, messages) {
+	if (Array.isArray(result)) {
+		/** @type {{ topic: unknown, sent: any }[] | null} */
+		let later = null;
+		for (let i = 0; i < result.length; i++) {
+			const sent = result[i];
+			if (sent !== null && typeof sent === 'object' && typeof sent.then === 'function') {
+				(later ??= []).push({ topic: messages?.[i]?.topic, sent });
+			}
+		}
+		if (later !== null) _observeBusBatch(later, messages?.length ?? result.length, true);
+	} else if (result !== null && typeof result === 'object' && typeof result.then === 'function') {
+		Promise.resolve(result).then(
+			value => { if (Array.isArray(value)) _observeBusBatchReturn(value, messages); },
+			error => _reportDeferredPublish('batch', messages?.[0]?.topic, error, 1, false)
+		);
+	}
+	return result;
+}
+
 /** @param {unknown[]} errors */
 function _throwCommitErrors(errors) {
 	if (errors.length === 1) throw errors[0];
@@ -1768,7 +1808,7 @@ function _wrapPlatformPublish(platform) {
 		/** @type {any} */ (platform).publishBatched = _projectingBatch(function derivedPublishBatched(batch, opts) {
 			batch = captureBatchGaps(batch);
 			if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
-			if (_busPublishBatched) return _busPublishBatched(batch, opts);
+			if (_busPublishBatched) return _observeBusBatchReturn(_busPublishBatched(batch, opts), batch);
 			if (_busPublishEach && Array.isArray(batch)) return relayEach(batch, opts, _busPublishEach);
 			return derivedPublishBatchedLocal(batch, opts);
 		}, true, receivesHere);
@@ -1781,8 +1821,24 @@ function _wrapPlatformPublish(platform) {
 		/** @type {any} */ (platform).batch = _projectingList(function derivedBatch(messages, options) {
 			messages = captureBatchGaps(messages);
 			if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
-			if (_busBatch) return _busBatch(messages, options);
-			if (_busPublish && Array.isArray(messages)) return _publishBatchEntries(messages, options, _busPublish);
+			if (_busBatch) return _observeBusBatchReturn(_busBatch(messages, options), messages);
+			const publish = _busPublish;
+			if (publish && Array.isArray(messages)) {
+				/** @type {{ topic: string, sent: any }[] | null} */
+				let attempts = null;
+				let completed = false;
+				try {
+					const results = _publishBatchEntries(messages, options, (topic, event, data, opts) => {
+						const sent = publish(topic, event, data, opts);
+						if (sent !== null && typeof sent === 'object' && typeof sent.then === 'function') {
+							(attempts ??= []).push({ topic, sent });
+						}
+						return sent;
+					});
+					completed = true;
+					return results;
+				} finally { if (attempts !== null) _observeBusBatch(attempts, messages.length, completed); }
+			}
 			return derivedBatchLocal(messages, options);
 		}, true);
 	}
@@ -2503,7 +2559,7 @@ export function _prepareDynamicDerivedSources(fn, resolvedTopic, tenantId, args)
 	if (existing) return existing.resolvedSources;
 	const factory = entry ? entry.sourceFactory : fn.__derivedSourceFactory;
 	if (typeof factory !== 'function') return undefined;
-	return _resolveDerivedSources(fn.__streamScope, tenantId, factory(...args));
+	return _resolveDerivedSources(fn.__streamScope, tenantId, _plainValue(factory(...args), 'live.derived: source factory'));
 }
 
 /**
@@ -2551,7 +2607,7 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 
 	const resolvedSources = preResolvedSources !== undefined
 		? preResolvedSources
-		: _resolveDerivedSources(streamScope, tenantId, entry.sourceFactory(...args));
+		: _resolveDerivedSources(streamScope, tenantId, _plainValue(entry.sourceFactory(...args), 'live.derived: source factory'));
 	if (!resolvedSources || resolvedSources.length === 0) {
 		emitRuntimeFailure({
 			component: 'server.reactive', event: 'reactive.derived.empty-sources', severity: 'warn',
@@ -2601,10 +2657,33 @@ export function _reopenDerived(entry, previous) {
 			// A copy, because calls of the old function that hang still count in the old instance.
 			instance = { ...instance, fn, snapshotEvent, replay, debounce, leaderOnly, timeoutMs, abandoned: 0 };
 			entry.instances.set(topic, instance);
-			try { instance.resolvedSources = _resolveDerivedSources(fn.__streamScope, instance.tenantId, entry.sourceFactory(...instance.args)) || []; }
+			let sourcePromised = false;
+			try {
+				const rawSources = entry.sourceFactory(...instance.args);
+				sourcePromised = rawSources !== null && typeof rawSources === 'object' && typeof rawSources.then === 'function';
+				instance.resolvedSources = _resolveDerivedSources(fn.__streamScope, instance.tenantId, _plainValue(rawSources, 'live.derived: source factory')) || [];
+			}
 			catch (err) {
 				instance.resolvedSources = [];
 				_reportReactiveError('derived', err, entry.id);
+				if (sourcePromised) {
+					for (const subscriber of [...instance.subscribers.values()]) {
+						const ws = subscriber.ctx.ws;
+						if (!ws || !platform) continue;
+						try { platform.send(ws, '__rpc', '__topic_error', { topic, code: 'INTERNAL_ERROR', error: 'Derived sources could not be resolved; subscribe again after the stream is fixed' }); } catch {}
+						try { _releaseStream(ws, topic, platform, null, subscriber.tenantId); }
+						catch (releaseError) { _reportReactiveError('derived', releaseError, entry.id); }
+						try {
+							if (hasPlatformCapability(platform, 'unsubscribe')) platform.unsubscribe(ws, topic);
+							else for (let i = 0; i < subscriber.count; i++) ws.unsubscribe?.(topic);
+						}
+						catch (releaseError) { _reportReactiveError('derived', releaseError, entry.id); }
+					}
+					_stopDerivedEntry(instance);
+					_unwatchDerived(instance);
+					entry.instances.delete(topic);
+					continue;
+				}
 			}
 		}
 		instance.active = true;

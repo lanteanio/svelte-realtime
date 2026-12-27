@@ -46,6 +46,7 @@ beforeEach(async () => {
 		close
 	} });
 });
+
 afterEach(async () => {
 	serverState.serverErrorHandler = null;
 	vi.restoreAllMocks();
@@ -76,10 +77,11 @@ function declare(config) {
 	__register(name + '/s/__smooth/command', live.volatile(async (ctx, ...args) => {
 		try { await shape.__smoothCommand(ctx, ...args); } finally { handled.push(args); }
 	}), name);
+	if (config.hitTest) __register(name + '/s/__smooth/shoot', shape.__smoothShoot, name);
 	return {
 		name,
 		record: () => _smoothTopics.get(name),
-		async join() {
+		async sync() {
 			const ws = new WebSocket(server.wsUrl);
 			const json = [];
 			ws.addEventListener('message', ({ data }) => json.push(JSON.parse(String(data))));
@@ -89,6 +91,10 @@ function declare(config) {
 			const id = 'sync' + ++sequence;
 			ws.send(JSON.stringify({ rpc: name + '/s/__smooth/sync', id, args: [] }));
 			const reply = await until(() => json.find(f => f.topic === '__rpc' && f.event === id), 'sync reply');
+			return { client, reply };
+		},
+		async join() {
+			const { client, reply } = await this.sync();
 			expect(reply.data.ok).toBe(true);
 			client.you = reply.data.data.you;
 			return client;
@@ -97,6 +103,9 @@ function declare(config) {
 			const before = handled.length;
 			client.ws.send(JSON.stringify({ rpc: name + '/s/__smooth/command', args: [batch] }));
 			await until(() => handled.length > before, 'command handled');
+		},
+		shoot(client, cmd) {
+			client.ws.send(JSON.stringify({ rpc: name + '/s/__smooth/shoot', args: [{ cmd, rt: Date.now() }] }));
 		},
 		updates: (client, key) => client.json.filter(f => f.topic === '__smooth:' + name && f.event === 'update' && f.data.key === key).map(f => f.data.data)
 	};
@@ -750,5 +759,178 @@ describe('throwing publish-step callbacks inside the authoritative tick', () => 
 		expect(eventsOnObserver.filter(n => n === 'hit')).toHaveLength(1);
 		expect(eventsOnObserver).not.toContain('bad');
 		expect(errors).toHaveLength(1);
+	});
+});
+
+describe('synchronous smooth callbacks', () => {
+	const base = { topic: 'sync-callbacks', initial: { x: 0 }, apply: (state, cmd) => ({ x: state.x + cmd.dx }) };
+	const interest = { radius: 100, position: state => state };
+	const shot = { type: 'ray', origin: () => ({ x: 0, y: 0 }), dir: () => 0, maxDist: 100 };
+	const hitTest = { shot, hitbox: { shape: 'circle', radius: 10 }, onHit() {} };
+
+	it.each([
+		['initial', { initial: async () => ({ x: 0 }) }],
+		['apply', { apply: async state => state }],
+		['onMissing', { onMissing: async state => state }],
+		['wire.state.pack', { wire: { state: { pack: async state => state, unpack: state => state } } }],
+		['interest.position', { interest: { radius: 100, position: async state => state } }],
+		['hitTest.position', { interest, hitTest: { ...hitTest, position: async state => state } }],
+		['hitTest.shot.origin', { interest, hitTest: { ...hitTest, shot: { ...shot, origin: async () => ({ x: 0, y: 0 }) } } }],
+		['hitTest.shot.dir', { interest, hitTest: { ...hitTest, shot: { ...shot, dir: async () => 0 } } }]
+	])('refuses a declared async %s', (option, change) => {
+		expect(() => live.smooth({ ...base, ...change })).toThrow(new RegExp(option.replaceAll('.', '\\.') + ' must be a synchronous function'));
+	});
+
+	it('refuses a promised initial state for one join while another joins', async () => {
+		let starts = 0;
+		const room = declare({ apply: step, initial: () => ++starts === 1 ? Promise.reject(new Error('seed failed')) : { x: 0 } });
+		const { reply } = await room.sync();
+		expect(reply.data.ok).toBe(false);
+		const next = await room.join();
+		expect(next.you).toBeTruthy();
+	});
+
+	it('refuses a literal promised initial state at declaration', () => {
+		expect(() => live.smooth({ ...base, initial: Promise.reject(new Error('seed failed')) })).toThrow(/initial returned a promise/);
+	});
+
+	it('refuses sync when packing the joiner returns a promise', async () => {
+		let packs = 0;
+		const room = declare({
+			apply: step,
+			wire: { state: { pack: state => ++packs === 1 ? Promise.reject(new Error('pack failed')) : [state.x], unpack: value => ({ x: value[0] }) } }
+		});
+		const { reply } = await room.sync();
+		expect(reply.data.ok).toBe(false);
+		const next = await room.join();
+		expect(next.you).toBeTruthy();
+	});
+
+	it('contains a promised apply result and acknowledges the next entity', async () => {
+		const errors = [];
+		onError((path, error) => errors.push(error));
+		const room = declare({ apply: (state, cmd) => cmd.bad ? Promise.reject(new Error('apply failed')) : step(state, cmd) });
+		const failing = await room.join();
+		const healthy = await room.join();
+		tick();
+		await room.command(failing, [{ id: 1, cmd: { bad: true } }]);
+		await room.command(healthy, [{ id: 1, cmd: { dx: 3 } }]);
+		expect(() => tick()).not.toThrow();
+		await until(() => healthy.acks().length === 1, 'healthy acknowledgement');
+		expect(healthy.acks()[0]).toMatchObject({ id: 1, state: { x: 3 } });
+		expect(room.record().authority.get(failing.you).state).toEqual({ x: 0 });
+		expect(errors.some(error => error instanceof smooth.SmoothDrainError && error.cause.message.includes('apply returned a promise'))).toBe(true);
+	});
+
+	it('contains a promised onMissing result while another entity continues', async () => {
+		const errors = [];
+		onError((path, error) => errors.push(error));
+		const room = declare({ apply: step, onMissing: state => state.x === 9 ? Promise.reject(new Error('coast failed')) : state.x < 4 ? { x: state.x + 1 } : state });
+		const failing = await room.join();
+		const healthy = await room.join();
+		tick();
+		await room.command(failing, [{ id: 1, cmd: { dx: 9 } }]);
+		await room.command(healthy, [{ id: 1, cmd: { dx: 1 } }]);
+		tick();
+		expect(() => tick()).not.toThrow();
+		expect(errors.some(error => error instanceof smooth.SmoothDrainError && error.cause.message.includes('onMissing returned a promise'))).toBe(true);
+		expect(room.record().authority.get(healthy.you).state.x).toBeGreaterThan(1);
+	});
+
+	it('drops a promised packed frame while another entity acknowledges', async () => {
+		const errors = [];
+		onError((path, error) => errors.push(error));
+		const room = declare({
+			apply: step,
+			wire: { state: { pack: state => state.x === 9 ? Promise.reject(new Error('pack failed')) : [state.x], unpack: value => ({ x: value[0] }) } }
+		});
+		const failing = await room.join();
+		const healthy = await room.join();
+		tick();
+		await room.command(failing, [{ id: 1, cmd: { dx: 9 } }]);
+		await room.command(healthy, [{ id: 1, cmd: { dx: 3 } }]);
+		expect(() => tick()).not.toThrow();
+		await until(() => healthy.acks().length === 1, 'healthy packed acknowledgement');
+		expect(healthy.acks()[0]).toMatchObject({ id: 1, state: [3] });
+		expect(errors.some(error => error.message?.includes('wire.state.pack returned a promise'))).toBe(true);
+	});
+
+	it('falls back to the all cell for a promised position and still publishes a peer', async () => {
+		const errors = [];
+		onError((path, error) => errors.push(error));
+		const room = declare({
+			initial: { pos: { x: 0, y: 0 } },
+			apply: (state, cmd) => ({ ...state, ...cmd }),
+			interest: { cells: true, radius: 100, cell: 100, position: state => state.pos === null ? Promise.reject(new Error('position failed')) : state.pos }
+		});
+		const failing = await room.join();
+		const healthy = await room.join();
+		tick();
+		await room.command(failing, [{ id: 1, cmd: { pos: null } }]);
+		await room.command(healthy, [{ id: 1, cmd: { pos: { x: 10, y: 0 } } }]);
+		expect(() => tick()).not.toThrow();
+		await until(() => healthy.acks().length === 1, 'healthy cell acknowledgement');
+		expect(room.record().cells.entityCell.get(failing.you)).toBe('all');
+		expect(errors.some(error => error.message?.includes('interest.position returned a promise'))).toBe(true);
+	});
+
+	it('does not record a promised custom hit position and keeps processing commands', async () => {
+		const room = declare({
+			initial: { x: 0, y: 0 }, apply: (state, cmd) => ({ ...state, x: state.x + cmd.dx }), interest,
+			hitTest: { ...hitTest, position: () => Promise.reject(new Error('hit position failed')) }
+		});
+		const first = await room.join();
+		const other = await room.join();
+		expect(() => tick()).not.toThrow();
+		expect(room.record().lagComp.sample(first.you, Date.now())).toBeNull();
+		await room.command(other, [{ id: 1, cmd: { dx: 1 } }]);
+		expect(() => tick()).not.toThrow();
+		await until(() => other.acks().length === 1, 'other acknowledgement');
+		expect(other.acks()[0]).toMatchObject({ id: 1, state: { x: 1, y: 0 } });
+	});
+
+	it('keeps the receiver of method callbacks', async () => {
+		let hits = 0;
+		const room = declare({
+			initial() { return { x: this.tickMs, y: 0 }; },
+			apply: (state, cmd) => ({ ...state, x: state.x + cmd.dx }), interest,
+			hitTest: {
+			shot: { type: 'ray', maxDist: 100, origin() { return { x: this.maxDist - 100, y: 0 }; }, dir() { return this.maxDist - 100; } },
+			hitbox: { shape: 'circle', radius: 10 }, onHit() { hits++; }
+		}
+		});
+		const player = await room.join();
+		await room.join();
+		expect(room.record().authority.get(player.you).state).toEqual({ x: TICK_MS, y: 0 });
+		tick();
+		room.shoot(player, { aim: 0 });
+		await until(() => hits > 0, 'hit through method callbacks');
+	});
+
+	it.each(['origin', 'dir'])('drops a shot with a promised %s', async part => {
+		const errors = [];
+		onError((path, error) => errors.push(error));
+		let invoked = 0, hits = 0, starts = 0;
+		const room = declare({
+			initial: () => ({ x: starts++ === 0 ? 0 : 50, y: 0 }),
+			apply: (state, cmd) => ({ ...state, x: state.x + cmd.dx }),
+			interest,
+			hitTest: {
+				shot: { ...shot, [part]: () => { invoked++; return Promise.reject(new Error('shot failed')); } },
+				hitbox: { shape: 'circle', radius: 10 },
+				onHit() { hits++; }
+			}
+		});
+		const shooter = await room.join();
+		const target = await room.join();
+		tick();
+		room.shoot(shooter, { aim: 0 });
+		await until(() => invoked > 0, 'shot callback');
+		expect(hits).toBe(0);
+		expect(errors.some(error => error.message?.includes('hitTest.shot.' + part + ' returned a promise'))).toBe(true);
+		await room.command(target, [{ id: 1, cmd: { dx: 1 } }]);
+		tick();
+		await until(() => target.acks().length === 1, 'target acknowledgement');
+		expect(target.acks()[0]).toMatchObject({ id: 1, state: { x: 51, y: 0 } });
 	});
 });

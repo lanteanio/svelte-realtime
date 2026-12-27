@@ -1,6 +1,8 @@
 # Schema evolution
 
 Versioned streams with declarative migration functions. When a tab reports an older version of a stream, the server runs the functions on the rows of its answer.
+
+Each `migrate` function must return a row synchronously. An `async` function is refused when the stream is declared. If a function returns a promise anyway, that subscriber receives an error; other subscriptions continue.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const todos = live.stream('todos', async (ctx) => {

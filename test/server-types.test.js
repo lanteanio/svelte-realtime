@@ -5,8 +5,30 @@ import { resolve } from 'node:path';
 it('accepts typed server options and rejects invalid values', () => {
 	const file = resolve(import.meta.dirname, 'smooth-config-consumer.ts').replaceAll('\\', '/');
 	const source = `
-import { configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_REASONS, type RevocationConfig, type RevocationTarget, type RevocationTransport, configureForget, introspect, live, type SmoothConfig, type TenantConfig } from '../src/server.js';
+import { configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_REASONS, type RevocationConfig, type RevocationTarget, type RevocationTransport, configureForget, introspect, live, type SmoothConfig, type TenantConfig, type ClusterBus } from '../src/server.js';
 import { onError, onCronError, realtime, type ServerErrorHandler } from '../src/server.js';
+const syncBus: ClusterBus = { wrap(platform) { return platform; } };
+const asyncBus: ClusterBus = {
+  wrap(platform) {
+    return {
+      ...platform,
+      publish: async (...args: Parameters<typeof platform.publish>) => platform.publish(...args),
+      publishBatched: async (...args: Parameters<typeof platform.publishBatched>) => platform.publishBatched(...args),
+      batch: async (...args: Parameters<typeof platform.batch>) => platform.batch(...args)
+    };
+  }
+};
+const publishOnlyBus: ClusterBus = {
+  wrap(platform) {
+    const { batch, publishBatched, ...rest } = platform;
+    return { ...rest, publish: async (...args: Parameters<typeof platform.publish>) => platform.publish(...args) };
+  }
+};
+const wrongBus: ClusterBus = {
+  // @ts-expect-error a wrapped publish must return the adapter admission value
+  wrap(platform) { return { ...platform, publish: () => 'sent' }; }
+};
+void syncBus; void asyncBus; void publishOnlyBus; void wrongBus;
 const revCode: 4403 = REVOCATION_CLOSE_CODE;
 const revReasons: readonly string[] = REVOCATION_REASONS;
 const revTransport: RevocationTransport = {
@@ -666,6 +688,12 @@ live.access.role({ admin: ctx => { ctx.signal('id', 'event', {}); return true; }
 live.scoped(live.access.role({ admin: (ctx: import('svelte-realtime/server').UploadContext) => !!ctx.upload.id }), opaque);
 live.scoped(live.access.org({ from: (_ctx, id) => id }), opaque);
 live.scoped(live.access.user({ from: (_ctx, id) => id }), opaque);
+// @ts-expect-error an access extractor must return its ID synchronously
+live.access.org({ from: async () => 'org' });
+// @ts-expect-error an access extractor must return its ID synchronously
+live.access.user({ from: async () => 'user' });
+// @ts-expect-error a migration must return its row synchronously
+live.stream('typed-migration', async () => [], { version: 2, migrate: { 1: async (item) => item } });
 live.scoped(live.access.any(live.access.owner(), live.access.team()), opaque);
 live.scoped(live.access.all(live.access.owner(), live.access.user()), opaque);
 const members = live.access.all(live.access.owner(), live.access.team());

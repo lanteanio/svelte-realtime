@@ -391,6 +391,13 @@ function _afterPublish(topic, event, result) {
 	return result;
 }
 
+/** A list caller has already returned, so a later bus failure needs a reporter. */
+function _observeListPublishResult(result, topic) {
+	if (result !== null && typeof result === 'object' && typeof result.then === 'function') {
+		Promise.resolve(result).catch(error => _reportDeferredPublish('batch', topic, error, 1, false));
+	}
+}
+
 /**
  * Deliver an application publication after any projection and redaction.
  * @param {any} platform
@@ -900,7 +907,7 @@ export function _getCtxHelpers(platform) {
 				if ((useWireBatch && _hasBatched) || _hasBatch) return _sendNativeBatch(entries, useWireBatch, batchOptions);
 				for (let i = 0; i < len; i++) {
 					const e = entries[i];
-					_deliverPlain(entries, e.topic, e.event, e.data, e.options, false);
+					_observeListPublishResult(_deliverPlain(entries, e.topic, e.event, e.data, e.options, false), e.topic);
 				}
 				return;
 			}
@@ -976,7 +983,8 @@ export function _getCtxHelpers(platform) {
 					const canRelay = shouldRelay && _canRelayCoalesced(platform, _hasNativeRelay);
 					const hasLocal = (c.ws.size ?? c.ws.length) > 0;
 					if ((shouldRelay && !canRelay) || (hasLocal && !_hasSendCoalesced)) {
-						_publishApplicationEvent(platform, wireTopic, event, wireData, entryOptions, logicals?.[i]);
+						const sent = _publishApplicationEvent(platform, wireTopic, event, wireData, entryOptions, logicals?.[i]);
+						if (!platform[WRAPPED_FOR_REPLAY]) _observeListPublishResult(sent, wireTopic);
 						continue;
 					}
 					const frameData = mayBeWatched(wireTopic) ? _wireCopy(wireData) : wireData;
@@ -999,7 +1007,7 @@ export function _getCtxHelpers(platform) {
 				}
 				if (jittered) {
 					flushPlain();
-					_deliverPlain(entries, wireTopic, event, wireData, entryOptions, true, logicals !== null ? logicals[i] : undefined);
+					_observeListPublishResult(_deliverPlain(entries, wireTopic, event, wireData, entryOptions, true, logicals !== null ? logicals[i] : undefined), wireTopic);
 					if (hasInval) _afterPublish(wireTopic, event, undefined);
 					continue;
 				}
@@ -1038,7 +1046,7 @@ export function _getCtxHelpers(platform) {
 					if (entryOptions !== e.options) e.options = entryOptions;
 					plainRun.push(e);
 				} else {
-					_deliverPlain(entries, wireTopic, event, wireData, entryOptions, false);
+					_observeListPublishResult(_deliverPlain(entries, wireTopic, event, wireData, entryOptions, false), wireTopic);
 					if (hasInval) _afterPublish(wireTopic, event, undefined);
 				}
 			}

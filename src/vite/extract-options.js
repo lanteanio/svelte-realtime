@@ -2059,18 +2059,21 @@ function _parseModule(source) {
 }
 
 /**
- * A middleware call in a live file has to run before any route is served.
+ * A live setup call in a live file has to run before its policy is needed.
  * Inspect the original source so aliases, comments between tokens and TypeScript
  * wrappers do not hide the call from the generated startup registry.
  * @param {string} source
  * @param {string} file
+ * @param {string} method
+ * @param {(call: any) => boolean} [accept]
  */
-export function _liveMiddlewareInSource(source, file) {
-	if (!source.includes('middleware')) return false;
+export function _liveCallInSource(source, file, method, accept = () => true) {
+	if (!source.includes(method)) return false;
 	const body = _parseModule(source);
 	if (!body) {
-		if (_findInCode(/\bmiddleware\b/g, source).some(match => match.code)) {
-			throw new Error(`[svelte-realtime] ${file}: cannot inspect a possible live.middleware() call. The live file must parse so its login check can run before the first call.`);
+		if (_findInCode(new RegExp(`\\b${method}\\b`, 'g'), source).some(match => match.code)) {
+			const reason = method === 'middleware' ? 'login check can run before the first call' : 'stream policy can run before the first publish';
+			throw new Error(`[svelte-realtime] ${file}: cannot inspect a possible live.${method}() call. The live file must parse so its ${reason}.`);
 		}
 		return false;
 	}
@@ -2093,22 +2096,22 @@ export function _liveMiddlewareInSource(source, file) {
 		else if (pattern.type === 'ObjectPattern') for (const item of pattern.properties) hide(item.value ?? item.argument, live, methods);
 	};
 	/** @param {any} node @param {Set<string>} live @returns {boolean} */
-	const middlewareMember = (node, live) => {
+	const methodMember = (node, live) => {
 		const member = _unwrapTypedExpression(node);
 		if (member?.type !== 'MemberExpression' && member?.type !== 'OptionalMemberExpression') return false;
 		const property = member.computed ? member.property?.value : member.property?.name;
 		const object = _unwrapTypedExpression(member.object);
-		return property === 'middleware' && object?.type === 'Identifier' && live.has(object.name);
+		return property === method && object?.type === 'Identifier' && live.has(object.name);
 	};
 	/** @param {any} item @param {Set<string>} live @param {Set<string>} methods */
 	const rememberAlias = (item, live, methods) => {
 		const init = _unwrapTypedExpression(item.init);
 		if (item.id.type === 'Identifier') {
 			if (init?.type === 'Identifier' && live.has(init.name)) live.add(item.id.name);
-			else if ((init?.type === 'Identifier' && methods.has(init.name)) || middlewareMember(init, live)) methods.add(item.id.name);
+			else if ((init?.type === 'Identifier' && methods.has(init.name)) || methodMember(init, live)) methods.add(item.id.name);
 		} else if (item.id.type === 'ObjectPattern' && init?.type === 'Identifier' && live.has(init.name)) {
 			for (const property of item.id.properties) {
-				if (property.key?.name === 'middleware' || property.key?.value === 'middleware') {
+				if (property.key?.name === method || property.key?.value === method) {
 					const name = property.value?.name;
 					if (name) methods.add(name);
 				}
@@ -2183,7 +2186,7 @@ export function _liveMiddlewareInSource(source, file) {
 		}
 		if (node.type === 'CallExpression' || node.type === 'OptionalCallExpression') {
 			const callee = _unwrapTypedExpression(node.callee);
-			if (middlewareMember(callee, live) || (callee?.type === 'Identifier' && methods.has(callee.name))) return true;
+			if ((methodMember(callee, live) || (callee?.type === 'Identifier' && methods.has(callee.name))) && accept(node)) return true;
 		}
 		for (const value of Object.values(node)) {
 			if (Array.isArray(value)) {
@@ -2193,6 +2196,11 @@ export function _liveMiddlewareInSource(source, file) {
 		return false;
 	};
 	return visit({ type: 'BlockStatement', body }, liveNames, new Set());
+}
+
+/** @param {string} source @param {string} file */
+export function _liveMiddlewareInSource(source, file) {
+	return _liveCallInSource(source, file, 'middleware');
 }
 
 /** @typedef {{ name: string, local: string, init: any, settled: boolean, statement: any, nameEnd: number }} ExportedValue */
