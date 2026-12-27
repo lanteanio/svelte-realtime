@@ -1525,11 +1525,13 @@ function _wrapPlatformPublish(platform) {
 	// the gate's per-subscriber walk always runs on the instance that holds
 	// the sockets. Watchers still fire on the raw delta - server-side derived
 	// / effect / aggregate code is trusted; only the wire is per-caller.
-	function derivedPublishLocal(topic, event, data, opts, resolve = null) {
+	function derivedPublishLocal(topic, event, data, opts, resolve = null, noted = false) {
 		// Local delivery is also where a bus relay from another instance lands:
 		// an instance holding only subscribers receives every event this way, so
 		// the silent-topic watchdog must see it here, not only on the publisher.
-		_noteTopicPublish(topic);
+		// Only the synchronous handoff from _platformPublish already did it.
+		// Never carry that fact across a bus or an application wrapper.
+		if (!noted) _noteTopicPublish(topic);
 		const frame = _isRoomTopic(topic) ? _orderRoomFrame(platform, topic, event, resolve ? resolve(data) : data) : null;
 		if (frame !== null) {
 			data = frame.data;
@@ -1679,7 +1681,7 @@ function _wrapPlatformPublish(platform) {
 	// Without a bus, identical to the legacy local-only path.
 	// The application's rows are projected before any of that. Rows this
 	// package projected take the inner function (see PROJECTED).
-	platform.publish = _projecting(function derivedPublish(topic, event, data, opts) {
+	platform.publish = _projecting(function derivedPublish(topic, event, data, opts, noted = false) {
 		if (event === SOURCE_GAP_EVENT && mayBeWatched(topic)) opts = captureGap(topic, data, opts);
 		if (_localOnlyTarget === platform && _localOnlyTopic === topic) {
 			_localOnlyTarget = null;
@@ -1688,7 +1690,7 @@ function _wrapPlatformPublish(platform) {
 		}
 		if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
 		if (_busPublish) return _busPublish(topic, event, data, opts);
-		return derivedPublishLocal(topic, event, data, opts);
+		return derivedPublishLocal(topic, event, data, opts, null, noted);
 	}, true);
 	// The adapter's own helper keeps the publish it saw first.
 	if (typeof /** @type {any} */ (platform).topic === 'function') {

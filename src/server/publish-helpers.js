@@ -58,7 +58,7 @@ export function _platformPublish(platform, topic, event, data, options) {
 	_assertPublishNames(topic, event);
 	_noteTopicPublish(topic);
 	let result;
-	try { result = _sendProjected(platform, topic, event, data, options); }
+	try { result = _sendProjected(platform, topic, event, data, options, true); }
 	catch (err) { throw _publishRefusal(err, topic, event, data); }
 	if (result !== null && typeof result === 'object') _observeWrapperPublish(platform, result);
 	return result;
@@ -78,10 +78,10 @@ function _projectedEntry(method) {
 	return entry !== undefined && entry.method === method ? entry.send : undefined;
 }
 
-/** `platform.publish` for a projected row. @param {any} platform @param {string} topic @param {string} event @param {any} data @param {any} [options] */
-export function _sendProjected(platform, topic, event, data, options) {
+/** `platform.publish` for a projected row. @param {any} platform @param {string} topic @param {string} event @param {any} data @param {any} [options] @param {boolean} [noted] The caller has just recorded activity on the topic. */
+export function _sendProjected(platform, topic, event, data, options, noted = false) {
 	const send = _projectedEntry(platform.publish);
-	if (send !== undefined) return send(topic, event, data, options);
+	if (send !== undefined) return send(topic, event, data, options, noted);
 	return _handOver([{ topic, event, data }], () => platform.publish(topic, event, data, options));
 }
 

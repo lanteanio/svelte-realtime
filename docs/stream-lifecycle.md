@@ -62,7 +62,7 @@ Existing `(ctx, topic) => ...` handlers ignore the extra argument.
 
 ## Staleness watchdog and per-stream `onError`
 
-Set `staleAfterMs` when a source might go quiet, for example after a CDC disconnect, a stalled poll or a cache eviction. Every event on the topic restarts the window. It does not matter whether it comes from a handler, `publish()`, another server on the bus or a [database trigger](postgres-notify.md).
+Set `staleAfterMs` when a source might go quiet, for example after a CDC disconnect, a stalled poll or a cache eviction. Every event on the topic restarts the window. On a direct local `publish()` without replay, a bus or a custom wrapper, the server records activity once. It does not matter whether it comes from a handler, `publish()`, another server on the bus or a [database trigger](postgres-notify.md).
 
 If the timer expires, the loader runs again and broadcasts a `refreshed` event. All client merge strategies replace the entire state with the result.
 <!-- doc-code: ambient names="live" -->
