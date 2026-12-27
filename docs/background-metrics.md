@@ -48,7 +48,7 @@ Each series of a kind has exactly one producer. A producer registers the whole s
 | `ok` | The item ran and succeeded. |
 | `error` | The item ran and failed. |
 | `timeout` | The item ran past its deadline and its slot was released. |
-| `skipped` | The item was due but did not run: a cron tick while the previous run of that cron is still going, a tick or alarm before a platform is captured, an alarm past `misfireMs`, a dead-lettered event whose webhook is no longer registered, or an outbound delivery or dead-letter replay refused at admission. |
+| `skipped` | The item was due but did not run: a cron tick while the previous run of that cron is still going, a cron job that [another server has started](cron.md#when-the-leader-changes) for this minute, a tick or alarm before a platform is captured, an alarm past `misfireMs`, a dead-lettered event whose webhook is no longer registered, or an outbound delivery or dead-letter replay refused at admission. |
 | `rejected` | The item arrived while its queue was full and was dropped. |
 | `coalesced` | The item replaced the newest waiting item of its queue. |
 

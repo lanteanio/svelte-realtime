@@ -79,7 +79,8 @@ yourself. Rooms do not use it.
 The returned `init(ctx)` awaits `bus.activate(ctx.platform)` when available.
 If you wrap `init`, return or await its result. A failed subscription rejects
 startup and Realtime calls `deactivate` when available to cancel retries.
-The exported `shutdown` hook stops this subscriber after the drain. Existing
+The exported `shutdown` hook stops this subscriber after the drain. It does
+not [release the lease of the leader](#when-a-server-stops). Existing
 explicit activation of the extensions bus on the same platform is idempotent.
 
 A bus that wraps values for serialization can expose `resolvePublishData(data)`
@@ -88,6 +89,15 @@ and room enumeration filters. Return unrelated values unchanged. The adapter
 still receives the wrapped data. With older buses that omit this method,
 observers receive whatever the bus passes to the platform, including any
 wrapper it uses for explicit commit callbacks.
+
+## When a server stops
+
+The leader holds a lease in Redis. While no server holds it, [cron jobs](cron.md#when-the-leader-changes) wait, [outbound webhooks](outbound-webhooks.md#cluster-delivery-and-retries) are lost and watchers with `leaderOnly: true` skip their events.
+
+- **Extensions after `0.6.0-next.66`** release the lease when the Redis client closes, which `createRedisClient` does on every clean stop. The examples on this page need no further line. With `autoShutdown: false` the lease is released when you call `redis.quit()`.
+- **`0.6.0-next.66` and older, 0.5 included,** never release it by themselves. Add `onShutdown(() => leader.stop())` with `onShutdown` from `svelte-realtime/server`, or no server leads for 20 to 40 seconds after each deploy. In svelte-realtime 0.5, which has no `onShutdown`, call `await leader.stop()` in an exported `shutdown` function.
+
+`onShutdown(() => leader.stop())` is useful with every version: it releases the lease right after the [drain](graceful-shutdown.md), before the client closes.
 
 ## Tell clients about a Redis outage
 

@@ -71,6 +71,27 @@ let _cronPlatformWarnFired = false;
  */
 const _cronLastSlots = new Map();
 
+// A leader function of the extensions carries this. `claim` asks the cluster
+// whether the job may run for the slot beginning at `slotAt`, and `onLead` tells
+// that this worker begins to lead. A leader of the application has neither.
+const CRON_SLOTS = Symbol.for('svelte-realtime.cron-slots.v1');
+
+/** @returns {{ claim: (path: string, slotAt: number, late: boolean) => Promise<boolean>, onLead: (() => void) | null } | undefined} */
+function _leaderSlots() {
+	return /** @type {any} */ (state.cronLeader)?.[CRON_SLOTS];
+}
+
+/** @param {(() => boolean) | null} leader */
+function _setCronLeader(leader) {
+	let slots = _leaderSlots();
+	if (slots) slots.onLead = null;
+	state.cronLeader = leader;
+	slots = _leaderSlots();
+	if (slots) slots.onLead = () => {
+		if (!_cronStopped) void _tickCron(undefined, _cronEpoch, true).catch(() => {});
+	};
+}
+
 // Three-hour dedup window (in slots) covers 30-minute, 1-hour, and 2-hour
 // DST fall-back overlaps without ever colliding with the next day's match.
 const _DST_FALLBACK_WINDOW_MINUTES = 180;
@@ -155,7 +176,7 @@ export function __registerCron(path, fn) {
 		_pruneWallKeys(recentWallKeys, nowSlot, isSixField);
 		if (recentWallKeys.size === 0) recentWallKeys = undefined;
 	}
-	cronRegistry.set(path, { schedule: parsed, fn, topic, lastSlot, recentWallKeys });
+	cronRegistry.set(path, { schedule: parsed, fn, topic, lastSlot, missedSlot: -1, recentWallKeys });
 	// 6-field schedule means seconds-precision firing is required.
 	// Upgrade the tick to 1 Hz once any such schedule registers.
 	if (isSixField) _upgradeCronTo1Hz();
@@ -167,7 +188,7 @@ export function __registerCron(path, fn) {
  * lastSlot and recentWallKeys against `_cronLastSlots` and re-enabling 1 Hz
  * ticking if needed.
  * @param {string} path
- * @param {{ schedule: any[], fn: Function, topic: string, lastSlot: number, recentWallKeys?: Map<string, number> }} entry
+ * @param {{ schedule: any[], fn: Function, topic: string, lastSlot: number, missedSlot: number, recentWallKeys?: Map<string, number> }} entry
  */
 export function _restoreCronEntry(path, entry) {
 	_pruneCronSlots();
@@ -312,7 +333,7 @@ export function _captureCronPlatform(platform) {
  */
 export function configureCron(config) {
 	if (config === null) {
-		state.cronLeader = null;
+		_setCronLeader(null);
 		_setBus(null);
 		return;
 	}
@@ -324,13 +345,13 @@ export function configureCron(config) {
 	}
 	if (config.leader !== undefined) {
 		if (config.leader === null) {
-			state.cronLeader = null;
+			_setCronLeader(null);
 		} else if (typeof config.leader !== 'function') {
 			throw new Error('[svelte-realtime] configureCron: leader must be a function or null');
 		} else {
 			_assertPlainOption(config.leader, 'configureCron: leader', 'Keep the lease up to date in the background and return its cached state.');
 			_requireClusterGenerationStore('cron-leader');
-			state.cronLeader = config.leader;
+			_setCronLeader(config.leader);
 		}
 		_refreshAggregateTopology();
 	}
@@ -491,8 +512,10 @@ function _cancelCronTimers() {
  * missed slots. An explicit no-argument call remains a forceable test trigger.
  * @param {unknown} [_at] - Reserved for the historical manual trigger argument.
  * @param {number} [epoch]
+ * @param {boolean} [late] - This worker has just begun to lead: only look at the
+ * jobs of the running minute that came due before that.
  */
-export async function _tickCron(_at, epoch) {
+export async function _tickCron(_at, epoch, late = false) {
 	// Graceful shutdown: stop firing new cron jobs so the in-flight drain can
 	// finish. The scheduler interval is also cleared in `_stopCronScheduler`;
 	// this guards any tick already queued when the drain began.
@@ -555,6 +578,7 @@ export async function _tickCron(_at, epoch) {
 	// epoch. Calendar fields use local Date getters for the system zone or
 	// Intl for an explicit zone, including a simulation's pinned time zone.
 	const scheduled = epoch !== undefined;
+	const slots = _leaderSlots();
 	const evaluatedAt = scheduled ? wallEpoch() : runtimeNow();
 	const { second, minute, hour, day, month, weekday } = _cronDateParts(
 		evaluatedAt,
@@ -566,7 +590,9 @@ export async function _tickCron(_at, epoch) {
 		const isSixField = schedule.length === 6;
 
 		const slot = scheduled ? Math.floor(evaluatedAt / (isSixField ? 1000 : 60000)) : -1;
-		if (scheduled) {
+		if (late) {
+			if (slot !== entry.missedSlot) continue;
+		} else if (scheduled) {
 			if (slot <= entry.lastSlot) continue;
 		} else if (!isSixField && _cronAt1Hz && second !== 0) continue;
 
@@ -583,7 +609,7 @@ export async function _tickCron(_at, epoch) {
 		if (!_cronFieldMatch(monthf, month)) continue;
 		if (!_cronFieldMatch(wf, weekday)) continue;
 
-		if (scheduled) {
+		if (scheduled && !late) {
 			// Fixed-hour schedules (e.g. '30 1 * * *', '*/15 1 * * *') must not
 			// double-fire when a DST fall-back repeats the same local wall-clock
 			// hour. Wildcard-hour / every-hour schedules ('* * * * *', '*/5 * * * *',
@@ -624,6 +650,8 @@ export async function _tickCron(_at, epoch) {
 		}
 		// Followers consume matched slots too, so gaining leadership cannot
 		// repeat a minute that the previous leader already had a chance to run.
+		// Only a leader that can claim slots comes back to a missed minute.
+		entry.missedSlot = isLeader || isSixField ? -1 : slot;
 		if (!isLeader) continue;
 
 		// Single-flight: a tick that matches a job whose previous run is
@@ -672,6 +700,14 @@ export async function _tickCron(_at, epoch) {
 				// here, which eliminates the 0.5.6 double-relay class of
 				// bugs by construction.
 				const cronPub = state.cronPlatform;
+				// A server that stopped a moment ago may have run this slot.
+				if (scheduled && slots && (!(await slots.claim(path, slot * (isSixField ? 1000 : 60000), late))
+					|| epoch !== _cronEpoch || _isHmrReloading() || cronRegistry.get(path) !== entry
+					|| leader !== state.cronLeader || !leader?.())) {
+					if (state.metricsInstruments) state.metricsInstruments.cronCount.inc({ path, status: 'skipped' });
+					_bgCount('cron', 'skipped');
+					return;
+				}
 				ran = true;
 				_bgInflight('cron', 1);
 				startedAt = _bgClock();

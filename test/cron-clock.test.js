@@ -159,4 +159,112 @@ describe('cron wall-clock boundaries', () => {
 		await _tickCron(); await flush(); await _tickCron(); await flush();
 		expect(calls).toHaveLength(2);
 	});
+
+	describe('with a leader that notes what it started', () => {
+		// The part of the extensions' leader that a server shares through Redis.
+		let started, handedOver, claims;
+		beforeEach(() => { started = new Map(); handedOver = true; claims = []; });
+		function server(leads, schedule = '* * * * *') {
+			_clearCron();
+			const calls = [], slots = {
+				onLead: null,
+				async claim(path, at, late) {
+					claims.push([path, at - origin, late]);
+					if ((late && !handedOver) || started.get(path) >= at) return false;
+					started.set(path, at);
+					return true;
+				}
+			};
+			const self = { calls, slots, leads };
+			const leader = () => self.leads;
+			leader[Symbol.for('svelte-realtime.cron-slots.v1')] = slots;
+			configureCron({ leader });
+			register('mail', schedule, calls);
+			return self;
+		}
+		async function lead(self) { self.leads = true; self.slots.onLead(); await flush(); }
+
+		it.each(['lost', 'replaced', 'stopped'])('drops a pending job when the leader is %s', async how => {
+			const old = server(true);
+			let release;
+			old.slots.claim = () => new Promise(resolve => { release = resolve; });
+			await wake();
+			if (how === 'lost') old.leads = false;
+			else if (how === 'replaced') configureCron({ leader: () => true });
+			else _stopCronScheduler();
+			release(true);
+			await flush();
+			expect(old.calls).toEqual([]);
+		});
+
+		it('does not repeat a job on a server that starts in the minute the old one ran it', async () => {
+			const old = server(true);
+			await wake();
+			expect(old.calls).toHaveLength(1);
+			const next = server(true);
+			await wake();
+			expect(next.calls).toEqual([]);
+			await wake();
+			expect(next.calls).toEqual([60_000]);
+		});
+
+		it('runs a job that nobody started on a server that starts within the minute', async () => {
+			wall = origin + 30_000;
+			const next = server(true);
+			await wake();
+			expect(next.calls).toEqual([31_000]);
+			expect(claims).toEqual([['mail', 0, false]]);
+		});
+
+		it('makes up for the minute that began without a leader, once and only within it', async () => {
+			const next = server(false);
+			await wake();
+			expect(next.calls).toEqual([]);
+			wall = origin + 4000;
+			await lead(next); await lead(next);
+			expect(next.calls).toEqual([4000]);
+			expect(claims).toEqual([['mail', 0, true]]);
+			next.leads = false;
+			await wake();
+			wall = origin + 120_001;
+			await lead(next);
+			expect(next.calls).toEqual([4000]);
+		});
+
+		it('leaves a missed minute out when the old leader ran it or may have', async () => {
+			started.set('mail', origin);
+			const next = server(false);
+			await wake();
+			await lead(next);
+			started.clear(); handedOver = false; next.leads = false;
+			await wake();
+			await lead(next);
+			expect(claims.map(([, at, late]) => [at, late])).toEqual([[0, true], [60_000, true]]);
+			expect(next.calls).toEqual([]);
+		});
+
+		it('claims a job with seconds by its second and never makes up for one', async () => {
+			const next = server(false, '*/2 * * * * *');
+			await wake(); await wake(); await wake();
+			expect(wall).toBe(origin + 2000);
+			await lead(next);
+			expect(claims).toEqual([]);
+			await wake(); await wake();
+			expect(claims).toEqual([['mail', 4000, false]]);
+			expect(next.calls).toEqual([4000]);
+		});
+
+		it('asks for nothing when no job is due, after a stop or for a leader that was replaced', async () => {
+			const old = server(true, '30 5 * * *');
+			await wake(); await wake(); await lead(old);
+			const replaced = old.slots;
+			const next = server(false);
+			expect(replaced.onLead).toBeNull();
+			await wake();
+			_stopCronScheduler();
+			await lead(next);
+			expect(claims).toEqual([]);
+			expect(next.calls).toEqual([]);
+		});
+	});
 });
