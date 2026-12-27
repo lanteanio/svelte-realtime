@@ -9,7 +9,7 @@ import * as replica from 'svelte-adapter-uws/plugins/crdt/replica';
 import * as codec from 'svelte-adapter-uws/plugins/crdt';
 import { live, realtime, __register, _prepareHmr, _resetCrdt, _setCrdtRuntime } from '../src/server.js';
 import { _purgeCrdtDocs } from '../src/server/crdt.js';
-import { expectDocWork, queueDocWork } from '../src/server/doc-turns.js';
+import { _waitingDocBytes, docWorkWaits, expectDocWork, queueDocWork } from '../src/server/doc-turns.js';
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const busy = (ms) => { for (const end = performance.now() + ms; performance.now() < end;); };
@@ -66,7 +66,9 @@ beforeEach(() => { for (const kind in cost) cost[kind] = count[kind] = 0; });
 afterEach(async () => {
 	for (const ws of sockets.splice(0)) ws.close();
 	await sleep(20);
-	_resetCrdt();
+	// Whatever a test did, nothing stays counted that no longer waits.
+	try { await until(() => _waitingDocBytes() === 0, 'an empty line, still counted: ' + _waitingDocBytes(), 3000); }
+	finally { _resetCrdt(); }
 });
 afterAll(async () => {
 	await server?.close();
@@ -401,6 +403,49 @@ describe('document work that takes long', () => {
 		await until(() => applied, 'the edit');
 	});
 
+	it('takes off what it counted, however an edit leaves the line', async () => {
+		const owner = {}, left = [];
+		const put = (bytes, apply) => {
+			const edit = { mount: owner, mountId: left.length, bytes, limit: 1e6, apply, settle: (error) => { left.push(error); } };
+			expect(queueDocWork(owner, edit)).toBe(true);
+		};
+		expectDocWork(1e9);
+		put([1, 2, 3], () => true);
+		put(new Array(5000).fill(256), () => { throw new Error('refused'); });
+		put(new Uint8Array(3000), () => { throw new Error('a fault in the work'); });
+		// Together these are refused, and then one by one.
+		put(new Uint8Array(100), (_bytes, alone) => alone);
+		put([4, 256], (_bytes, alone) => alone);
+		expect(_waitingDocBytes()).toBe(3 + 5000 + 3000 + 100 + 2 + 5 * 256);
+		await until(() => left.length === 5, 'the edits');
+		expect(_waitingDocBytes()).toBe(0);
+		expect(docWorkWaits()).toBe(false);
+	});
+
+	it.each([[1008, false], [4401, false], [4403, false], [1000, true]])('after a close with %i an edit whose guard answers then is written: %s, also while other edits wait', async (code, written) => {
+		let hold = false, answer;
+		const path = declare({ guard: () => hold ? new Promise((done) => { answer = done; }) : true });
+		await editor(path);
+		const one = await editor(path);
+		__register('turns/end', live(async (ctx) => { ctx.ws.end(code, ''); answer(true); }));
+		await exhaust(one, path);
+		hold = true;
+		one.list.push(['guarded']);
+		one.flush();
+		await until(() => answer, 'the guard');
+		hold = false;
+		for (let i = 0; i < 3; i++) one.list.push([i]);
+		one.flush();
+		const closed = new Promise((done) => one.ws.addEventListener('close', done));
+		one.send('turns/end');
+		await closed;
+		await until(() => _waitingDocBytes() === 0, 'the edits');
+		await sleep(50);
+		const seen = (await stored(path)).getArray('list').toArray();
+		// What the guard had allowed before the close is written, as if it had not waited.
+		expect(seen.includes('guarded')).toBe(written);
+	});
+
 	it('gives a connection that has to share the time nobody else needs, and only that', async () => {
 		const path = declare();
 		const one = await editor(path), others = [await open(), await open()];
@@ -414,11 +459,14 @@ describe('document work that takes long', () => {
 			return performance.now() - started;
 		};
 		// 180 ms of work. With all the pauses it takes 720.
-		expect(await syncs()).toBeLessThan(450);
+		const alone = await syncs();
 		let going = true;
 		const calls = others.map(async (other) => { while (going) await other.call('turns/ping'); });
-		expect(await syncs()).toBeGreaterThan(550);
+		const shared = await syncs();
 		going = false;
 		await Promise.all(calls);
+		expect(shared).toBeGreaterThan(550);
+		// Compared with each other, because a busy machine makes both slower.
+		expect(alone).toBeLessThan(0.75 * shared);
 	});
 });

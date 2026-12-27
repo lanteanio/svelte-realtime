@@ -53,10 +53,11 @@ const MAX_TURNS = 16;
 const EDIT_OVERHEAD_BYTES = 256;
 
 /**
- * @typedef {{ mount: object, mountId: unknown, bytes: Uint8Array | number[], limit: number,
+ * @typedef {{ mount: object, mountId: unknown, bytes: Uint8Array | number[], limit: number, size?: number,
  *   apply: (bytes: Uint8Array | number[], alone: boolean) => boolean, settle: (error: unknown) => void }} WaitingEdit
  *   `mount` and `mountId` tell which edits belong together and `limit` how large an update may be. `apply` answers false
- *   for a refusal unless the edit is alone. It throws the refusal of an edit that is, and counts its work.
+ *   for a refusal unless the edit is alone. It throws the refusal of an edit that is, and counts its work. `size` is what
+ *   the line counted for the edit, which stays the same when its bytes are replaced.
  * @typedef {{ start: (end: () => void) => void }} WaitingTurn
  * @typedef {{ work: Array<WaitingEdit | WaitingTurn>, bytes: number, turns: number, failing: number, turn: any }} Waiting `failing`: so many of
  *   the first edits were refused together. `turn` is the timer of work that has its turn and has not ended it.
@@ -178,6 +179,7 @@ export function queueDocWork(owner, edit) {
 	// A first small edit is always taken, so that others cannot fill the line and lock everybody out.
 	if ((queued > 0 || size > MERGE_BYTES) && waitingBytes + size > MAX_TOTAL_BYTES) return false;
 	edit.bytes = pack(edit.bytes);
+	edit.size = size;
 	wait(owner, edit).bytes += size;
 	waitingBytes += size;
 	return true;
@@ -301,14 +303,16 @@ function step(owner, own, sharing) {
 	}
 	own.failing = Math.max(0, own.failing - count);
 	work.splice(0, count);
-	for (const { bytes, settle } of edits) {
-		const size = bytes.length + EDIT_OVERHEAD_BYTES;
+	for (const { size = 0, settle } of edits) {
 		own.bytes -= size;
 		waitingBytes -= size;
 		settle(error);
 	}
 	return false;
 }
+
+/** Test seam: the bytes counted for all that waits. */
+export const _waitingDocBytes = () => waitingBytes;
 
 /** Test seam. */
 export function _resetDocTurns() {

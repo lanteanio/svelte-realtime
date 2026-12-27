@@ -724,17 +724,19 @@ export function _drainCrdtOnClose(ws, code) {
 	docs.clear();
 	for (const held of entries) {
 		const { rec, name, generation } = held;
+		const loseAccess = () => { rec.accessByWs.get(ws)?.delete(name); };
 		const release = () => {
-			const acc = rec.accessByWs.get(ws);
-			if (acc) acc.delete(name);
+			loseAccess();
 			_dropSlot(held);
 			if (rec.generations.get(name) === generation) {
 				releaseGeneration(rec, name, generation);
 				rec.authority.release(name);
 			}
 		};
-		const deciding = ACCESS_CLOSE_CODES.has(code) ? [] :
-			[...held.mounts].map((mountId) => _docEditsDecided({ ws, platform: rec.platform }, rec, name, held, mountId)).filter(Boolean);
+		const ended = ACCESS_CLOSE_CODES.has(code);
+		// Not only at the turn: a guard could still answer until then.
+		if (ended) loseAccess();
+		const deciding = ended ? [] : [...held.mounts].map((mountId) => _docEditsDecided({ ws, platform: rec.platform }, rec, name, held, mountId)).filter(Boolean);
 		if (deciding.length === 0 && !docWorkWaits(ws)) release();
 		else void (async () => {
 			await Promise.allSettled(deciding);
@@ -980,10 +982,17 @@ export async function _saveDocsOnShutdown(signal) {
 	_docsEnded = false;
 	const deadline = monotonicNow() + SHUTDOWN_SAVE_MS;
 	const left = () => signal?.aborted ? 0 : Math.max(0, deadline - monotonicNow());
-	while (_hasQueuedEdits() && left() > 0) await _pause(Math.min(10, left()));
+	/** @param {number} rest */
+	const decided = async (rest) => { while (_hasQueuedEdits() && left() > rest) await _pause(Math.min(10, left() - rest)); };
+	// One edit that is not decided must not take the time to save everything else.
+	await decided(SHUTDOWN_SAVE_MS / 2);
 	for (;;) {
 		const { waiting, unsaved } = await _saveDocs(left());
-		if (waiting + unsaved === 0) return;
+		if (waiting + unsaved === 0) {
+			if (!_hasQueuedEdits() || left() === 0) return;
+			await decided(0);
+			continue;
+		}
 		// A lease is free again after one write, with older coordinators after a few seconds.
 		const wait = unsaved ? 1000 : 200;
 		if (left() <= wait) {

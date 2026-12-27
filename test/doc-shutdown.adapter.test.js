@@ -10,6 +10,7 @@ import {
 	__register, _prepareHmr, _resetCrdt, configureForget, listForgetJobs, live, onShutdown, realtime, resumeForgetJobs,
 	setOperationalEventSink, startForgetCluster
 } from '../src/server.js';
+import { _saveDocsOnShutdown } from '../src/server/crdt.js';
 import { _resetLifecycle } from '../src/server/lifecycle.js';
 import { _setForgetClusterActive } from '../src/server/aggregate-generation.js';
 import { mockWs } from './helpers/mock-ws.js';
@@ -182,6 +183,35 @@ describe('a stopping server', () => {
 		expect(more).toEqual([]);
 		expect(report).toMatchObject({ severity: 'error', attributes: { documents: 1 } });
 		expect(JSON.stringify(report)).not.toContain('page');
+	});
+
+	it('saves its documents although an edit elsewhere is never decided', async () => {
+		const held = storage(), committing = Promise.withResolvers(), answered = Promise.withResolvers();
+		const stuck = live.doc({ topic: 'stuck', guard: () => true, admissionStore: { load: async () => null, commit: () => { committing.resolve(); return answered.promise; } } });
+		__register('page/stuck/__doc/sync', stuck.__docSync, 'page');
+		__register('page/stuck/__doc/update', stuck.__docUpdate, 'page');
+		await typed({ persist: held.persist });
+		const socket = sockets[0];
+		socket.send(JSON.stringify({ rpc: 'page/stuck/__doc/sync', id: 'open', args: [[], 1] }));
+		await sleep(50);
+		socket.send(JSON.stringify({ rpc: 'page/stuck/__doc/update', id: 'edit', args: [typing('never'), 1] }));
+		await committing.promise;
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+		const clock = performance.now() - Date.now();
+		vi.spyOn(performance, 'now').mockImplementation(() => clock + Date.now());
+		try {
+			let done = false;
+			const saved = _saveDocsOnShutdown().then(() => { done = true; });
+			await vi.advanceTimersByTimeAsync(6000);
+			expect(text(held.bytes)).toBe('last words');
+			// The edit has the rest of the time.
+			expect(done).toBe(false);
+			await vi.advanceTimersByTimeAsync(4100);
+			await saved;
+		} finally {
+			vi.useRealTimers();
+			answered.resolve(true);
+		}
 	});
 
 	it('does not wait past the signal of the adapter', async () => {
