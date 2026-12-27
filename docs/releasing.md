@@ -69,6 +69,11 @@ the CLI tests, then create a fresh `--template demo` app and complete its native
 preflight and production build. A branch or movable tag cannot replace the commit ID, and
 fetch failure must never fall back to the remote default branch.
 
+Run `npm run test:kit-scaffold -- --template demo --demo-redis-url <url>`
+against a disposable Redis instance. The check confirms the shared reset
+and waits for both tabs to receive zero followed by one from that reset.
+It runs with an empty development cache, after a restart and in production.
+
 ## Trusted publication workflow
 
 The tag-only `.github/workflows/release.yml` publishes an annotated

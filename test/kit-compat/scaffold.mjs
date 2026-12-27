@@ -8,6 +8,7 @@ import { basename, dirname, resolve, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
 import { resolveNpmCli } from '../../scripts/npm-cli.js';
+import { sawCounterRestart } from './counter.mjs';
 import { installedCut } from '../../scripts/realtime-siblings.js';
 import { inventoryMarkdown } from '../../scripts/check-doc-code.js';
 import { counterFiles } from './counter-files.mjs';
@@ -159,19 +160,30 @@ async function counterSmoke(pages, demo, frames) {
 	if (demo) {
 		for (const page of pages) await page.locator('[data-testid="counter"][data-hydrated="true"]').waitFor();
 		const before = frames.length;
-		pages[0].once('dialog', dialog => dialog.accept());
+		// Older templates use window.confirm. The current demo opens a dialog in the page.
+		let native = false;
+		const confirm = dialog => { native = true; return dialog.accept(); };
+		pages[0].once('dialog', confirm);
 		await pages[0].getByTestId('reset-button').click();
+		pages[0].off('dialog', confirm);
+		if (!native) {
+			const dialog = pages[0].getByRole('dialog');
+			await dialog.getByTestId('reset-confirm').click();
+			await dialog.waitFor({ state: 'hidden' });
+		}
 		const reset = await waitFor(function resetRequest() {
 			return frames.slice(before)
 				.filter(frame => frame.page === 0 && frame.direction === 'sent')
 				.flatMap(frame => unpack(frame.payload))
 				.find(message => message?.rpc?.endsWith('/reset'));
 		});
-		await waitFor(function resetConfirmation() {
+		const reply = await waitFor(function resetConfirmation() {
 			return frames.slice(before)
-				.find(frame => frame.page === 0 && frame.direction === 'received' && unpack(frame.payload)
-					.some(message => message?.topic === '__rpc' && String(message.event) === String(reset.id) && message.data?.ok));
+				.filter(frame => frame.page === 0 && frame.direction === 'received')
+				.flatMap(frame => unpack(frame.payload))
+				.find(message => message?.topic === '__rpc' && String(message.event) === String(reset.id));
 		});
+		assert.equal(reply.data?.ok, true, 'Counter reset failed');
 		for (const [index, page] of pages.entries()) {
 			await waitFor(function counterTicks() {
 				const ticks = frames.slice(before)
@@ -179,8 +191,7 @@ async function counterSmoke(pages, demo, frames) {
 					.flatMap(frame => unpack(frame.payload))
 					.filter(message => message?.topic === 'demos:counter:tick' && message.event === 'set')
 					.map(message => message.data);
-				const resetAt = ticks.indexOf(0);
-				return resetAt !== -1 && ticks.includes(1, resetAt + 1);
+				return sawCounterRestart(reply.data.data, ticks);
 			});
 			await page.locator('[data-testid="ledger-row"][data-value="1"]').first().waitFor();
 		}

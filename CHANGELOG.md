@@ -392,6 +392,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - A [derived stream](docs/derived-streams.md#private-fields-and-pages) with `merge: 'latest'` replaces its list when the function returns an array. It used to append the whole array as one entry after each recomputation.
 - The external link check spaces requests to each site and fails if HTTP 429 leaves a link unchecked.
 - The Kit 2 compatibility check now loads `devalue` before opening the first page and keeps import errors from both tabs.
+- The demo template check confirms the reset in the page and matches counter ticks in both tabs to the same reset.
 - When the server changes an edit of a shared document as it accepts it, the page that made the edit gets the changed form too. It kept a state that nobody else had.
 - When pages join a [`live.smooth()` room](docs/smoothed-entities.md#prediction-and-delivery) together, a person whose first update arrives with the roster now appears even if they stand still. This also covers a join or departure while the roster travels from one server to another.
 - In staggered `live.smooth()` cells with `interest.sleepKey`, a viewer joining between broadcasts no longer receives the previous position over a newer snapshot.
