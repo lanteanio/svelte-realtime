@@ -1045,13 +1045,11 @@ function _publishBatchEntries(messages, options, publishOne) {
  * @param {boolean} completed
  */
 function _observeBusBatch(attempts, total, completed) {
-	const later = attempts.filter(({ sent }) => sent !== null && typeof sent === 'object' && typeof sent.then === 'function');
-	if (later.length === 0) return;
-	Promise.allSettled(later.map(({ sent }) => sent)).then((results) => {
+	Promise.allSettled(attempts.map(({ sent }) => sent)).then((results) => {
 		let failed = 0, firstError, topic;
 		for (let i = 0; i < results.length; i++) {
 			if (results[i].status !== 'rejected') continue;
-			if (failed++ === 0) { firstError = /** @type {PromiseRejectedResult} */ (results[i]).reason; topic = later[i].topic; }
+			if (failed++ === 0) { firstError = /** @type {PromiseRejectedResult} */ (results[i]).reason; topic = attempts[i].topic; }
 		}
 		if (failed > 0) _reportDeferredPublish('batch', topic, firstError, failed, completed && failed < total);
 	});
@@ -1059,11 +1057,22 @@ function _observeBusBatch(attempts, total, completed) {
 
 /** @param {any} result @param {any[]} messages */
 function _observeBusBatchReturn(result, messages) {
-	const perEntry = Array.isArray(result);
-	const attempts = perEntry
-		? result.map((sent, index) => ({ topic: messages?.[index]?.topic, sent }))
-		: [{ topic: messages?.[0]?.topic, sent: result }];
-	_observeBusBatch(attempts, perEntry ? messages?.length ?? 0 : 1, perEntry);
+	if (Array.isArray(result)) {
+		/** @type {{ topic: unknown, sent: any }[] | null} */
+		let later = null;
+		for (let i = 0; i < result.length; i++) {
+			const sent = result[i];
+			if (sent !== null && typeof sent === 'object' && typeof sent.then === 'function') {
+				(later ??= []).push({ topic: messages?.[i]?.topic, sent });
+			}
+		}
+		if (later !== null) _observeBusBatch(later, messages?.length ?? result.length, true);
+	} else if (result !== null && typeof result === 'object' && typeof result.then === 'function') {
+		Promise.resolve(result).then(
+			value => { if (Array.isArray(value)) _observeBusBatchReturn(value, messages); },
+			error => _reportDeferredPublish('batch', messages?.[0]?.topic, error, 1, false)
+		);
+	}
 	return result;
 }
 
@@ -1815,18 +1824,20 @@ function _wrapPlatformPublish(platform) {
 			if (_busBatch) return _observeBusBatchReturn(_busBatch(messages, options), messages);
 			const publish = _busPublish;
 			if (publish && Array.isArray(messages)) {
-				/** @type {{ topic: string, sent: any }[]} */
-				const attempts = [];
+				/** @type {{ topic: string, sent: any }[] | null} */
+				let attempts = null;
 				let completed = false;
 				try {
 					const results = _publishBatchEntries(messages, options, (topic, event, data, opts) => {
 						const sent = publish(topic, event, data, opts);
-						attempts.push({ topic, sent });
+						if (sent !== null && typeof sent === 'object' && typeof sent.then === 'function') {
+							(attempts ??= []).push({ topic, sent });
+						}
 						return sent;
 					});
 					completed = true;
 					return results;
-				} finally { _observeBusBatch(attempts, messages.length, completed); }
+				} finally { if (attempts !== null) _observeBusBatch(attempts, messages.length, completed); }
 			}
 			return derivedBatchLocal(messages, options);
 		}, true);

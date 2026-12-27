@@ -249,6 +249,28 @@ describe('a bus with publish alone that cannot relay', () => {
     expect(failures()).toEqual([[1, false]]);
   });
 
+  it.each([
+    ['batch', 'batch/ctx-list'],
+    ['publishBatched', 'batch/list']
+  ])('observes nested publish promises returned by an async bus %s', async (method, path) => {
+    let reject = true;
+    setBus({ wrap: platform => ({
+      publish: (...args) => platform.publish(...args),
+      async [method](messages, opts) {
+        platform[method](messages, opts);
+        return messages.map(({ data }) => reject && data === 2
+          ? Promise.reject(new Error('nested relay offline')) : Promise.resolve(true));
+      }
+    }) });
+    expect(await call(path, [1, 2, 3])).toMatchObject({ ok: true, received: [1, 2, 3] });
+    await wait(() => failures().length === 1);
+    expect(failures()).toEqual([[1, true]]);
+    expect(lost).toEqual([]);
+    reject = false;
+    expect(await call(path, [4])).toMatchObject({ ok: true, received: [1, 2, 3, 4] });
+    expect(failures()).toEqual([[1, true]]);
+  });
+
   it('keeps one bus for a list when an onCommit callback changes the bus', async () => {
     const first = [], second = [];
     const bus = log => ({ wrap: platform => ({ publish(topic, event, data, opts) {
