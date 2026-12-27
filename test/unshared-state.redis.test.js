@@ -56,15 +56,22 @@ it.skipIf(!process.env.REDIS_URL)('warns ten seconds later when a connection reg
 });
 
 it.skipIf(!process.env.REDIS_URL)('does not warn about right hooks when the first visitor pushes at once', async () => {
-	const workers = await startWorkers({ ioWorkers: 2, totalWorkers: 2 }, { threads: 4, redis: process.env.REDIS_URL });
-	await Promise.all(workers.map((worker, i) => worker.call('user' + i, 'ask/push', [nobody])));
+	const workers = await startWorkers({ ioWorkers: 2, totalWorkers: 2 }, {
+		threads: 4, redis: process.env.REDIS_URL, registryHooks: 'gated'
+	});
+	// Even workers finish registering after the first push, odd ones before.
+	await Promise.all(workers.map(async (worker, i) => {
+		const user = 'user' + i;
+		if (i % 2) expect(await worker.register(user)).toBe(1);
+		expect(await worker.call(user, 'ask/push', [nobody])).toMatchObject({ ok: true, data: 'REGISTRY_TARGET_OFFLINE' });
+		if (!(i % 2)) expect(await worker.register(user)).toBe(1);
+	}));
 	// The registry has everybody once another worker reaches them.
 	await expect.poll(async () => (await workers[0].call('user0', 'ask/push', [{ userId: 'user3' }])).data, { timeout: 5000 }).toBe('delivered');
 	await expect.poll(async () => (await workers[3].call('user3', 'ask/push', [{ userId: 'user0' }])).data, { timeout: 5000 }).toBe('delivered');
-	const looked = (await Promise.all([workers[0], workers[3]].map((worker) => worker.later()))).flat();
-	expect(looked.length).toBeGreaterThan(0);
-	for (const worker of [workers[0], workers[3]]) expect(await reasons(worker)).toEqual([]);
-});
+	expect(await Promise.all(workers.map(worker => worker.later()))).toEqual([[true], [], [true], []]);
+	for (const worker of workers) expect(await reasons(worker)).toEqual([]);
+}, 20_000);
 
 it.skipIf(!process.env.REDIS_URL)('ends the second look with the server and never starts it on a single worker', async () => {
 	const [stopped] = await startWorkers({ ioWorkers: 2, totalWorkers: 2 }, { threads: 1, redis: process.env.REDIS_URL, registryHooks: false });

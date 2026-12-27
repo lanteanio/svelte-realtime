@@ -260,7 +260,7 @@ export async function close(ws, ctx) {
 }
 ```
 
-Other instances reach only connections passed to `registry.hooks.open`. If the registry knows no user of a worker for ten seconds although some are connected there, the worker logs [`deployment.workers.unshared`](errors.md#diagnostic-deployment.workers.unshared) with the reason `push-hooks`. An app whose `identify` leaves out guests on purpose can ignore it, because a worker that has only guests at the moment looks the same. Keep Realtime's own `open` and `close` as well: without them, `live.revoke` closes nothing, and closed tabs stay in rooms.
+Other instances reach only connections passed to `registry.hooks.open`. On a push or notification to an offline user or session, a worker with connected users and an empty registry checks again ten seconds later. If the registry is still empty and users are still connected, the worker logs [`deployment.workers.unshared`](errors.md#diagnostic-deployment.workers.unshared) with the reason `push-hooks`. An app whose `identify` leaves out guests on purpose can ignore it, because a worker that has only guests at the moment looks the same. Keep Realtime's own `open` and `close` as well: without them, `live.revoke` closes nothing, and closed tabs stay in rooms.
 
 `live.push` looks up user and session targets in this order.
 
