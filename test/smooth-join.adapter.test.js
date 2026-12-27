@@ -20,7 +20,11 @@ it('keeps a still peer whose announcement arrives with the sync reply', async ()
 	const initial = { x: 0, y: 0 };
 	const apply = (s, cmd) => ({ ...s, x: s.x + cmd.dx });
 	const shape = live.smooth({ topic: 'arena', initial, apply, tickMs: 20 });
-	const parallel = live.smooth({ topic: 'other', initial, apply, tickMs: 20, encodeBinary: () => Uint8Array.of(17) });
+	const binary = typeof runtime.ACK_SUB_BINARY === 'number';
+	const parallel = live.smooth({
+		topic: 'other', initial, apply, tickMs: 20,
+		encodeBinary: binary ? () => Uint8Array.of(17) : undefined
+	});
 	__register('board/other/__smooth/sync', parallel.__smoothSync, 'board');
 	_setSmoothRuntime(runtime);
 	__register('board/shape/__smooth/sync', shape.__smoothSync, 'board');
@@ -68,7 +72,9 @@ it('keeps a still peer whose announcement arrives with the sync reply', async ()
 			return createSmoothView(adapter, network, { _sync: __rpc('board/' + room + '/__smooth/sync') },
 				{ room: [] }, status, __events, {
 					mode: 'pull', initial, apply,
-					decodeBinary([x]) { decoded.push([room, x]); return { x, y: 0 }; },
+					...(binary && {
+						decodeBinary([x]) { decoded.push([room, x]); return { x, y: 0 }; }
+					}),
 					wire: { state: {
 						pack: value => value,
 						unpack(value) {
@@ -112,13 +118,10 @@ it('keeps a still peer whose announcement arrives with the sync reply', async ()
 		const frame = view.sample((key, x, _y, state) => seen.set(key, state));
 		expect(frame.local.x).toBe(0);
 		expect.soft(unpacked.filter(x => x === 7)).toHaveLength(1);
-		// Only adapters with application bytes invoke the room's decoder.
-		if (typeof runtime.ACK_SUB_BINARY === 'number') {
-			expect.soft(decoded).toEqual([['other', 17]]);
-			const peers = new Map();
-			other.sample((key, x, _y, state) => peers.set(key, state));
-			expect.soft(peers.get('newcomer')).toEqual({ x: 17, y: 0 });
-		}
+		const peers = new Map();
+		other.sample((key, x, _y, state) => peers.set(key, state));
+		expect.soft(decoded).toEqual(binary ? [['other', 17]] : []);
+		expect.soft(peers.get('newcomer')).toEqual({ x: binary ? 17 : 0, y: 0 });
 		expect([...seen.keys()].sort()).toEqual(['bob', 'cat', 'group']);
 		expect(seen.get('bob')).toEqual({ x: 7, y: 0, bytes: [1, 2] });
 	} finally {
