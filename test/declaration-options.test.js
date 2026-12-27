@@ -100,8 +100,12 @@ describe.each(Object.keys(declare))('%s', (kind) => {
 		expect(unknown()).toEqual([]);
 	});
 
-	it('names another unknown option once and goes on', () => {
+	it('names an unrelated unknown option or refuses it for a guard', () => {
 		const name = 'unheardOf' + Object.keys(declare).indexOf(kind);
+		if (kind === 'guard') {
+			expect(() => declare[kind]({ [name]: 1 })).toThrow(`guard(): unknown option "${name}"; check other conditions with a function`);
+			return;
+		}
 		declare[kind]({ [name]: 1 });
 		declare[kind]({ [name]: 2 });
 		expect(unknown()).toEqual([`[svelte-realtime] ${label}(): unknown option "${name}" is ignored.`]);
@@ -176,6 +180,20 @@ it('guard() accepts an empty object and a boolean beside a function', () => {
 	for (const options of [{}, { authenticated: false }, { authenticated: undefined }]) expect(typeof guard(options, () => {})).toBe('function');
 });
 
+it('guard() refuses an unknown condition in production', async () => {
+	const mode = process.env.NODE_ENV;
+	process.env.NODE_ENV = 'production';
+	vi.resetModules();
+	try {
+		const { guard: productionGuard } = await import('../src/server.js');
+		expect(() => productionGuard({ authenticated: true, role: 'admin' })).toThrow('guard(): unknown option "role"; check other conditions with a function');
+		expect(typeof productionGuard({ authenticated: true }, (ctx) => ctx.user.role === 'admin')).toBe('function');
+	} finally {
+		process.env.NODE_ENV = mode;
+		vi.resetModules();
+	}
+});
+
 it('keeps quiet about harmless names in production and still refuses protective ones', async () => {
 	const mode = process.env.NODE_ENV;
 	process.env.NODE_ENV = 'production';
@@ -228,6 +246,11 @@ describe('vite build', () => {
 		rmSync(join(root, 'src/live/orders.js'));
 		await expect(buildWith("import { live as rt } from 'svelte-realtime/server';\nexport const a: unknown = rt.channel('a', { guard: (ctx: any) => false });\n", 'typed.ts'))
 			.rejects.toThrow('live.channel(): unknown option "guard"');
+	});
+
+	it('stops the build when a guard uses an unknown condition', async () => {
+		await expect(buildWith(header + "export const _guard = guard({ authenticated: true, role: 'admin' });\nexport const a = live(() => 1);\n"))
+			.rejects.toThrow('guard(): unknown option "role"; check other conditions with a function');
 	});
 
 	it.each([

@@ -16,8 +16,7 @@ function declarationName(callee, imported) {
 }
 
 /**
- * Stop a build at a declaration whose options contain a protective name it
- * would ignore, where the module itself would throw when it is loaded. Only
+ * Stop a build at a declaration whose options would throw when called. Only
  * option objects written into the call are read, and only outside functions.
  * @param {string} source
  * @param {string} filename

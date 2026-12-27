@@ -24,9 +24,9 @@ export function _limitOption(option, value, form, whole = false) {
 }
 
 /**
- * Refuse a declaration with a protective option it would ignore. Any other
- * unknown option is named once in development. An option set to undefined
- * counts as absent, so shared option objects can be spread.
+ * Refuse a declaration with a protective option it would ignore, or a guard
+ * with any unknown option. Other unknown options are named once in development.
+ * An option set to undefined counts as absent, so shared option objects can be spread.
  * @param {string} kind A declaration name such as `live.stream`.
  * @param {any} options
  */
