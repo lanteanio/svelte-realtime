@@ -39,7 +39,7 @@ describe.skipIf(!process.env.REDIS_URL || !notes)('a cron job across a change of
 	});
 	afterEach(async () => {
 		await Promise.all(servers.map(stop));
-		await redis.redis.del(...['runs', 'leader', 'leader:handover', 'leader:cron:jobs/mail'].map(key => prefix + key));
+		await redis.redis.del(...['runs', 'leader', 'leader:cron:jobs/mail'].map(key => prefix + key));
 		await redis.quit();
 	});
 

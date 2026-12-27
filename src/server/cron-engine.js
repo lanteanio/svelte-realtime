@@ -701,7 +701,9 @@ export async function _tickCron(_at, epoch, late = false) {
 				// bugs by construction.
 				const cronPub = state.cronPlatform;
 				// A server that stopped a moment ago may have run this slot.
-				if (scheduled && slots && !(await slots.claim(path, slot * (isSixField ? 1000 : 60000), late))) {
+				if (scheduled && slots && (!(await slots.claim(path, slot * (isSixField ? 1000 : 60000), late))
+					|| epoch !== _cronEpoch || _isHmrReloading() || cronRegistry.get(path) !== entry
+					|| leader !== state.cronLeader || !leader?.())) {
 					if (state.metricsInstruments) state.metricsInstruments.cronCount.inc({ path, status: 'skipped' });
 					_bgCount('cron', 'skipped');
 					return;

@@ -184,6 +184,19 @@ describe('cron wall-clock boundaries', () => {
 		}
 		async function lead(self) { self.leads = true; self.slots.onLead(); await flush(); }
 
+		it.each(['lost', 'replaced', 'stopped'])('drops a pending job when the leader is %s', async how => {
+			const old = server(true);
+			let release;
+			old.slots.claim = () => new Promise(resolve => { release = resolve; });
+			await wake();
+			if (how === 'lost') old.leads = false;
+			else if (how === 'replaced') configureCron({ leader: () => true });
+			else _stopCronScheduler();
+			release(true);
+			await flush();
+			expect(old.calls).toEqual([]);
+		});
+
 		it('does not repeat a job on a server that starts in the minute the old one ran it', async () => {
 			const old = server(true);
 			await wake();
