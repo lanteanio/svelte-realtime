@@ -1565,6 +1565,17 @@ export interface CreateMessageOptions {
 	 * adapter's plugins or the Redis extensions. Each ignores what is not its
 	 * own. Pass the value as `data` and as `msg`: together all of them read it.
 	 *
+	 * With several adapters installed, tell TypeScript which one supplies
+	 * the socket. For the uWS plugins below, put this in `src/app.d.ts`
+	 * unless your `App.Platform` already selects uWS:
+	 *
+	 * ```ts
+	 * import 'svelte-realtime/server';
+	 * declare module 'svelte-realtime/server' {
+	 *   interface Register { adapter: 'svelte-adapter-uws' }
+	 * }
+	 * ```
+	 *
 	 * Frames that don't look like a JSON object (first byte not `{`),
 	 * fail to parse, or sit at nesting depth greater than `maxJsonDepth`,
 	 * fall through to `onUnhandled` with the original raw bytes.
