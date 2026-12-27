@@ -415,3 +415,57 @@ describe('several servers', () => {
 		});
 	});
 });
+
+describe('a state without a numeric x and y', () => {
+	const cards = {
+		initial: { cards: [], y: 0 },
+		apply: (state, command) => ({ ...state, cards: [...state.cards, command.dx], x: String(command.dx) })
+	};
+	const placed = (state) => ({ x: state.cards.length, y: 0 });
+
+	it.each(paths)('is sent once, and the room rests at once (%s)', async (_name, options) => {
+		let ticks = 0;
+		const { start, move, seen, rec } = await room({
+			...options, ...cards, onTick() { ticks++; },
+			...(options.interest && { interest: { ...options.interest, position: placed } })
+		});
+		await start();
+		for (let card = 1; card <= 3; card++) {
+			ticks = 0;
+			await move(card);
+			await pass(1200);
+			expect(seen()).toHaveLength(card);
+			expect(ticks).toBe(2);
+			expect(rec().timer).toBe(null);
+		}
+	});
+
+	it('still reaches a distant viewer who hears of it less often', async () => {
+		const { start, move, rpc, seen, viewer } = await room({
+			...cards, interest: { radius: 1000, position: placed, lod: [{ within: 100, rate: 1 }, { within: 1000, rate: 10 }] }
+		});
+		await start();
+		await rpc(viewer, 'center', { x: 600, y: 0 });
+		await pass(1000);
+		for (let card = 1; card <= 13; card++) {
+			await move(card);
+			await pass(TICK);
+		}
+		await pass(1200);
+		expect(seen().at(-1)).toBe('13');
+		expect(seen().length).toBeLessThan(6);
+		expect(new Set(seen()).size).toBe(seen().length);
+	});
+
+	it('does not keep a walker in the same room from being repeated', async () => {
+		const { start, move, seen, rpc, viewer } = await room({
+			apply: (state, command) => command.set ? { cards: [command.dx] } : { ...state, x: state.x + command.dx }
+		});
+		await start();
+		await rpc(viewer, 'command', [{ id: 1, cmd: { dx: 1, set: true } }]);
+		await move(10);
+		await pass(1200);
+		expect(seen()).toEqual([10, 10]);
+		expect(seen('viewer')).toHaveLength(1);
+	});
+});

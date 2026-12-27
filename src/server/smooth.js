@@ -4815,6 +4815,7 @@ function _smoothNoteMotion(rec, updates) {
 	if (changed === updates.length) return;
 	for (let i = 0; i < updates.length; i++) {
 		const u = updates[i];
+		if (!_smoothPlaced(u.state)) continue;
 		let m = rec.motion.get(u.key);
 		if (m === undefined) {
 			// Nobody has seen it anywhere else.
@@ -4829,6 +4830,11 @@ function _smoothNoteMotion(rec, updates) {
 		m.waiting = true;
 		moving.push(m);
 	}
+}
+
+/** Viewers interpolate a state with a numeric `x` and `y`. For any other one a repeat says nothing. */
+function _smoothPlaced(state) {
+	return typeof state?.x === 'number' && typeof state.y === 'number';
 }
 
 function _smoothMoved(m, now, state) {
