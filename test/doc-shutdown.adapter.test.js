@@ -185,13 +185,18 @@ describe('a stopping server', () => {
 		expect(JSON.stringify(report)).not.toContain('page');
 	});
 
-	it('saves its documents although an edit elsewhere is never decided', async () => {
-		const held = storage(), committing = Promise.withResolvers(), answered = Promise.withResolvers();
+	it('saves its documents although an edit elsewhere is never decided, and once more what is decided meanwhile', async () => {
+		const held = storage(100), committing = Promise.withResolvers(), answered = Promise.withResolvers();
+		const asked = Promise.withResolvers(), allowed = Promise.withResolvers();
 		const stuck = live.doc({ topic: 'stuck', guard: () => true, admissionStore: { load: async () => null, commit: () => { committing.resolve(); return answered.promise; } } });
 		__register('page/stuck/__doc/sync', stuck.__docSync, 'page');
 		__register('page/stuck/__doc/update', stuck.__docUpdate, 'page');
-		await typed({ persist: held.persist });
+		let guard = () => true;
+		await typed({ persist: held.persist, guard: () => guard() });
+		guard = () => { asked.resolve(); return allowed.promise; };
 		const socket = sockets[0];
+		socket.send(JSON.stringify({ rpc: 'page/page/__doc/update', id: 'late', args: [typing('decided late'), 1] }));
+		await asked.promise;
 		socket.send(JSON.stringify({ rpc: 'page/stuck/__doc/sync', id: 'open', args: [[], 1] }));
 		await sleep(50);
 		socket.send(JSON.stringify({ rpc: 'page/stuck/__doc/update', id: 'edit', args: [typing('never'), 1] }));
@@ -204,10 +209,16 @@ describe('a stopping server', () => {
 			const saved = _saveDocsOnShutdown().then(() => { done = true; });
 			await vi.advanceTimersByTimeAsync(6000);
 			expect(text(held.bytes)).toBe('last words');
-			// The edit has the rest of the time.
+			// The edits have the rest of the time, all but the second of the last write.
 			expect(done).toBe(false);
-			await vi.advanceTimersByTimeAsync(4100);
+			allowed.resolve(true);
+			await vi.advanceTimersByTimeAsync(2500);
+			expect(done).toBe(false);
+			await vi.advanceTimersByTimeAsync(1400);
+			expect(done).toBe(true);
 			await saved;
+			expect(text(held.bytes)).toContain('last words');
+			expect(text(held.bytes)).toContain('decided late');
 		} finally {
 			vi.useRealTimers();
 			answered.resolve(true);

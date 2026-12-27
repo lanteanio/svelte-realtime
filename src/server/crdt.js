@@ -938,6 +938,8 @@ function _digest(bytes) {
 
 // How long a stopping server tries to save its documents.
 const SHUTDOWN_SAVE_MS = 10_000;
+/** What is kept of it for the last save, however many edits still wait. */
+const LAST_SAVE_MS = 1000;
 // How long the return of an erasure slot waits for storage.
 const END_WRITES_MS = 5_000;
 /** Set when a stopping server gave its erasure slot back. An erasure no longer reaches its documents. */
@@ -989,8 +991,8 @@ export async function _saveDocsOnShutdown(signal) {
 	for (;;) {
 		const { waiting, unsaved } = await _saveDocs(left());
 		if (waiting + unsaved === 0) {
-			if (!_hasQueuedEdits() || left() === 0) return;
-			await decided(0);
+			if (!_hasQueuedEdits() || left() <= LAST_SAVE_MS) return;
+			await decided(LAST_SAVE_MS);
 			continue;
 		}
 		// A lease is free again after one write, with older coordinators after a few seconds.
