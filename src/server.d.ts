@@ -5117,10 +5117,14 @@ export interface SmoothConfig {
 	 * tick's wall stamp (the same stamp acknowledgements carry). Return `true` to
 	 * request the next tick even with no entity motion - the heartbeat for
 	 * time-based logic like respawn timers (ticking is otherwise demand-armed and
-	 * stops when everything rests). A throwing hook never kills the tick. Off by
-	 * default.
+	 * stops when everything rests). Return a number to rest for that many
+	 * milliseconds: the room ticks again after them, or earlier when a command, a
+	 * join, a shot or a camera starts a tick, and asks again on every tick. Up to
+	 * `tickMs`, also 0 and less, is the next tick; `Infinity` and `NaN` name no
+	 * time, like `false`. With `platform.smooth` the owner ticks on, because its
+	 * tick renews the lease. A throwing hook never kills the tick. Off by default.
 	 */
-	onTick?: (world: SmoothWorld, t: number) => void | boolean;
+	onTick?: (world: SmoothWorld, t: number) => void | boolean | number;
 	/**
 	 * Called once when this instance discards the room record after its last
 	 * entity or local subscriber leaves. Use it to release state keyed by the

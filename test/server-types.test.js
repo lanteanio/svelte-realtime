@@ -323,6 +323,10 @@ live.smooth({
   }
 });
 live.smooth({ topic: 'positions', apply: (state) => state, initial: {}, snapshot: false });
+live.smooth({ ...config, onTick: (_world, t) => 5000 - t });
+live.smooth({ ...config, onTick: (world) => world.get('a') ? 380 : world.topic === 'b' });
+// @ts-expect-error a delay is a number of milliseconds
+live.smooth({ ...config, onTick: () => '380' });
 // @ts-expect-error snapshots are enabled with a boolean
 const invalidSnapshot: SmoothConfig = { ...config, snapshot: 'true' };
 // @ts-expect-error the cadence is numeric

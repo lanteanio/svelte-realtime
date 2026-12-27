@@ -906,6 +906,8 @@ export function _smoothRestoreForReload(entries) {
 		if (!cluster) {
 			for (const h of pendingReloadHandovers) _smoothStartHandover(rec, h.key, h.ws, false, true);
 			if (rec.pendingAcks.size) _flushSmoothAcks(rec);
+			// Its timer went with the drop. One tick asks onTick again.
+			if (rec.authority.size > 0) _armSmoothTick(rec);
 		} else if (!wasOwned) {
 			for (const key of pendingEdgeHandovers) {
 				if (!rec.registry.has(key) && _smoothHasLiveStandby(rec, key, null) && !rec.displaced?.has(key)) {
@@ -1060,6 +1062,10 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 			ticking: false,
 			overrunBursts: 0,
 			tickHealth: null,
+			// When a room that rests otherwise wants its next tick, because onTick
+			// said so or a stop has to be published. `waiting`: the timer is that one.
+			wakeAt: null,
+			waiting: false,
 			// Entities held off after a callback threw inside their drain
 			// (key -> { streak, at, commandsUntil, coastUntil, injectionsUntil, stash });
 			// null until the first failure.
@@ -1682,6 +1688,8 @@ const SMOOTH_MAX_TICK_DEBT_TICKS = 120;
 const SMOOTH_TICKS_PER_CALLBACK = 8;
 /** Minimum duration of an achieved-rate sample. */
 const SMOOTH_RATE_SAMPLE_MS = 1000;
+/** The longest delay a timer takes, about 24.8 days. */
+const SMOOTH_MAX_TIMER_MS = 2147483647;
 const SMOOTH_METRIC_LABELS = Object.freeze({});
 const BORROW_DRAIN = Object.freeze({ reuse: true });
 
@@ -1722,6 +1730,15 @@ function _observeSmoothDrop(rec, count, backoff = false) {
 	}
 }
 
+/** Start a new sample of the achieved rate. `start` null: one tick before the next one. */
+function _resetSmoothRate(rec, start) {
+	const health = rec.tickHealth;
+	if (health === null) return;
+	health.windowStart = start;
+	health.windowTicks = 0;
+	health.achievedHz = null;
+}
+
 function _scheduleSmoothTick(rec) {
 	rec.cullSoon = false;
 	rec.timer = setTimer(rec.onTimer, Math.max(0, Math.round(rec.tickDue - monotonicNow())));
@@ -1735,16 +1752,48 @@ function _armSmoothTick(rec, due) {
 		if (!rec.rearm) { rec.rearm = true; rec.tickDue += rec.tickMs; }
 		return;
 	}
-	if (rec.timer !== null) return;
+	if (rec.timer !== null && !rec.waiting) return;
 	const now = monotonicNow();
-	rec.overrunBursts = 0;
-	if (rec.tickHealth !== null) {
-		rec.tickHealth.windowStart = now;
-		rec.tickHealth.windowTicks = 0;
-		rec.tickHealth.achievedHz = null;
+	if (rec.timer !== null) {
+		// The room rests until a deadline. Keep it when it is the earlier one.
+		if (rec.tickDue <= now + rec.tickMs) return;
+		clearTimer(rec.timer);
 	}
+	rec.waiting = false;
+	rec.overrunBursts = 0;
+	_resetSmoothRate(rec, now);
 	rec.tickDue = due ?? now + rec.tickMs;
 	_scheduleSmoothTick(rec);
+}
+
+/**
+ * Nothing to do before `rec.wakeAt`: the room rests until then. The time in
+ * between is no debt, and the tick at its end counts like the first one of a
+ * room that wakes up.
+ */
+function _waitSmoothTick(rec) {
+	rec.overrunBursts = 0;
+	_resetSmoothRate(rec, null);
+	rec.tickDue = rec.wakeAt;
+	rec.wakeAt = null;
+	rec.waiting = true;
+	_setSmoothWait(rec);
+}
+
+function _setSmoothWait(rec) {
+	rec.timer = setTimer(_endSmoothWait, Math.min(Math.ceil(rec.tickDue - monotonicNow()), SMOOTH_MAX_TIMER_MS), rec);
+	// A room at rest does not hold a stopping process either.
+	rec.timer?.unref?.();
+}
+
+/**
+ * A timer can fire up to 1 ms early. onTick would then ask for what is left,
+ * and the room would act a whole tick late.
+ */
+function _endSmoothWait(rec) {
+	if (monotonicNow() < rec.tickDue) return _setSmoothWait(rec);
+	rec.waiting = false;
+	rec.onTimer();
 }
 
 /** The relayed changes of one tick arrive within a few milliseconds. */
@@ -1829,7 +1878,10 @@ function _runSmoothTicks(rec) {
 			if ((rec.ackDue || !rec.rearm) && _smoothTopics.get(rec.name) === rec) _flushSmoothAcks(rec);
 		} finally {
 			rec.ticking = false;
-			if (rec.rearm && _smoothTopics.get(rec.name) === rec) _scheduleSmoothTick(rec);
+			if (_smoothTopics.get(rec.name) === rec) {
+				if (rec.rearm) _scheduleSmoothTick(rec);
+				else if (rec.wakeAt !== null) _waitSmoothTick(rec);
+			}
 		}
 	}
 }
@@ -4000,11 +4052,7 @@ function _smoothDemote(rec) {
 	rec.ackTicks = 0;
 	rec.ackDue = false;
 	rec.pendingJoins.clear();
-	if (rec.tickHealth !== null) {
-		rec.tickHealth.windowStart = null;
-		rec.tickHealth.windowTicks = 0;
-		rec.tickHealth.achievedHz = null;
-	}
+	_resetSmoothRate(rec, null);
 	_smoothClearSnapshotState(rec);
 	if (_smoothCanForget(rec) && _smoothTopics.get(rec.name) === rec) _smoothForget(rec);
 }
@@ -4768,6 +4816,7 @@ function _smoothNoteMotion(rec, updates) {
 	if (changed === updates.length) return;
 	for (let i = 0; i < updates.length; i++) {
 		const u = updates[i];
+		if (!_smoothPlaced(u.state)) continue;
 		let m = rec.motion.get(u.key);
 		if (m === undefined) {
 			// Nobody has seen it anywhere else.
@@ -4784,6 +4833,11 @@ function _smoothNoteMotion(rec, updates) {
 	}
 }
 
+/** Viewers interpolate a state with a numeric `x` and `y`. For any other one a repeat says nothing. */
+function _smoothPlaced(state) {
+	return typeof state?.x === 'number' && typeof state.y === 'number';
+}
+
 function _smoothMoved(m, now, state) {
 	const gap = now - m.at;
 	const paused = gap > SMOOTH_PAUSE_MAX_MS;
@@ -4791,6 +4845,11 @@ function _smoothMoved(m, now, state) {
 	m.gap = paused ? 0 : gap;
 	m.at = now;
 	m.state = state;
+}
+
+/** When the last state of an entity goes out once more if it does not move on. */
+function _smoothRestDue(m, tickMs) {
+	return m.at + Math.max(2 * tickMs, m.pause + tickMs);
 }
 
 /**
@@ -4805,7 +4864,7 @@ function _smoothRested(rec) {
 	for (let i = 0; i < moving.length; i++) {
 		const m = moving[i];
 		// Half a tick absorbs the rounding of a fractional tickMs.
-		if (rec.tickTime - m.at < Math.max(2 * tickMs, m.pause + tickMs) - tickMs / 2) {
+		if (rec.tickTime < _smoothRestDue(m, tickMs) - tickMs / 2) {
 			moving[kept++] = m;
 			continue;
 		}
@@ -5093,10 +5152,9 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 	// stay owned). Single-instance keeps the original demand-armed behavior.
 	if (cluster) {
 		_armSmoothTick(rec);
-	} else if (!idle || (worldRun !== null && worldRun.rearm) || rec.moving.length > 0 || rec.interest?.owed) {
+	} else if (!idle || (worldRun !== null && worldRun.rearm) || rec.interest?.owed) {
 		// World mutation, a pending world injection, or the hook returning true
-		// (its explicit heartbeat) sustains the tick like drained motion does,
-		// and so does an entity whose stop has not been published yet.
+		// (its explicit heartbeat) sustains the tick like drained motion does.
 		_armSmoothTick(rec);
 	} else if (rec.lagComp !== null && t - rec.lagCompLastActive < rec.cfg.hitTest.maxRewindMs) {
 		// hitTest grace: keep recording the still board for one rewind window after
@@ -5105,6 +5163,12 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 		// the ring's newest record is the still position and a later shot clamps to
 		// it (a still world's current state IS what the shooter saw).
 		_armSmoothTick(rec);
+	} else {
+		let wakeAt = worldRun !== null && worldRun.wakeAt !== null ? worldRun.wakeAt : Infinity;
+		// An entity whose stop has not been published yet is due at a known time.
+		for (const m of rec.moving) wakeAt = Math.min(wakeAt, _smoothRestDue(m, rec.tickMs));
+		if (wakeAt <= rec.tickDue + rec.tickMs) _armSmoothTick(rec);
+		else rec.wakeAt = wakeAt < Infinity ? wakeAt : null;
 	}
 }
 
@@ -6688,10 +6752,12 @@ function _smoothWorld(rec) {
 	return {
 		/**
 		 * Bind the view to this tick's drain result and run the hook. Returns
-		 * `{ dirty, rearm }`: `dirty` = state actually changed this tick (counts
+		 * `{ dirty, rearm, wakeAt }`: `dirty` = state actually changed this tick (counts
 		 * as live motion for the hitTest grace window); `rearm` = the next tick
 		 * must fire (a mutation, a pending injection, or the hook returning true -
-		 * the explicit heartbeat for time-based logic like respawn timers).
+		 * the explicit heartbeat for time-based logic like respawn timers);
+		 * `wakeAt` = the monotonic time of the next tick when the hook returned a
+		 * delay, null without one.
 		 */
 		run(tickUpdates, tickAcks, t) {
 			updates = tickUpdates;
@@ -6699,12 +6765,18 @@ function _smoothWorld(rec) {
 			dirty = false;
 			armed = false;
 			let more = false;
+			let wakeAt = null;
 			try {
 				const answer = rec.cfg.onTick(world, t);
-				more = answer === true;
-				if (!more && typeof answer?.then === 'function') Promise.resolve(answer).catch(failed);
+				if (answer === true) more = true;
+				else if (typeof answer === 'number') {
+					// A moment that has passed is due on the next tick. Infinity and
+					// NaN name none: the room rests.
+					if (answer <= rec.tickMs) more = true;
+					else if (answer < Infinity) wakeAt = monotonicNow() + answer;
+				} else if (typeof answer?.then === 'function') Promise.resolve(answer).catch(failed);
 			} catch (err) { failed(err); }
-			const result = { dirty, rearm: dirty || armed || more };
+			const result = { dirty, rearm: dirty || armed || more, wakeAt };
 			if (removedUpdate) {
 				// Compact once so survivors keep their wire order and a rejoin
 				// of a removed key stays at the end of the tick's updates.
@@ -7196,7 +7268,7 @@ export const _smoothRegister = function smooth(config) {
 		throw new Error('[svelte-realtime] live.smooth() snapshotDebounceMs must be a positive number');
 	}
 	if (config.onTick !== undefined && typeof config.onTick !== 'function') {
-		throw new Error('[svelte-realtime] live.smooth() onTick must be a function (world, t) => void | boolean\n  See: https://svti.me/smooth');
+		throw new Error('[svelte-realtime] live.smooth() onTick must be a function (world, t) => void | boolean | number\n  See: https://svti.me/smooth');
 	}
 	if (config.onEmpty !== undefined && typeof config.onEmpty !== 'function') {
 		throw new Error('[svelte-realtime] live.smooth() onEmpty must be a function (topic) => void\n  See: https://svti.me/smooth');
