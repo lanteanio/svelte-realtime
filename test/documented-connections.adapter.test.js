@@ -92,6 +92,7 @@ it.each([
 	['Redis', "import { createCursor } from 'svelte-adapter-uws-extensions/redis/cursor';\nimport { createPresence } from 'svelte-adapter-uws-extensions/redis/presence';", 'createRedisClient()']
 ])('type-checks the plugin routing in strict TypeScript with the plugins of %s', { timeout: 30000 }, (_, imports, client) => {
 	const setup = [
+		findExample('src/server.d.ts', "adapter: 'svelte-adapter-uws'").content,
 		"import { createMessage } from 'svelte-realtime/server';", imports,
 		"import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';",
 		`const cursors = createCursor(${client});`, `const presence = createPresence(${client});`, ''

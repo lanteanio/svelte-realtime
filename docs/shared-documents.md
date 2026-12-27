@@ -135,6 +135,15 @@ A text field on `doc.text` has to do more than write its value: send only what c
   // The user typed: send only what changed.
   function edited() {
     if (composing) return;
+    // A cancelled composition has no edit to locate the caret.
+    if (field.value === known && missed.length) {
+      const range = { start: field.selectionStart, end: field.selectionEnd };
+      const { start, end } = missed.reduce(follow, range);
+      field.value = known = latest;
+      field.setSelectionRange(start, end);
+      missed = [];
+      return;
+    }
     const { content, ...own } = difference(known, field.value);
     const { start, end } = missed.reduce(follow, own);
     if (end > start || content) {
