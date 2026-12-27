@@ -30,7 +30,7 @@ onShutdown(async () => {
 
 `shutdown` resolves with `{ drained, timedOut, remaining, elapsedMs }`. Each teardown handler receives this immutable result as `ctx.drain`. Before teardown, the hook emits `shutdown.drain.completed` or `shutdown.drain.timed-out`.
 
-The count covers RPC, SSR, upload, cron, alarm and erasure handlers, and live modules that [events are waiting for](effects.md#effects). It also covers the calls described below. A timeout neither cancels work nor confirms its effects.
+The count covers RPC, SSR, upload, cron, alarm and erasure handlers, and live modules that [events are waiting for](effects.md#effects). It also covers answers that [wait for a slow connection](batching.md#receiving-answers) and the calls described below. A timeout neither cancels work nor confirms its effects.
 
 - Clients may receive no result. Draining does not persist requests or upload buffers.
 - Persisted cron jobs and alarms follow their retry policies. Retry erasure until confirmed.
