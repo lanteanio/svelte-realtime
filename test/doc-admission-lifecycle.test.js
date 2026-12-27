@@ -206,7 +206,9 @@ describe.each([['without a validator', {}], ['with a validator', { validate: () 
 				test.board = test.declare();
 			}
 		}],
-		['is stopped by a closed socket', {}, { meanwhile(test) { _drainCrdtOnClose(test.writer.ws); } }]
+		['is decided although the tab is closed', { late: true }, { meanwhile(test) { _drainCrdtOnClose(test.writer.ws, 1001); } }],
+		['is refused although the tab is closed', {}, { allowed: false, meanwhile(test) { _drainCrdtOnClose(test.writer.ws, 1001); } }],
+		['is stopped by a revoked connection', {}, { meanwhile(test) { _drainCrdtOnClose(test.writer.ws, 4403); } }]
 	])('%s', async (_name, left, { allowed = true, meanwhile }) => {
 		const writer = client('writer'), decision = Promise.withResolvers();
 		const test = { writer, reader: client('reader', writer.platform), answer: true, declare: () => live.doc({ topic, guard: () => test.answer, ...options }) };
@@ -348,4 +350,35 @@ it('keeps an authorized write in flight when another writable mount joins the sa
 	await write;
 	await board.__docClose(ctx, 21);
 	expect(await read(board, ctx, 22)).toEqual({ approved: true });
+});
+
+it('asks a page once to sync, until the answer that takes in what it lacks', async () => {
+	const ctx = client('writer');
+	let guard = () => true;
+	const board = live.doc({ topic, guard: () => guard() });
+	await read(board, ctx, 21);
+	const notices = () => ctx.platform.sent.filter(({ event }) => event === 'document-resync').length;
+	const fail = async key => {
+		guard = () => { throw new Error('down'); };
+		await expect(board.__docUpdate(ctx, edit(key), 21)).rejects.toThrow('down');
+	};
+	await fail('first');
+	expect(notices()).toBe(1);
+
+	// The sync waits for an edit before it. A page that waits for an answer does
+	// not ask again, so a notice now would be lost and silence all later ones.
+	const check = Promise.withResolvers();
+	guard = () => check.promise;
+	const slow = board.__docUpdate(ctx, edit('slow'), 21);
+	guard = () => true;
+	const answer = read(board, ctx, 21);
+	await nextTurn();
+	await fail('second');
+	expect(notices()).toBe(1);
+	guard = () => true;
+	check.resolve(true);
+	await Promise.all([slow, answer]);
+
+	await fail('third');
+	expect(notices()).toBe(2);
 });

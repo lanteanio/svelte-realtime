@@ -10,6 +10,7 @@ import {
 	__register, _prepareHmr, _resetCrdt, configureForget, listForgetJobs, live, onShutdown, realtime, resumeForgetJobs,
 	setOperationalEventSink, startForgetCluster
 } from '../src/server.js';
+import { _saveDocsOnShutdown } from '../src/server/crdt.js';
 import { _resetLifecycle } from '../src/server/lifecycle.js';
 import { _setForgetClusterActive } from '../src/server/aggregate-generation.js';
 import { mockWs } from './helpers/mock-ws.js';
@@ -182,6 +183,46 @@ describe('a stopping server', () => {
 		expect(more).toEqual([]);
 		expect(report).toMatchObject({ severity: 'error', attributes: { documents: 1 } });
 		expect(JSON.stringify(report)).not.toContain('page');
+	});
+
+	it('saves its documents although an edit elsewhere is never decided, and once more what is decided meanwhile', async () => {
+		const held = storage(100), committing = Promise.withResolvers(), answered = Promise.withResolvers();
+		const asked = Promise.withResolvers(), allowed = Promise.withResolvers();
+		const stuck = live.doc({ topic: 'stuck', guard: () => true, admissionStore: { load: async () => null, commit: () => { committing.resolve(); return answered.promise; } } });
+		__register('page/stuck/__doc/sync', stuck.__docSync, 'page');
+		__register('page/stuck/__doc/update', stuck.__docUpdate, 'page');
+		let guard = () => true;
+		await typed({ persist: held.persist, guard: () => guard() });
+		guard = () => { asked.resolve(); return allowed.promise; };
+		const socket = sockets[0];
+		socket.send(JSON.stringify({ rpc: 'page/page/__doc/update', id: 'late', args: [typing('decided late'), 1] }));
+		await asked.promise;
+		socket.send(JSON.stringify({ rpc: 'page/stuck/__doc/sync', id: 'open', args: [[], 1] }));
+		await sleep(50);
+		socket.send(JSON.stringify({ rpc: 'page/stuck/__doc/update', id: 'edit', args: [typing('never'), 1] }));
+		await committing.promise;
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+		const clock = performance.now() - Date.now();
+		vi.spyOn(performance, 'now').mockImplementation(() => clock + Date.now());
+		try {
+			let done = false;
+			const saved = _saveDocsOnShutdown().then(() => { done = true; });
+			await vi.advanceTimersByTimeAsync(6000);
+			expect(text(held.bytes)).toBe('last words');
+			// The edits have the rest of the time, all but the second of the last write.
+			expect(done).toBe(false);
+			allowed.resolve(true);
+			await vi.advanceTimersByTimeAsync(2500);
+			expect(done).toBe(false);
+			await vi.advanceTimersByTimeAsync(1400);
+			expect(done).toBe(true);
+			await saved;
+			expect(text(held.bytes)).toContain('last words');
+			expect(text(held.bytes)).toContain('decided late');
+		} finally {
+			vi.useRealTimers();
+			answered.resolve(true);
+		}
 	});
 
 	it('does not wait past the signal of the adapter', async () => {

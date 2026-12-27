@@ -35,7 +35,7 @@ import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, D
 /** @typedef {(topic: string, mountId: number, limits?: DocSendLimits) => void} BindDocMount */
 /** @typedef {(path: string, roomArgs: any[], bytes: number[], mountId: number, send: (...args: any[]) => void) => void} SendDocUpdate */
 /** @typedef {(length: number) => boolean} CanSendBinaryUpdate */
-/** @typedef {(sv: number[], id: number, callSync: (sv: number[] | null, id: number, part?: { token: string, part: number }, syncedAt?: number | null) => Promise<any>) => Promise<any>} SyncDoc */
+/** @typedef {(sv: number[], id: number, callSync: (sv: number[] | null, id: number, part?: { token: string, part: number } | null, syncedAt?: number | null) => Promise<any>) => Promise<any>} SyncDoc */
 const frameEncoder = new TextEncoder();
 
 /** @param {unknown} value @returns {Uint8Array} */
@@ -57,8 +57,6 @@ function _decodeDocBytes(value) {
 /** Wait before syncing again for an edit the server asked for, doubled up to the maximum while it keeps asking. */
 const RESYNC_MIN_MS = 50;
 const RESYNC_MAX_MS = 2000;
-/** The server has what it asked for when it stays quiet this long after a sync. */
-const RESYNC_QUIET_MS = 1000;
 
 /**
  * Check the same JSON envelope that the adapter sends. The header includes
@@ -155,6 +153,8 @@ class SharedDoc {
 	/** @type {any} */
 	#resyncTimer = null;
 	#resyncWaiting = false;
+	/** What the server lacked went up, and the next answer comes after it is decided. */
+	#confirming = false;
 	#resyncDelay = RESYNC_MIN_MS;
 	/** @type {((value: any) => void) | null} */
 	#unparkSync = null;
@@ -228,7 +228,7 @@ class SharedDoc {
 			let claimed = false;
 			this.#releaseParkedSync();
 			try {
-				const first = await callSync(sv, id, undefined, syncedAt);
+				const first = await callSync(sv, id, null, syncedAt);
 				if (first && typeof first === 'object') claimed = true;
 				if (stale()) return claimed ? {} : null;
 				if (!claimed) return first;
@@ -285,6 +285,13 @@ class SharedDoc {
 				if (this.#syncBlocked) {
 					this.#syncBlocked = false;
 					this.#showDegraded();
+				}
+				if (this.#ahead && !this.#resyncWaiting) {
+					if (this.#confirming) this.#stopResync();
+					else {
+						this.#confirming = true;
+						this.#resyncTimer = setTimer(() => this.channel.resync(), 0);
+					}
 				}
 				return reply;
 			} catch (error) {
@@ -358,6 +365,7 @@ class SharedDoc {
 	 */
 	#resyncSoon() {
 		this.#ahead = true;
+		this.#confirming = false;
 		this.#showDegraded();
 		if (this.#resyncWaiting) return;
 		if (this.#resyncTimer !== null) clearTimer(this.#resyncTimer);
@@ -367,7 +375,6 @@ class SharedDoc {
 		// Spread out, because one busy moment asks every editor at once.
 		this.#resyncTimer = setTimer(() => {
 			this.#resyncWaiting = false;
-			this.#resyncTimer = setTimer(() => this.#stopResync(), RESYNC_QUIET_MS);
 			this.channel.resync();
 		}, delay * (0.5 + randomFloat()));
 	}

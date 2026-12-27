@@ -201,7 +201,7 @@ describe('large shared document sync', () => {
 
 		// Part 0, part 1 and the sync for later changes, each well under 1 MiB.
 		await until(() => syncCalls.length === 3, 'the sync after the last part');
-		expect(syncCalls[2][2]).toBeUndefined();
+		expect(syncCalls[2][2]).toBeNull();
 		expect(syncCalls[1][2]).toMatchObject({ token: expect.any(String), part: 1 });
 		expect(receivedFrameBytes.length).toBeGreaterThanOrEqual(2);
 		for (const bytes of receivedFrameBytes) {
