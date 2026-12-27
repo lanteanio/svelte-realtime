@@ -7391,15 +7391,14 @@ export function close(
 // Cluster wiring + realtime() convenience factory
 // ---------------------------------------------------------------------------
 
-type DeferredClusterMethod<F extends (...args: any[]) => any> =
-	(...args: Parameters<F>) => ReturnType<F> | PromiseLike<Awaited<ReturnType<F>>>;
+type DeferredClusterMethod<F> = F extends (...args: infer A) => infer R
+	? (...args: A) => R | PromiseLike<Awaited<R>>
+	: never;
 
 type WrappedClusterPlatform<P extends Platform> = P extends Platform
 	? Omit<P, 'publish' | 'publishBatched' | 'batch'> & {
 		publish: DeferredClusterMethod<P['publish']>;
-		publishBatched?: DeferredClusterMethod<P['publishBatched']>;
-		batch?: DeferredClusterMethod<P['batch']>;
-	}
+	} & { [K in Extract<'publishBatched' | 'batch', keyof P>]?: DeferredClusterMethod<P[K]> }
 	: never;
 
 /**
