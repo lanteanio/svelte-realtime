@@ -104,6 +104,8 @@ One new name can take about 130 calls of each such helper. Realtime keeps the an
 
 ### When modules with a policy load
 
+A `piiRedact` stream exported through a factory, destructuring, an object member, a local re-export or an imported factory also loads before the first publish. A `live.stream(..., { piiRedact })` whose result is not exported stops the build with the file named, including when it sits in an unused object or array: the server bundler can discard that call and its policy. Export the stream under a name instead. Re-exported plain helpers with no policy stay lazy.
+
 The server loads every module with a stream policy when it starts, once all of your `init` in `src/hooks.ws` has ended. If such a module uses at its top what your own setup prepares, for example a database client, prepare that in `init` of `src/hooks.server`:
 
 ```js

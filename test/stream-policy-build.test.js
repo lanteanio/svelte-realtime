@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { build } from 'vite';
@@ -17,16 +17,20 @@ function project(files) {
 	roots.push(root);
 	const dir = join(root, 'src/live');
 	mkdirSync(dir, { recursive: true });
-	for (const [name, body] of Object.entries(files)) writeFileSync(join(dir, name), "import { live } from 'svelte-realtime/server';\n" + body);
+	for (const [name, body] of Object.entries(files)) {
+		const file = join(dir, name);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, "import { live } from 'svelte-realtime/server';\n" + body);
+	}
 	return { root, dir };
 }
 
 describe('which live modules a build loads at startup', () => {
 	/** @param {Record<string, string>} files */
-	const policies = files => {
-		const code = _generateRegistry(project(files).dir, 'src/live');
+	const policies = (files, development = false) => {
+		const code = _generateRegistry(project(files).dir, 'src/live', null, development);
 		expect(code).not.toContain('import * as');
-		return Object.fromEntries(Array.from(code.matchAll(/__registerStreamPolicy\(\(\) => import\("[^"]+\/(\w+)\.js"\), (\w+), "src\/live\/\w+\.js"\);/g), ([, name, required]) => [name, required === 'true']));
+		return Object.fromEntries(Array.from(code.matchAll(/__registerStreamPolicy\(\(\) => import\("[^"]+\/(\w+)\.js"\), (\w+), "src\/live\/\w+\.js"(?:, "[^"]+")?\);/g), ([, name, required]) => [name, required === 'true']));
 	};
 	const SECRET = "live.stream('a', () => [], { piiRedact: true })", REPLAY = "live.stream('b', () => [], { replay: true })", CHANNEL = "live.channel('c')";
 	it.each([
@@ -35,6 +39,75 @@ describe('which live modules a build loads at startup', () => {
 		for (const list of [declarations, declarations.toReversed()]) {
 			expect(policies({ 'both.js': list.map((text, i) => `export const s${i} = ${text};`).join('\n') })).toEqual({ both: required });
 		}
+	});
+
+	it.each([
+		['a factory export', "const make = () => live.stream('private', () => [], { piiRedact: true }); export const policy = make();"],
+		['a computed policy key', "const key = 'pii' + 'Redact'; const make = () => live.stream('private', () => [], { [key]: true }); export const policy = make();"],
+		['an import alias', "import { live as l } from 'svelte-realtime/server'; const make = () => l.stream('private', () => [], { piiRedact: true }); export const policy = make();"],
+		['a TypeScript cast', "const make = () => (live as any).stream('private', () => [], { piiRedact: true }); export const policy = make();"],
+		['a nested local alias', "const make = () => { const rt = live; return rt.stream('private', () => [], { piiRedact: true }); }; export const policy = make();"],
+		['a local named export', "const secret = live.stream('private', () => [], { piiRedact: true }); export { secret as policy };"],
+		['an exported alias', "const secret = live.stream('private', () => [], { piiRedact: true }); export const policy = secret;"],
+		['an exported alias chain', "const secret = live.stream('private', () => [], { piiRedact: true }); const alias = secret; export const policy = alias;"],
+		['a destructured export', "const { policy } = { policy: live.stream('private', () => [], { piiRedact: true }) }; export { policy };"],
+		['an object member export', "const box = { policy: live.stream('private', () => [], { piiRedact: true }) }; export const policy = box.policy;"],
+		['a re-export', "export { policy } from '../policy-source.js';"]
+	])('loads a policy from %s before the first publish', (form, source) => {
+		const files = { 'policy.js': source };
+		if (form === 'a re-export') files['../policy-source.js'] = "export const policy = live.stream('private', () => [], { piiRedact: true });";
+		expect(policies(files)).toEqual({ policy: true });
+	});
+	it('loads a policy from an imported local factory', () => {
+		expect(policies({
+			'policy.js': "import { make } from '../policy-source.js'; export const policy = make();",
+			'../policy-source.js': "export const make = () => live.stream('private', () => [], { piiRedact: true });"
+		})).toEqual({ policy: true });
+	});
+	it('loads a policy from a factory imported through $lib', () => {
+		expect(policies({
+			'policy.js': "import { make } from '$lib/policy'; export const policy = make();",
+			'../lib/policy.js': "export const make = () => live.stream('private', () => [], { piiRedact: true });"
+		})).toEqual({ policy: true });
+	});
+	it('loads a policy from a factory imported through a configured alias', () => {
+		expect(policies({
+			'policy.js': "import { make } from '@/policy'; export const policy = make();"
+		})).toEqual({ policy: true });
+	});
+	it('names a discarded policy in an imported helper', () => {
+		expect(() => policies({
+			'policy.js': "export { value } from '../helper.js';",
+			'../helper.js': "live.stream('private', () => [], { piiRedact: true }); export const value = 7;"
+		})).toThrow(/src\/helper\.js.*piiRedact.*export/i);
+	});
+	it('does not mistake a shadowing helper parameter for a stream policy', () => {
+		expect(policies({ 'helper.js': "const helper = (live) => live.stream('x', () => [], { piiRedact: true }); export const value = 1;" })).toEqual({});
+	});
+	it.each([
+		"live.stream('private', () => [], { piiRedact: true });",
+		"const hidden = live.stream('private', () => [], { piiRedact: true });",
+		"live['stream']('private', () => [], { piiRedact: true });",
+		"live.public(live.stream('private', () => [], { piiRedact: true }));",
+		"const hidden = live.public(live.stream('private', () => [], { piiRedact: true }));",
+		"const hidden = { policy: live.stream('private', () => [], { piiRedact: true }) };",
+		"const hidden = [live.stream('private', () => [], { piiRedact: true })];",
+		"const secret = live.stream('private', () => [], { piiRedact: true }); export const helper = (secret) => secret;",
+		"const secret = live.stream('private', () => [], { piiRedact: true }); export const helper = () => { for (const secret of []) return secret; };",
+		"const secret = live.stream('private', () => [], { piiRedact: true }); export const Helper = class { method(secret) { return secret; } };",
+		"if (true) { live.stream('private', () => [], { piiRedact: true }); }",
+		"const hidden = (live.stream('private', () => [], { piiRedact: true }) as any);"
+	])('names an unexported policy that the build would discard: %s', (source) => {
+		expect(() => policies({ 'hidden.js': source })).toThrow(/src\/live\/hidden\.js.*piiRedact.*export/i);
+	});
+	it('keeps a plain re-export and a policy mention in a comment lazy', () => {
+		const files = {
+			'helper.js': "export { value } from '../helper-source.js';",
+			'../helper-source.js': 'export const value = 7;',
+			'comment.js': "// piiRedact belongs to the stream option, not this helper\nexport const value = 7;"
+		};
+		expect(policies(files)).toEqual({});
+		expect(policies(files, true)).toEqual({});
 	});
 
 	const PLAIN = "export const plain = live.stream('plain', () => []);";
@@ -73,7 +146,7 @@ async function runBuilt(files, body, mode = 'production') {
 	writeFileSync(join(root, 'src/hooks.ws.js'), "import { realtime } from 'svelte-realtime/server'; export const { init, open, message, close, unsubscribe } = realtime();");
 	writeFileSync(join(root, 'entry.js'), "export { publish, realtime, setCronPlatform, _activateDerived } from 'svelte-realtime/server';");
 	await build({
-		root, configFile: false, logLevel: 'error', plugins: [realtimePlugin({ typedImports: false, devtools: false })],
+		root, configFile: false, logLevel: 'error', resolve: { alias: { $lib: join(root, 'src/lib'), '@': join(root, 'src/custom') } }, plugins: [realtimePlugin({ typedImports: false, devtools: false })],
 		build: { ssr: true, rollupOptions: { input: { index: join(root, 'entry.js') } } }
 	});
 	writeFileSync(join(root, 'run.mjs'), RUNNER + body);
@@ -81,6 +154,67 @@ async function runBuilt(files, body, mode = 'production') {
 }
 
 describe('a built server nobody has called yet', () => {
+	it('redacts the first publish from opaque and unexported stream declarations', async () => {
+		const options = "{ replay: true, piiRedact: { fields: { email: 'omit' } } }";
+		const stream = topic => `live.stream('${topic}', () => [], ${options})`;
+		const topics = ['plain', 'aliased', 'export-alias', 'alias-chain', 'factory', 'imported', 'lib-imported', 'custom-imported', 'computed', 'import-alias', 'cast', 'nested', 'destructured', 'member', 'reexport'];
+		await runBuilt({
+			'plain.js': `export const policy = ${stream('plain')};`,
+			'aliased.js': `const secret = ${stream('aliased')}; export { secret as policy };`,
+			'export-alias.js': `const secret = ${stream('export-alias')}; export const policy = secret;`,
+			'alias-chain.js': `const secret = ${stream('alias-chain')}; const alias = secret; export const policy = alias;`,
+			'factory.js': `const make = () => ${stream('factory')}; export const policy = make();`,
+			'imported.js': "import { make } from '../imported-source.js'; export const policy = make();",
+			'../imported-source.js': `export const make = () => ${stream('imported')};`,
+			'lib-imported.js': "import { make } from '$lib/policy'; export const policy = make();",
+			'../lib/policy.js': `export const make = () => ${stream('lib-imported')};`,
+			'custom-imported.js': "import { make } from '@/policy'; export const policy = make();",
+			'../custom/policy.js': `export const make = () => ${stream('custom-imported')};`,
+			'computed.js': `const key = 'pii' + 'Redact'; const make = () => live.stream('computed', () => [], { replay: true, [key]: { fields: { email: 'omit' } } }); export const policy = make();`,
+			'import-alias.js': `import { live as l } from 'svelte-realtime/server'; const make = () => l.stream('import-alias', () => [], ${options}); export const policy = make();`,
+			'cast.ts': `const make = () => (live as any).stream('cast', () => [], ${options}); export const policy = make();`,
+			'nested.js': `const make = () => { const rt = live; return rt.stream('nested', () => [], ${options}); }; export const policy = make();`,
+			'destructured.js': `const { policy } = { policy: ${stream('destructured')} }; export { policy };`,
+			'member.js': `const box = { policy: ${stream('member')} }; export const policy = box.policy;`,
+			'reexport.js': "export { policy } from '../policy-source.js';",
+			'../policy-source.js': `export const policy = ${stream('reexport')};`
+		}, `
+			const { platform } = await createTestServer({});
+			platform.replay = replay;
+			await realtime().init({ platform });
+			const topics = ${JSON.stringify(topics)};
+			const actual = [];
+			for (const topic of topics) {
+				publish(topic, 'created', row);
+				actual.push((await replay.since(topic, 0)).map(entry => entry.data));
+			}
+			assert.deepEqual(actual, topics.map(() => [{ id: 1 }]));
+			process.exit(0);
+		`);
+	}, 60000);
+
+	it.each([
+		['hidden.js', "live.stream('hidden', () => [], { piiRedact: true });"],
+		['hidden.js', "live['stream']('hidden', () => [], { piiRedact: true });"],
+		['hidden.js', "live.public(live.stream('hidden', () => [], { piiRedact: true }));"],
+		['hidden.js', "const hidden = { policy: live.stream('hidden', () => [], { piiRedact: true }) };"],
+		['hidden.js', "const hidden = [live.stream('hidden', () => [], { piiRedact: true })];"],
+		['hidden.js', "const secret = live.stream('hidden', () => [], { piiRedact: true }); export const helper = (secret) => secret;"],
+		['hidden.js', "const secret = live.stream('hidden', () => [], { piiRedact: true }); export const helper = () => { for (const secret of []) return secret; };"],
+		['hidden.js', "const secret = live.stream('hidden', () => [], { piiRedact: true }); export const Helper = class { method(secret) { return secret; } };"],
+		['hidden.js', "if (true) { live.stream('hidden', () => [], { piiRedact: true }); }"],
+		['hidden.ts', "const hidden = (live.stream('hidden', () => [], { piiRedact: true }) as any);"]
+	])('stops a built app with an unexported redaction policy: %s %s', async (name, source) => {
+		await expect(runBuilt({ [name]: source }, 'process.exit(0);')).rejects.toThrow(/src\/live\/hidden\.[jt]s.*piiRedact.*export/i);
+	}, 60000);
+
+	it('names a discarded policy in a configured alias target', async () => {
+		await expect(runBuilt({
+			'policy.js': "import { value } from '@/helper'; export const plain = value;",
+			'../custom/helper.js': "live.stream('private', () => [], { piiRedact: true }); export const value = 1;"
+		}, 'process.exit(0);')).rejects.toThrow(/src\/custom\/helper\.js.*piiRedact.*export/i);
+	}, 60000);
+
 	it('redacts and stores the first publish, with modules that read what the server init sets', async () => {
 		await runBuilt({
 			'fixed.js': "export const fixed = live.stream('fixed', () => [], { replay: true, piiRedact: { fields: { email: 'omit' } } });",

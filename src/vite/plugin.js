@@ -6,7 +6,7 @@ import { activeAdapter, flattenPlugins } from './adapter.js';
 import { VIRTUAL_PREFIX, REGISTRY_ID, REGISTRY_PUBLIC_ID, DEVTOOLS_ID, DEVTOOLS_PUBLIC_ID, SERVER_ID, SERVER_PUBLIC_ID, SERVER_CALLS_ID, SERVER_CALLS_PUBLIC_ID } from './constants.js';
 import { _fileCache, _codeCache, _warnedExports, _readCached, _readChangedSource } from './source-cache.js';
 import { _writeTypeDeclarations } from './codegen-types.js';
-import { _checkHooksFile, _buildTopicsRegistry, _generateRegistry, _resolveFile } from './codegen-registry.js';
+import { _checkHooksFile, _buildTopicsRegistry, _generateRegistry, _needsPolicyImportResolution, _resolvePolicyImports, _resolveFile } from './codegen-registry.js';
 import { _callNames, _generateSsrStubs, _starExportNames } from './codegen-ssr.js';
 import { _findInCode } from './scanner.js';
 import { _hasServerInit, _holdInit } from './hooks-exports.js';
@@ -583,7 +583,14 @@ export default function svelteRealtime(options) {
 				// here. Do not drop this as redundant.
 				if (!ssr) return null;
 				if (!watchingTopics || topics === undefined) topics = _buildTopicsRegistry(resolve(root, 'src'), liveDir);
-				return _generateRegistry(liveDir, dir, topics, isDev);
+				const watch = file => this.addWatchFile?.(file);
+				if (!_needsPolicyImportResolution(liveDir) || typeof this.resolve !== 'function') return _generateRegistry(liveDir, dir, topics, isDev, watch);
+				return _resolvePolicyImports(liveDir, async (specifier, importer) => {
+					try {
+						const found = await this.resolve(specifier, importer, { skipSelf: false });
+						return found && !found.external ? found.id.split('?')[0] : null;
+					} catch { return null; }
+				}).then(paths => _generateRegistry(liveDir, dir, topics, isDev, watch, paths));
 			}
 
 			// $live/ virtual module
