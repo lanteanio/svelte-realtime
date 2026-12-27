@@ -1,7 +1,8 @@
 // Run node bench/publish-projection.mjs [path-to-before-checkout].
-// Both checkouts need installed dependencies. Measure the actual publish
-// helpers with a synchronous sink, keeping transport costs out of the samples.
+// Both checkouts need installed dependencies. Run ctx.publish on the adapter's
+// test server, including projection and serialization, with no socket traffic.
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -35,7 +36,25 @@ async function aggregateRunner(root, scenario) {
 	};
 }
 
-async function runner(root, scenario) {
+// Replacing platform.publish would measure the path for an application
+// wrapper. Observe the serialized frames at the relay instead.
+async function open(root) {
+	const { realtime } = await import(new URL('src/server.js', root));
+	const require = createRequire(new URL('package.json', root));
+	const { createTestServer } = await import(pathToFileURL(require.resolve('svelte-adapter-uws/testing')));
+	const relay = { sent: 0, last: null };
+	const server = await createTestServer({
+		host: '127.0.0.1',
+		handler: realtime(),
+		__onPublish(frame) {
+			relay.sent += frame.kind === 'publishBatched' ? frame.events.length : 1;
+			relay.last = frame;
+		}
+	});
+	return { root, server, relay };
+}
+
+async function runner({ root, server, relay }, scenario) {
 	if (scenario === 'reduce' || scenario === 'compute') return aggregateRunner(root, scenario);
 	const { live, _resetTransformRegistry, _resetRedactRegistry } = await import(new URL('src/server.js', root));
 	const { _getCtxHelpers } = await import(new URL('src/server/ctx.js', root));
@@ -50,45 +69,52 @@ async function runner(root, scenario) {
 	if (scenario !== 'none' && !coalesce) live.stream(scenario.startsWith('dynamic') ? (_ctx, id) => 'rows:' + id : 'rows:one', () => [], { transform });
 	if (active) _topicTransform.set('rows:one', { transform, refcount: 1 });
 	_topicCoalesce.delete('rows:one');
-	if (coalesce) _topicCoalesce.set('rows:one', { coalesceBy: row => row.id, onError: null, ws: new Set([{}]) });
+	if (coalesce) _topicCoalesce.set('rows:one', { coalesceBy: row => row.id, onError: null, ws: new Set() });
 
-	let sent, projected;
-	const { publish, publishScoped } = _getCtxHelpers({
-		publish(_topic, _event, row) {
-			sent++;
-			if (!(list ? row[0] : row).secret) projected++;
-			return true;
-		}
-	});
+	const { publish, publishScoped } = _getCtxHelpers(server.platform);
 	const one = { id: 1, secret: true };
 	const raw = list ? Array(10).fill(one) : one;
 	const logical = coalesce || hit ? 'rows:one' : 'other:one';
 	const wire = '@t/tenant/' + logical;
-	const loop = scenario.includes('tenant')
-		? () => { for (let i = 0; i < count; i++) publishScoped(wire, 'set', raw, undefined, logical); }
-		: () => { for (let i = 0; i < count; i++) publish(logical, 'set', raw); };
-	return () => {
-		sent = projected = 0;
+	const send = scenario.includes('tenant')
+		? () => publishScoped(wire, 'set', raw, undefined, logical)
+		: () => publish(logical, 'set', raw);
+	return async () => {
+		relay.sent = 0;
 		const start = performance.now();
-		loop();
+		// Give the server its normal microtask to send each group of events.
+		for (let i = 0; i < count; i++) {
+			send();
+			if (i % 20 === 19) await null;
+		}
 		const ns = (performance.now() - start) * 1e6 / count;
-		assert.equal(sent, count);
-		if (root === current || active || !hit) assert.equal(projected, hit ? count : 0);
+		assert.equal(relay.sent, count);
+		assert.equal(relay.last.kind, coalesce ? 'coalesced' : 'publishBatched');
+		const frame = coalesce ? relay.last : relay.last.events.at(-1);
+		assert.equal(frame.topic, scenario.includes('tenant') ? wire : logical);
+		const row = coalesce ? JSON.parse(frame.json) : JSON.parse(frame.env).data;
+		if (root === current || active || !hit) assert.deepEqual(row, !hit ? raw : list ? Array(10).fill({ id: 1 }) : { id: 1 });
 		return ns;
 	};
 }
 
-console.log('Node', process.version, process.platform, 'ns/op, median of 11 x', count, roots.length === 2 ? '(before, current)' : '(current)');
-for (const scenario of scenarios) {
-	const jobs = await Promise.all(roots.map(root => runner(root, scenario)));
-	const samples = jobs.map(() => []);
-	const order = jobs.map((_, i) => i);
-	for (let i = 0; i < 15; i++) {
-		for (const ix of order) {
-			const ns = jobs[ix]();
-			if (i >= 4) samples[ix].push(ns);
+const servers = [];
+try {
+	for (const root of roots) servers.push(await open(root));
+	console.log('Node', process.version, process.platform, 'ns/op, median of 11 x', count, roots.length === 2 ? '(before, current)' : '(current)');
+	for (const scenario of scenarios) {
+		const jobs = await Promise.all(servers.map(entry => runner(entry, scenario)));
+		const samples = jobs.map(() => []);
+		const order = jobs.map((_, i) => i);
+		for (let i = 0; i < 15; i++) {
+			for (const ix of order) {
+				const ns = await jobs[ix]();
+				if (i >= 4) samples[ix].push(ns);
+			}
+			order.reverse();
 		}
-		order.reverse();
+		console.log(scenario, ...samples.map(arr => arr.sort((a, b) => a - b)[5].toFixed(2)));
 	}
-	console.log(scenario, ...samples.map(arr => arr.sort((a, b) => a - b)[5].toFixed(2)));
+} finally {
+	await Promise.all(servers.map(({ server }) => server.close()));
 }

@@ -36,13 +36,16 @@ export function open(ws, ctx) {
 With [`realtime({ bus })`](redis.md), `ctx.signal` reaches every connection
 that enabled signals for the user, including connections on other instances.
 Upgrade Realtime and the Redis extensions on all workers together. The
-classic and sharded buses accept `__signal:<userId>` by default. Sibling
-workers then rely on Redis too. Signals sent during an outage have no replay.
+classic and sharded buses accept `__signal:<userId>` by default. With that
+default, other workers of the same process receive the signal through the
+adapter's relay, even while Redis is down. They ignore the copy from Redis.
+Other processes miss signals sent during an outage. There is no replay.
 
 Anyone who can publish on the Redis channel can send a signal. Restrict
 publish access to trusted workers. Set `allowSystemTopics: false` on the bus
 to keep signals within the process. Remove that option to relay signals
-without accepting other reserved topics.
+without accepting other reserved topics. With `allowSystemTopics: true`,
+delivery to other workers of this process also depends on Redis.
 
 With `createShardedBus`, keep the Realtime `close` hook. The first
 `enableSignals(ws)` for a user on a worker starts a shard subscription
