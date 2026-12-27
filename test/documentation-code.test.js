@@ -73,7 +73,7 @@ describe('Type-doc example verification', { timeout: 60000 }, () => {
 			'src/client-smooth.d.ts', 'src/client.d.ts', 'src/hooks.d.ts', 'src/server.d.ts',
 			'src/testing-client.d.ts', 'src/testing.d.ts', 'src/vite.d.ts'
 		]));
-		expect(new Set(typeDocs.map(({ language }) => language))).toEqual(new Set(['js', 'svelte']));
+		expect(new Set(typeDocs.map(({ language }) => language))).toEqual(new Set(['js', 'svelte', 'ts']));
 		expect(typeDocs.some(({ classification }) => classification === 'runnable')).toBe(false);
 	});
 	it('reports a wrong type-doc example beside the guides', () => {
