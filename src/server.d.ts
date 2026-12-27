@@ -5749,9 +5749,9 @@ export interface WebhookConfig {
 	scope?: SurfaceScope;
 	/**
 	 * Verify the incoming request and return the verified event, or `true` when
-	 * `transform` does not need it. Throw, or return `false`, `null` or
+	 * `transform` does not need it. Throw, or return an `Error`, `false`, `null` or
 	 * `undefined`, to reject with 400 without running `transform`. An empty
-	 * string rejects a request that has a body.
+	 * string rejects even when the request has no body.
 	 */
 	verify(req: { body: string; headers: Record<string, string> }): any;
 	/** Transform the verified event. Return null to ignore. */

@@ -1,4 +1,5 @@
 // @ts-check
+import { isNativeError } from 'node:util/types';
 import { checkUrl } from 'svelte-adapter-uws/safe-url';
 import { createRetryBudget, createWebhookAdmission, createWebhookBreaker } from 'svelte-adapter-uws/plugins/webhooks';
 import { _redactUrl, _replayWebhookOut } from './webhook-out.js';
@@ -28,7 +29,7 @@ async function _handleInboundWebhook(req, config, topic) {
 	}
 	// A failed check in the form of a value. An empty header makes a chain such as
 	// headers['x-signature'] && check(...) answer '', and with ?.length 0.
-	if (!event) {
+	if (!event || event instanceof Error || (typeof event === 'object' && isNativeError(event))) {
 		if (event === undefined && !_reportedSilentVerify.has(config)) {
 			_reportedSilentVerify.add(config);
 			emitOperationalEvent({

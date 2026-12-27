@@ -1,4 +1,5 @@
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
+import { runInNewContext } from 'node:vm';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
 	live,
@@ -6498,7 +6499,10 @@ describe('live.webhook()', () => {
 		expect(result.status).toBe(400);
 	});
 
-	it.each([false, null, undefined, '', 0, NaN])('handle() returns 400 when verify returns %j, with and without a body', async verdict => {
+	it.each([
+		false, null, undefined, '', 0, NaN,
+		new Error('bad signature'), runInNewContext("new Error('bad signature')")
+	])('handle() returns 400 when verify returns %j, with and without a body', async verdict => {
 		const platform = mockPlatform();
 		const transform = vi.fn(() => ({ event: 'created', data: 1 }));
 		const report = vi.spyOn(console, 'warn').mockImplementation(() => {});
