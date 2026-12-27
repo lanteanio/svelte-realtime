@@ -40,6 +40,7 @@ import { _checkProjectionOwner, _reserveRedactTopic, _resolveCoalesce, _resolveR
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
 import { _stripAnyTenantTopic, _resolveSurfaceTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
+import { SOURCE_GAP_EVENT } from '../shared/source-gap.js';
 import { _beginRoomClaims, _finishRoomClaims, _claimGateBegin, _claimGateEnd } from './room-owner.js';
 import { _DEGRADED_SNAPSHOT } from './room-instances.js';
 import { _runTracked, _trackFallback } from './breaker.js';
@@ -1852,7 +1853,8 @@ function _continuesReplay(read, seq, epoch) {
 	// A new generation may reuse an old sequence.
 	if (read.complete !== true || read.epoch !== epoch || !Array.isArray(read.events)) return false;
 	if (!Number.isSafeInteger(seq) || seq < 0 || read.seq - seq !== read.events.length) return false;
-	return read.events.every((entry, index) => entry?.seq === seq + index + 1);
+	// A notice stands for rows that are not in the buffer.
+	return read.events.every((entry, index) => entry?.seq === seq + index + 1 && entry.event !== SOURCE_GAP_EVENT);
 }
 
 // An application log may have sparse IDs. A complete read without an epoch
@@ -2304,7 +2306,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		return { id, ok: true, data: emptyValue, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, max: streamOpts.max, channel: true };
 	}
 
-	const load = msg.cursor == null && /** @type {any} */ (fn).__streamInvalidateOn?.length ? subscribedRef.load = _watchLoad(topic, fn, ctx) : null;
+	const load = msg.cursor == null && /** @type {any} */ (fn).__streamInvalidateOn?.length ? subscribedRef.load = _watchLoad(topic, fn, ctx, platform) : null;
 
 	// Record this subscriber for the stream's background reloads (stale
 	// watchdog, invalidation watchers) on every path that completes the

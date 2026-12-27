@@ -1322,7 +1322,7 @@ function _wrapPlatformPublish(platform) {
 		let logical;
 		try { logical = input ? input.data : resolve ? resolve(data) : data; }
 		catch (error) { return _reportWatcherFailure(topic, error); }
-		if (watched && !input && only === null) _noteReloadEvent(topic, event, logical);
+		if (watched && !input && only === null) _noteReloadEvent(topic, event, logical, publication);
 		if (waited) keepForWatchers(topic, event, logical, input?.notice);
 		if (!watched) return;
 

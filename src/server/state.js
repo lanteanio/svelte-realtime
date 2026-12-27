@@ -186,7 +186,8 @@ export const _topicVolatile = new Map();
  * Invalidation registry keyed by tenant scope and pattern. All patterns
  * for a stream and resolved topic share one watcher, its current subscriber
  * bindings and at most one pending reload. `loads` counts the pages that load:
- * until one of them has its rows, a trigger only sets `pending`.
+ * until one of them has its rows, a trigger only sets `pending`. `platform` is
+ * that of the last page that had them.
  *
  * @typedef {{
  *   topic: string,
@@ -198,10 +199,11 @@ export const _topicVolatile = new Map();
  *   retryTimer: any,
  *   retries: number,
  *   loads: number,
+ *   platform: any,
  *   isGone: boolean
  * }} InvalidationWatcher
  */
-/** @type {Map<string, { match: (topic: string) => boolean, prefix: string, prefixOnly: boolean, watchers: InvalidationWatcher[] }>} */
+/** @type {Map<string, { match: (topic: string) => boolean, prefix: string, prefixOnly: boolean, key: string, watchers: InvalidationWatcher[], left: Set<any> }>} */
 export const _topicInvalidationWatch = new Map();
 
 /** @type {WeakMap<any, { publish: Function, publishThrottled: Function, publishDebounced: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, shed: Function, skip: Function }>} */

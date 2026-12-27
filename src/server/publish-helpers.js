@@ -376,6 +376,13 @@ function _viewOf(platform) {
 	return outer;
 }
 
+/** The platform with another `publish`. @param {any} platform @param {(topic: string, event: string, data: any, options?: any) => any} publish */
+export const _publishView = (platform, publish) => Object.defineProperties(_viewOf(platform), {
+	publish: { value: publish },
+	// State the extensions keep per platform stays with the platform itself.
+	[WRAPPED_PLATFORM]: { get: () => platform[WRAPPED_PLATFORM] ?? platform }
+});
+
 /** @type {WeakMap<object, any>} */
 const _replayViews = new WeakMap();
 
@@ -384,11 +391,7 @@ export function _replayTarget(platform) {
 	if (!_hasTransforms() && !_hasRedactors()) return platform;
 	let view = _replayViews.get(platform);
 	if (view === undefined) {
-		_replayViews.set(platform, view = Object.defineProperties(_viewOf(platform), {
-			publish: { value: (/** @type {string} */ topic, /** @type {string} */ event, /** @type {any} */ data, /** @type {any} */ options) => _sendProjected(platform, topic, event, data, options) },
-			// State the extensions keep per platform stays with the platform itself.
-			[WRAPPED_PLATFORM]: { get: () => platform[WRAPPED_PLATFORM] ?? platform }
-		}));
+		_replayViews.set(platform, view = _publishView(platform, (topic, event, data, options) => _sendProjected(platform, topic, event, data, options)));
 	}
 	return view;
 }

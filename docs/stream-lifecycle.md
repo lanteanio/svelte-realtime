@@ -131,6 +131,14 @@ Several matching patterns still count as one publication per stream and topic. M
 
 A match while the first subscriber of a topic is still loading leads to one reload after that load, no matter how many matches there were. What the loader publishes during that load does not count.
 
+### Pages that were away
+
+A page that comes back to a stream without `replay` always loads it. With `replay`, the server stores a short notice in the buffer for each reload, not the rows. A page that has missed one loads the stream once instead of resuming. One that has missed nothing, or was there for the reload, resumes from the buffer.
+
+When the last page of a `replay` topic has left a server, that server remembers the topic for up to ten minutes. On the first match it stores the notice and forgets the topic. It runs no loader. Open pages of other servers then load the stream too. Later matches need a subscriber on the server that publishes the trigger. Each server remembers up to 10,000 topics. A match that comes later, or while that server is down after a crash, is not in the buffer. Pages resume for up to 60 seconds after they were cut off, unless you raise [`resumeMaxCursorAgeMs`](connection-hooks.md#pause-and-resume-without-re-rehydrating). With `resumeMaxCursorAgeMs: 0` they always load in full.
+
+With [`delta`](delta-sync.md), your `version`, `diff` or `fromSeq` decides what a page has missed, so let them see the change that the match tells about.
+
 A reload cannot trigger itself, directly or through other reloads. A `refreshed` event never triggers invalidation.
 
 Errors thrown by the loader during an `invalidateOn` reload route through the same `onError(err, ctx, topic)` observer as staleness-driven reloads.
