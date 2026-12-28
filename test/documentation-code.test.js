@@ -18,6 +18,12 @@ describe('Documentation example verification', () => {
 			expect(() => counterFiles(guide.replace(file, file + '.old'))).toThrow(file + ', found 0');
 			const fence = file.endsWith('.js') ? 'js' : 'svelte';
 			expect(() => counterFiles(guide + '\n~~~' + fence + '\n' + content + '\n~~~')).toThrow(file + ', found 2');
+			expect(() => counterFiles(guide + '\n~~~ts\n' + content + '\n~~~')).toThrow(file + ', found 2');
+			const marker = content.split('\n')[0];
+			const normalized = guide.replaceAll('\r\n', '\n');
+			expect(() => counterFiles(normalized.replace(content, marker + '\n'))).toThrow('empty example for ' + file);
+			const wrong = normalized.replace('```' + fence + '\n' + marker, '```ts\n' + marker);
+			expect(() => counterFiles(wrong)).toThrow('expected ' + fence + ' for ' + file);
 		}
 	});
 	it('discovers edited commands and each runnable example directly in the current Markdown', () => {
