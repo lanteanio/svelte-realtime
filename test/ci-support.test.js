@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
@@ -20,7 +21,7 @@ describe('Redis coverage', () => {
 		expect(input.pkg.scripts['test:redis']).toBe('node scripts/test-redis.js');
 	});
 
-	it('requires the URL and runs even newly added, nested Redis suites', () => {
+	it('requires the URL and runs even newly added, nested Redis suites', async () => {
 		const cwd = mkdtempSync(join(tmpdir(), 'redis-suites-'));
 		const run = url => {
 			const env = { ...process.env };
@@ -48,7 +49,8 @@ describe('Redis coverage', () => {
 			expect(failure.stderr).toContain('selected new suite');
 			expect(failure.stderr).not.toContain('unrelated suite');
 		} finally {
-			rmSync(cwd, { recursive: true, force: true });
+			// A Vitest worker can still hold its working directory briefly on Windows.
+			await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 		}
 	}, 15000);
 });
