@@ -375,6 +375,11 @@ Renewal failures show how much time was left when the idle wait began and the lo
 event loop interval before and during that wait. A pause can outlast the remaining lease.
 Ownership loss still fails the test.
 
+The document takeover tests check for `persistWithLease` before opening a
+document. Older coordinators still run the refused-lease test. To run both
+takeover cases too, install the current adapter and extensions with
+`npm run siblings` first.
+
 ### Smooth socket tests
 
 The turn test runs both sockets on the same event loop. Its 200 ms limit starts when the sender yields and stops when the client receives the acknowledgement. It includes the request, room wake-up and reply. A failure reports the time before yielding and the time from delivery to the next check separately.

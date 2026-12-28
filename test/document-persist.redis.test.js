@@ -19,7 +19,7 @@ function edit(key) {
 	return Y.encodeStateAsUpdate(doc);
 }
 
-async function setup({ onTestFinished }, persistence) {
+async function setup(ctx, persistence, { requiresFence = false } = {}) {
 	const keyPrefix = 'snapshot-' + randomUUID() + ':';
 	const clients = [0, 1].map(() => createRedisClient({ url, keyPrefix, autoShutdown: false }));
 	const [writer, peer] = clients.map(c => createCrdtCluster(c, { persistLeaseMs: leaseMs }));
@@ -28,7 +28,7 @@ async function setup({ onTestFinished }, persistence) {
 	const lease = client.key('crdt:persist:' + topic);
 	const errors = [];
 	let server, connection;
-	onTestFinished(async () => {
+	ctx.onTestFinished(async () => {
 		connection?.close();
 		await server?.close();
 		_resetCrdt();
@@ -38,6 +38,9 @@ async function setup({ onTestFinished }, persistence) {
 		if (keys.length) await client.redis.del(keys);
 		await Promise.all(clients.map(c => c.quit()));
 	});
+	// Closing a dirty document starts a write. A skipped takeover would
+	// never reach the finally block that releases its stalled store.
+	if (requiresFence && !peer.persistWithLease) ctx.skip('Coordinator predates fenced writes');
 	const doc = live.doc({
 		topic, guard: () => true, persist: persistence(client), debounceWait: 60000, debounceMaxWait: 60000,
 		onError: e => errors.push(e)
@@ -104,8 +107,7 @@ for (const reset of [false, true]) it.skipIf(!url)('renews a stalled write, reje
 			attempts.push(accepted === 1);
 		}
 	});
-	const { client, lease, peer, topic, flush } = await setup(ctx, persistence);
-	if (!peer.persistWithLease) ctx.skip('Coordinator predates fenced writes');
+	const { client, lease, peer, topic, flush } = await setup(ctx, persistence, { requiresFence: true });
 	// A replacement Redis server with an older clock and no counter can
 	// award a lower fence. Only the revision check then stops this writer.
 	const counter = client.key('crdt:persist:fence:{' + lease + '}');
