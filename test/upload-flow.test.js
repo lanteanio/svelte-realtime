@@ -149,7 +149,7 @@ describe('upload receiver credits through the real client and server', () => {
 		await expect(__upload('files/small')(bytes)).rejects.toMatchObject({ code: 'PAYLOAD_TOO_LARGE' });
 	});
 
-	it('delivers 256 MiB to a 1 ms-per-chunk consumer with default options', async () => {
+	it('delivers 256 MiB to a 1 ms-per-chunk consumer with default receiver credits', async () => {
 		const ctx = await setup();
 		const total = 256 * 1024 * 1024;
 		const expected = createHash('sha256');

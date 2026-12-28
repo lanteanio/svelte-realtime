@@ -111,3 +111,8 @@ and when a terminal envelope arrives.
 
 `first` then `last` delivers the bytes `00 01 02 03 fe ff` to the handler.
 Sending `last` before any grant fails stream 1 with `FLOW_BACKPRESSURE`.
+
+The upload tests compare these vectors byte for byte. A separate streaming
+test raises `maxSize` to 256 MiB and keeps the default credit window. It
+stamps each 64 KiB input block with its byte offset and compares the sender
+and receiver SHA-256 digests to catch missing, repeated or reordered data.
