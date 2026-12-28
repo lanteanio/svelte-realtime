@@ -83,7 +83,7 @@ Store keys now start with `rpc2:`. They separate the tenant, RPC path, caller an
 
 ## Several workers or servers
 
-The default store knows only the calls of one worker thread. With `CLUSTER_WORKERS` above 1, a retry can reach another worker and would run the handler again. A `live.idempotent` without the `store` option therefore refuses calls with a key there: they answer `UNAVAILABLE` and the handler does not run. A call without a key still runs. Each worker reports [`REALTIME-ERR-DEPLOYMENT-CAPABILITY`](errors.md#realtime-err-deployment-capability) once, when it loads the file, with the reason `idempotency-workers`. Choose one:
+The default store knows only the calls of [one worker thread](clustering.md#what-each-worker-keeps-for-itself). With `CLUSTER_WORKERS` above 1, a retry can reach another worker and would run the handler again. A `live.idempotent` without the `store` option therefore refuses calls with a key there: they answer `UNAVAILABLE` and the handler does not run. A call without a key still runs. Each worker reports [`REALTIME-ERR-DEPLOYMENT-CAPABILITY`](errors.md#realtime-err-deployment-capability) once, when it loads the file, with the reason `idempotency-workers`. Choose one:
 
 - `store: createIdempotencyStore(redis)`, or the PostgreSQL store, shares the results between all workers and servers.
 - `store: workerIdempotencyStore` from `svelte-realtime/server` is the default store by name. It keeps the results in each worker, for work that may run once in each.

@@ -25,7 +25,7 @@ Each worker thread has its own memory. Wherever these pages speak of several ins
 
 Which worker a visitor reaches is chance, and a visitor who reconnects can reach another one. With one worker, as in development, everything below works without its option.
 
-**Refused until the state is shared.** Going on would run something twice or lose data. Refused calls answer `UNAVAILABLE` unless the table says otherwise. For the first four, each worker logs [`deployment.capability.missing`](errors.md#diagnostic-deployment.capability.missing) once:
+**Refused until the state is shared.** Going on would run something twice or lose data. Refused calls answer `UNAVAILABLE` unless the table says otherwise. Each worker logs [`deployment.capability.missing`](errors.md#diagnostic-deployment.capability.missing) once per missing capability for `live.lock`, `live.idempotent`, shared documents (`live.doc`, `live.map`, `live.array`) and room hosts (`owner: true`).
 
 | Feature | Without a shared store | What shares it |
 |---|---|---|
@@ -40,7 +40,7 @@ Which worker a visitor reaches is chance, and a visitor who reconnects can reach
 
 | Feature | Without a shared store | What shares it |
 |---|---|---|
-| [`live.push` and `live.notify`](push.md#cluster-routing) to a user or a session | Reach only connections of the same worker. For anybody else a push answers `NOT_FOUND` and a notify is dropped | `live.configurePush({ remoteRegistry })`, and `open` and `close` of the [registry's hooks](push.md#cluster-routing) in yours |
+| [`live.push` and `live.notify`](push.md#cluster-routing) to a user or a session | Reach only connections of the same worker. For anybody else a push answers `NOT_FOUND` and a notify is dropped | `live.configurePush({ remoteRegistry })`, and `open` and `close` of the [registry's hooks](push.md#cluster-routing) in yours. For sessions, also set `sessionIdentify` on the extensions string-key registry |
 | `live.push` and `live.notify` to a topic | Reach only subscribers on the same worker | `platform.topicBroadcast = createTopicBroadcast(redis)` |
 | Members and lobby of a [room](rooms.md) | A page starts with the people and counts of its own worker. Somebody who reloads or closes one of two tabs can disappear from the lists of all pages while still in the room, and an open room from the lobby | [`platform.redis`](redis.md#share-room-lists-between-instances) |
 | [`live.smooth`](smoothed-entities.md#coordinate-workers) | Each worker runs its own copy of the room, with its own ticks, bots and scores | `platform.smooth = createSmoothCluster(redis)` |
@@ -52,8 +52,9 @@ Which worker a visitor reaches is chance, and a visitor who reconnects can reach
 | Feature | What that means |
 |---|---|
 | [Cron jobs](cron.md) | Every worker runs every job, unless a `leader` is set |
-| [`live.rateLimit`](rate-limiting.md), [upload limits](uploads.md#admission-limits), [`live.breaker`](circuit-breaker.md) | Every worker counts on its own. For calls there is a [limit in Redis](rate-limiting.md#global-rate-limiting-with-redis) |
+| [`live.rateLimit`](rate-limiting.md), [`live.rateLimits`](rate-limiting.md#registry-level-rate-limiting), [upload limits](uploads.md#admission-limits), [`live.breaker`](circuit-breaker.md) | Every worker counts on its own. For calls there is a [limit in Redis](rate-limiting.md#global-rate-limiting-with-redis) |
 | [`ctx.publishThrottled` and `ctx.publishDebounced`](throttle-debounce.md) | Every worker has its own timer, so pages can end with different last values when two workers publish to one topic |
+| [`coalesceBy`](stream-options.md#coalesced-delivery) | With `sendCoalesced`, a worker can keep the latest pending value per socket, topic and key. Relayed updates also need `relayCoalesced` or they use ordinary fan-out even on the sending worker |
 | `ctx.compensate` in a room | A worker knows only the states after actions that ran on it |
 | [`introspect()`](introspection.md), [`live.metrics`](metrics.md) | Show the worker that answers. The adapter adds up its own metrics over all workers |
 | [`shortCodes`](rooms.md#unguessable-join--share-codes-shortcodes) without `secret` | A code of one worker means nothing to another one. Set `secret` |

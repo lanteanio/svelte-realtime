@@ -40,7 +40,7 @@ Custom locks control their own ordering and capacity. Configure the limit on the
 
 ## Several workers or servers
 
-The default lock holds a key inside one worker thread. With `CLUSTER_WORKERS` above 1, one caller in each worker would run at the same time, so a `live.lock` without the `lock` option refuses its calls there with `UNAVAILABLE` and does not run the handler. That includes cron jobs and effects. A call whose key is `null` still runs. Each worker reports [`REALTIME-ERR-DEPLOYMENT-CAPABILITY`](errors.md#realtime-err-deployment-capability) once with the reason `lock-workers`. Choose one:
+The default lock holds a key inside [one worker thread](clustering.md#what-each-worker-keeps-for-itself). With `CLUSTER_WORKERS` above 1, one caller in each worker would run at the same time, so a `live.lock` without the `lock` option refuses its calls there with `UNAVAILABLE` and does not run the handler. That includes cron jobs and effects. A call whose key is `null` still runs. Each worker reports [`REALTIME-ERR-DEPLOYMENT-CAPABILITY`](errors.md#realtime-err-deployment-capability) once with the reason `lock-workers`. Choose one:
 
 - `lock: createDistributedLock(redis)` holds the key for all workers and servers.
 - `lock: createLock()` from `svelte-adapter-uws/plugins/lock` keeps one lock in each worker, for work that only has to be saved once per worker. Pass `maxWaitersPerKey` (at least 1) to `createLock` then.
