@@ -364,6 +364,8 @@ set `POSTGRES_URL` to a disposable database before running the command.
 
 ### Smooth socket tests
 
+The turn test runs both sockets on the same event loop. Its 200 ms limit starts when the sender yields and stops when the client receives the acknowledgement. It includes the request, room wake-up and reply. A failure reports the time before yielding and the time from delivery to the next check separately.
+
 `npm run test:smooth-stack` exercises real smooth sockets against the installed
 adapter and the pinned historical `0.6.0-next.61` package. The installed path
 must use one binary batch per tick; the historical path must deliver equivalent

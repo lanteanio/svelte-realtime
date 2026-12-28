@@ -89,7 +89,13 @@ it('ends each turn on time, rests in between and answers commands at once', asyn
 
 	socket = new WebSocket(server.wsUrl);
 	const heard = [];
-	socket.addEventListener('message', ({ data }) => { if (typeof data === 'string') heard.push(JSON.parse(data)); });
+	let ackAt;
+	socket.addEventListener('message', ({ data }) => {
+		if (typeof data !== 'string') return;
+		const frame = JSON.parse(data);
+		if (frame.event === 'ack') ackAt ??= performance.now();
+		heard.push(frame);
+	});
 	await once(socket, 'open');
 	socket.send(JSON.stringify({ rpc: 'game/shape/__smooth/sync', id: 'join', args: [] }));
 	await until(() => heard.find((frame) => frame.event === 'join'), 'the sync');
@@ -104,9 +110,16 @@ it('ends each turn on time, rests in between and answers commands at once', asyn
 	expect(ticks).toHaveLength(quiet);
 	const sent = performance.now();
 	socket.send(JSON.stringify({ rpc: 'game/shape/__smooth/command', id: 'go', args: [[{ id: 1, cmd: { dx: 3 } }]] }));
+	// Both sockets use this event loop. The server cannot read the command
+	// until the sending code yields. Count all time from then to delivery.
+	let yielded;
+	queueMicrotask(() => { yielded = performance.now(); });
 	const ack = await until(() => heard.find((frame) => frame.event === 'ack'), 'the acknowledgement');
-	expect(performance.now() - sent).toBeLessThan(200);
+	const timing = `${Math.round(yielded - sent)} ms before yielding, ${Math.round(performance.now() - ackAt)} ms from receipt to observation`;
+	expect(ack.data.id).toBe(1);
 	expect(ack.data.state.x).toBe(3);
+	expect(ackAt, timing).toBeGreaterThanOrEqual(yielded);
+	expect(ackAt - yielded, timing).toBeLessThan(200);
 
 	await until(() => late.length === 2, 'the end of the second turn');
 	await until(() => heard.some((frame) => frame.event === 'update' && frame.data.key === 'turn' && frame.data.data.x === 2), 'the news of it');
