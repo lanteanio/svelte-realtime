@@ -6,6 +6,7 @@ import { createSmoothCluster } from 'svelte-adapter-uws-extensions/redis/smooth'
 import * as smoothRuntime from 'svelte-adapter-uws/plugins/smooth';
 import { live, handleRpc, close, __register, createRedisForgetClusterStore, startForgetCluster, _setSmoothRuntime, _resetSmooth } from '../../src/server.js';
 import { _smoothTopics } from '../../src/server/smooth.js';
+import { monotonicNow } from '../../src/shared/runtime.js';
 
 process.send({ type: 'loaded' });
 const [cfg] = await once(process, 'message');
@@ -17,6 +18,19 @@ const client = cfg.controlSubscriber
 	? { ...redis, duplicate: options => (subscriber = redis.duplicate(options)) }
 	: redis;
 const cluster = createSmoothCluster(client, { leaseMs: cfg.leaseMs ?? 10000 });
+
+// Sample at the inspections too, so a pause immediately after the first
+// reply or just before the second one is included in this worker's window.
+let lastSample, maxGap = 0;
+function sampleLoop() {
+	const at = monotonicNow();
+	maxGap = Math.max(maxGap, at - lastSample);
+	lastSample = at;
+}
+if (cfg.trackLease) {
+	lastSample = monotonicNow();
+	setInterval(sampleLoop, 20).unref();
+}
 
 const empties = [];
 let ticks = 0;
@@ -74,12 +88,16 @@ process.on('message', async (msg) => {
 	}
 	if (msg.type === 'inspect') {
 		const rec = _smoothTopics.get(msg.topic);
+		if (cfg.trackLease) sampleLoop();
+		const maxLoopGapMs = Math.round(maxGap);
+		maxGap = 0;
 		process.send({
 			type: 'inspected',
 			id: msg.id,
 			hasTopic: Boolean(rec),
 			owned: Boolean(rec?.owned),
 			...(cfg.nextTick !== undefined && { leaseUntil: rec?.ownerDeadline }),
+			...(cfg.trackLease && { at: lastSample, epoch: rec?.ownerEpoch, maxLoopGapMs }),
 			authoritySize: rec?.authority.size ?? 0,
 			registrySize: rec?.registry.size ?? 0,
 			standbySize: rec?.standby?.size ?? 0,

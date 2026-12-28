@@ -343,6 +343,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - The client checks for coalesced production calls and plain calls now await their replies, preventing delayed timeout errors in longer test runs.
 - A delayed Smooth acknowledgement no longer makes the stop test count the same coasting step twice. The test checks frame callbacks and manual samples on one and two servers.
 - Slow module imports no longer consume the Smooth idle join tests' server startup deadline. Failed starts now wait for both worker processes to close.
+- The Redis Smooth idle room test allows a brief scheduling pause during renewal and reports the owner's event loop delay on failure. It checks that the lease epoch changes only after the owner dies.
 - The Smooth stop check now distinguishes a late position update from a wrong final position. It observes when each viewer receives the repeated position across two servers, including when a pause skips the last coasting frames. It covers both frame callbacks and manual sampling.
 - The Smooth turn test measures the 200 ms acknowledgement limit from the sender yielding to the reply arriving, so a delayed check cannot make a prompt reply look late.
 - Running `npm run siblings -- --only` again keeps earlier local builds and their dependencies in the root and fixtures. Adding the WebSocket and Bun adapters no longer replaces the local uWS build with a same-version registry copy.

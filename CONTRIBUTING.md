@@ -362,6 +362,13 @@ The onboarding job also starts PostgreSQL 17 for the two replica cases that
 use a Redis bus with a PostgreSQL replay buffer. To include those locally,
 set `POSTGRES_URL` to a disposable database before running the command.
 
+With `REDIS_URL` set, run `npx vitest run test/smooth-wait.redis.test.js` to check idle room ownership.
+The owner must keep the same epoch for two 4.5-second leases without another application tick.
+After that process dies, the other server must take over with a new epoch and process a move.
+Renewal failures show how much time was left when the idle wait began and the longest owner
+event loop interval before and during that wait. A pause can outlast the remaining lease.
+Ownership loss still fails the test.
+
 ### Smooth socket tests
 
 The turn test runs both sockets on the same event loop. Its 200 ms limit starts when the sender yields and stops when the client receives the acknowledgement. It includes the request, room wake-up and reply. A failure reports the time before yielding and the time from delivery to the next check separately.

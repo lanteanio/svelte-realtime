@@ -6,7 +6,6 @@ import { once } from 'node:events';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const url = process.env.REDIS_URL;
-const LEASE = 1500;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe.skipIf(!url)('a live.smooth room that waits, on two servers', () => {
@@ -63,7 +62,7 @@ describe.skipIf(!url)('a live.smooth room that waits, on two servers', () => {
 
 	it('wakes the owner from a server without a local room or a player there', async () => {
 		const name = 'smwake' + randomUUID().replaceAll('-', '');
-		const options = { redisUrl: url, keyPrefix: name + ':', topicPrefix: name, leaseMs: LEASE, nextTick: 600_000 };
+		const options = { redisUrl: url, keyPrefix: name + ':', topicPrefix: name, leaseMs: 1500, nextTick: 600_000 };
 		const owner = await launch('a', options);
 		const edge = await launch('b', options);
 		await open(owner, 'ann');
@@ -84,7 +83,10 @@ describe.skipIf(!url)('a live.smooth room that waits, on two servers', () => {
 
 	it('stays with its server past the lease and moves on when that server dies', async () => {
 		const name = 'smwait' + randomUUID().replaceAll('-', '');
-		const options = { redisUrl: url, keyPrefix: name + ':', topicPrefix: name, leaseMs: LEASE, nextTick: 600_000, snapshot: true };
+		// A busy worker can pause for 1.8 s. Leave room to renew after that
+		// pause, then wait through two full leases on the same tenure.
+		const leaseMs = 4500;
+		const options = { redisUrl: url, keyPrefix: name + ':', topicPrefix: name, leaseMs, nextTick: 600_000, snapshot: true, trackLease: true };
 		const owner = await launch('a', options);
 		const edge = await launch('b', options);
 		await open(owner, 'ann');
@@ -93,11 +95,19 @@ describe.skipIf(!url)('a live.smooth room that waits, on two servers', () => {
 
 		await sleep(1000);
 		const before = await owner.inspect();
-		await sleep(2 * LEASE);
+		const initial = `Lease ${leaseMs} ms, longest owner loop interval before idle wait ${before.maxLoopGapMs} ms`;
+		expect(before.owned, initial).toBe(true);
+		expect(before.leaseUntil, initial).toBeGreaterThan(before.at);
+		expect(before.epoch).toBeTruthy();
+		await sleep(2 * leaseMs);
 		const after = await owner.inspect();
-		expect(after.owned).toBe(true);
+		const timing = `${initial}, ${Math.round(before.leaseUntil - before.at)} ms left, `
+			+ `longest interval during ${Math.round(after.at - before.at)} ms idle wait ${after.maxLoopGapMs} ms`;
+		expect(after.owned, timing).toBe(true);
+		expect(after.epoch, timing).toBe(before.epoch);
+		expect(after.leaseUntil, timing).toBeGreaterThan(after.at);
 		// The lease must survive without calling the app every 20 ms.
-		expect(after.leaseUntil - before.leaseUntil).toBeGreaterThan(LEASE);
+		expect(after.leaseUntil - before.leaseUntil, timing).toBeGreaterThan(leaseMs);
 		expect(before.ticks).toBeGreaterThan(0);
 		expect(after.ticks).toBe(before.ticks);
 		expect(await edge.inspect()).toMatchObject({ owned: false, ticks: 0 });
@@ -108,12 +118,14 @@ describe.skipIf(!url)('a live.smooth room that waits, on two servers', () => {
 		const gone = once(owner.child, 'exit');
 		owner.child.kill('SIGKILL');
 		await gone;
-		await sleep(LEASE + 200);
+		await sleep(leaseMs + 200);
 		const cat = await open(edge, 'cat');
-		await until(async () => {
+		const successor = await until(async () => {
 			const state = await edge.inspect('cat');
-			return state.owned && state.entityState && state.ticks > 0;
+			return state.owned && state.entityState && state.ticks > 0 && state;
 		});
+		expect(successor.epoch).toBeTruthy();
+		expect(successor.epoch).not.toBe(after.epoch);
 		await cat.move(1);
 		await until(async () => (await edge.inspect('cat')).entityState?.x === 1);
 	}, 30_000);
