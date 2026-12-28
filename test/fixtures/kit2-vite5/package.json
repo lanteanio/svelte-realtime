@@ -23,6 +23,9 @@
     "cookie": "^0.7.2",
     "vite": {
       "esbuild": "0.25.12"
+    },
+    "vitest": {
+      "tinypool": "2.1.2"
     }
   }
 }

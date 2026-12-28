@@ -37,7 +37,7 @@ override local to Kit 2, since Kit 3 needs the cookie 2 API.
 ### Legacy fixture advisories
 
 Keep the development servers on loopback. The following test apps use
-SvelteKit 2.70.4, the latest Kit 2 release available on December 20, 2026.
+SvelteKit 2.70.4, the latest Kit 2 release available on December 28, 2026.
 `npm audit` still reports Kit advisories on that release. Moving all three
 apps to Kit 3 would remove the locked coverage of the Kit 2 peer range.
 
@@ -47,11 +47,17 @@ apps to Kit 3 would remove the locked coverage of the Kit 2 peer range.
 | `test/fixtures/kit2-vite5` | Kit 2 with the Vite 5 plugin API, Svelte 5 and Vitest 2 |
 | `test/fixtures/svelte4` | Svelte 4 with Kit 2 and its Vite 5 plugin |
 
-Both Vite 5 apps also retain Vite and plugin advisories, the Svelte 4 app
-retains Svelte advisories, and `kit2-vite5` retains those of Vitest 2 and its
-tinypool, which have no fixed 2.x release. It only runs `vitest run` on local
-files, without the UI or API server. Check for fixes within those major versions
-when updating the locks. Use `test/fixture` for current browser tests.
+Both Vite 5 apps also retain Vite and plugin advisories. The Svelte 4 app
+retains Svelte advisories. Vite 5.4.21 and Svelte 4.2.20 are the latest
+releases on those lines.
+
+The `kit2-vite5` app runs `vitest run` on local files without the UI or API
+server. It keeps Vitest 2.1.9 to exercise that version with Vite 5. Vitest 2
+and its mocker still have advisories. The patched 4.1.12 releases of both
+require Vite 6 or later. The fixture overrides Vitest's worker pool to use
+tinypool 2.1.2 because no 1.x release has the fixes.
+Check for updates within those major versions when updating the locks.
+Use `test/fixture` for current browser tests.
 
 ## Peer jobs
 

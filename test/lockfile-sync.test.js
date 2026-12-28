@@ -76,6 +76,13 @@ describe('committed lockfile sync guard', () => {
 		expect(semver.gte(esbuild.version, '0.25.12'), esbuild.version).toBe(true);
 	});
 
+	it('runs Vitest 2 with a patched worker pool in the Vite 5 fixture', () => {
+		const lock = packages('test/fixtures/kit2-vite5');
+		expect(semver.major(lock['node_modules/vitest'].version)).toBe(2);
+		const pool = lock['node_modules/vitest/node_modules/tinypool'] ?? lock['node_modules/tinypool'];
+		expect(semver.gte(pool.version, '2.1.2'), pool.version).toBe(true);
+	});
+
 	it('registers every committed lock and matches the npm ci flags CI uses', () => {
 		const locks = committedLocks();
 		const installs = workflowInstalls(readWorkflows());
