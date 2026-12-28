@@ -34,6 +34,13 @@ async function until(read, what) {
 	throw new Error('Timed out waiting for ' + what);
 }
 
+const coasting = {
+	onMissing: (state) => state.v > 0 ? { ...state, x: state.x + state.v, v: state.v - 5 } : state,
+	apply: (state, command) => ({ ...state, x: state.x + command.dx, v: 20 })
+};
+// Distance still to travel from each acknowledged velocity. At 15 the first
+// 20 px are already in the position, leaving only 15 + 10 + 5.
+const remaining = new Map([[20, 50], [15, 30], [10, 15], [5, 5], [0, 0]]);
 const rooms = {
 	plain: {},
 	slow: { broadcastHz: 10 },
@@ -41,8 +48,8 @@ const rooms = {
 	interest: { interest: { radius: 5000, position } },
 	sleepy: { interest: { radius: 5000, position, sleepKey: () => null } },
 	cells: { interest: { cells: true, radius: 5000, position } },
-	coasting: { onMissing: (state) => state.v > 0 ? { ...state, x: state.x + state.v, v: state.v - 5 } : state,
-		apply: (state, command) => ({ ...state, x: state.x + command.dx, v: 20 }) }
+	coasting,
+	paced: { ...coasting, ackHz: 5 }
 };
 
 /** A server with modules of its own. `cluster` links it to the others. */
@@ -177,6 +184,7 @@ it.each(['one server', 'two servers', 'two servers with the stop held back'])('s
 	}
 
 	let id = 0;
+	const send = ({ name, room }, dx) => hand.send(JSON.stringify({ rpc: name + '/shape/__smooth/command', args: [room, [{ id, cmd: { dx } }]] }));
 	const ackFor = (room) => heard.findLast((f) => f.topic === '__smooth:rest:' + room && f.event === 'ack' && f.data.id === id);
 	const began = performance.now();
 	for (let last = began; hold ? id * STEP < STOP : performance.now() - began < 1000;) {
@@ -185,14 +193,26 @@ it.each(['one server', 'two servers', 'two servers with the stop held back'])('s
 		const dx = hold ? STEP : (now - last) * SPEED;
 		last = now;
 		id++;
-		for (const { name, room } of views) hand.send(JSON.stringify({ rpc: name + '/shape/__smooth/command', args: [room, [{ id, cmd: { dx } }]] }));
+		for (const view of views) if (view.name !== 'paced') send(view, dx);
 		// In the delayed case finish on a whole tick with a known distance.
 		if (hold) await until(() => views.every(({ room }) => ackFor(room)), 'both movement acknowledgements');
 	}
+	// On one server the two joins consume at most two ticks. One command
+	// wakes the room, so the fourth tick already includes coasting.
+	for (const view of views) if (view.name === 'paced') send(view, STEP);
 	for (const view of views) {
 		const ack = await until(() => ackFor(view.room), 'the last acknowledgement');
-		// This one rolls on by 20 + 15 + 10 + 5 px.
-		view.place = ack.data.state.x + (view.name === 'coasting' ? 50 : 0);
+		const { x, v } = ack.data.state;
+		view.place = x;
+		if (rooms[view.name].onMissing) {
+			expect(remaining.has(v), view.room).toBe(true);
+			view.place += remaining.get(v);
+			if (process.env.REST_REPORT) console.log(view.room, 'ack', x, 'velocity', v, 'stop', view.place);
+			if (view.name === 'paced') {
+				if (servers === 'one server') expect(v, view.room).toBeLessThan(20);
+				expect(view.place, view.room).toBe(STEP + 50);
+			}
+		}
 	}
 	if (hold) {
 		await until(() => views.every((view) => view.stopAt !== undefined), 'both viewers to receive the last movement');

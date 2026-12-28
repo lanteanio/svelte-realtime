@@ -112,8 +112,10 @@ From the repository root, run `node --expose-gc --max-semi-space-size=32 bench/s
   Staggering can increase total CPU time and frames per viewer. Compare tick latency and CPU with `node bench/smooth-phases.mjs --base HEAD` in a checkout before enabling it. The default keeps publications aligned. Per-viewer interest always stays aligned.
 - **Owner acknowledgements** normally go out for every tick that processes input. When one callback catches up several overdue ticks it sends the latest acknowledgement per player. Use `ackHz: 20` with a 60 Hz simulation to confirm continuous inputs every third tick.
 
+  A pending acknowledgement carries the latest committed state when the owner sends it. If `onMissing` moves the entity after its last input, the acknowledged position can already include some of that motion. For example, a coast of 20, 15, 10 and 5 pixels per tick has only 30 pixels left when the acknowledged velocity is 15.
+
   The target must be at least 1 Hz and rounds to a whole number of ticks. Discrete events and `world.set` corrections flush that player's pending acknowledgement immediately. The room flushes all remaining acknowledgements when it goes idle. Keep the interval shorter than the client prediction window, allowing for network delay and the number of inputs the window can hold.
-- **Echo suppression.** By default `noEcho` skips sending a player's commanded motion back to that player. The acknowledgement already contains the authoritative state. Motion from `onMissing` has no acknowledgement, so the owner receives the broadcast too.
+- **Echo suppression.** By default `noEcho` skips sending a player's commanded motion back to that player. The acknowledgement already contains the authoritative state. Motion from `onMissing` creates no new acknowledgement, so the owner receives the broadcast too.
 - **One controller.** Each identity has one entity per topic. Keys follow presence rules, with `identify`-style user keys and per-connection guest keys. The last view to sync owns the entity, so opening a second tab transfers control.
 
   The server silently ignores commands from the previous view. If that view fills its unacknowledged command window, recovery sync takes control back. Send commands from only one view per identity.
