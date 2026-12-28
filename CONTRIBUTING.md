@@ -214,7 +214,10 @@ keeps the local uWS build and its native dependency even when the locked
 build has the same version. Include a package in `--only` to rebuild a
 missing archive from its current checkout.
 
-Run `npm ls uWebSockets.js` after either install to check the native version.
+Run `npm ls uWebSockets.js` after either install or after the tests to check
+the native version. The sibling installer creates the Vite and Vitest cache
+directories before npm records the resolved tarball URLs. The first test run
+can then fill those directories without invalidating npm's hidden lockfile.
 If npm can no longer fetch a working local adapter's native archive, the next
 install stops before it can remove the binding. Retry with network access or
 a populated npm cache. An explicit `--omit=optional` still skips the binding.

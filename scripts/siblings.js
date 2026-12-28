@@ -293,13 +293,17 @@ export function mergeSiblingsRecord(target, cuts) {
 	return record;
 }
 
-// Creating the marker after npm finishes makes node_modules newer than
-// .package-lock.json. npm then discards the resolved URLs and reports valid
-// tarball dependencies as invalid. Updating an existing file avoids this.
+// Creating the marker or a top-level test cache after npm finishes makes
+// node_modules newer than .package-lock.json. npm then discards the resolved
+// tarball URLs. Reserve the entries before npm records the installed tree.
 export function prepareSiblingsRecord(directory) {
-	const file = join(directory, 'node_modules', '.siblings.json');
+	const modules = join(directory, 'node_modules');
+	if (existsSync(join(directory, 'vitest.config.js'))) {
+		for (const name of ['.vite-temp', '.vite', '.vitest-cache']) mkdirSync(join(modules, name), { recursive: true });
+	}
+	const file = join(modules, '.siblings.json');
 	if (!existsSync(file)) {
-		mkdirSync(dirname(file), { recursive: true });
+		mkdirSync(modules, { recursive: true });
 		writeFileSync(file, '{}\n');
 	}
 	return file;

@@ -344,7 +344,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - A delayed Smooth acknowledgement no longer makes the stop test count the same coasting step twice. The test checks frame callbacks and manual samples on one and two servers.
 - The Smooth stop check now distinguishes a late position update from a wrong final position. It observes when each viewer receives the repeated position across two servers, including when a pause skips the last coasting frames. It covers both frame callbacks and manual sampling.
 - Running `npm run siblings -- --only` again keeps earlier local builds and their dependencies in the root and fixtures. Adding the WebSocket and Bun adapters no longer replaces the local uWS build with a same-version registry copy.
-- The first local sibling install preserves npm's record of tarball URLs so `npm ls` can verify the native dependency.
+- Local sibling installs preserve npm's record of tarball URLs so `npm ls uWebSockets.js` can verify the native dependency even after Vitest first fills its caches.
 - A later sibling install stops if npm cannot fetch the previously installed native dependency. This keeps the working server available when the archive is unavailable offline.
 - The smooth client benchmark waits for the connection welcome and checks that the frame loop stops between peer counts.
 - Client tests now transform both the client and server modules during collection. A failed multiplayer setup no longer triggers a second error while removing a member from an uninitialized roster.

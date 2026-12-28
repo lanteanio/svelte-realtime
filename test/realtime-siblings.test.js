@@ -53,7 +53,15 @@ it('preserves the first local build across sequential --only installs at the loc
 			run(dir, 'git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
 				'-c', 'commit.gpgSign=false', 'commit', '-qm', 'Local build');
 		}
-		writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'svelte-realtime', version, dependencies }));
+		const manifest = join(root, 'package.json');
+		writeFileSync(manifest, JSON.stringify({ name: 'svelte-realtime', type: 'module', version, dependencies }));
+		writeFileSync(join(root, 'vitest.config.js'), 'export default { test: { globals: true } };');
+		writeFileSync(join(root, 'native.test.js'), [
+			"import { readFileSync } from 'node:fs';",
+			"it('uses the selected native package', () => {",
+			"  expect(readFileSync('node_modules/uWebSockets.js/index.js', 'utf8')).toBe('current');",
+			"});"
+		].join('\n'));
 		run(root, process.execPath, resolveNpmCli(), 'install', '--ignore-scripts', '--no-audit', '--no-fund');
 		const manifests = () => ['package.json', 'package-lock.json'].map(file => readFileSync(join(root, file)));
 		const before = manifests();
@@ -71,6 +79,16 @@ it('preserves the first local build across sequential --only installs at the loc
 		expect(tree()).toContain(addon + '@' + version);
 		expect(installedCut(root, ws)?.commit).toBe(run(join(root, ws), 'git', 'rev-parse', 'HEAD'));
 		expect(manifests()).toEqual(before);
+		// First use writes the config bundle, transformed modules and results.
+		const modules = join(root, 'node_modules');
+		const metadata = () => [modules, join(modules, '.package-lock.json')].map(file => lstatSync(file).mtimeMs);
+		const installed = metadata();
+		run(root, process.execPath, resolve('node_modules/vitest/vitest.mjs'), 'run', '--maxWorkers=1', 'native.test.js');
+		expect(tree()).toContain(addon + '@' + version);
+		expect(metadata()).toEqual(installed);
+		writeFileSync(manifest, JSON.stringify({ ...JSON.parse(before[0]), dependencies: { ...dependencies, [addon]: '9.9.9' } }));
+		expect(tree).toThrow(/invalid.*uWebSockets\.js/i);
+		writeFileSync(manifest, before[0]);
 		// npm silently drops an optional dependency when its URL becomes unavailable.
 		unlinkSync(native);
 		env.npm_config_cache = join(root, 'empty-cache');
