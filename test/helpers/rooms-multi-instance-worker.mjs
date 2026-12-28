@@ -5,15 +5,18 @@ import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createIdempotencyStore } from 'svelte-adapter-uws-extensions/redis/idempotency';
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
+import { createReplay } from 'svelte-adapter-uws-extensions/redis/replay';
 import { __register, live, realtime } from '../../src/server.js';
 import { _setRoomInstanceTimingForTests } from '../../src/server/room-instances.js';
 
-const [slot, keyPrefix, timing] = process.argv.slice(2);
-_setRoomInstanceTimingForTests({ tickMs: 500, repairMs: 5_000, ...JSON.parse(timing) });
+const [slot, keyPrefix, options] = process.argv.slice(2);
+const { maxDataBytes, ...timing } = JSON.parse(options);
+_setRoomInstanceTimingForTests({ tickMs: 500, repairMs: 5_000, ...timing });
 
 const redis = createRedisClient({ url: process.env.REDIS_URL, keyPrefix, autoShutdown: false });
 await redis.redis.ping();
 const bus = createPubSubBus(redis, { channel: keyPrefix + 'pubsub', platformContract: TEST_PLATFORM_CONTRACT });
+const replay = maxDataBytes && createReplay(redis, { maxDataBytes, forgetUserId: ({ data }) => data.key });
 
 const ownerChanges = [];
 const room = live.room({
@@ -68,6 +71,7 @@ const server = await createTestServer({
 		upgrade: (req) => Object.fromEntries(new URL(req.url, 'http://localhost').searchParams),
 		async init(ctx) {
 			ctx.platform.redis = redis;
+			if (replay) ctx.platform.replay = replay;
 			return rt.init(ctx);
 		}
 	}
@@ -77,6 +81,7 @@ process.on('message', async ({ op, value }) => {
 	try {
 		if (op === 'stop') {
 			await server.close();
+			replay?.destroy();
 			await redis.quit();
 			process.send({ result: 'stopped' }, () => process.exit(0));
 			return;
@@ -96,6 +101,10 @@ process.on('message', async ({ op, value }) => {
 		}
 		if (op === 'ownerChanges') {
 			process.send({ result: ownerChanges });
+			return;
+		}
+		if (op === 'ownerReplay') {
+			process.send({ result: await replay.read('room:' + value + ':owner', 0) });
 			return;
 		}
 		process.send({ result: null });

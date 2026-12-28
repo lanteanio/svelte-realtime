@@ -236,6 +236,31 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 		expect(await bobB.call('room/start', ['g1'])).toMatchObject({ ok: true, data: { started: 'g1', by: 'bob' } });
 	}, 30_000);
 
+	it('keeps the new owner on the original connection when replay refused the transfer', async ({ onTestFinished }) => {
+		const redis = await observeRedis(onTestFinished);
+		// The first claim fits. The transfer to the longer key does not.
+		const workerA = await spawnWorker('a', { maxDataBytes: 36 });
+		const workerB = await spawnWorker('b', { maxDataBytes: 36 });
+		const alice = await connect(workerA.wsUrl, 'alice');
+		const next = 'next-owner';
+		const bob = await connect(workerB.wsUrl, next);
+		const id = 'transfer';
+		await alice.subscribe('room/__data', [id]);
+		const claim = { key: 'alice', reason: 'claimed' };
+		const read = () => workerA.request('ownerReplay', id);
+		await expect.poll(read, { timeout: 5000 }).toMatchObject({ seq: 1, events: [{ data: claim }] });
+		// Replay seeds the first response without running the owner loader.
+		expect(await alice.subscribe('room/__owner', [id])).toMatchObject([{ data: claim }]);
+		await bob.subscribe('room/__data', [id]);
+		expect(await alice.call('room/give', [id, next])).toMatchObject({ ok: true, data: true });
+		await expect.poll(() => alice.frames.find(f => f.topic === 'room:transfer:owner' && f.data?.key === next), { timeout: 5000 })
+			.toMatchObject({ event: 'set', data: { reason: 'transferred' } });
+		expect((await storedRoom(redis, id)).owner).toBe(next);
+		expect(await read()).toMatchObject({ seq: 1, events: [{ data: claim }] });
+		// A full load on the original connection must not restore its first claim.
+		expect(await alice.subscribe('room/__owner', [id])).toEqual({ key: next, reason: null });
+	}, 30_000);
+
 	it('reaps a hard-crashed instance (SIGKILL) and passes host role to the surviving member', async () => {
 		const workerA = await spawnWorker('a', crashTiming);
 		const workerB = await spawnWorker('b', crashTiming);

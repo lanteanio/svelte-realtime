@@ -1040,19 +1040,17 @@ export const _roomRegister = function room(config) {
 				// stream's onSubscribe joined with the resolved wire topic).
 				const dataTopic = _resolveSurfaceTopic(scope, ctx.tenantId, _callTopicFn(topicFn, ctx, args, !!ctx.ws));
 				_watchRoom(ctx.platform, 'owner', dataTopic, { hook: onOwnerChange });
-				// First-joiner delivery: if this socket's paired data-join is claiming
-				// ownership in this same batch, return the CLAIMED owner as the snapshot -
-				// sequenced strictly after the claim, so it rides the very response the
-				// client registers the :owner store from (no racing second frame). A
-				// non-first / lone subscribe (no in-flight claim) reads the shared store.
+				// Wait for a paired data join. Replay can seed the first response
+				// without running this loader, so a later reload can still find the
+				// original claim after ownership has passed to another member.
 				const claimed = await _ownerClaimAwait(ctx.ws, dataTopic);
-				if (claimed) return { key: claimed.key, reason: claimed.reason };
+				if (claimed && !ctx.platform?.replay) return { key: claimed.key, reason: claimed.reason };
 				const { owner, failed } = await _ownerRead(ctx.platform, dataTopic, onOwnerChange);
 				if (failed) {
 					_reloadLater(ctx.platform, 'owner', dataTopic, { hook: onOwnerChange });
 					if (ctx.ws) _markDegradedSnapshot(ctx);
 				}
-				return { key: owner, reason: null };
+				return { key: owner, reason: claimed && claimed.key === owner ? claimed.reason : null };
 			},
 			// Flag-shaped delivery: one latest value, seeded to any fresh or racing
 			// subscriber from the shared replay buffer, so the first joiner of an owner
