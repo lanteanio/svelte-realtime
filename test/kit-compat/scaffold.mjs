@@ -10,6 +10,7 @@ import { chromium } from '@playwright/test';
 import { resolveNpmCli } from '../../scripts/npm-cli.js';
 import { installedCut } from '../../scripts/realtime-siblings.js';
 import { inventoryMarkdown } from '../../scripts/check-doc-code.js';
+import { counterFiles } from './counter-files.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const option = name => { const i = process.argv.indexOf(name); return i < 0 ? undefined : process.argv[i + 1]; };
@@ -40,10 +41,11 @@ for (const path of [adapterPack, realtimePack].filter(Boolean)) {
 assert(packages.has('svelte-realtime'), 'Pass a svelte-realtime archive');
 if (adapterPack) assert(packages.has('svelte-adapter-uws'), 'Pass a svelte-adapter-uws archive');
 console.log('Scaffold: svelte-adapter-uws from ' + (adapterPack ? resolve(adapterPack) : 'npm'));
-const readme = execFileSync('tar', ['-xOf', basename(realtimePack), 'package/README.md'], {
+const readPacked = file => execFileSync('tar', ['-xOf', basename(realtimePack), 'package/' + file], {
 	cwd: dirname(resolve(realtimePack)), encoding: 'utf8', windowsHide: true
 });
-const snippets = inventoryMarkdown(readme);
+const snippets = inventoryMarkdown(readPacked('README.md'));
+const counter = templates.includes('minimal') ? counterFiles(readPacked('docs/manual-setup.md')) : [];
 const quick = snippets.find(block => block.section === 'Quick start' && block.language === 'bash').content.trim().split(/\r?\n/);
 // Dispatch only the documented programs. Pass each argument through
 // directly, without running Markdown as a shell script.
@@ -314,11 +316,7 @@ try {
 			// adds. Minimal itself deliberately ships without an example.
 			assert(!existsSync(join(app, 'src/live/counter.js')) && !existsSync(join(app, 'src/live/counter.ts')));
 			mkdirSync(join(app, 'src/live'), { recursive: true });
-			for (const file of ['src/live/counter.js', 'src/routes/+page.svelte']) {
-				const block = snippets.find(row => row.section.startsWith('Manual setup > ') &&
-					(row.content.startsWith('// ' + file) || row.content.startsWith('<!-- ' + file)));
-				writeFileSync(join(app, file), block.content);
-			}
+			for (const [file, content] of counter) writeFileSync(join(app, file), content);
 		}
 		const cache = clearCache(app);
 		assert(!existsSync(cache), 'Cold dev starts without a Vite dependency cache');

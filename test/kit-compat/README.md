@@ -155,6 +155,8 @@ first optimization, reloads for changed dependencies, or loads either page
 more than once, and it names every condition that failed.
 By default the test packs this checkout and invokes the package through
 `npm exec --package=<archive>` with the README Quick start arguments.
+The minimal app uses the counter and page from `docs/manual-setup.md` in
+that same archive. Each file must have exactly one example.
 Pass explicit archives to check a particular install.
 
 ```sh

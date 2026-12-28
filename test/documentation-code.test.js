@@ -1,13 +1,25 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { counterFiles } from './kit-compat/counter-files.mjs';
 import { checkExamples, checkTypeDocs, classifyBlock, classifyMarkdown, collectExamples, inventoryMarkdown, syntaxProblem, typeCheckProblem } from '../scripts/check-doc-code.js';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const block = (language, content) => inventoryMarkdown('```' + language + '\n' + content + '\n```')[0];
 
 describe('Documentation example verification', () => {
+	it('uses each file from the manual counter exactly once', () => {
+		const guide = readFileSync(join(root, 'docs/manual-setup.md'), 'utf8');
+		const files = counterFiles(guide);
+		expect(files.map(([name]) => name)).toEqual(['src/live/counter.js', 'src/routes/+page.svelte']);
+		for (const [file, content] of files) {
+			expect(guide.replaceAll('\r\n', '\n')).toContain(content);
+			expect(() => counterFiles(guide.replace(file, file + '.old'))).toThrow(file + ', found 0');
+			const fence = file.endsWith('.js') ? 'js' : 'svelte';
+			expect(() => counterFiles(guide + '\n~~~' + fence + '\n' + content + '\n~~~')).toThrow(file + ', found 2');
+		}
+	});
 	it('discovers edited commands and each runnable example directly in the current Markdown', () => {
 		const snippet = '~~~js\nconsole.log(2);\n~~~';
 		const source = ['# Install', '~~~bash\nnpm install app plugin\n~~~', '## New heading', snippet, snippet].join('\n');
