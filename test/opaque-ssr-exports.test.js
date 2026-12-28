@@ -47,6 +47,20 @@ it('keeps direct live exports and plain constants, helpers and cyclic re-exports
 	}, 'direct')).resolves.toBeDefined();
 });
 
+it('builds cron jobs, effects and webhooks whose callbacks use live', async () => {
+	await expect(app({
+		'live/unsafe.js': HEAD + `
+			import { purge } from '../purge.js';
+			export const direct = live(async () => 'secret');
+			export const nightly = live.cron('0 3 * * *', 'purge', async (ctx) => { await purge(ctx); return direct; });
+			export const onOrder = live.effect(['orders'], async (event, data) => { await live.push({ userId: data.id }, 'x', {}); await purge(direct); });
+			export const hook = live.webhook('news', { verify: ({ body }) => JSON.parse(body), transform: (event) => ({ event: 'created', data: purge(event) }) });
+			export const mayRead = live.access.org({ from: (ctx) => direct && ctx.user.org });
+		`,
+		'purge.js': HEAD + "const inner = live(async () => 1); export const purge = async (x) => { await inner(x); };"
+	}, 'direct')).resolves.toBeDefined();
+});
+
 it('builds a live file that exports what packages and helpers return', async () => {
 	await expect(app({
 		'live/unsafe.js': HEAD + `
