@@ -5537,6 +5537,10 @@ export interface SmoothCustomShotConfig extends Pick<SmoothHitTestConfig, 'posit
  */
 export interface SmoothExport {
 	__isSmooth: true;
+	/** Ask the existing room's owner to run onTick on the next tick.
+	 * Uses the caller's context, the room arguments and the declaration's guard.
+	 * Resolves after requesting a tick. Cluster delivery is best effort. */
+	wake(ctx: LiveContext, ...roomArgs: any[]): Promise<void>;
 	/** Sync handler: subscribes the socket, ensures the entity, returns the catalog basis. */
 	__smoothSync: any;
 	/** Command handler: enqueues an owner's command batch for the authoritative tick. */

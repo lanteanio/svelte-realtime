@@ -336,7 +336,13 @@ const config: SmoothConfig = {
   topic: 'positions', apply: (state) => state, initial: {},
   snapshot: true, snapshotDebounceMs: 250, maxCommandsPerTick: 2
 };
-live.smooth(config);
+const clock = live.smooth(config);
+live(async (ctx, room: string) => {
+  const waking: Promise<void> = clock.wake(ctx, room);
+  await waking;
+  // @ts-expect-error a room name alone lacks the caller's scope
+  await clock.wake(room);
+});
 live.smooth({
   ...config, interest: { radius: 100, position: (state) => state },
   hitTest: {

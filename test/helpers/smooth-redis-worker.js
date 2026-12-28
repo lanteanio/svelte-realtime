@@ -38,6 +38,7 @@ const shape = live.smooth({
 });
 
 __register('board/shape/__smooth/sync', shape.__smoothSync, 'board');
+if (cfg.nextTick !== undefined) __register('board/wake', live((ctx, room) => shape.wake(ctx, room)), 'board');
 __register('board/shape/__smooth/command', shape.__smoothCommand, 'board');
 __register('board/shape/__smooth/center', shape.__smoothCenter, 'board');
 __register('board/shape/__smooth/action', shape.__smoothAction, 'board');

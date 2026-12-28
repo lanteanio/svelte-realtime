@@ -557,7 +557,7 @@ In `onTick`, `world.tickHealth()` reports current `lagMs`, `peakLagMs`, `lateTic
 
 Use `tickMs` for fixed simulation steps and the hook's `t` for wall-clock deadlines. Catch-up ticks can share a wall timestamp.
 
-Three things to know. Ticking stays demand-armed: when every entity rests, ticks - and `onTick` - stop until the next command or sync, except for one tick that says a last state again, at most about half a second after it; return `true` from `onTick` to request the next tick anyway (the heartbeat for time-based logic like respawn timers - return it while timers are pending, and the topic goes fully idle when you stop).
+On one server, ticks stop when every entity rests, apart from one tick to repeat a final state about half a second later. Return `true` from `onTick` to keep ticking, or return the time until the next turn.
 
 #### Wait for a moment
 
@@ -592,6 +592,22 @@ export const match = live.smooth({
 - A number up to `tickMs` means the next tick, also 0 and a negative one, so a moment that has just passed is not missed. `Infinity` and `NaN` name no moment, and the room rests as after `false`. `Math.min(...deadlines) - t` therefore works with an empty list.
 - The tick after a wait is one normal tick, like the first one of a room that was at rest. The wait is no lag and is not caught up, and `achievedHz` starts at `null` again. Use `t` for the time that has passed.
 - With `platform.smooth` the owner keeps ticking every `tickMs` to renew its lease. A number lets the owner skip `onTick` until the first tick at or after the deadline, unless something happens earlier. Other return values keep the hook running on every owner tick.
+
+#### Wake a resting room
+
+When a live function changes something the room reads, call `wake` on the server declaration. Pass the live context and the same room arguments as for a join. A timer can also call `match.wake(ctx, matchId)` with that context.
+
+<!-- doc-code: ambient names="live,match,saveScore" -->
+```js
+export const score = live(async (ctx, matchId, points) => {
+  await saveScore(ctx, matchId, points);
+  await match.wake(ctx, matchId);
+});
+```
+
+`wake` checks the declaration's guard and resolves the topic in the caller's scope. It asks for the next tick, keeps an earlier deadline and combines repeated requests before that tick. It never joins a player or creates a room. A room without `onTick` has nothing to wake.
+
+In a cluster any server can request a tick from the owner, even without a local player. The promise resolves after requesting the relay. The coordinator can drop requests and provides no delivery confirmation. Redis counts wakes from one server to the same room against a shared command limit, so combine bursts of changes into one wake. Store the change where the owner can read it. An in-memory variable in the calling process stays local to that process.
 
 In a cluster only the topic owner runs `onTick`. Server entities live with that tick. After a handoff, call `ensure` again on the new owner's first tick. With `snapshot: true`, server entities recover through the same warm handoff as client entities.
 

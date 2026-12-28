@@ -59,6 +59,7 @@ function declare(options = {}) {
 	for (const op of ['Sync', 'Command', 'Center', 'Shoot']) {
 		if (shape['__smooth' + op]) __register(topic + '/' + op.toLowerCase(), shape['__smooth' + op], topic);
 	}
+	return shape;
 }
 
 async function rpc(op, args = [], from = ws) {
@@ -153,6 +154,47 @@ it('waits longer than one timer can', async () => {
 });
 
 describe('something happens while the room waits', () => {
+	it('coalesces wakes, honors an earlier deadline and never creates a room', async () => {
+		const shape = declare();
+		const ctx = { tenantId: null, platform };
+		await shape.wake(ctx);
+		expect(rec()).toBeUndefined();
+		await rpc('sync');
+		fire();
+		const { at } = next();
+		mono = at - 5;
+		await shape.wake(ctx);
+		expect(next().at).toBe(at);
+		fire();
+		answer = () => false;
+		await shape.wake(ctx);
+		await shape.wake(ctx);
+		expect(next().at).toBe(mono + TICK);
+		fire();
+		expect(ticks).toEqual([1020, at, at + TICK]);
+		expect(next()).toBeNull();
+		_drainSmoothOnClose(ws);
+		await shape.wake(ctx);
+		expect(rec()).toBeUndefined();
+		expect(next()).toBeNull();
+	});
+
+	it('applies the guard and tenant scope before waking a room', async () => {
+		const shape = declare({
+			topic: (_ctx, key) => topic + key,
+			guard: (ctx, key) => ctx.user.id === 'player' && key === '1'
+		});
+		const ctx = { tenantId: null, platform, user: { id: 'player' } };
+		await rpc('sync', ['1']);
+		fire();
+		const { at } = next();
+		await expect(shape.wake(ctx, '2')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		await shape.wake({ ...ctx, tenantId: 'other' }, '1');
+		expect(next().at).toBe(at);
+		await shape.wake(ctx, '1');
+		expect(next().at).toBe(mono + TICK);
+	});
+
 	it.each([
 		['a command', {}, () => command()],
 		['a join', {}, () => rpc('sync', [], mockWs({ id: 'second' }))],

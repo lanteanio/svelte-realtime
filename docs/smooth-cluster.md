@@ -108,6 +108,13 @@ configured snapshot or their declared initial state.
 
 ## Authoritative transport
 
+Forward a server-side `wake` through the command channel. An empty batch with
+identity `'\0wake'` requests the next tick on the current owner. Preserve
+both fields when delivering it to `onCommand`. The client command handler
+discards empty batches before forwarding. A wake has no player, command
+sequence or acknowledgement. All requests from one coordinator to a given
+room share the same identity for command rate limiting.
+
 The final argument is the epoch on `relayBroadcast`, `relayAck`, `sendSyncReply`,
 and `writeSnapshot`. The backend must atomically compare the publishing instance,
 epoch, and unexpired lease at the actual publish or write operation. Enqueue-time

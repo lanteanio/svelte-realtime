@@ -441,6 +441,10 @@ function _smoothCellRecByWire(wireTopic) {
  */
 const _smoothClustersWired = new WeakSet();
 
+// Client ingress never forwards an empty batch. Reserve that shape with a
+// distinct identity for a server wake, without creating a player or an ack.
+const _SMOOTH_WAKE = '\0wake';
+
 /** How long an entity waits without an owner for an older tab to rejoin. */
 const _SMOOTH_HANDOVER_MS = 5000;
 
@@ -2082,7 +2086,7 @@ function _smoothFinishHandover(rec, key, handover) {
 		}
 	} else if (handover.ws !== null && rec.authority.get(key)?.ws === handover.ws) {
 		_smoothRemoveEntity(rec, key, handover.ws);
-		_smoothPlayerLeft(rec);
+		_wakeSmoothWorld(rec);
 		_smoothPruneSyncRate(rec, key, handover.closing);
 		try { _smoothRelayRemove(rec, key); } catch { /* publish failure */ }
 	}
@@ -2146,7 +2150,7 @@ function _smoothRemoveEntity(rec, key, ws) {
 
 // A round can end when one player remains. A tab handing its entity to
 // another tab hasn't left, and an empty room goes straight to onEmpty.
-function _smoothPlayerLeft(rec) {
+function _wakeSmoothWorld(rec) {
 	if (rec.world !== null && rec.authority.size > 0) _armSmoothTick(rec);
 }
 
@@ -5591,7 +5595,7 @@ function _smoothLeaveRoom(rec, ws, closing) {
 				_smoothStartHandover(rec, key, sentinel, false, closing);
 			} else {
 				_smoothRemoveEntity(rec, key, ws);
-				_smoothPlayerLeft(rec);
+				_wakeSmoothWorld(rec);
 				_smoothPruneSyncRate(rec, key, closing);
 				try { _smoothRelayRemove(rec, key); }
 				catch (error) { failure ??= { error }; }
@@ -5877,7 +5881,11 @@ function _ensureSmoothCluster(smooth) {
 		// lazy ensure here preserves continuity across owner failover.
 		onCommand: (wireTopic, identity, originInstance, batch) => {
 			const rec = _smoothRecByWire(wireTopic);
-			if (!rec || !_smoothOwnerValid(rec) || !Array.isArray(batch) || batch.length === 0) return;
+			if (!rec || !_smoothOwnerValid(rec) || !Array.isArray(batch)) return;
+			if (batch.length === 0) {
+				if (identity === _SMOOTH_WAKE && rec.platform.smooth === smooth) _wakeSmoothWorld(rec);
+				return;
+			}
 			if (_smoothObserver(rec.cfg, identity, rec.name) !== false) return;
 			if (rec.drainHolds !== null && _smoothCommandsHeld(rec, identity)) return;
 			const surrogate = _smoothSurrogate(rec, originInstance, identity);
@@ -6169,7 +6177,7 @@ function _ensureSmoothCluster(smooth) {
 				return;
 			}
 			const removed = rec.authority.removeWs(surrogate);
-			if (removed.length > 0) _smoothPlayerLeft(rec);
+			if (removed.length > 0) _wakeSmoothWorld(rec);
 			for (let i = 0; i < removed.length; i++) {
 				if (rec.lcState) _smoothDepartLc(rec, removed[i]);
 				_smoothRelayRemove(rec, removed[i]);
@@ -7416,6 +7424,26 @@ export const _smoothRegister = function smooth(config) {
 	// without re-validating. Set once at declaration time (not per tick or
 	// connection), so the hot path is unaffected.
 	smoothExport.__smoothCfg = cfg;
+
+	// Server operation only. Like sync it resolves the declaration with the
+	// caller's guard and tenant. Unlike sync it must never acquire a room.
+	smoothExport.wake = async (ctx, ...args) => {
+		const roomArgs = args.slice(0, argCount);
+		if (guard) await _runGuard(guard, ctx, roomArgs);
+		const name = resolveName(ctx, roomArgs);
+		assertLiteralTopic(ctx, name);
+		const rec = _smoothTopics.get(name);
+		if (rec && rec.cfg !== cfg) throw new LiveError('FORBIDDEN', 'Smooth topic belongs to another declaration');
+		if (!cfg.onTick) return;
+		const cluster = ctx.platform?.smooth ?? rec?.platform?.smooth;
+		if (!cluster || (rec && _smoothOwnerValid(rec))) {
+			if (rec) _wakeSmoothWorld(rec);
+			return;
+		}
+		// A live function can run on a server with no local subscribers.
+		const rt = _smoothRuntime || await _loadSmoothRuntime();
+		cluster.relayCommand(rt.SMOOTH_TOPIC_PREFIX + name, _SMOOTH_WAKE, cluster.instanceId, []);
+	};
 
 	smoothExport.__smoothSync = live(async (ctx, ...args) => {
 		const generation = _smoothReloadGeneration;

@@ -24,6 +24,45 @@ async function until(read, what) {
 	throw new Error('Timed out waiting for ' + what);
 }
 
+it('hears a live function and the next departure in a quiet room', async () => {
+	const seen = [];
+	let id = 0, rang = false;
+	server = await createTestServer({ handler: { ...realtime(), upgrade: () => ({ id: 'p' + ++id }) } });
+	_setSmoothRuntime(smooth);
+	const quiet = live.smooth({
+		topic: (_ctx, name) => 'bells:' + name, tickMs: 20,
+		initial: { x: 0 }, apply: state => state,
+		onTick(world) {
+			seen.push([world.catalog().length, rang]);
+			return false;
+		}
+	});
+	__register('bells/sync', quiet.__smoothSync, 'bells');
+	__register('bells/ring', live(async (ctx, name) => {
+		rang = true;
+		await quiet.wake(ctx, name);
+	}), 'bells');
+	socket = new WebSocket(server.wsUrl);
+	const bob = new WebSocket(server.wsUrl);
+	try {
+		await Promise.all([once(socket, 'open'), once(bob, 'open')]);
+		for (const ws of [socket, bob]) ws.send(JSON.stringify({ rpc: 'bells/sync', id: 'join', args: ['table'] }));
+		await until(() => seen.at(-1)?.[0] === 2, 'both players');
+		const room = _smoothTopics.get('bells:table');
+		expect(room.timer).toBeNull();
+		seen.length = 0;
+		socket.send(JSON.stringify({ rpc: 'bells/ring', id: 'ring', args: ['table'] }));
+		await until(() => seen.length, 'the bell');
+		expect(room.timer).toBeNull();
+		bob.close();
+		await until(() => seen.length === 2, 'the departure');
+		expect(seen).toEqual([[2, true], [1, true]]);
+		expect(room.timer).toBeNull();
+	} finally {
+		bob.close();
+	}
+}, 15000);
+
 it('ends each turn on time, rests in between and answers commands at once', async () => {
 	const TURN = 1500;
 	const ticks = [], late = [];

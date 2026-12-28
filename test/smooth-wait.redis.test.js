@@ -46,7 +46,7 @@ describe.skipIf(!url)('a live.smooth room that waits, on two servers', () => {
 		return { child, url: ready.url, inspect };
 	}
 
-	async function open(server, user) {
+	async function open(server, user, join = true) {
 		const ws = new WebSocket(server.url + '?id=' + user);
 		pages.push(ws);
 		const frames = [];
@@ -54,12 +54,34 @@ describe.skipIf(!url)('a live.smooth room that waits, on two servers', () => {
 		await once(ws, 'open');
 		const send = (op, args) => {
 			const id = randomUUID();
-			ws.send(JSON.stringify({ rpc: 'board/shape/__smooth/' + op, id, args: ['r1', ...args] }));
+			const rpc = op === 'wake' ? 'board/wake' : 'board/shape/__smooth/' + op;
+			ws.send(JSON.stringify({ rpc, id, args: ['r1', ...args] }));
 			return until(() => frames.find((frame) => frame.topic === '__rpc' && frame.event === id)?.data);
 		};
-		expect(await send('sync', [])).toMatchObject({ ok: true });
-		return { move: (id) => send('command', [[{ id, cmd: { dx: 1 } }]]) };
+		if (join) expect(await send('sync', [])).toMatchObject({ ok: true });
+		return { move: (id) => send('command', [[{ id, cmd: { dx: 1 } }]]), wake: () => send('wake', []), close: () => ws.close() };
 	}
+
+	it('wakes the owner from a server without a local room or a player there', async () => {
+		const name = 'smwake' + randomUUID().replaceAll('-', '');
+		const options = { redisUrl: url, keyPrefix: name + ':', topicPrefix: name, leaseMs: LEASE, nextTick: 600_000 };
+		const owner = await launch('a', options);
+		const edge = await launch('b', options);
+		await open(owner, 'ann');
+		const caller = await open(edge, 'caller', false);
+		await until(async () => (await owner.inspect()).ticks === 1);
+		expect(await caller.wake()).toMatchObject({ ok: true });
+		await until(async () => (await owner.inspect()).ticks === 2);
+		expect(await edge.inspect()).toMatchObject({ hasTopic: false, ticks: 0 });
+		expect(await owner.inspect('caller')).toMatchObject({ entityState: null, authoritySize: 1 });
+		const bob = await open(edge, 'bob');
+		await until(async () => (await owner.inspect()).ticks === 3);
+		expect(await bob.wake()).toMatchObject({ ok: true });
+		await until(async () => (await owner.inspect()).ticks === 4);
+		bob.close();
+		await until(async () => (await owner.inspect()).ticks === 5);
+		expect(await owner.inspect('bob')).toMatchObject({ entityState: null, authoritySize: 1 });
+	}, 30_000);
 
 	it('stays with its server past the lease and moves on when that server dies', async () => {
 		const name = 'smwait' + randomUUID().replaceAll('-', '');
