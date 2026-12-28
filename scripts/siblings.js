@@ -305,6 +305,21 @@ export function prepareSiblingsRecord(directory) {
 	return file;
 }
 
+// npm can silently remove a working optional native package when the URL
+// becomes unreachable. Ask for the same tarball explicitly in that case so
+// npm fails before changing the install. Respect an app's own native version.
+export function retainedNative(directory, cuts) {
+	const adapter = 'svelte-adapter-uws';
+	const addon = 'uWebSockets.js';
+	if (!cuts[adapter] || process.env.npm_config_omit?.split(/\s+/).includes('optional') ||
+		process.env.npm_config_optional === 'false' || !existsSync(join(directory, 'node_modules', addon, 'package.json'))) return [];
+	const app = readJson(join(directory, 'package.json'));
+	if (app.dependencies?.[addon] || app.devDependencies?.[addon] || app.optionalDependencies?.[addon] ||
+		!matchesCut(directory, adapter, cuts[adapter])) return [];
+	const source = readJson(join(directory, 'node_modules', adapter, 'package.json')).optionalDependencies?.[addon];
+	return /^(https?|file):/.test(source) ? [source] : [];
+}
+
 /**
  * Install cuts into a repository without changing its package.json or lockfile.
  * @param {string} target @param {{ name: string, version: string, commit: string, file: string }[]} cuts
@@ -332,7 +347,7 @@ function install(target, cuts, names) {
 		// npm 11 can omit an explicit tarball when it is only an optional peer.
 		// Treat local cuts as development installs without saving the change.
 		npm(['install', '--save-dev', '--no-save', '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel=error',
-			...Object.values(record).map((entry) => entry.tarball)], target);
+			...Object.values(record).map((entry) => entry.tarball), ...retainedNative(target, record)], target);
 	} finally {
 		for (const { path, bytes } of guarded) {
 			if (existsSync(path) && readFileSync(path).equals(bytes)) continue;

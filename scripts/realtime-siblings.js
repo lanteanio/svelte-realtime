@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, w
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { matchesCut, prepareSiblingsRecord } from './siblings.js';
+import { matchesCut, prepareSiblingsRecord, retainedNative } from './siblings.js';
 import { resolveNpmCli } from './npm-cli.js';
 import { isScriptEntry } from './script-entry.js';
 
@@ -151,7 +151,7 @@ function installFixture(directory, flags, cuts, realtimePack) {
 	try {
 		execFileSync(process.execPath, [
 			resolveNpmCli(), 'install', ...flags, '--no-save', '--ignore-scripts', '--no-audit', '--no-fund',
-			...Object.values(cuts).map(cut => cut.tarball), ...(realtimePack ? [realtimePack] : [])
+			...Object.values(cuts).map(cut => cut.tarball), ...retainedNative(directory, cuts), ...(realtimePack ? [realtimePack] : [])
 		], { cwd: directory, stdio: 'inherit', windowsHide: true });
 	} finally {
 		files.forEach((file, i) => {

@@ -190,8 +190,8 @@ selected checkout. Retain the reported SHAs, tarballs, dependency tree and resul
 This consumer check complements each repository's own required verification lanes.
 
 In the Realtime checkout, test the committed adapter and extensions together.
-The suite expects a single adapter. Select both packages explicitly to keep
-the optional WebSocket and Bun adapters out of the install.
+The suite expects a single adapter. Start from `npm ci` and select both
+packages explicitly to leave out the optional WebSocket and Bun adapters.
 
 ```bash
 npm run siblings -- --only svelte-adapter-uws,svelte-adapter-uws-extensions
@@ -202,11 +202,16 @@ uses the corresponding package. The packed Kit and Svelte 4 fixtures also get
 a fresh copy of the current Realtime checkout. Manifests and locks stay intact.
 
 Each `--only` run updates the named packages and keeps the exact archives
-selected earlier. Adding `svelte-adapter-ws,svelte-adapter-bunserve` this way
-keeps the local uWS build and its native dependency even when the locked build
-has the same version. If a previous archive is missing, include that package in
-`--only` to rebuild it from its current checkout.
+selected earlier. Adding the WebSocket and Bun adapters with
+`npm run siblings -- --only svelte-adapter-ws,svelte-adapter-bunserve`
+keeps the local uWS build and its native dependency even when the locked
+build has the same version. Include a package in `--only` to rebuild a
+missing archive from its current checkout.
+
 Run `npm ls uWebSockets.js` after either install to check the native version.
+If npm can no longer fetch a working local adapter's native archive, the next
+install stops before it can remove the binding. Retry with network access or
+a populated npm cache. An explicit `--omit=optional` still skips the binding.
 
 Run `npm run siblings -- --status` to see which build each app uses. Check
 the reported commit when a local build and a registry release have the same

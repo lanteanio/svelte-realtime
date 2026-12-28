@@ -30,18 +30,22 @@ it('preserves the first local build across sequential --only installs at the loc
 	const root = mkdtempSync(join(tmpdir(), 'realtime-siblings-only-'));
 	try {
 		const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_')));
+		env.GIT_CONFIG_NOSYSTEM = '1';
+		env.GIT_CONFIG_GLOBAL = join(root, 'empty.gitconfig');
+		writeFileSync(env.GIT_CONFIG_GLOBAL, '');
 		env.npm_config_offline = 'true';
 		const run = (cwd, file, ...args) => execFileSync(file, args, {
 			cwd, env, encoding: 'utf8', stdio: 'pipe', timeout: PROCESS_TEST_TIMEOUT
 		}).trim();
 		const ws = 'svelte-adapter-ws';
 		const dependencies = {};
-		const native = pack(root, 'native', 'current');
+		const addon = 'uWebSockets.js';
+		const native = pack(root, addon, 'current');
 		for (const name of [adapter, ws]) {
 			dependencies[name] = 'file:./' + basename(pack(root, name, 'locked'));
 			const dir = join(root, name);
 			mkdirSync(dir);
-			const optionalDependencies = name === adapter ? { native: 'file:' + native.replaceAll('\\', '/') } : {};
+			const optionalDependencies = name === adapter ? { [addon]: 'file:' + native.replaceAll('\\', '/') } : {};
 			writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, version, optionalDependencies }));
 			writeFileSync(join(dir, 'index.js'), 'local');
 			run(dir, 'git', 'init', '--quiet', '--initial-branch=main');
@@ -57,20 +61,27 @@ it('preserves the first local build across sequential --only installs at the loc
 		siblings('--only', adapter);
 		const first = installedCut(root);
 		expect(first?.commit).toBe(run(join(root, adapter), 'git', 'rev-parse', 'HEAD'));
-		const binding = () => readFileSync(join(root, 'node_modules', 'native', 'index.js'), 'utf8');
+		const binding = () => readFileSync(join(root, 'node_modules', addon, 'index.js'), 'utf8');
 		expect(binding()).toBe('current');
-		const tree = () => run(root, process.execPath, resolveNpmCli(), 'ls', 'native');
-		expect(tree()).toContain('native@' + version);
+		const tree = () => run(root, process.execPath, resolveNpmCli(), 'ls', addon);
+		expect(tree()).toContain(addon + '@' + version);
 		siblings('--only', ws);
 		expect(installedCut(root)).toEqual(first);
 		expect(binding()).toBe('current');
-		expect(tree()).toContain('native@' + version);
+		expect(tree()).toContain(addon + '@' + version);
 		expect(installedCut(root, ws)?.commit).toBe(run(join(root, ws), 'git', 'rev-parse', 'HEAD'));
 		expect(manifests()).toEqual(before);
+		// npm silently drops an optional dependency when its URL becomes unavailable.
+		unlinkSync(native);
+		env.npm_config_cache = join(root, 'empty-cache');
+		expect(() => siblings('--only', ws)).toThrow(/uWebSockets.js-current.tgz/);
+		expect(binding()).toBe('current');
+		env.npm_config_omit = 'optional';
+		siblings('--only', ws);
+		expect(existsSync(join(root, 'node_modules', addon))).toBe(false);
 		unlinkSync(first.tarball);
 		expect(siblings('--status')).not.toContain(first.commit.slice(0, 8));
 		expect(() => siblings('--only', ws)).toThrow(/svelte-adapter-uws.*--only/);
-		expect(binding()).toBe('current');
 		expect(manifests()).toEqual(before);
 	} finally {
 		removeFixture(root, 'realtime-siblings-only-');

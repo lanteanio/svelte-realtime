@@ -334,6 +334,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Running `npm run siblings -- --only` again keeps earlier local builds and their dependencies in the root and fixtures. Adding the WebSocket and Bun adapters no longer replaces the local uWS build with a same-version registry copy.
 - The first local sibling install preserves npm's record of tarball URLs so `npm ls` can verify the native dependency.
+- A later sibling install stops if npm cannot fetch the previously installed native dependency. This keeps the working server available when the archive is unavailable offline.
 - The smooth client benchmark waits for the connection welcome and checks that the frame loop stops between peer counts.
 - A coalesced or jittered `ctx.batch(list)` now reports a custom bus publish that rejects after the call returns.
 - A custom bus whose `batch` or `publishBatched` returns a rejected promise now reports it, including a queued publish through that bus.
