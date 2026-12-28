@@ -352,6 +352,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - The smooth client benchmark waits for the connection welcome and checks that the frame loop stops between peer counts.
 - Client tests now transform both the client and server modules during collection. A failed multiplayer setup no longer triggers a second error while removing a member from an uninitialized roster.
 - Smooth client tests load the real adapter before measuring the connection and use a separate directory for each generated board.
+- The Smooth state test now loads both clients before its five-second deadline starts and checks the interpolation delay for aligned and staggered updates.
 - A coalesced or jittered `ctx.batch(list)` now reports a custom bus publish that rejects after the call returns.
 - A custom bus whose `batch` or `publishBatched` returns a rejected promise now reports it, including a queued publish through that bus.
 - A custom bus whose `publish` returns a rejected promise during `ctx.batch(list)` or a collected list now reports the failure and leaves other calls working.

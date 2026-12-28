@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { connect } from 'svelte-adapter-uws/client';
+import { createSmoothChannel } from 'svelte-adapter-uws/plugins/smooth/client';
 import * as smooth from 'svelte-adapter-uws/plugins/smooth';
 import { __register, live, realtime, onError, _setSmoothRuntime, _resetSmooth } from '../src/server.js';
 import { _smoothRecord } from '../src/server/smooth.js';
@@ -25,8 +27,6 @@ it('validates the state encoder at declaration', () => {
 });
 
 it('keeps two samples of delay with aligned defaults and explicitly staggered 20 Hz motion', async () => {
-	const { connect } = await import('svelte-adapter-uws/client');
-	const { createSmoothChannel } = await import('svelte-adapter-uws/plugins/smooth/client');
 	let peer;
 	server = await createTestServer({ handler: { open(ws) { peer = ws; } } });
 	conn = connect({ url: server.wsUrl });
@@ -53,8 +53,10 @@ it('keeps two samples of delay with aligned defaults and explicitly staggered 20
 		send('event', { key: 'done', type: 'done', id: 1 }, start + 1500);
 		await expect.poll(() => received).toBe(true);
 		expect(ch.stats().remoteCount).toBe(3);
-		if (topic === 'automatic') expect(ch.delay).toBeLessThan(50);
-		else expect(ch.delay).toBeGreaterThanOrEqual(100);
+		// Three staggered 20 Hz senders give 60 distinct stamps per second.
+		// Allow for rounding those stamps to whole milliseconds.
+		if (topic === 'automatic') expect(ch.delay, topic).toBeCloseTo(2 * 1000 / 60, 0);
+		else expect(ch.delay, topic).toBe(100);
 	}
 });
 
@@ -108,9 +110,7 @@ it.runIf(schema)('isolates two channels, reports a failed encoder and recovers a
 	onError((topic, error) => errors.push([topic, error.message]));
 	server = await createTestServer({ handler: realtime() });
 	_setSmoothRuntime(smooth);
-	const { connect } = await import('svelte-adapter-uws/client');
 	const { __rpc } = await import('../src/client.js');
-	const { createSmoothChannel } = await import('svelte-adapter-uws/plugins/smooth/client');
 	conn = connect({ url: server.wsUrl });
 	const decoded = [];
 	const ready = [];
