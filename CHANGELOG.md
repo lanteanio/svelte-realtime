@@ -346,6 +346,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - The Redis Smooth idle room test allows a brief scheduling pause during renewal and reports the owner's event loop delay on failure. It checks that the lease epoch changes only after the owner dies.
 - The Smooth stop check now distinguishes a late position update from a wrong final position. It observes when each viewer receives the repeated position across two servers, including when a pause skips the last coasting frames. It covers both frame callbacks and manual sampling.
 - The Smooth turn test measures the 200 ms acknowledgement limit from the sender yielding to the reply arriving, so a delayed check cannot make a prompt reply look late.
+- The Smooth cell check now waits for the scheduled stop before counting first-sight updates. It verifies both JSON and binary delivery on entry and after a fresh sync outside the cell.
 - Running `npm run siblings -- --only` again keeps earlier local builds and their dependencies in the root and fixtures. Adding the WebSocket and Bun adapters no longer replaces the local uWS build with a same-version registry copy.
 - Local sibling installs preserve npm's record of tarball URLs so `npm ls uWebSockets.js` can verify the native dependency even after Vitest first fills its caches.
 - A later sibling install stops if npm cannot fetch the previously installed native dependency. This keeps the working server available when the archive is unavailable offline.

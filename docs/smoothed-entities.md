@@ -316,13 +316,13 @@ For example, set `lod: [{ within: 200, rate: 1 }, { within: 500, rate: 2 }]` at 
 
 First sight, band changes, wakeups and final idle delivery can send more. Use `budget` for a ceiling on positioned updates. Run `node bench/smooth-tiers.mjs` from a checkout to compare counts and server time with simulated transport.
 
-In either mode, `sleepKey: state => state.resting ? state.revision : null` sends the sleeping state once per revision. Use the same string or finite number only while the entire replicated state stays equivalent, including its position. Returning `null` wakes the entity. Simulation and acknowledgements continue, and joins see the current state, including changes made while a subscribe hook still checks the new socket.
+In either mode, `sleepKey: state => state.resting ? state.revision : null` suppresses unchanged updates after the first one for a revision. Use the same string or finite number only while the entire replicated state stays equivalent, including its position. Returning `null` wakes the entity. Simulation and acknowledgements continue, and joins see the current state, including changes made while a subscribe hook still checks the new socket.
 
 With staggered cell broadcasts, a new viewer can see a change in the join snapshot before the next broadcast. A pending stop waits for that broadcast. The server repeats the previous position only if the sleep key still marks the two states as equivalent.
 
-When a subscriber or camera enters a shared cell, the server sends that viewer up to 256 missing sleeping entities per frame. Other subscribers receive no extra traffic. Cluster edges use the owner's clock for these frames.
+When a subscriber or camera enters a shared cell, the server sends that viewer up to 256 missing sleeping entities per frame. Other subscribers receive no extra traffic. Cluster edges use the owner's clock for these frames. If the viewer enters just after a move, it can also receive the scheduled repeat of the final position that tells all viewers the entity has stopped.
 
-The client keeps entities when it leaves a cell. On return it needs only those that came to rest in the meantime. If a sleeping entity leaves the room or moves to another cell, every viewer loses it, including viewers who saw it only on join.
+The client keeps entities when it leaves a cell. On return it needs only those that came to rest in the meantime. A fresh sync replaces the roster, so returning after a sync outside the cell sends the missing entities again. If a sleeping entity leaves the room or moves to another cell, every viewer loses it, including viewers who saw it only on join.
 
 ## Cell subscriptions
 

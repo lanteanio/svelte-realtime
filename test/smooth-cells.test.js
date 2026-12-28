@@ -279,28 +279,50 @@ describeUWS('live.smooth cell-topic interest against a real adapter', () => {
 		const author = await connectClient(server.wsUrl);
 		clients.push(author);
 		const { you } = await rpc(author, 'sync');
+		const topic = CELL_TOPIC_PREFIX + 'arena:r1#50,0';
+		// Watch the destination before moving. The cell broadcasts the move
+		// and a later stop, independently of any viewer's first-sight update.
+		await rpc(author, 'center', { x: 505, y: 5 });
 		await rpc(author, 'command', [{ id: 1, cmd: { x: 505, y: 5, revision: 1 } }]);
 		await until(() => author.acks().some(m => m.data.id === 1));
+		await until(() => author.cellUpdates(topic, you).length >= 2);
+		const motion = author.cellUpdates(topic, you);
+		expect(motion.map(m => m.data.data)).toEqual([[505, 5], [505, 5]]);
+		expect(motion[1].data.t).toBeGreaterThan(motion[0].data.t);
+
 		const json = await connectClient(server.wsUrl);
 		const binary = await connectClient(server.wsUrl, [CELL_CAPABILITY]);
-		clients.push(json, binary);
-		for (const client of [json, binary]) {
+		const viewers = [json, binary];
+		clients.push(...viewers);
+		const expectPositions = expected => {
+			expect(json.cellUpdates(topic, you).map(m => m.data.data)).toEqual(expected);
+			expect(binary.cellUpdates(topic, you)).toEqual([]);
+			const ids = new Map(binary.frames.json.filter(f => f.event === 'entity-keys').flatMap(f => f.data.keys));
+			const decoded = binary.frames.binary.map(bytes => parseBinaryFrame(bytes)).filter(Boolean)
+				.map(frame => smoothPlugin.decodeCell(frame.payload, frame.schemaVersion, {
+					refEpochMs: Date.now(), resolveEntityKey: id => ids.get(id)
+				}))
+				.flatMap(frame => frame?.event === 'cell-batch' ? frame.data.entries : frame?.event === 'update' ? [frame.data] : [])
+				.filter(entry => entry.event !== 'remove' && entry.key === you);
+			expect(decoded.map(entry => entry.data)).toEqual(expected);
+		};
+		for (const client of viewers) {
 			const reply = await rpc(client, 'sync');
 			expect(reply.states.map(s => s.key)).not.toContain(you);
-			await rpc(client, 'center', { x: 505, y: 5 });
-			await rpc(client, 'center', { x: 506, y: 5 });
 		}
-		const topic = CELL_TOPIC_PREFIX + 'arena:r1#50,0';
-		expect(json.cellUpdates(topic, you).map(m => m.data.data)).toEqual([[505, 5]]);
-		await rpc(json, 'center', { x: 515, y: 5 });
-		const fresh = await rpc(json, 'sync');
-		expect(fresh.states.map(s => s.key)).not.toContain(you);
-		await rpc(json, 'center', { x: 505, y: 5 });
-		expect(json.cellUpdates(topic, you).map(m => m.data.data)).toEqual([[505, 5], [505, 5]]);
-		const decoded = binary.frames.binary.map(bytes => parseBinaryFrame(bytes)).filter(Boolean)
-			.map(frame => smoothPlugin.decodeCell(frame.payload, frame.schemaVersion))
-			.filter(frame => frame?.event === 'update' && frame.data.key === you);
-		expect(decoded.map(frame => frame.data.data)).toEqual([[505, 5]]);
+		expectPositions([]);
+		for (const client of viewers) await rpc(client, 'center', { x: 505, y: 5 });
+		expectPositions([[505, 5]]);
+		for (const client of viewers) await rpc(client, 'center', { x: 506, y: 5 });
+		expectPositions([[505, 5]]);
+		for (const client of viewers) {
+			await rpc(client, 'center', { x: 515, y: 5 });
+			const fresh = await rpc(client, 'sync');
+			expect(fresh.states.map(s => s.key)).not.toContain(you);
+		}
+		expectPositions([[505, 5]]);
+		for (const client of viewers) await rpc(client, 'center', { x: 505, y: 5 });
+		expectPositions([[505, 5], [505, 5]]);
 	});
 
 	it('delivers tiered movement over the negotiated per-viewer channel', async () => {
