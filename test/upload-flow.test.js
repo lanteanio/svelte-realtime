@@ -47,7 +47,7 @@ function decodeFrame(buf) {
 	return {
 		frame: 'chunk', flags, hasArgs, isLast: (flags & 2) !== 0,
 		streamId: view.getUint32(2), seq: view.getUint32(6),
-		header, payload: Buffer.from(u8.subarray(offset)).toString('hex'), length: u8.byteLength
+		header, payloadOffset: offset, length: u8.byteLength
 	};
 }
 
@@ -62,11 +62,11 @@ afterEach(() => {
 });
 
 /**
- * @param {{ frameSize?: number, legacyServer?: boolean }} [options]
+ * @param {{ frameSize?: number, legacyServer?: boolean, captureHex?: boolean }} [options]
  *   legacyServer: answer `path` headers the way a server without receiver
  *   credits does, before they reach the dispatcher.
  */
-async function setup({ frameSize = 256 * 1024, legacyServer = false } = {}) {
+async function setup({ frameSize = 256 * 1024, legacyServer = false, captureHex = false } = {}) {
 	vi.resetModules();
 	const topics = new Map();
 	const status = writable('open');
@@ -90,7 +90,8 @@ async function setup({ frameSize = 256 * 1024, legacyServer = false } = {}) {
 		sendQueued(frame) {
 			if (frame instanceof ArrayBuffer) {
 				const decoded = decodeFrame(frame);
-				frames.push({ ...decoded, hex: Buffer.from(new Uint8Array(frame)).toString('hex') });
+				// Only the wire vectors need the bytes. Keep metadata for large streams.
+				frames.push(captureHex ? { ...decoded, hex: Buffer.from(frame).toString('hex') } : decoded);
 				if (legacyServer && decoded.hasArgs && typeof decoded.header.path === 'string') {
 					const hex = decoded.streamId.toString(16).padStart(8, '0');
 					queueMicrotask(() => deliver('__upload', hex, { ok: false, code: 'INVALID_REQUEST', error: 'missing rpc path', requestId: hex }));
@@ -158,7 +159,8 @@ describe('upload receiver credits through the real client and server', () => {
 			pull(controller) {
 				if (remaining === 0) { controller.close(); return; }
 				const piece = block.slice();
-				piece[0] = remaining & 0xff;
+				// Stamp each block so the digest detects a repeated or reordered block.
+				new DataView(piece.buffer).setUint32(0, total - remaining);
 				expected.update(piece);
 				remaining -= piece.byteLength;
 				controller.enqueue(piece);
@@ -408,20 +410,22 @@ describe('upload wire vectors', () => {
 	it('decodes each vector to its described fields', () => {
 		expect(vectors.version).toBe(1);
 		for (const v of vectors.vectors) {
-			const decoded = decodeFrame(bytesOf(v.hex));
+			const bytes = bytesOf(v.hex);
+			const decoded = decodeFrame(bytes);
 			expect(decoded.frame).toBe(v.frame);
 			expect(decoded.streamId).toBe(v.streamId);
 			if (v.frame === 'cancel') {
 				expect(decoded).toMatchObject({ ctrl: 0x10, length: 6 });
 				continue;
 			}
-			expect(decoded).toMatchObject({ seq: v.seq, hasArgs: v.hasArgs, isLast: v.isLast, header: v.header, payload: v.payload });
+			expect(decoded).toMatchObject({ seq: v.seq, hasArgs: v.hasArgs, isLast: v.isLast, header: v.header });
+			expect(Buffer.from(bytes.subarray(decoded.payloadOffset)).toString('hex')).toBe(v.payload);
 			expect(decoded.flags & 0xfc).toBe(0);
 		}
 	});
 
 	it('matches the frames the browser client encodes', async () => {
-		const ctx = await setup();
+		const ctx = await setup({ captureHex: true });
 		env.register('files', { save: counting(ctx.live) });
 		// Frames sized for three payload bytes each, as in the vectors.
 		ctx.configure({ upload: { frameSize: 12 + JSON.stringify({ path: 'files/save' }).length + 3 } });
