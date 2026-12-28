@@ -236,11 +236,12 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 		expect(await bobB.call('room/start', ['g1'])).toMatchObject({ ok: true, data: { started: 'g1', by: 'bob' } });
 	}, 30_000);
 
-	it('keeps the new owner on the original connection when replay refused the transfer', async ({ onTestFinished }) => {
-		const redis = await observeRedis(onTestFinished);
+	it.for(['shared', 'local'])('keeps the new owner on the original connection when replay refused the transfer (%s room)', async (mode, { onTestFinished }) => {
+		const localRooms = mode === 'local';
+		const redis = localRooms ? null : await observeRedis(onTestFinished);
 		// The first claim fits. The transfer to the longer key does not.
-		const workerA = await spawnWorker('a', { maxDataBytes: 36 });
-		const workerB = await spawnWorker('b', { maxDataBytes: 36 });
+		const workerA = await spawnWorker('a', { maxDataBytes: 36, localRooms });
+		const workerB = localRooms ? workerA : await spawnWorker('b', { maxDataBytes: 36 });
 		const alice = await connect(workerA.wsUrl, 'alice');
 		const next = 'next-owner';
 		const bob = await connect(workerB.wsUrl, next);
@@ -255,10 +256,12 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 		expect(await alice.call('room/give', [id, next])).toMatchObject({ ok: true, data: true });
 		await expect.poll(() => alice.frames.find(f => f.topic === 'room:transfer:owner' && f.data?.key === next), { timeout: 5000 })
 			.toMatchObject({ event: 'set', data: { reason: 'transferred' } });
-		expect((await storedRoom(redis, id)).owner).toBe(next);
+		if (redis) expect((await storedRoom(redis, id)).owner).toBe(next);
+		expect((await workerA.request('ownerChanges')).at(-1)).toMatchObject({ owner: next, reason: 'transferred' });
 		expect(await read()).toMatchObject({ seq: 1, events: [{ data: claim }] });
 		// A full load on the original connection must not restore its first claim.
 		expect(await alice.subscribe('room/__owner', [id])).toEqual({ key: next, reason: null });
+		expect(await bob.subscribe('room/__owner', [id])).toEqual({ key: next, reason: null });
 	}, 30_000);
 
 	it('reaps a hard-crashed instance (SIGKILL) and passes host role to the surviving member', async () => {

@@ -1064,7 +1064,6 @@ export const _roomRegister = function room(config) {
 		/** @type {any} */ (roomExport).__ownerStream.__isFlag = true;
 		// The buffer misses a change of owner that it refused, and holds the one before.
 		/** @type {any} */ (roomExport).__ownerStream.__seedCurrent = async (/** @type {any} */ platform, /** @type {string} */ topic, /** @type {any} */ value) => {
-			if (!_roomStore(platform)) return true;
 			const { owner, failed } = await _ownerRead(platform, topic.slice(0, -':owner'.length), onOwnerChange);
 			return failed || owner === (value?.key ?? null);
 		};
