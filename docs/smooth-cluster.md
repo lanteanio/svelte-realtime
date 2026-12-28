@@ -183,7 +183,8 @@ With `REDIS_URL` set, run the multi-server cases from the repository root:
 node node_modules/vitest/vitest.mjs run test/smooth-forget.redis.test.js test/smooth-wait.redis.test.js test/smooth-leave.test.js test/smooth-tab-handover.test.js
 ```
 
-Each case uses fresh Node processes. They have 30 seconds to load their
-modules in parallel. Each server then has 10 seconds to start and report
-its WebSocket URL. The case clock includes server startup and the exchanges
-between players, servers and Redis.
+Each case uses fresh Node processes. They have 90 seconds to load their
+modules in parallel before receiving any configuration. On a busy Windows
+host imports alone can take more than 30 seconds. Once configured, each
+server has 10 seconds to start and report its WebSocket URL. The case clock
+includes server startup and the exchanges between players, servers and Redis.

@@ -1,6 +1,9 @@
 import { fork } from 'node:child_process';
 import { beforeEach } from 'vitest';
 
+// On a busy Windows host the imports alone can take over 30 seconds.
+const workerLoadTimeout = 90_000;
+
 function waitFor(child, type, timeout) {
 	return new Promise((resolve, reject) => {
 		const timer = setTimeout(() => fail(new Error(`Smooth worker ${child.pid} did not report ${type} in ${timeout} ms`)), timeout);
@@ -35,14 +38,14 @@ export function useSmoothWorkers(servers) {
 			await Promise.all(Array.from({ length: task.meta.workers ?? 2 }, () => {
 				const child = fork(new URL('./smooth-redis-worker.js', import.meta.url), [], { execArgv: [], stdio: 'inherit' });
 				waiting.push(child);
-				return waitFor(child, 'loaded', 30_000);
+				return waitFor(child, 'loaded', workerLoadTimeout);
 			}));
 		} catch (error) {
 			discard();
 			throw error;
 		}
 		return discard;
-	}, 35_000);
+	}, workerLoadTimeout + 5_000);
 
 	return async (config) => {
 		const child = waiting[0];
