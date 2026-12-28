@@ -2080,6 +2080,7 @@ function _smoothFinishHandover(rec, key, handover) {
 		}
 	} else if (handover.ws !== null && rec.authority.get(key)?.ws === handover.ws) {
 		_smoothRemoveEntity(rec, key, handover.ws);
+		_smoothPlayerLeft(rec);
 		_smoothPruneSyncRate(rec, key, handover.closing);
 		try { _smoothRelayRemove(rec, key); } catch { /* publish failure */ }
 	}
@@ -2139,6 +2140,12 @@ function _smoothRemoveEntity(rec, key, ws) {
 	rec.authority.remove(key);
 	if (rec.lcState) _smoothDepartLc(rec, key);
 	_smoothPruneKey(rec, key, ws);
+}
+
+// A round can end when one player remains. A tab handing its entity to
+// another tab hasn't left, and an empty room goes straight to onEmpty.
+function _smoothPlayerLeft(rec) {
+	if (rec.world !== null && rec.authority.size > 0) _armSmoothTick(rec);
 }
 
 function _smoothDetachSockets(rec) {
@@ -5573,6 +5580,7 @@ function _smoothLeaveRoom(rec, ws, closing) {
 				_smoothStartHandover(rec, key, sentinel, false, closing);
 			} else {
 				_smoothRemoveEntity(rec, key, ws);
+				_smoothPlayerLeft(rec);
 				_smoothPruneSyncRate(rec, key, closing);
 				try { _smoothRelayRemove(rec, key); }
 				catch (error) { failure ??= { error }; }
@@ -6150,6 +6158,7 @@ function _ensureSmoothCluster(smooth) {
 				return;
 			}
 			const removed = rec.authority.removeWs(surrogate);
+			if (removed.length > 0) _smoothPlayerLeft(rec);
 			for (let i = 0; i < removed.length; i++) {
 				if (rec.lcState) _smoothDepartLc(rec, removed[i]);
 				_smoothRelayRemove(rec, removed[i]);

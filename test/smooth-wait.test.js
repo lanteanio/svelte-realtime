@@ -180,14 +180,22 @@ describe('something happens while the room waits', () => {
 		expect(rec().authority.get('player').state.x).toBe(1);
 	});
 
-	it('keeps the deadline when one of two people leaves, as a room at rest stays at rest', async () => {
+	it.each([WAIT, false])('runs once with the remaining players after a departure (onTick returned %s)', async (delay) => {
+		const seen = [];
+		answer = world => { seen.push(world.catalog().map(entry => entry.key).sort()); return delay; };
 		await waiting();
 		const second = mockWs({ id: 'second' });
 		await rpc('sync', [], second);
-		while (next().at - mono <= TICK) fire();
-		const { at } = next();
+		fire();
+		expect(seen.at(-1)).toEqual(['player', 'second']);
+		seen.length = 0;
 		_drainSmoothOnClose(second);
-		expect(next().at).toBe(at);
+		expect(next()?.at).toBe(mono + TICK);
+		fire();
+		expect(seen).toEqual([['player']]);
+		expect(next()?.at).toBe(delay ? mono + WAIT : undefined);
+		_drainSmoothOnClose(second);
+		expect(next()?.at).toBe(delay ? mono + WAIT : undefined);
 	});
 });
 
