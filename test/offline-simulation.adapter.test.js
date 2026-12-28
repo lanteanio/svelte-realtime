@@ -74,7 +74,7 @@ describe('simulateOffline() and resumeOnline() (real adapter)', () => {
 		await tick();
 		expect(sockets()).toHaveLength(2);
 		const second = sockets()[1];
-		// The stream resubscribes after its reconnect jitter.
+		// The first resubscribe runs in a microtask. Wait for the frame on the new socket.
 		let resubscribe;
 		for (let i = 0; i < 50 && !resubscribe; i++) {
 			await new Promise((r) => setTimeout(r, 10));

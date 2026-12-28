@@ -2609,10 +2609,9 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 					// Only an answer refreshes the cursor; queuing while down does not.
 					fetchAndSubscribe();
 				};
-				// First reconnect after a socket open flushes in the next microtask so
-				// all streams on the connection coalesce into a single batched subscribe
-				// frame at t+0ms (the adapter already dispersed the WS reconnect). Keep
-				// jittered backoff for subsequent retries if the first attempt fails.
+				// The adapter already spreads socket reconnects out. Queue the first
+				// attempt in a microtask so streams can share bounded batches.
+				// Keep jittered backoff for subsequent retries.
 				if (_reconnectAttempts === 0) {
 					_reconnectAttempts++;
 					microtask(runReconnect);

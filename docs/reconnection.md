@@ -2,6 +2,8 @@
 
 Active streams resubscribe when the WebSocket reconnects. Each store keeps its last accepted value visible while it waits for missed changes or a fresh snapshot.
 
+The first resubscription attempt runs in a microtask without a timer. Requests share a frame up to 50 calls or an estimated 64 KiB per batch, whichever comes first. A single larger request travels alone and still has to fit the transport limit. Later retries use a randomized delay.
+
 ## Catching up after a disconnect
 
 - A stream with a retained version can request a version delta.
