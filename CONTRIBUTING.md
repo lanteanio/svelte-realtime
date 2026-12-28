@@ -124,7 +124,7 @@ against authoritative ticks rather than this queue (`test/client-smooth.test.js`
 
 The smooth client tests load the real adapter when Vitest collects the file. The five-second test deadline covers the generated view, connection, commands and remount. Each generated board uses a separate directory.
 
-The client suite transforms the client module graph during collection. Its setup hook resets the modules and loads a fresh client for each test.
+The client suite transforms the client and server modules during collection. Setup resets the modules and loads a fresh client for each test. The multiplayer ordering tests also load a fresh server after each reset and register cleanup only after adding the test member to its roster.
 
 ## Deterministic I/O budgets
 

@@ -2,9 +2,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fc from 'fast-check';
 // The real derived(), taken before any test mocks svelte/store.
 import { derived as realDerived } from 'svelte/store';
-// Let Vitest transform the client graph during collection. Each test still
-// resets the modules and imports a fresh client with its own transport.
+// Transform both module graphs during collection. Setup still imports a
+// fresh client and, for the multiplayer cases, a fresh server after reset.
 import '../src/client.js';
+import '../src/server.js';
 
 let __rpc, __stream, __binaryRpc, __upload, _resetUploadAutoDiscovery, RpcError, batch, configure, combine, onSignal, onDerived, failure, quiescent, _resetQuiescence, health, _resetHealth, onPush, _resetPushHandlers, __devtools, MAX_OPTIMISTIC_QUEUE_DEPTH, _setCapsForTest, _resetCapsForTest, assert, getAssertionCounters, _resetAssertCounters, _resetDedupCoalesceWarned, _resetClientPublishRateWarning;
 let topicCallbacks;
@@ -9732,10 +9733,9 @@ describe('live.multiplayer ordering token, server to client', () => {
 	// way her data-stream subscribe would on this instance.
 	beforeEach(async () => {
 		server = await import('../src/server.js');
-		server._presenceRefForTest().set('board:b1\0alice', { count: 1, timer: null, data: {} });
-	});
-	afterEach(() => {
-		server._presenceRefForTest().delete('board:b1\0alice');
+		const presence = server._presenceRefForTest();
+		presence.set('board:b1\0alice', { count: 1, timer: null, data: {} });
+		return () => { presence.delete('board:b1\0alice'); };
 	});
 
 	it('a lock released after the holder reconnects to a replica whose clock runs behind still releases', async () => {

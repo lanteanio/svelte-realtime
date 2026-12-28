@@ -342,7 +342,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - The first local sibling install preserves npm's record of tarball URLs so `npm ls` can verify the native dependency.
 - A later sibling install stops if npm cannot fetch the previously installed native dependency. This keeps the working server available when the archive is unavailable offline.
 - The smooth client benchmark waits for the connection welcome and checks that the frame loop stops between peer counts.
-- Client tests no longer spend the first setup hook transforming the full client module graph.
+- Client tests now transform both the client and server modules during collection. A failed multiplayer setup no longer triggers a second error while removing a member from an uninitialized roster.
 - Smooth client tests load the real adapter before measuring the connection and use a separate directory for each generated board.
 - A coalesced or jittered `ctx.batch(list)` now reports a custom bus publish that rejects after the call returns.
 - A custom bus whose `batch` or `publishBatched` returns a rejected promise now reports it, including a queued publish through that bus.
