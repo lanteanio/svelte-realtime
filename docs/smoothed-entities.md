@@ -90,6 +90,8 @@ The adapter reuses the frame and local record. Read them before sampling again o
 
 Choose one mode per view. The default push mode schedules frames for you and exposes the reactive `local` and `remote` snapshots shown above.
 
+From the repository root, run `node --expose-gc --max-semi-space-size=32 bench/smooth-client.mjs` to compare push and pull at 100 and 150 peers. The benchmark checks the same interpolated positions before timing the compiled views. It excludes network traffic and drawing.
+
 ## Prediction and delivery
 
 - **The local entity is predicted.** `view.command(cmd)` applies your function immediately, so `view.local` moves this frame, and transmits the command (frame-batched, fire-and-forget - loss is recovered by reconciliation, never retransmission). The server applies the same commands through the same function on its authoritative tick and acknowledges each owner with the resulting state.

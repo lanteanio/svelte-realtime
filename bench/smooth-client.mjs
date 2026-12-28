@@ -7,6 +7,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { PerformanceObserver } from 'node:perf_hooks';
 import { compileModule } from 'svelte/compiler';
+import { MockWebSocket } from '../test/helpers/mock-websocket.js';
 
 if (!global.gc) throw new Error('Run with node --expose-gc');
 const source = new URL('../src/client-smooth.svelte.js', import.meta.url);
@@ -19,24 +20,8 @@ const code = js.code.replace(/from (['"])(svelte\/[^'"]+)\1/g, (_, quote, id) =>
 	.replace(/import \{ _devtoolsSmoothRegister [^;]*;/, 'const _devtoolsSmoothRegister = () => () => {};');
 const { SmoothEntity } = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
 
-let socket, nextFrame, mono;
-globalThis.WebSocket = class {
-	static CONNECTING = 0;
-	static OPEN = 1;
-	static CLOSING = 2;
-	static CLOSED = 3;
-	constructor(url) {
-		this.url = url;
-		this.readyState = 0;
-		socket = this;
-		queueMicrotask(() => { this.readyState = 1; this.onopen?.(); });
-	}
-	send() {}
-	close(code = 1000, reason = '') {
-		this.readyState = 3;
-		this.onclose?.({ code, reason });
-	}
-};
+let nextFrame, mono;
+globalThis.WebSocket = MockWebSocket;
 globalThis.window = { location: { protocol: 'http:', host: 'localhost:5173' } };
 globalThis.requestAnimationFrame = cb => { nextFrame = cb; return 1; };
 globalThis.cancelAnimationFrame = id => { if (id === 1) nextFrame = undefined; };
@@ -78,19 +63,22 @@ async function measure(peers) {
 	}
 	const pull = SmoothEntity.pull(channel('pull'), status);
 	await turn();
+	assert.equal(pull.self, 'me', 'pull catalog was not delivered');
 	assert.equal(nextFrame, undefined);
 	const push = new SmoothEntity(channel('push'), status);
 	await turn();
 	try {
+		assert.equal(push.self, 'me', 'push catalog was not delivered');
+		const [socket] = MockWebSocket.sockets;
 		// Hold both channels midway between real samples so every frame
 		// interpolates the same moving entities, with no ingress in the timing.
 		for (const step of [50, 100]) {
 			mono = 10000 + step;
 			for (const { key, state } of states) {
-				socket.onmessage({ data: JSON.stringify({
+				socket.receive({
 					topic: '__smooth:arena', event: 'update', t: 50000 + step,
 					data: { key, data: { ...state, x: state.x + step, y: state.y + step } }
-				}) });
+				});
 			}
 		}
 		let checksum = 0;
@@ -106,7 +94,12 @@ async function measure(peers) {
 		}
 		const expected = run(pushFrame);
 		assert.equal(push.remote.size, peers);
-		assert.equal(push.remote.get('u0').x, 25);
+		for (const { key, state } of states) {
+			const peer = push.remote.get(key);
+			assert.equal(peer.x, state.x + 25);
+			assert.equal(peer.y, state.y + 25);
+			assert.equal(peer.hp, state.hp);
+		}
 		assert.equal(run(pullFrame), expected);
 		const previous = push.remote;
 		pushFrame();
@@ -149,6 +142,11 @@ async function measure(peers) {
 	} finally {
 		pull.destroy();
 		push.destroy();
+		// The shared scheduler may have requested one last frame before teardown.
+		const pending = nextFrame;
+		nextFrame = undefined;
+		pending?.();
+		assert.equal(nextFrame, undefined, 'destroyed channel scheduled another frame');
 	}
 }
 
