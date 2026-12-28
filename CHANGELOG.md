@@ -332,7 +332,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
-
+- Running `npm run siblings -- --only` again keeps earlier local builds and their dependencies in the root and fixtures. Adding the WebSocket and Bun adapters no longer replaces the local uWS build with a same-version registry copy.
 - The smooth client benchmark waits for the connection welcome and checks that the frame loop stops between peer counts.
 - A coalesced or jittered `ctx.batch(list)` now reports a custom bus publish that rejects after the call returns.
 - A custom bus whose `batch` or `publishBatched` returns a rejected promise now reports it, including a queued publish through that bus.

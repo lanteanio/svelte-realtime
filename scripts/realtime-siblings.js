@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, w
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gunzipSync } from 'node:zlib';
+import { matchesCut } from './siblings.js';
 import { resolveNpmCli } from './npm-cli.js';
 import { isScriptEntry } from './script-entry.js';
 
@@ -20,55 +20,6 @@ const FAMILY = [
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
 const record = directory => join(directory, 'node_modules', '.siblings.json');
 const cutsAt = directory => existsSync(record(directory)) ? read(record(directory)) : {};
-
-// The files of an npm archive by path. Read in memory, because unpacking
-// hundreds of files for every app takes seconds on Windows.
-function archivedFiles(tarball) {
-	const tar = gunzipSync(readFileSync(tarball));
-	const files = new Map();
-	let longPath;
-	for (let at = 0; tar[at];) {
-		const field = (from, length) => tar.toString('utf8', at + from, at + from + length).split('\0', 1)[0];
-		const size = parseInt(field(124, 12), 8);
-		if (!(size >= 0)) throw new Error('Damaged archive');
-		const type = field(156, 1);
-		const body = tar.subarray(at + 512, at + 512 + size);
-		if (type === 'x') longPath = /(?:^|\n)\d+ path=(.*)\n/.exec(body.toString())?.[1];
-		else {
-			const prefix = field(345, 155);
-			const path = longPath ?? (prefix ? prefix + '/' : '') + field(0, 100);
-			longPath = undefined;
-			if (type === '0') files.set(path, body);
-			else if (type !== '5') throw new Error('Unexpected entry ' + path);
-		}
-		at += 512 + Math.ceil(size / 512) * 512;
-	}
-	return files;
-}
-
-// npm can rewrite its hidden lock without replacing files, or reinstall a
-// different build at the same version. Compare every installed file with the
-// cut. Nested dependencies can be hoisted by npm.
-function matchesCut(directory, name, cut) {
-	const installed = join(directory, 'node_modules', name);
-	if (!cut.tarball || !existsSync(cut.tarball) || !existsSync(join(installed, 'package.json'))) return false;
-	try {
-		const archived = archivedFiles(cut.tarball);
-		for (const path of archived.keys()) if (path.startsWith('package/node_modules/')) archived.delete(path);
-		const matches = (dir, prefix) => readdirSync(dir, { withFileTypes: true }).every(entry => {
-			const path = prefix + entry.name;
-			if (path === 'package/node_modules') return true;
-			if (entry.isDirectory()) return matches(join(dir, entry.name), path + '/');
-			const content = archived.get(path);
-			archived.delete(path);
-			return content !== undefined && readFileSync(join(dir, entry.name)).equals(content);
-		});
-		return matches(installed, 'package/') && archived.size === 0;
-	} catch {
-		// A cut can be pruned after the install. Never claim an unverified build.
-		return false;
-	}
-}
 
 export function installedCut(directory, name = adapter) {
 	const cut = cutsAt(directory)[name];
@@ -206,11 +157,13 @@ function installFixture(directory, flags, cuts, realtimePack) {
 			if (!existsSync(file) || !readFileSync(file).equals(original[i])) writeFileSync(file, original[i]);
 		});
 	}
-	for (const [name, cut] of Object.entries(cuts)) {
-		const installed = read(join(directory, 'node_modules', name, 'package.json'));
-		if (installed.version !== cut.version) throw new Error(directory + ' did not install ' + cut.tarball);
+	const installed = { ...cutsAt(directory), ...cuts };
+	for (const [name, cut] of Object.entries(installed)) {
+		if (FAMILY.includes(name) && matchesCut(directory, name, cut)) continue;
+		if (cuts[name]) throw new Error(directory + ' did not install ' + cut.tarball);
+		delete installed[name];
 	}
-	writeFileSync(record(directory), JSON.stringify({ ...cutsAt(directory), ...cuts }, null, '\t') + '\n');
+	writeFileSync(record(directory), JSON.stringify(installed, null, '\t') + '\n');
 }
 
 // A file: directory does not refresh an existing packed copy at the same
@@ -260,13 +213,7 @@ async function main(args) {
 		return;
 	}
 	const selected = cutsAt(root);
-	if (status) {
-		// Preserve the shared tool's checkout-drift hints for matching cuts.
-		for (const line of output.trimEnd().split(/\r?\n/)) {
-			const name = line.split(' ')[0];
-			console.log(selected[name] && !installedCut(root, name) ? installedBuild(root, name) : line);
-		}
-	}
+	if (status) process.stdout.write(output);
 	const { installModes } = await import('./check-lockfiles.js');
 	installFixtures(root, installModes, status ? null : selected);
 }

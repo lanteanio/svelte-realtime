@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, relative } from 'node:path';
+import { basename, join, relative, resolve } from 'node:path';
 import { execFileSync, PROCESS_TEST_TIMEOUT, removeFixture } from './process-fixtures.js';
 import { resolveNpmCli } from '../scripts/npm-cli.js';
 import { lifecycleInstallArgs, resolveLifecycleCuts } from '../scripts/check-production-lifecycle.js';
@@ -25,6 +25,54 @@ function pack(root, name, build) {
 	execFileSync('tar', ['-czf', basename(tarball), 'package'], { cwd: root });
 	return tarball;
 }
+
+it('preserves the first local build across sequential --only installs at the locked version', () => {
+	const root = mkdtempSync(join(tmpdir(), 'realtime-siblings-only-'));
+	try {
+		const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_')));
+		env.npm_config_offline = 'true';
+		const run = (cwd, file, ...args) => execFileSync(file, args, {
+			cwd, env, encoding: 'utf8', stdio: 'pipe', timeout: PROCESS_TEST_TIMEOUT
+		}).trim();
+		const ws = 'svelte-adapter-ws';
+		const dependencies = {};
+		const native = pack(root, 'native', 'current');
+		for (const name of [adapter, ws]) {
+			dependencies[name] = 'file:./' + basename(pack(root, name, 'locked'));
+			const dir = join(root, name);
+			mkdirSync(dir);
+			const optionalDependencies = name === adapter ? { native: 'file:' + native.replaceAll('\\', '/') } : {};
+			writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, version, optionalDependencies }));
+			writeFileSync(join(dir, 'index.js'), 'local');
+			run(dir, 'git', 'init', '--quiet', '--initial-branch=main');
+			run(dir, 'git', 'add', '--', 'package.json', 'index.js');
+			run(dir, 'git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+				'-c', 'commit.gpgSign=false', 'commit', '-qm', 'Local build');
+		}
+		writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'svelte-realtime', version, dependencies }));
+		run(root, process.execPath, resolveNpmCli(), 'install', '--ignore-scripts', '--no-audit', '--no-fund');
+		const manifests = () => ['package.json', 'package-lock.json'].map(file => readFileSync(join(root, file)));
+		const before = manifests();
+		const siblings = (...args) => run(root, process.execPath, resolve('scripts/siblings.js'), '--root', root, ...args);
+		siblings('--only', adapter);
+		const first = installedCut(root);
+		expect(first?.commit).toBe(run(join(root, adapter), 'git', 'rev-parse', 'HEAD'));
+		const binding = () => readFileSync(join(root, 'node_modules', 'native', 'index.js'), 'utf8');
+		expect(binding()).toBe('current');
+		siblings('--only', ws);
+		expect(installedCut(root)).toEqual(first);
+		expect(binding()).toBe('current');
+		expect(installedCut(root, ws)?.commit).toBe(run(join(root, ws), 'git', 'rev-parse', 'HEAD'));
+		expect(manifests()).toEqual(before);
+		unlinkSync(first.tarball);
+		expect(siblings('--status')).not.toContain(first.commit.slice(0, 8));
+		expect(() => siblings('--only', ws)).toThrow(/svelte-adapter-uws.*--only/);
+		expect(binding()).toBe('current');
+		expect(manifests()).toEqual(before);
+	} finally {
+		removeFixture(root, 'realtime-siblings-only-');
+	}
+}, PROCESS_TEST_TIMEOUT);
 
 it('installs the selected cuts in linked and packed apps and restores each with npm ci', async () => {
 	const root = mkdtempSync(join(tmpdir(), 'realtime-siblings-'));

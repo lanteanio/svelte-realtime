@@ -25,6 +25,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 
 export const FAMILY = [
 	'svelte-adapter-uws',
@@ -202,6 +203,57 @@ function prune(name, store, keep) {
 	for (const old of cuts.slice(KEEP)) if (old.path !== keep) rmSync(old.path, { force: true });
 }
 
+// The files of an npm archive by path. Read in memory, because unpacking
+// hundreds of files for every app takes seconds on Windows.
+function archivedFiles(tarball) {
+	const tar = gunzipSync(readFileSync(tarball));
+	const files = new Map();
+	let longPath;
+	for (let at = 0; tar[at];) {
+		const field = (from, length) => tar.toString('utf8', at + from, at + from + length).split('\0', 1)[0];
+		const size = parseInt(field(124, 12), 8);
+		if (!(size >= 0)) throw new Error('Damaged archive');
+		const type = field(156, 1);
+		const body = tar.subarray(at + 512, at + 512 + size);
+		if (type === 'x') longPath = /(?:^|\n)\d+ path=(.*)\n/.exec(body.toString())?.[1];
+		else {
+			const prefix = field(345, 155);
+			const path = longPath ?? (prefix ? prefix + '/' : '') + field(0, 100);
+			longPath = undefined;
+			if (type === '0') files.set(path, body);
+			else if (type !== '5') throw new Error('Unexpected entry ' + path);
+		}
+		at += 512 + Math.ceil(size / 512) * 512;
+	}
+	return files;
+}
+
+// npm can rewrite its hidden lock without replacing files, or reinstall a
+// different build at the same version. Compare every installed file with the
+// cut. Nested dependencies can be hoisted by npm.
+export function matchesCut(directory, name, cut) {
+	const installed = join(directory, 'node_modules', name);
+	if (!cut?.tarball || !existsSync(cut.tarball) || !existsSync(join(installed, 'package.json'))) return false;
+	try {
+		const manifest = readJson(join(installed, 'package.json'));
+		if (manifest.name !== name || manifest.version !== cut.version) return false;
+		const archived = archivedFiles(cut.tarball);
+		for (const path of archived.keys()) if (path.startsWith('package/node_modules/')) archived.delete(path);
+		const matches = (dir, prefix) => readdirSync(dir, { withFileTypes: true }).every(entry => {
+			const path = prefix + entry.name;
+			if (path === 'package/node_modules') return true;
+			if (entry.isDirectory()) return matches(join(dir, entry.name), path + '/');
+			const content = archived.get(path);
+			archived.delete(path);
+			return content !== undefined && readFileSync(join(dir, entry.name)).equals(content);
+		});
+		return matches(installed, 'package/') && archived.size === 0;
+	} catch {
+		// A cut can be pruned after the install. Never claim an unverified build.
+		return false;
+	}
+}
+
 /**
  * Merge newly installed cuts over still-matching entries from node_modules/.siblings.json.
  * @param {string} target
@@ -244,21 +296,30 @@ export function mergeSiblingsRecord(target, cuts) {
 /**
  * Install cuts into a repository without changing its package.json or lockfile.
  * @param {string} target @param {{ name: string, version: string, commit: string, file: string }[]} cuts
+ * @param {string[]} names
  */
-function install(target, cuts) {
+function install(target, cuts, names) {
 	if (!existsSync(join(target, 'node_modules'))) {
 		throw new Refusal(target + ' has no node_modules; run npm ci there first');
+	}
+	// npm reconciles packages omitted from this install against the lock. A
+	// same-version release can have different files and native dependencies.
+	const record = mergeSiblingsRecord(target, cuts);
+	for (const [name, entry] of Object.entries(record)) {
+		if (!names.includes(name)) delete record[name];
+		else if (!cuts.some(cut => cut.name === name) && !matchesCut(target, name, entry)) {
+			throw new Refusal('Cannot verify the previous cut of ' + name + '. Include it in --only to rebuild it.');
+		}
 	}
 	const guarded = ['package.json', 'package-lock.json']
 		.map((entry) => join(target, entry))
 		.filter((path) => existsSync(path))
 		.map((path) => ({ path, bytes: readFileSync(path) }));
 	try {
-		// With the lockfile in play npm keeps every other package where it is locked.
 		// npm 11 can omit an explicit tarball when it is only an optional peer.
 		// Treat local cuts as development installs without saving the change.
 		npm(['install', '--save-dev', '--no-save', '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel=error',
-			...cuts.map((entry) => entry.file)], target);
+			...Object.values(record).map((entry) => entry.tarball)], target);
 	} finally {
 		for (const { path, bytes } of guarded) {
 			if (existsSync(path) && readFileSync(path).equals(bytes)) continue;
@@ -266,13 +327,9 @@ function install(target, cuts) {
 			console.log('restored ' + basename(path) + ' (npm had rewritten it)');
 		}
 	}
-	for (const entry of cuts) {
-		const installed = readJson(join(target, 'node_modules', entry.name, 'package.json'));
-		if (installed.version !== entry.version) {
-			throw new Refusal(entry.name + ' is installed as ' + installed.version + ', the cut is ' + entry.version);
-		}
+	for (const [name, entry] of Object.entries(record)) {
+		if (!matchesCut(target, name, entry)) throw new Refusal(name + ' does not match ' + entry.tarball);
 	}
-	const record = mergeSiblingsRecord(target, cuts);
 	writeFileSync(join(target, 'node_modules', '.siblings.json'), JSON.stringify(record, null, '\t') + '\n');
 }
 
@@ -287,11 +344,11 @@ function status(target, root) {
 		const cutOf = record[name];
 		let head = '';
 		try { head = git(join(familyRoot(target, [name], root), name), ['rev-parse', 'HEAD']); } catch { /* no checkout to compare with */ }
-		if (cutOf && cutOf.version === installed) {
+		if (cutOf && cutOf.version === installed && matchesCut(target, name, cutOf)) {
 			const stale = head && head !== cutOf.commit ? ', its checkout is now at ' + head.slice(0, 8) : '';
 			console.log(`${name} ${installed} (local cut ${cutOf.commit.slice(0, 8)}${stale})`);
 		} else {
-			console.log(`${name} ${installed} (registry)`);
+			console.log(`${name} ${installed} (${cutOf ? 'no verified cut' : 'registry'})`);
 		}
 	}
 	if (names.length === 0) console.log(basename(target) + ' depends on no family package');
@@ -316,7 +373,7 @@ function main() {
 	mkdirSync(store, { recursive: true });
 
 	const cuts = wanted.map((name) => cut(name, join(parent, name), options.ref, store));
-	if (!options.cutOnly) install(options.target, cuts);
+	if (!options.cutOnly) install(options.target, cuts, names);
 	for (const entry of cuts) {
 		console.log(`${entry.name} ${entry.version} (local cut ${entry.commit.slice(0, 8)}${entry.packed ? ', packed now' : ''})` +
 			(options.cutOnly ? ' ' + entry.file : ''));

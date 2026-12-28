@@ -201,6 +201,12 @@ This installs the same archives at the root and in each fixture that
 uses the corresponding package. The packed Kit and Svelte 4 fixtures also get
 a fresh copy of the current Realtime checkout. Manifests and locks stay intact.
 
+Each `--only` run updates the named packages and keeps the exact archives
+selected earlier. Adding `svelte-adapter-ws,svelte-adapter-bunserve` this way
+keeps the local uWS build and its native dependency even when the locked build
+has the same version. If a previous archive is missing, include that package in
+`--only` to rebuild it from its current checkout.
+
 Run `npm run siblings -- --status` to see which build each app uses. Check
 the reported commit when a local build and a registry release have the same
 version. An explicit scaffold archive takes precedence. Peer runs targeting
