@@ -186,6 +186,25 @@ export async function _opaqueSsrExports(source, file, resolve) {
 		return false;
 	};
 
+	/**
+	 * Whether this is a member of `live` whose result no client can call, or a
+	 * call of one. What such a call is handed runs on the server only.
+	 * @param {Module} mod @param {any} part @returns {boolean}
+	 */
+	const serverOnly = (mod, part) => {
+		const node = _unwrapTypedExpression(part);
+		if (node?.type === 'CallExpression' || node?.type === 'OptionalCallExpression') return serverOnly(mod, node.callee);
+		if (node?.type !== 'MemberExpression' && node?.type !== 'OptionalMemberExpression') return false;
+		const key = node.computed ? node.property.value : node.property.name;
+		const object = _unwrapTypedExpression(node.object);
+		if (object?.type === 'Identifier') {
+			if (mod.spaces.has(object.name)) return key !== undefined && key !== 'live';
+			return mod.live.has(object.name) && NOT_CALLABLE.has(key);
+		}
+		if (object?.type === 'MemberExpression' && mod.spaces.has(object.object.name) && object.property.name === 'live') return NOT_CALLABLE.has(key);
+		return serverOnly(mod, object);
+	};
+
 	/** @param {Module} mod @param {any} node @param {Search} search @returns {Promise<boolean>} */
 	const mentions = async (mod, node, search) => {
 		const inside = { seen: search.seen, inside: true };
@@ -197,13 +216,7 @@ export async function _opaqueSsrExports(source, file, resolve) {
 				loads.push(part.source ?? part.arguments[0]);
 				return true;
 			}
-			const member = _unwrapTypedExpression(part);
-			if (member?.type !== 'MemberExpression' && member?.type !== 'OptionalMemberExpression') return false;
-			let object = _unwrapTypedExpression(member.object);
-			const key = member.computed ? member.property.value : member.property.name;
-			if (object?.type === 'MemberExpression' && mod.spaces.has(object.object.name) && object.property.name === 'live') object = object.object;
-			else if (mod.spaces.has(object?.name)) return key !== undefined && key !== 'live';
-			return object?.type === 'Identifier' && mod.live.has(object.name) && NOT_CALLABLE.has(key);
+			return serverOnly(mod, part);
 		});
 		for (const from of loads) {
 			if (from?.type !== 'StringLiteral' || await refers(mod, { from: from.value, name: '*' }, inside)) return true;
