@@ -177,22 +177,25 @@ function memoryStore() {
 const letters = (i, length) => String.fromCharCode(97 + i % 26).repeat(length);
 
 describe.runIf(cuts)('edits that are too large for one update together', () => {
-	it.each([[300, 1000], [4, 100_000], [6, 60_000]])('arrive when the store was down for 3 s: %s edits of %s characters', async (count, length) => {
+	it.each([[300, 1000], [4, 100_000], [6, 60_000]])('arrive when the store was down for at least 3 s: %s edits of %s characters', async (count, length) => {
 		const store = memoryStore();
 		const base = declare({ admissionStore: store });
 		const view = await mount(base), body = view.text('body');
 		body.insert(0, 'before ');
 		await until(() => store.log.length === 1, 'the first edit');
 		store.down = true;
-		const back = sleep(3000).then(() => { store.down = false; });
+		// On a coarse timer the edit loop alone can take longer than three seconds.
+		const outage = sleep(3000);
 		for (let i = 0; i < count; i++) {
 			body.insert(body.length, letters(i, length));
 			await sleep(1500 / count);
 		}
+		const expected = 'before ' + Array.from({ length: count }, (_, i) => letters(i, length)).join('');
+		await outage;
 		expect(view.degraded).toBe(true);
-		const typed = mine(view);
-		await back;
-		await saved(base, view, typed);
+		expect(body.toString()).toBe(expected);
+		store.down = false;
+		await saved(base, view, { cards: {}, order: [], body: expected });
 	}, 40_000);
 
 	it('arrive when they are pasted faster than the server decides them', async () => {
