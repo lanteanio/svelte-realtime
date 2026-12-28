@@ -7,6 +7,7 @@ import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
+import { findExample, runExample } from './helpers/doc-example.js';
 
 const TICK = 20, WAIT = 380;
 const position = (state) => ({ x: state.x, y: state.y });
@@ -273,6 +274,23 @@ describe('the first tick after a wait', () => {
 });
 
 describe('no timer stays behind', () => {
+	it('closes the documented match after a turn when its last player leaves', async () => {
+		const example = findExample('docs/smoothed-entities.md', 'const turns = new Map()');
+		const { match, turns } = await runExample(example, {}, { live }, ['turns']);
+		__register(topic + '/sync', match.__smoothSync, topic);
+		await rpc('sync', ['table']);
+		fire();
+		expect(turns.get('match:table')).toEqual({ player: 0, endsAt: mono + 100000 + 20000 });
+		expect(next().at).toBe(mono + 20000);
+		fire();
+		expect(turns.get('match:table').player).toBe(1);
+		expect(_smoothTopics.get('match:table').authority.get('player').state.turn).toBe(1);
+		_drainSmoothOnClose(ws);
+		expect(turns.size).toBe(0);
+		expect(_smoothTopics.has('match:table')).toBe(false);
+		expect(next()).toBeNull();
+	});
+
 	it('when the last visitor leaves', async () => {
 		await waiting();
 		expect(timers.size).toBe(1);

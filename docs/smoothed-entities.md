@@ -570,15 +570,17 @@ export const match = live.smooth({
   topic: (ctx, matchId) => `match:${matchId}`,
   topicArgs: 1,
   apply: (state, cmd) => ({ ...state, x: state.x + cmd.dx }),
-  initial: { x: 0, y: 0 },
+  initial: { x: 0, y: 0, turn: 0 },
   onTick(world, t) {
     let turn = turns.get(world.topic);
     if (turn === undefined) turns.set(world.topic, turn = { player: 0, endsAt: t + 20000 });
     if (t >= turn.endsAt) {
       turn.player = 1 - turn.player;
       turn.endsAt = t + 20000;
-      world.ensure('turn');
-      world.set('turn', { x: turn.player, y: 0 }); // everybody sees whose turn it is
+    }
+    // Keep the turn on the players so the last departure closes the match.
+    for (const { key, state } of world.catalog()) {
+      if (state.turn !== turn.player) world.set(key, { ...state, turn: turn.player });
     }
     return turn.endsAt - t;
   },
