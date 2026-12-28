@@ -124,6 +124,8 @@ against authoritative ticks rather than this queue (`test/client-smooth.test.js`
 
 The smooth client tests load the real adapter when Vitest collects the file. The five-second test deadline covers the generated view, connection, commands and remount. Each generated board uses a separate directory.
 
+The client suite transforms the client module graph during collection. Its setup hook resets the modules and loads a fresh client for each test.
+
 ## Deterministic I/O budgets
 
 The deterministic I/O gates run with `npx vitest run test/io-budget.adapter.test.js`.

@@ -2,6 +2,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fc from 'fast-check';
 // The real derived(), taken before any test mocks svelte/store.
 import { derived as realDerived } from 'svelte/store';
+// Let Vitest transform the client graph during collection. Each test still
+// resets the modules and imports a fresh client with its own transport.
+import '../src/client.js';
 
 let __rpc, __stream, __binaryRpc, __upload, _resetUploadAutoDiscovery, RpcError, batch, configure, combine, onSignal, onDerived, failure, quiescent, _resetQuiescence, health, _resetHealth, onPush, _resetPushHandlers, __devtools, MAX_OPTIMISTIC_QUEUE_DEPTH, _setCapsForTest, _resetCapsForTest, assert, getAssertionCounters, _resetAssertCounters, _resetDedupCoalesceWarned, _resetClientPublishRateWarning;
 let topicCallbacks;
