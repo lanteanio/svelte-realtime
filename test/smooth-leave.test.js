@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { fork } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { useSmoothWorkers } from './helpers/smooth-redis-processes.js';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -778,8 +777,8 @@ describe('live.smooth explicit view leave against real adapter sockets', () => {
 });
 
 describe.skipIf(!process.env.REDIS_URL)('live.smooth explicit view leave across two real Redis servers', () => {
-	const workerPath = fileURLToPath(new URL('./helpers/smooth-redis-worker.js', import.meta.url));
 	const children = [];
+	const start = useSmoothWorkers(children);
 	const sockets = [];
 	let msgSeq = 0;
 
@@ -804,12 +803,7 @@ describe.skipIf(!process.env.REDIS_URL)('live.smooth explicit view leave across 
 	});
 
 	async function spawnWorker(cfg) {
-		const child = fork(workerPath, [JSON.stringify(cfg)], { stdio: 'inherit' });
-		children.push(child);
-		const ready = await new Promise((resolve, reject) => {
-			child.once('message', (m) => m.type === 'ready' ? resolve(m) : reject(new Error('Unexpected worker message')));
-			child.once('exit', (code) => reject(new Error('Worker exited early: ' + code)));
-		});
+		const { child, ready } = await start(cfg);
 		const inspect = (topic, key) => new Promise((resolve) => {
 			const id = ++msgSeq;
 			const onMsg = (m) => {

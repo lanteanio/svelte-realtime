@@ -1,6 +1,6 @@
 // Two servers, one room whose onTick asks for a tick in ten minutes. The server that runs the
 // room keeps ticking, so it keeps its lease, and the other one can take over.
-import { fork } from 'node:child_process';
+import { useSmoothWorkers } from './helpers/smooth-redis-processes.js';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -11,6 +11,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe.skipIf(!url)('a live.smooth room that waits, on two servers', () => {
 	const servers = [], pages = [];
+	const start = useSmoothWorkers(servers);
 
 	afterEach(async () => {
 		for (const ws of pages.splice(0)) ws.close();
@@ -31,9 +32,7 @@ describe.skipIf(!url)('a live.smooth room that waits, on two servers', () => {
 	}
 
 	async function launch(worker, options) {
-		const child = fork(new URL('./helpers/smooth-redis-worker.js', import.meta.url), [JSON.stringify({ worker, ...options })], { execArgv: [], stdio: 'inherit' });
-		servers.push(child);
-		const [ready] = await once(child, 'message', { signal: AbortSignal.timeout(10_000) });
+		const { child, ready } = await start({ worker, ...options });
 		const inspect = (key) => new Promise((resolve) => {
 			const id = randomUUID();
 			child.on('message', function reply(message) {

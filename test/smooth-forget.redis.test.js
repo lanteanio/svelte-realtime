@@ -1,7 +1,7 @@
 // live.forget with a live.smooth room that two servers share over Redis, for somebody who is
 // connected to the server that does not run the room.
 
-import { fork } from 'node:child_process';
+import { useSmoothWorkers } from './helpers/smooth-redis-processes.js';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +11,7 @@ const sleep = ms => new Promise(done => setTimeout(done, ms));
 
 describe.skipIf(!url)('live.forget and a live.smooth room on two servers', () => {
 	const servers = [], pages = [];
+	const start = useSmoothWorkers(servers);
 
 	async function until(check) {
 		for (const end = Date.now() + 8000; ;) {
@@ -22,9 +23,7 @@ describe.skipIf(!url)('live.forget and a live.smooth room on two servers', () =>
 	}
 
 	async function launch(worker, options) {
-		const child = fork(new URL('./helpers/smooth-redis-worker.js', import.meta.url), [JSON.stringify({ worker, ...options })], { execArgv: [], stdio: 'inherit' });
-		servers.push(child);
-		const [ready] = await once(child, 'message', { signal: AbortSignal.timeout(10_000) });
+		const { child, ready } = await start({ worker, ...options });
 		const ask = message => new Promise(resolve => {
 			const id = randomUUID();
 			child.on('message', function answer(reply) {
@@ -106,7 +105,7 @@ describe.skipIf(!url)('live.forget and a live.smooth room on two servers', () =>
 		await until(async () => !(await state(owner)).hasTopic && !(await state(edge)).hasTopic);
 	}, 30_000);
 
-	it('includes peers who joined or left while the room roster was on its way', async () => {
+	it('includes peers who joined or left while the room roster was on its way', { timeout: 30_000, meta: { workers: 3 } }, async () => {
 		const name = 'smjoin' + randomUUID().replaceAll('-', '');
 		const options = { redisUrl: url, keyPrefix: name + ':', topicPrefix: name, mode: 'plain' };
 		const owner = await launch('a', options);
@@ -132,7 +131,7 @@ describe.skipIf(!url)('live.forget and a live.smooth room on two servers', () =>
 		}
 		const [bob] = await Promise.all([open(edge, 'bob'), changeRoom()]);
 		expect(bob.states).toEqual(['ann', 'bob', 'cat', 'waiting', 'watching']);
-	}, 30_000);
+	});
 
 	it('players resume when their server stops and another one runs the room', async () => {
 		const name = 'smforget' + randomUUID().replaceAll('-', '');

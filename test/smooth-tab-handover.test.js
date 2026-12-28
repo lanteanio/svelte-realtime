@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { fork } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { useSmoothWorkers } from './helpers/smooth-redis-processes.js';
 import * as smoothRuntime from 'svelte-adapter-uws/plugins/smooth';
 import {
 	live,
@@ -624,8 +623,8 @@ describe('live.smooth multi-tab handover (unit)', () => {
 });
 
 describe.skipIf(!process.env.REDIS_URL)('live.smooth multi-tab handover across two real Redis servers', () => {
-	const workerPath = fileURLToPath(new URL('./helpers/smooth-redis-worker.js', import.meta.url));
 	const children = [];
+	const start = useSmoothWorkers(children);
 	const sockets = [];
 	let msgSeq = 0;
 
@@ -650,12 +649,7 @@ describe.skipIf(!process.env.REDIS_URL)('live.smooth multi-tab handover across t
 	});
 
 	async function spawnWorker(cfg) {
-		const child = fork(workerPath, [JSON.stringify(cfg)], { stdio: 'inherit' });
-		children.push(child);
-		const ready = await new Promise((resolve, reject) => {
-			child.once('message', (m) => m.type === 'ready' ? resolve(m) : reject(new Error('Unexpected worker message')));
-			child.once('exit', (code) => reject(new Error('Worker exited early: ' + code)));
-		});
+		const { child, ready } = await start(cfg);
 		const inspect = (topic, key) => new Promise((resolve) => {
 			const id = ++msgSeq;
 			const onMsg = (m) => {

@@ -1,4 +1,5 @@
 // Standalone smooth server worker backed by a real Redis smooth cluster.
+import { once } from 'node:events';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createSmoothCluster } from 'svelte-adapter-uws-extensions/redis/smooth';
@@ -6,7 +7,8 @@ import * as smoothRuntime from 'svelte-adapter-uws/plugins/smooth';
 import { live, handleRpc, close, __register, createRedisForgetClusterStore, startForgetCluster, _setSmoothRuntime, _resetSmooth } from '../../src/server.js';
 import { _smoothTopics } from '../../src/server/smooth.js';
 
-const cfg = JSON.parse(process.argv[2]);
+process.send({ type: 'loaded' });
+const [cfg] = await once(process, 'message');
 _setSmoothRuntime(smoothRuntime);
 
 const redis = createRedisClient({ url: cfg.redisUrl, keyPrefix: cfg.keyPrefix, autoShutdown: false });

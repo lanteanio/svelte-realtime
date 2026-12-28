@@ -176,3 +176,14 @@ clock fence also relinquishes ownership.
 
 The executable coverage is in `test/smooth-ownership.test.js` and the real
 WebSocket takeover scenario in `test/smooth-idle-join.test.js`.
+
+With `REDIS_URL` set, run the multi-server cases from the repository root:
+
+```sh
+node node_modules/vitest/vitest.mjs run test/smooth-forget.redis.test.js test/smooth-wait.redis.test.js test/smooth-leave.test.js test/smooth-tab-handover.test.js
+```
+
+Each case uses fresh Node processes. They have 30 seconds to load their
+modules in parallel. Each server then has 10 seconds to start and report
+its WebSocket URL. The case clock includes server startup and the exchanges
+between players, servers and Redis.
