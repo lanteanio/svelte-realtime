@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, w
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { matchesCut } from './siblings.js';
+import { matchesCut, prepareSiblingsRecord } from './siblings.js';
 import { resolveNpmCli } from './npm-cli.js';
 import { isScriptEntry } from './script-entry.js';
 
@@ -147,6 +147,7 @@ export function installedBuild(directory, name = adapter) {
 function installFixture(directory, flags, cuts, realtimePack) {
 	const files = ['package.json', 'package-lock.json'].map(name => join(directory, name));
 	const original = files.map(file => readFileSync(file));
+	const recordPath = prepareSiblingsRecord(directory);
 	try {
 		execFileSync(process.execPath, [
 			resolveNpmCli(), 'install', ...flags, '--no-save', '--ignore-scripts', '--no-audit', '--no-fund',
@@ -163,7 +164,7 @@ function installFixture(directory, flags, cuts, realtimePack) {
 		if (cuts[name]) throw new Error(directory + ' did not install ' + cut.tarball);
 		delete installed[name];
 	}
-	writeFileSync(record(directory), JSON.stringify(installed, null, '\t') + '\n');
+	writeFileSync(recordPath, JSON.stringify(installed, null, '\t') + '\n');
 }
 
 // A file: directory does not refresh an existing packed copy at the same

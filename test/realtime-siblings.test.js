@@ -59,9 +59,12 @@ it('preserves the first local build across sequential --only installs at the loc
 		expect(first?.commit).toBe(run(join(root, adapter), 'git', 'rev-parse', 'HEAD'));
 		const binding = () => readFileSync(join(root, 'node_modules', 'native', 'index.js'), 'utf8');
 		expect(binding()).toBe('current');
+		const tree = () => run(root, process.execPath, resolveNpmCli(), 'ls', 'native');
+		expect(tree()).toContain('native@' + version);
 		siblings('--only', ws);
 		expect(installedCut(root)).toEqual(first);
 		expect(binding()).toBe('current');
+		expect(tree()).toContain('native@' + version);
 		expect(installedCut(root, ws)?.commit).toBe(run(join(root, ws), 'git', 'rev-parse', 'HEAD'));
 		expect(manifests()).toEqual(before);
 		unlinkSync(first.tarball);

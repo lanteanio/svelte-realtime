@@ -293,6 +293,18 @@ export function mergeSiblingsRecord(target, cuts) {
 	return record;
 }
 
+// Creating the marker after npm finishes makes node_modules newer than
+// .package-lock.json. npm then discards the resolved URLs and reports valid
+// tarball dependencies as invalid. Updating an existing file avoids this.
+export function prepareSiblingsRecord(directory) {
+	const file = join(directory, 'node_modules', '.siblings.json');
+	if (!existsSync(file)) {
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, '{}\n');
+	}
+	return file;
+}
+
 /**
  * Install cuts into a repository without changing its package.json or lockfile.
  * @param {string} target @param {{ name: string, version: string, commit: string, file: string }[]} cuts
@@ -311,6 +323,7 @@ function install(target, cuts, names) {
 			throw new Refusal('Cannot verify the previous cut of ' + name + '. Include it in --only to rebuild it.');
 		}
 	}
+	const recordPath = prepareSiblingsRecord(target);
 	const guarded = ['package.json', 'package-lock.json']
 		.map((entry) => join(target, entry))
 		.filter((path) => existsSync(path))
@@ -330,7 +343,7 @@ function install(target, cuts, names) {
 	for (const [name, entry] of Object.entries(record)) {
 		if (!matchesCut(target, name, entry)) throw new Refusal(name + ' does not match ' + entry.tarball);
 	}
-	writeFileSync(join(target, 'node_modules', '.siblings.json'), JSON.stringify(record, null, '\t') + '\n');
+	writeFileSync(recordPath, JSON.stringify(record, null, '\t') + '\n');
 }
 
 /** What is installed, and whether the sibling checkouts have moved since. @param {string} target */

@@ -206,6 +206,7 @@ selected earlier. Adding `svelte-adapter-ws,svelte-adapter-bunserve` this way
 keeps the local uWS build and its native dependency even when the locked build
 has the same version. If a previous archive is missing, include that package in
 `--only` to rebuild it from its current checkout.
+Run `npm ls uWebSockets.js` after either install to check the native version.
 
 Run `npm run siblings -- --status` to see which build each app uses. Check
 the reported commit when a local build and a registry release have the same
