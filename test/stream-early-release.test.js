@@ -11,6 +11,9 @@ import { get } from 'svelte/store';
 import { live, LiveError, unsubscribe as serverUnsubscribe, _presenceRefForTest } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 import { handleRpc } from '../src/server/dispatch.js';
+// Transform the client during collection. Each test still imports a fresh
+// instance after installing its own adapter.
+import '../src/client.js';
 
 const textEncoder = new TextEncoder();
 const settle = (ms = 15) => new Promise((r) => setTimeout(r, ms));
@@ -46,7 +49,7 @@ function setStatus(s) {
 	if (s === 'open') net.toServer.push(...net.adapterQueue.splice(0));
 }
 
-beforeEach(async () => {
+beforeEach(async ({ signal, onTestFinished }) => {
 	vi.resetModules();
 	const n = net = {
 		toServer: [],
@@ -92,11 +95,16 @@ beforeEach(async () => {
 		onRequest: adapterMock.onRequest
 	});
 	vi.doMock('svelte-adapter-uws/client', () => adapterMock);
-	__stream = (await import('../src/client.js')).__stream;
-	({ clientState, pending } = await import('../src/client/internal-state.js'));
+	const client = await import('../src/client.js');
+	const state = await import('../src/client/internal-state.js');
+	// A timed-out import can finish after the next test has started.
+	if (signal.aborted) return;
+	__stream = client.__stream;
+	({ clientState, pending } = state);
 	deny = false;
 
 	env = createTestEnv();
+	onTestFinished(env.cleanup);
 	const origPublish = env.platform.publish;
 	env.platform.publish = (topic, event, data, opts) => {
 		n.published.push({ topic, event, data });
@@ -132,7 +140,6 @@ beforeEach(async () => {
 
 afterEach(() => {
 	vi.useRealTimers();
-	env.cleanup();
 });
 
 /** Wait, a macrotask turn at a time, until `predicate` holds. */

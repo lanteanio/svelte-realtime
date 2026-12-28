@@ -369,6 +369,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Client tests now transform both the client and server modules during collection. A failed multiplayer setup no longer triggers a second error while removing a member from an uninitialized roster.
 - Smooth client tests load the adapter, client, server and a fresh rune before timing each case. Each generated board uses a separate directory. The command tests check that the socket opens before checking the mounted identity and delivery.
 - The Smooth state test now loads both clients before its five-second deadline starts and checks the interpolation delay for aligned and staggered updates.
+- Early stream release tests now load the client before timing setup. A setup timeout no longer triggers a second error or cleans up a previous test's environment.
 - A coalesced or jittered `ctx.batch(list)` now reports a custom bus publish that rejects after the call returns.
 - A custom bus whose `batch` or `publishBatched` returns a rejected promise now reports it, including a queued publish through that bus.
 - A custom bus whose `publish` returns a rejected promise during `ctx.batch(list)` or a collected list now reports the failure and leaves other calls working.
