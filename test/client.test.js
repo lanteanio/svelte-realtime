@@ -7965,9 +7965,14 @@ describe('__rpc() dedup-coalesce dev-warn', () => {
 			const buyProd = mod.__rpc('shop/buy');
 			const localWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 			try {
-				buyProd('phone');
-				buyProd('phone');
+				const first = buyProd('phone');
+				const second = buyProd('phone');
 				expect(localWarn).not.toHaveBeenCalled();
+				expect(sendQueuedFn).toHaveBeenCalledTimes(1);
+				const sent = sendQueuedFn.mock.calls[0][0];
+				expect(sent.rpc).toBe('shop/buy');
+				simulateRpcResponse(sent.id, { ok: true, data: 'ordered' });
+				expect(await Promise.all([first, second])).toEqual(['ordered', 'ordered']);
 			} finally {
 				localWarn.mockRestore();
 			}
@@ -8147,10 +8152,12 @@ describe('__rpc().with({ idempotencyKey })', () => {
 
 	it('does not include idempotencyKey on plain calls', async () => {
 		const call = __rpc('plain/call');
-		call('x');
+		const pending = call('x');
 
 		const sent = sendQueuedFn.mock.calls[0][0];
 		expect('idempotencyKey' in sent).toBe(false);
+		simulateRpcResponse(sent.id, { ok: true, data: 'received' });
+		expect(await pending).toBe('received');
 	});
 
 	it('returns the base callable when no key is provided (.with({}) is a no-op)', () => {

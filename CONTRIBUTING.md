@@ -126,6 +126,8 @@ The smooth client tests load the real adapter when Vitest collects the file. The
 
 The client suite transforms the client and server modules during collection. Setup resets the modules and loads a fresh client for each test. The multiplayer ordering tests also load a fresh server after each reset and register cleanup only after adding the test member to its roster.
 
+When checking an outgoing RPC, reply to its request ID and await every caller, including calls that share a single request. A pending call can time out after the test has ended.
+
 ## Deterministic I/O budgets
 
 The deterministic I/O gates run with `npx vitest run test/io-budget.adapter.test.js`.
