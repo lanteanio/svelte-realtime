@@ -83,7 +83,10 @@ function onEachVitest(files, passed) {
 		symlinkSync(join(tests, '..'), join(root, 'node_modules/svelte-realtime'), 'junction');
 		try {
 			const run = spawnSync(process.execPath, [vitest, 'run'], { cwd: root, encoding: 'utf8', timeout: 60_000, env: { ...process.env, VITEST: undefined, VITEST_POOL_ID: undefined, VITEST_WORKER_ID: undefined, NODE_ENV: undefined, NO_COLOR: '1' } });
-			expect(run.stdout + run.stderr, vitest).toMatch(new RegExp('Tests\\s+' + passed + ' passed \\('));
+			if (run.error) throw run.error;
+			const output = run.stdout + run.stderr;
+			expect(run.status, vitest + '\n' + output).toBe(0);
+			expect(output, vitest).toMatch(new RegExp('Tests\\s+' + passed + ' passed \\('));
 		} finally {
 			unlinkSync(join(root, 'node_modules/svelte-realtime'));
 			removeFixture(root, '__vitest-', folder);
