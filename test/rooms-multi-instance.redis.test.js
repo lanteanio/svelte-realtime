@@ -80,7 +80,7 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 				expect(r.ok).toBe(true);
 				return r.data;
 			},
-			call: (path, args = []) => rpc(path, args, false),
+			call: (path, args = [], stream = false) => rpc(path, args, stream),
 			close: async () => {
 				if (socket.readyState === WebSocket.CLOSED) return;
 				const closed = once(socket, 'close', { signal: AbortSignal.timeout(3000) }).catch(() => {});
@@ -262,6 +262,21 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 		// A full load on the original connection must not restore its first claim.
 		expect(await alice.subscribe('room/__owner', [id])).toEqual({ key: next, reason: null });
 		expect(await bob.subscribe('room/__owner', [id])).toEqual({ key: next, reason: null });
+		if (redis) {
+			// A wrong-type owner record makes Redis refuse the read while
+			// the stale replay value is still available.
+			const key = keyPrefix + '__live-room-owner:room:' + id;
+			await redis.multi().rename(key, key + ':saved').set(key, 'unreadable').exec();
+			try {
+				const unavailable = await alice.call('room/__owner', [id], true);
+				expect(unavailable).toMatchObject({
+					ok: true, degraded: true, data: { key: null, reason: null }
+				});
+			} finally {
+				await redis.rename(key + ':saved', key);
+			}
+			expect(await alice.subscribe('room/__owner', [id])).toEqual({ key: next, reason: null });
+		}
 	}, 30_000);
 
 	it('reaps a hard-crashed instance (SIGKILL) and passes host role to the surviving member', async () => {

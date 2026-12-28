@@ -1065,7 +1065,8 @@ export const _roomRegister = function room(config) {
 		// The buffer misses a change of owner that it refused, and holds the one before.
 		/** @type {any} */ (roomExport).__ownerStream.__seedCurrent = async (/** @type {any} */ platform, /** @type {string} */ topic, /** @type {any} */ value) => {
 			const { owner, failed } = await _ownerRead(platform, topic.slice(0, -':owner'.length), onOwnerChange);
-			return failed || owner === (value?.key ?? null);
+			// A failed read must reach the loader's degraded snapshot and retry.
+			return !failed && owner === (value?.key ?? null);
 		};
 		/** @type {any} */ (roomExport).__ownerStream.__implicitReplay = true;
 		/** @type {any} */ (roomExport).__ownerStream.__roomSelf = true;

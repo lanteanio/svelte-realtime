@@ -339,6 +339,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Fixed
 
 - A room's first member keeps seeing the current owner after a replay gap. Reloading the owner on the original connection could restore the first claim when the replay store refused a transfer. Rooms with local membership now also check the replayed owner against their current host.
+- If Redis cannot read a room's owner, an open page keeps its last value while the server retries. It could previously show an outdated owner from replay.
 - The client checks for coalesced production calls and plain calls now await their replies, preventing delayed timeout errors in longer test runs.
 - A delayed Smooth acknowledgement no longer makes the stop test count the same coasting step twice. The test checks frame callbacks and manual samples on one and two servers.
 - The Smooth stop check now distinguishes a late position update from a wrong final position. It observes when each viewer receives the repeated position across two servers, including when a pause skips the last coasting frames. It covers both frame callbacks and manual sampling.
