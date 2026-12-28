@@ -4890,7 +4890,9 @@ function _smoothRested(rec) {
 		const m = moving[i];
 		if (!m.waiting) continue;
 		// Half a tick absorbs the rounding of a fractional tickMs.
-		if (rec.tickTime < _smoothRestDue(m, tickMs) - tickMs / 2) {
+		// In a staggered room a joiner may already see a queued change.
+		// Wait for its sleep key before repeating the published state.
+		if (rec.tickTime < _smoothRestDue(m, tickMs) - tickMs / 2 || (rec.sleeping && rec.pendingWire.has(m.key))) {
 			moving[kept++] = m;
 			continue;
 		}

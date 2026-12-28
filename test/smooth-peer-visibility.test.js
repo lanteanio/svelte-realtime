@@ -226,6 +226,41 @@ describeUWS('live.smooth peer visibility against a real adapter', () => {
 		}));
 	}, 15000);
 
+	it('keeps an old stop out of a newer snapshot between staggered broadcasts', async () => {
+		const name = declareShape({
+			tickMs: 20, broadcastHz: 1, stagger: true, onTick: () => true,
+			initial: { x: 0, y: 0, n: 0 }, apply: (_state, command) => command,
+			interest: { cells: true, radius: 500, position: s => ({ x: s.x, y: s.y ?? 0 }), sleepKey: s => s.n }
+		});
+		const path = name + '/shape/__smooth/';
+		const [a, b, late] = await Promise.all([1, 2, 3].map(() => connectClient(server.wsUrl)));
+		clients.push(a, b, late);
+		const sync = async peer => {
+			const id = peer.rpc(path + 'sync', [name]);
+			return (await until(() => peer.reply(id))).data.data;
+		};
+		const command = (peer, id, cmd) => peer.rpc(path + 'command', [name, [{ id, cmd }]]);
+		const updates = (peer, key) => peer.frames.json
+			.filter(f => f.event === 'update' && f.data.key === key && f.data.data.n)
+			.map(f => f.data.data);
+		const first = { x: 1, y: 0, n: 1 };
+		const next = { x: 1, cards: [2], n: 2 };
+		const [{ you: aKey }, { you: bKey }] = await Promise.all([sync(a), sync(b)]);
+		command(a, 1, first);
+		command(b, 1, first);
+		await until(() => updates(b, aKey).length && updates(a, bKey).length);
+		command(a, 2, next);
+		// The second player keeps the same sleep key. Its published stop is still due.
+		command(b, 2, { ...first, x: 1.001 });
+		await until(() => a.acks(SMOOTH_TOPIC_PREFIX + 'arena:' + name).some(f => f.data.id === 2));
+		const { states } = await sync(late);
+		expect(states.find(s => s.key === aKey)?.state).toEqual(next);
+		await until(() => updates(late, aKey).at(-1)?.n === 2 && updates(b, aKey).at(-1)?.n === 2 && updates(a, bKey).length >= 2);
+		expect(updates(late, aKey)).toEqual([next]);
+		expect(updates(b, aKey)).toEqual([first, next]);
+		expect(updates(a, bKey)).toEqual([first, first]);
+	}, 15000);
+
 	it('delivers an in-range update per subscriber with interest on, and excludes the author', async () => {
 		// Interest on routes delivery through the per-subscriber relevancy walk
 		// (sendWire / send) instead of the shared broadcast - a distinct binary
