@@ -218,7 +218,7 @@ All options below are optional. Larger `interpolationMs` survives more dropped f
 | `windowCap` | `256` | Max unacknowledged local commands before marking overflowed. |
 | `windowMaxAgeMs` | `3000` | Max unacknowledged command age in milliseconds before overflow. |
 
-A viewer can draw past a stop while the last unchanged position is still in transit. This can also happen when a busy browser resumes painting before it processes a pending message. At 600 pixels per second, 100 ms of extrapolation adds 60 pixels. The limit is a duration, so faster movement can carry the drawing farther. The repeat tells the viewer where to settle. It does not move the entity on the server.
+A viewer can draw past a stop while the last unchanged position is still in transit. This can also happen when a busy browser resumes painting before it processes a pending message. At 600 pixels per second, 100 ms of extrapolation adds 60 pixels. The limit is a duration, so faster movement can carry the drawing farther. The default 250 ms of extrapolation starts at the last moving sample. A browser that misses the end of that interval can resume with a stale frame already returning toward the stop. The repeat tells the viewer where to settle. It does not move the entity on the server.
 
 ## Limit work per tick
 

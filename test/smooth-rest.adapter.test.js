@@ -100,7 +100,7 @@ const STOP = 12 * STEP;
 it.each(['one server', 'two servers', 'two servers with the stop held back'])('stands where the server has it (%s)', async (servers) => {
 	const hold = servers.endsWith('held back') ? new Map() : null;
 	const [server, near = server] = servers === 'one server' ? [await serve()] : await pair(hold);
-	const { connect } = await import('svelte-adapter-uws/client');
+	const { connect, on } = await import('svelte-adapter-uws/client');
 	const { createSmoothChannel, SMOOTH_FRESHNESS } = await import('svelte-adapter-uws/plugins/smooth/client');
 	const { cellKeys } = await import('../src/client/smooth-cell-keys.js');
 	const { __rpc, __events } = await import('../src/client.js');
@@ -133,7 +133,7 @@ it.each(['one server', 'two servers', 'two servers with the stop held back'])('s
 		hand.send(JSON.stringify({ rpc: name + '/shape/__smooth/sync', id: room, args: [room] }));
 		const key = (await until(() => heard.find((f) => f.topic === '__rpc' && f.event === room), 'the sync of ' + room)).data.data.you;
 		const sync = __rpc(name + '/shape/__smooth/sync');
-		const view = { name, room, seen: [], stalls: [] };
+		const view = { name, room, key, seen: [], stalls: [] };
 		const ids = cellKeys(__events, () => view.channel?.resync());
 		view.channel = createSmoothChannel({
 			mode, apply, initial: { x: 0, y: 0, v: 0 }, resolveEntityKey: ids.resolveEntityKey,
@@ -157,6 +157,24 @@ it.each(['one server', 'two servers', 'two servers with the stop held back'])('s
 		views.push(view);
 	}
 	await until(() => views.every((view) => view.seen.length), 'the first frames');
+	// Observe the same decoded updates as each channel. Scheduling a relay
+	// callback still leaves both the relay and a socket read ahead of us.
+	if (hold) for (const view of views) {
+		let first, second;
+		cleanup.push(on('__smooth:rest:' + view.room).subscribe((frame) => {
+			if (frame?.event !== 'update' || frame.data.key !== view.key) return;
+			const stamp = frame.t ?? performance.now();
+			const x = frame.data.data.x;
+			if (x === STOP - 2 * STEP) first ??= stamp;
+			if (x === STOP - STEP) second ??= stamp;
+			if (x !== STOP) return;
+			if (view.stopAt === undefined) {
+				view.stopAt = view.seen.length;
+				// A sudden acceleration can look like a jump to the smoother.
+				view.regular = [second - first, stamp - second].every((ms) => ms >= TICK / 2 && ms <= 2 * TICK);
+			} else view.releaseAt ??= view.seen.length;
+		}));
+	}
 
 	let id = 0;
 	const ackFor = (room) => heard.findLast((f) => f.topic === '__smooth:rest:' + room && f.event === 'ack' && f.data.id === id);
@@ -167,7 +185,6 @@ it.each(['one server', 'two servers', 'two servers with the stop held back'])('s
 		const dx = hold ? STEP : (now - last) * SPEED;
 		last = now;
 		id++;
-		if (hold && id * STEP === STOP) for (const view of views) view.stopAt = view.seen.length;
 		for (const { name, room } of views) hand.send(JSON.stringify({ rpc: name + '/shape/__smooth/command', args: [room, [{ id, cmd: { dx } }]] }));
 		// In the delayed case finish on a whole tick with a known distance.
 		if (hold) await until(() => views.every(({ room }) => ackFor(room)), 'both movement acknowledgements');
@@ -178,15 +195,26 @@ it.each(['one server', 'two servers', 'two servers with the stop held back'])('s
 		view.place = ack.data.state.x + (view.name === 'coasting' ? 50 : 0);
 	}
 	if (hold) {
-		for (const { room, place, seen, stopAt } of views) {
+		await until(() => views.every((view) => view.stopAt !== undefined), 'both viewers to receive the last movement');
+		for (const { room, place, seen, stopAt, regular } of views) {
 			expect(place, room).toBe(STOP);
 			await until(() => hold.get('__smooth:rest:' + room), 'the repeated stop for ' + room);
-			await until(() => seen.slice(stopAt).some(({ freshness, x }) => freshness === 'coasting' && x > STOP + 40), 'extrapolation for ' + room);
+			// A pause can skip every paint between crossing 40 px and
+			// exhausting the projection. The next sample is already stale.
+			const projected = ({ freshness, x }) => freshness === 'coasting' && x > STOP + 40;
+			await until(() => seen.slice(stopAt).some((frame) => projected(frame) || frame.freshness === 'stale'), 'extrapolation for ' + room);
+			// Even a 30 px step spread over two ticks projects 75 px. Require
+			// the crossing if both the movement and the paints were timely.
+			const samples = seen.slice(stopAt);
+			if (regular && samples.every(({ delay }) => delay < TICK)) {
+				expect(samples.some(projected), room + ' coasting beyond 40 px').toBe(true);
+			}
 		}
 		for (const view of views) {
-			view.releaseAt = view.seen.length;
+			expect(view.releaseAt, view.room).toBeUndefined();
 			hold.get('__smooth:rest:' + view.room)();
 		}
+		await until(() => views.every((view) => view.releaseAt !== undefined), 'both viewers to receive the stop repeat');
 	}
 	await wait(800);
 	const settled = views.map((view) => view.seen.length);
@@ -198,17 +226,16 @@ it.each(['one server', 'two servers', 'two servers with the stop held back'])('s
 		if (process.env.REST_REPORT) console.log(room.padEnd(16), 'went past by', past.toFixed(1), 'px');
 		expect(seen.at(-1).x, room).toBeCloseTo(place, 3);
 		expect(seen[Math.min(settled[i], seen.length) - 1].x, room + ' after 800 ms').toBeCloseTo(place, 3);
-		// The default projection lasts 250 ms. A paint after a longer pause
-		// can already be stale. Allow the 150 ms return plus one tick for
-		// delivery, only while the error keeps shrinking.
+		// The 250 ms projection starts at the last movement, anywhere
+		// before a pause. A shorter pause can still end in a stale paint.
+		// Once the repeat arrives allow 150 ms plus one tick to return,
+		// only while the error keeps shrinking.
 		let returningUntil = -Infinity;
 		for (const [j, { x, freshness, now, delay }] of seen.entries()) {
-			const inTransit = hold && j >= stopAt && j < releaseAt;
-			const delayed = (inTransit || delay >= TICK) && freshness === 'coasting';
-			const stale = delay >= 250 && freshness === 'stale';
+			const delayed = hold && j >= stopAt ? j < releaseAt : delay >= TICK;
 			if (x - place < 40) {
 				returningUntil = -Infinity;
-			} else if (delayed || stale) {
+			} else if (delayed && (freshness === 'coasting' || freshness === 'stale')) {
 				returningUntil = now + 150 + TICK;
 			} else if (now <= returningUntil) {
 				expect(x, room + ' returning from a late frame').toBeLessThanOrEqual(seen[j - 1].x);
