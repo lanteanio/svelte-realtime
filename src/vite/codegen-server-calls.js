@@ -36,8 +36,9 @@ export function _serverVariant(importer, srcDir, liveDir) {
  * Outside a page render the call is refused. In a render the promise stays
  * open, because nobody may be there to handle a rejection: that of
  * `list().then(...)`, or of an async function the component does not await,
- * would end the server for everybody. An open promise holds nothing, so it is
- * collected with the render.
+ * would end the server for everybody. A render that finishes can let go of
+ * the pending call. With experimental.async, a top-level await outside a
+ * boundary can keep the render and its request open until the server restarts.
  *
  * Svelte knows its component only until the first `await`. After it, the
  * request store of SvelteKit 2.56 and later says whether a page renders. The

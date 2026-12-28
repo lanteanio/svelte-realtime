@@ -46,7 +46,7 @@ A `live()` function, an upload or a binary function runs with `ctx`, middleware 
 | --- | --- |
 | `load` in `+page.js` or `+page.server.js`, a form action, `+server.js`, `hooks.server.js` | The call rejects with an error that names the function. An awaited call in `load` answers with status 500. `.send()` and `.fireAndForget()` have no answer: the log names the function. |
 | A component while its page is rendered: the top of the script, an async function called there, or `{#await list()}` | The call gets no answer on the server. The page is sent in its waiting state, and the browser makes the call. The same holds for a helper module that makes the call while it is loaded. The log names the page and the function once. |
-| `await list()` at the top of a component or in its markup, with Svelte's `experimental.async` | The page waits for the answer and is never sent. Each visit keeps a request in memory until the server restarts, even if the visitor leaves. Put the call in a `<svelte:boundary>` with a `pending` snippet, which the server renders instead. |
+| `await list()` at the top of a component or in its markup, with Svelte's `experimental.async` | Outside a boundary the render waits for the call and never sends the page. The unfinished render keeps the request in memory until the server restarts, even if the visitor leaves. Put the call in a `<svelte:boundary>` with a `pending` snippet, which the server renders instead. |
 | An event handler, `onMount`, or behind `browser` from `$app/environment` | Runs in the browser as before. |
 
 SvelteKit runs the `load` of a `+page.js` on the server for a direct visit and in the browser after a click on a link, so the same call works in one case and is refused in the other.
