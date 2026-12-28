@@ -209,7 +209,7 @@ All options below are optional. Larger `interpolationMs` survives more dropped f
 | Option | Default | Notes |
 | --- | --- | --- |
 | `interpolationMs` | `'auto'` | Remote render delay buffer in milliseconds. |
-| `extrapolateMs` | `250` | Max dead-reckoning window past the newest remote sample. |
+| `extrapolateMs` | `250` | How long to continue at the last observed velocity after the newest remote sample, in milliseconds. |
 | `snapGapMs` | `500` | Gap threshold in milliseconds above which remotes snap instead of smoothing. |
 | `smoothTimeMs` | `100` | Local reconciliation easing duration in milliseconds. |
 | `errorThreshold` | `1` | Position error threshold before applying reconciliation smoothing. |
@@ -217,6 +217,8 @@ All options below are optional. Larger `interpolationMs` survives more dropped f
 | `cmdRate` | `60` | Max command flushes per second. |
 | `windowCap` | `256` | Max unacknowledged local commands before marking overflowed. |
 | `windowMaxAgeMs` | `3000` | Max unacknowledged command age in milliseconds before overflow. |
+
+A viewer can draw past a stop while the last unchanged position is still in transit. This can also happen when a busy browser resumes painting before it processes a pending message. At 600 pixels per second, 100 ms of extrapolation adds 60 pixels. The limit is a duration, so faster movement can carry the drawing farther. The repeat tells the viewer where to settle. It does not move the entity on the server.
 
 ## Limit work per tick
 

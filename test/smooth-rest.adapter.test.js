@@ -61,11 +61,23 @@ async function serve(cluster) {
 }
 
 /** Two servers. The first one owns every room, and what they tell each other travels as JSON. */
-async function pair() {
+async function pair(hold) {
 	const link = {};
 	const lease = { epoch: '1', leaseMs: 60000 };
 	const cluster = (here, there) => {
-		const tell = (method, ...args) => { const copy = JSON.stringify(args); setImmediate(() => link[there]?.[method](...JSON.parse(copy).map((v) => v ?? undefined))); };
+		const tell = (method, ...args) => {
+			const copy = JSON.stringify(args);
+			const deliver = () => setImmediate(() => link[there]?.[method](...JSON.parse(copy).map((v) => v ?? undefined)));
+			if (hold && method === 'onBroadcast' && args[1] === 'update' && args[2].data.x === STOP) {
+				// Forward the movement but keep its unchanged repeat in transit.
+				if (hold.has(args[0])) {
+					hold.set(args[0], deliver);
+					return;
+				}
+				hold.set(args[0], null);
+			}
+			deliver();
+		};
 		return {
 			ownershipVersion: 1, instanceId: here, onMessage(handlers) { link[here] = handlers; },
 			async acquireOwner() { return here === 'one' ? lease : null; },
@@ -82,8 +94,12 @@ async function pair() {
 	return [await serve(cluster('one', 'two')), await serve(cluster('two', 'one'))];
 }
 
-it.each(['one server', 'two servers'])('stands where the server has it, in every kind of room (%s)', async (servers) => {
-	const [server, near = server] = servers === 'one server' ? [await serve()] : await pair();
+const STEP = SPEED * TICK;
+const STOP = 12 * STEP;
+
+it.each(['one server', 'two servers', 'two servers with the stop held back'])('stands where the server has it (%s)', async (servers) => {
+	const hold = servers.endsWith('held back') ? new Map() : null;
+	const [server, near = server] = servers === 'one server' ? [await serve()] : await pair(hold);
 	const { connect } = await import('svelte-adapter-uws/client');
 	const { createSmoothChannel, SMOOTH_FRESHNESS } = await import('svelte-adapter-uws/plugins/smooth/client');
 	const { cellKeys } = await import('../src/client/smooth-cell-keys.js');
@@ -98,7 +114,21 @@ it.each(['one server', 'two servers'])('stands where the server has it, in every
 	hand.addEventListener('message', ({ data }) => { if (typeof data === 'string') heard.push(JSON.parse(data)); });
 	await until(() => hand.readyState === WebSocket.OPEN, 'the socket');
 	const views = [];
-	for (const name of Object.keys(rooms)) for (const mode of ['push', 'pull']) {
+	// A paused event loop can paint before it delivers the next socket read.
+	// Measure that independently of position, including either timer order.
+	let beat = performance.now();
+	let pause = -Infinity;
+	let gapMs = 0;
+	const heartbeat = setInterval(() => {
+		const now = performance.now();
+		if (now - beat >= TICK) {
+			pause = now;
+			gapMs = now - beat;
+		}
+		beat = now;
+	}, 16);
+	cleanup.push(() => clearInterval(heartbeat));
+	for (const name of hold ? ['plain'] : Object.keys(rooms)) for (const mode of ['push', 'pull']) {
 		const room = name + '-' + mode;
 		hand.send(JSON.stringify({ rpc: name + '/shape/__smooth/sync', id: room, args: [room] }));
 		const key = (await until(() => heard.find((f) => f.topic === '__rpc' && f.event === room), 'the sync of ' + room)).data.data.you;
@@ -111,7 +141,11 @@ it.each(['one server', 'two servers'])('stands where the server has it, in every
 		});
 		cleanup.push(() => view.channel.destroy());
 		view.channel.onStall((stalled) => view.stalls.push(stalled));
-		const see = (x, freshness) => view.seen.push({ x, freshness });
+		const see = (x, freshness) => {
+			const now = performance.now();
+			const delay = Math.max(now - beat, now - pause < TICK ? gapMs : 0);
+			view.seen.push({ x, freshness, now, delay });
+		};
 		if (mode === 'push') view.channel.onFrame((_local, remote) => {
 			const state = remote.get(key);
 			if (state) see(state.x, state[SMOOTH_FRESHNESS]);
@@ -125,30 +159,63 @@ it.each(['one server', 'two servers'])('stands where the server has it, in every
 	await until(() => views.every((view) => view.seen.length), 'the first frames');
 
 	let id = 0;
+	const ackFor = (room) => heard.findLast((f) => f.topic === '__smooth:rest:' + room && f.event === 'ack' && f.data.id === id);
 	const began = performance.now();
-	for (let last = began; performance.now() - began < 1000;) {
-		await wait(16);
+	for (let last = began; hold ? id * STEP < STOP : performance.now() - began < 1000;) {
+		if (!hold) await wait(16);
 		const now = performance.now();
-		const dx = (now - last) * SPEED;
+		const dx = hold ? STEP : (now - last) * SPEED;
 		last = now;
 		id++;
+		if (hold && id * STEP === STOP) for (const view of views) view.stopAt = view.seen.length;
 		for (const { name, room } of views) hand.send(JSON.stringify({ rpc: name + '/shape/__smooth/command', args: [room, [{ id, cmd: { dx } }]] }));
+		// In the delayed case finish on a whole tick with a known distance.
+		if (hold) await until(() => views.every(({ room }) => ackFor(room)), 'both movement acknowledgements');
 	}
 	for (const view of views) {
-		const ack = await until(() => heard.findLast((f) => f.topic === '__smooth:rest:' + view.room && f.event === 'ack' && f.data.id === id), 'the last acknowledgement');
+		const ack = await until(() => ackFor(view.room), 'the last acknowledgement');
 		// This one rolls on by 20 + 15 + 10 + 5 px.
 		view.place = ack.data.state.x + (view.name === 'coasting' ? 50 : 0);
+	}
+	if (hold) {
+		for (const { room, place, seen, stopAt } of views) {
+			expect(place, room).toBe(STOP);
+			await until(() => hold.get('__smooth:rest:' + room), 'the repeated stop for ' + room);
+			await until(() => seen.slice(stopAt).some(({ freshness, x }) => freshness === 'coasting' && x > STOP + 40), 'extrapolation for ' + room);
+		}
+		for (const view of views) {
+			view.releaseAt = view.seen.length;
+			hold.get('__smooth:rest:' + view.room)();
+		}
 	}
 	await wait(800);
 	const settled = views.map((view) => view.seen.length);
 	await wait(1200);
 
-	for (const [i, { room, place, seen, stalls }] of views.entries()) {
+	for (const [i, { room, place, seen, stalls, stopAt, releaseAt }] of views.entries()) {
+		expect(seen.every(({ x }) => Number.isFinite(x)), room).toBe(true);
 		const past = Math.max(...seen.map((frame) => frame.x)) - place;
 		if (process.env.REST_REPORT) console.log(room.padEnd(16), 'went past by', past.toFixed(1), 'px');
 		expect(seen.at(-1).x, room).toBeCloseTo(place, 3);
 		expect(seen[Math.min(settled[i], seen.length) - 1].x, room + ' after 800 ms').toBeCloseTo(place, 3);
-		expect(past, room).toBeLessThan(40);
+		// The default projection lasts 250 ms. A paint after a longer pause
+		// can already be stale. Allow the 150 ms return plus one tick for
+		// delivery, only while the error keeps shrinking.
+		let returningUntil = -Infinity;
+		for (const [j, { x, freshness, now, delay }] of seen.entries()) {
+			const inTransit = hold && j >= stopAt && j < releaseAt;
+			const delayed = (inTransit || delay >= TICK) && freshness === 'coasting';
+			const stale = delay >= 250 && freshness === 'stale';
+			if (x - place < 40) {
+				returningUntil = -Infinity;
+			} else if (delayed || stale) {
+				returningUntil = now + 150 + TICK;
+			} else if (now <= returningUntil) {
+				expect(x, room + ' returning from a late frame').toBeLessThanOrEqual(seen[j - 1].x);
+			} else {
+				expect(x - place, room).toBeLessThan(40);
+			}
+		}
 		if (!knowsRest) continue;
 		expect(seen.at(-1).freshness, room).toBe('live');
 		expect(stalls, room).toEqual([]);
