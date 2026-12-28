@@ -33,7 +33,7 @@ describe.skipIf(!url)('live.forget and a live.smooth room on two servers', () =>
 			});
 			child.send({ id, ...message });
 		});
-		return { url: ready.url, ask, send: message => child.send(message) };
+		return { child, url: ready.url, ask, send: message => child.send(message) };
 	}
 
 	async function open(server, user) {
@@ -59,6 +59,7 @@ describe.skipIf(!url)('live.forget and a live.smooth room on two servers', () =>
 	afterEach(async () => {
 		for (const ws of pages.splice(0)) ws.close();
 		await Promise.all(servers.splice(0).map(child => {
+			if (child.exitCode !== null || child.signalCode !== null) return;
 			const gone = once(child, 'exit', { signal: AbortSignal.timeout(5000) }).catch(() => child.kill());
 			child.send({ type: 'stop' });
 			return gone;
@@ -143,7 +144,7 @@ describe.skipIf(!url)('live.forget and a live.smooth room on two servers', () =>
 		for (const user of players) await (await open(edge, user)).move();
 		await ann.close();
 		await sleep(300);
-		const stopped = once(servers.pop(), 'exit');
+		const stopped = once(edge.child, 'exit', { signal: AbortSignal.timeout(5000) });
 		edge.send({ type: 'shutdown' });
 		await stopped;
 		await until(async () => !(await owner.ask({ type: 'inspect', topic: name + ':r1' })).hasTopic);
