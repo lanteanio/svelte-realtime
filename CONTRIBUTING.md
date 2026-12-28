@@ -122,6 +122,8 @@ Cursor merge and `live.smooth` prediction are outside it: cursor frames are
 last-sample telemetry with no optimistic path, and smooth prediction reconciles
 against authoritative ticks rather than this queue (`test/client-smooth.test.js`).
 
+The smooth client tests load the real adapter when Vitest collects the file. The five-second test deadline covers the generated view, connection, commands and remount. Each generated board uses a separate directory.
+
 ## Deterministic I/O budgets
 
 The deterministic I/O gates run with `npx vitest run test/io-budget.adapter.test.js`.

@@ -10,6 +10,9 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, readdirSync } from 'fs';
 import { resolve } from 'path';
 import { pathToFileURL } from 'url';
+import { createTestServer } from 'svelte-adapter-uws/testing';
+import { connect, status } from 'svelte-adapter-uws/client';
+import * as adapter from 'svelte-adapter-uws/plugins/smooth/client';
 import { compileModule } from 'svelte/compiler';
 import { _generateClientStubs } from '../src/vite/codegen-client.js';
 import { _generateTypeDeclarations } from '../src/vite/codegen-types.js';
@@ -94,8 +97,9 @@ const statusStore = { subscribe: (fn) => (fn('open'), () => {}) };
 // Execute the generated namespace with an in-memory RPC transport. The channel,
 // generated factory and compiled rune are the same ones a component receives.
 function boardSource() {
-	const dir = resolve(runeProbeDirs.at(-1), 'live');
-	mkdirSync(dir);
+	mkdirSync(runeProbeRoot, { recursive: true });
+	const dir = mkdtempSync(resolve(runeProbeRoot, 'live-'));
+	runeProbeDirs.push(dir);
 	const file = resolve(dir, 'board.js');
 	writeFileSync(file, `// realtime-allow-public
 import { live } from 'svelte-realtime/server';
@@ -168,9 +172,6 @@ describe('SmoothEntity generated views and event delivery', () => {
 
 	it('drives the real channel through the generated pull factory and remounts with one reactive driver', async () => {
 		const { createSmoothView } = await loadSmoothModule();
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
-		const { connect, status } = await import('svelte-adapter-uws/client');
-		const adapter = await import('svelte-adapter-uws/plugins/smooth/client');
 		const peer = { x: 10, y: 20, hp: 75 };
 		const send = vi.fn();
 		const sync = vi.fn(async room => ({ topic: room, t: Date.now(), you: 'me', states: [{ key: 'other', state: peer }] }));
@@ -350,9 +351,6 @@ describe('SmoothEntity generated views and event delivery', () => {
 
 	it('drives the installed command encoder through the generated pull view across lost receipts and remount', async () => {
 		const { createSmoothView } = await loadSmoothModule();
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
-		const { connect, status } = await import('svelte-adapter-uws/client');
-		const adapter = await import('svelte-adapter-uws/plugins/smooth/client');
 		const frames = [], listeners = new Set(), targets = [];
 		const events = { subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
 		const network = {
@@ -433,9 +431,7 @@ describe('SmoothEntity generated views and event delivery', () => {
 		['v2 without attestation', true, { version: 2 }]
 	])('routes generated commands and actions across a socket remount (%s)', async (_, drop, binaryCommands) => {
 		const { createSmoothView } = await loadSmoothModule();
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const runtime = await import('svelte-adapter-uws/plugins/smooth');
-		const adapter = await import('svelte-adapter-uws/plugins/smooth/client');
 		const network = await import('svelte-adapter-uws/client');
 		const client = await import('../src/client.js');
 		const api = await import('../src/server.js');
@@ -986,9 +982,7 @@ describe('SmoothEntity shoot', () => {
 	// facade is the instant the transport sends, so an app can measure the
 	// rewind ceiling from its own side.
 	it('carries an app-supplied render instant through the real channel to the transport', async () => {
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
-		const { connect, status } = await import('svelte-adapter-uws/client');
-		const { createSmoothChannel } = await import('svelte-adapter-uws/plugins/smooth/client');
+		const { createSmoothChannel } = adapter;
 		const SmoothEntity = await loadSmoothEntity();
 
 		const transport = {
@@ -1199,9 +1193,7 @@ describe('SmoothEntity shoot', () => {
 
 	it('reclaims entity over the real binary-negotiated adapter when a second tab closes', async () => {
 		const { createSmoothView } = await loadSmoothModule();
-		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const runtime = await import('svelte-adapter-uws/plugins/smooth');
-		const adapter = await import('svelte-adapter-uws/plugins/smooth/client');
 		const network = await import('svelte-adapter-uws/client');
 		const client = await import('../src/client.js');
 		const api = await import('../src/server.js');
