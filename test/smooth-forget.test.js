@@ -168,8 +168,11 @@ describe.each(Object.entries(MODES))('erasing a visitor of another server (%s)',
 		b.close(bob.ws);
 		await settle();
 		of[first].purge('eve');
-		await settle(30);
-		expect(a.room()).toBeUndefined();
+		// If A erases first it drops the empty room on its next tick.
+		await vi.waitFor(() => {
+			link.pump();
+			expect(a.room()).toBeUndefined();
+		}, { interval: 2, timeout: 2000 });
 		of[second].purge('eve');
 		b.close(eve.ws);
 		await settle();
