@@ -122,7 +122,7 @@ Cursor merge and `live.smooth` prediction are outside it: cursor frames are
 last-sample telemetry with no optimistic path, and smooth prediction reconciles
 against authoritative ticks rather than this queue (`test/client-smooth.test.js`).
 
-The Smooth stop cases wait for the drag socket's open event with a five-second timeout. Keep that wait separate from the sync and movement acknowledgements.
+The Smooth stop cases transform the server and client at collection so the 30-second limit measures the run with fresh modules. They wait for the drag socket's open event with a five-second timeout. Keep that wait separate from the sync and movement acknowledgements.
 
 The Smooth client tests load the adapter, client and server when Vitest collects the file. A setup hook compiles and imports a fresh rune for each test with a 30-second limit. Each generated board uses a separate directory. The generated view checks keep their five-second deadline. The real command and action cases have 20 seconds for the whole test, including up to ten seconds for the socket to open and five seconds per mount or delivery check.
 

@@ -356,6 +356,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - The minimal app browser check now reads both counter examples from the packaged manual setup guide.
 
 - The client checks for coalesced production calls and plain calls now await their replies, preventing delayed timeout errors in longer test runs.
+- The Smooth stop tests load the server and client code before the clock starts for each case.
 - The Smooth stop tests listen for the socket opening. A delayed poll can no longer report an open connection as missing.
 - A delayed Smooth acknowledgement no longer makes the stop test count the same coasting step twice. The test checks frame callbacks and manual samples on one and two servers.
 - Slow module imports no longer consume the Smooth idle join tests' server startup deadline. Failed starts now wait for both worker processes to close.

@@ -3,6 +3,12 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import * as smooth from 'svelte-adapter-uws/plugins/smooth';
+// Transform both module graphs during collection. Each server and its
+// client still load fresh instances after the module reset.
+import '../src/server.js';
+import '../src/client.js';
+import '../src/client/smooth-cell-keys.js';
+import 'svelte-adapter-uws/plugins/smooth/client';
 
 const TICK = 50;
 const SPEED = 0.6; // px per ms
