@@ -16,6 +16,7 @@ import { live, handleRpc, __register, _setSmoothRuntime, _resetSmooth } from '..
 import {
 	createSmoothAuthority,
 	createSmoothWireCodec,
+	CELL_TOPIC_PREFIX,
 	SMOOTH_TOPIC_PREFIX,
 	SMOOTH_CAPABILITY
 } from 'svelte-adapter-uws/plugins/smooth';
@@ -178,6 +179,52 @@ describeUWS('live.smooth peer visibility against a real adapter', () => {
 		await until(() => author.acks(wireTopic).length >= 1);
 		expect(author.updates(wireTopic).filter(m => m.data.key === youA)).toHaveLength(0);
 	});
+
+	it('cancels a pending stop when the same entity loses its position', async () => {
+		const nearby = { radius: 500, position: s => ({ x: s.x ?? 1, y: s.y ?? 0 }) };
+		const sleepKey = s => s.n;
+		const modes = {
+			broadcast: undefined, removed: undefined, interest: nearby, sleeping: { ...nearby, sleepKey },
+			cells: { ...nearby, cells: true }, sleepingCells: { ...nearby, cells: true, sleepKey }
+		};
+		const states = [{ x: 0, y: 0, n: 0 }, { x: 1, y: 0, n: 1 }, { cards: [2], n: 2 }, { x: 3, y: 0, n: 3 }];
+		const player = await connectClient(server.wsUrl);
+		const viewer = await connectClient(server.wsUrl);
+		clients.push(player, viewer);
+		await Promise.all(Object.entries(modes).map(async ([room, interest]) => {
+			// A second mover can change and leave in the tick that cancels the stop.
+			const onTick = room === 'removed' ? world => {
+				const entities = world.catalog();
+				if (entities.some(e => e.state.n === 2)) {
+					world.set('other', { x: 12, y: 0 });
+					world.remove('other');
+				} else if (entities.some(e => e.state.n === 1)) {
+					world.ensure('other', { x: 11, y: 0 });
+				}
+			} : undefined;
+			const name = declareShape({ tickMs: 20, initial: states[0], interest, onTick, apply: (_state, cmd) => states[cmd] });
+			const path = name + '/shape/__smooth/';
+			const a = player.rpc(path + 'sync', [room]);
+			const b = viewer.rpc(path + 'sync', [room]);
+			await until(() => player.reply(a) && viewer.reply(b));
+			const topic = (interest?.cells ? CELL_TOPIC_PREFIX : SMOOTH_TOPIC_PREFIX) + 'arena:' + room;
+			const updates = (peer, key) => peer.frames.json
+				.filter(f => f.event === 'update' && f.topic.split('#')[0] === topic && f.data.key === key && f.data.data.n)
+				.map(f => f.data.data);
+			const seen = () => updates(viewer, player.reply(a).data.data.you);
+			// The other entity still needs its stop on the same tick.
+			viewer.rpc(path + 'command', [room, [{ id: 1, cmd: 1 }]]);
+			for (const id of [1, 2, 3]) {
+				player.rpc(path + 'command', [room, [{ id, cmd: id }]]);
+				await until(() => seen().at(-1)?.n === id);
+				// Stay still past the old position's deadline before moving again.
+				if (id === 2) await sleep(850);
+			}
+			await until(() => seen().at(-2)?.n === 3);
+			expect.soft(seen(), room).toEqual([states[1], states[2], states[3], states[3]]);
+			expect.soft(updates(player, viewer.reply(b).data.data.you), room).toEqual([states[1], states[1]]);
+		}));
+	}, 15000);
 
 	it('delivers an in-range update per subscriber with interest on, and excludes the author', async () => {
 		// Interest on routes delivery through the per-subscriber relevancy walk

@@ -627,7 +627,7 @@ export function _purgeSmoothUser(tenantId, identity) {
 		count += _smoothCancelHeldSync(rec, targetKey);
 		if (rec.pendingJoins?.delete(targetKey)) count++;
 		if (rec.entityPhase && !rec.authority.get(targetKey)) _releasePhase(rec, targetKey);
-		if (!rec.authority?.get(targetKey)) rec.motion?.delete(targetKey);
+		if (!rec.authority?.get(targetKey) && rec.motion) _cancelSmoothMotion(rec, targetKey);
 		// A live entity keeps its marker until it leaves, so its departure
 		// still reaches viewers that only know it from a snapshot.
 		if (rec.sleeping && !rec.authority?.get(targetKey) && rec.sleeping.delete(targetKey)) {
@@ -4804,6 +4804,15 @@ function _resetPhases(rec) {
  */
 const SMOOTH_PAUSE_MAX_MS = 500;
 
+// A removed entity can have changed in this tick. Drop it from the count
+// below as well as from the next pass that compacts the moving list.
+function _cancelSmoothMotion(rec, key) {
+	const m = rec.motion.get(key);
+	if (!m) return;
+	m.waiting = false;
+	rec.motion.delete(key);
+}
+
 /**
  * Only changes are published, and a viewer cannot tell an entity that stopped
  * from missing frames. So its last state goes out once more after two ticks
@@ -4819,7 +4828,7 @@ function _smoothNoteMotion(rec, updates) {
 	if (!rec.sleeping) {
 		for (let i = 0; i < moving.length; i++) {
 			const m = moving[i];
-			if (m.entity.state === m.state) continue;
+			if (!m.waiting || m.entity.state === m.state || !_smoothPlaced(m.entity.state)) continue;
 			_smoothMoved(m, rec.tickTime, m.entity.state);
 			changed++;
 		}
@@ -4827,7 +4836,12 @@ function _smoothNoteMotion(rec, updates) {
 	if (changed === updates.length) return;
 	for (let i = 0; i < updates.length; i++) {
 		const u = updates[i];
-		if (!_smoothPlaced(u.state)) continue;
+		if (!_smoothPlaced(u.state)) {
+			// A published change without a position ends the previous motion.
+			// With a sleep key, changes hidden from viewers never reach here.
+			if (rec.motion.size) _cancelSmoothMotion(rec, u.key);
+			continue;
+		}
 		let m = rec.motion.get(u.key);
 		if (m === undefined) {
 			// Nobody has seen it anywhere else.
@@ -4874,6 +4888,7 @@ function _smoothRested(rec) {
 	let kept = 0;
 	for (let i = 0; i < moving.length; i++) {
 		const m = moving[i];
+		if (!m.waiting) continue;
 		// Half a tick absorbs the rounding of a fractional tickMs.
 		if (rec.tickTime < _smoothRestDue(m, tickMs) - tickMs / 2) {
 			moving[kept++] = m;
@@ -5701,7 +5716,7 @@ function _smoothForget(rec) {
  */
 function _smoothRelayRemove(rec, key) {
 	if (rec.entityPhase) _releasePhase(rec, key);
-	rec.motion.delete(key);
+	_cancelSmoothMotion(rec, key);
 	const rested = rec.sleeping?.get(key);
 	if (rested) rec.sleeping.delete(key);
 	rec.pendingAcks.delete(key);
