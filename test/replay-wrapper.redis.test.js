@@ -45,8 +45,10 @@ it.skipIf(!url).each(['no wrapper', 'the documented wrapper'])('replays what a c
 	const { createReplay } = await import('svelte-adapter-uws-extensions/redis/replay');
 	const redis = createRedisClient({ url, keyPrefix: 'rt-wrapper-' + randomUUID() + ':', autoShutdown: false });
 	const replay = createReplay(redis, { size: 50 });
-	const failures = [];
-	onTestFinished(setOperationalEventSink(record => { if (record.severity !== 'info') failures.push(record.event); }));
+	const diagnostics = [];
+	onTestFinished(setOperationalEventSink(({ severity, event }) => {
+		if (severity !== 'info') diagnostics.push({ severity, event });
+	}));
 	const hooks = realtime();
 	const message = kind === 'no wrapper' ? hooks.message : createMessage({ platform: documentedWrapper() });
 	const rows = [{ id: 0 }];
@@ -71,6 +73,8 @@ it.skipIf(!url).each(['no wrapper', 'the documented wrapper'])('replays what a c
 		replay.destroy();
 		await redis.quit();
 	});
+	const startup = replay.tellsLostEvents === true ? [] : [{ severity: 'warn', event: 'replay.buffer.silent' }];
+	expect(diagnostics).toEqual(startup);
 	const [page, writer] = [await connect(server.wsUrl), await connect(server.wsUrl)];
 	expect((await page.call('news/list', { stream: true })).data).toEqual([{ id: 0 }]);
 	await writer.call('news/list', { stream: true });
@@ -86,5 +90,5 @@ it.skipIf(!url).each(['no wrapper', 'the documented wrapper'])('replays what a c
 	const answer = await back.call('news/list', { stream: true, seq, epoch });
 	expect(answer.replay).toBe(true);
 	expect(answer.data.map(event => event.data.id)).toEqual([2, 3, 4, 5, 6]);
-	expect(failures).toEqual([]);
+	expect(diagnostics).toEqual(startup);
 }, 20000);

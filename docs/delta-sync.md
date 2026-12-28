@@ -355,6 +355,7 @@ Pass it to the message hook: `createMessage({ platform: wrapWithReplay })`.
 - Use `Object.create`, not `{ ...platform }`. A spread loses `send` and most other methods, and every call then times out. A `Proxy` without a `set` handler puts the marker on the connection's own platform.
 - Return the promise of `replay.publish`. If it rejects or reports an incomplete write, Realtime emits `replay.publish.incomplete`.
 - `replay.publish` takes only `seq`. `compress` and `jitterMs` have no effect on a stored topic.
+- The wrapper does not change how the store reports lost events. A shared store without `tellsLostEvents: true` still triggers [`replay.buffer.silent`](errors.md#diagnostic-replay.buffer.silent) once at startup.
 
 Without `platform.replay`, a `replay: true` stream still broadcasts locally. In development, the first publish per tracked topic logs a `console.warn` with replay extension installation instructions. Each worker tracks up to 10,000 topics.
 
