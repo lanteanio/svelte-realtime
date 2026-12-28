@@ -342,6 +342,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - If Redis cannot read a room's owner, an open page keeps its last value while the server retries. It could previously show an outdated owner from replay.
 - The client checks for coalesced production calls and plain calls now await their replies, preventing delayed timeout errors in longer test runs.
 - A delayed Smooth acknowledgement no longer makes the stop test count the same coasting step twice. The test checks frame callbacks and manual samples on one and two servers.
+- Slow module imports no longer consume the Smooth idle join tests' server startup deadline. Failed starts now wait for both worker processes to close.
 - The Smooth stop check now distinguishes a late position update from a wrong final position. It observes when each viewer receives the repeated position across two servers, including when a pause skips the last coasting frames. It covers both frame callbacks and manual sampling.
 - Running `npm run siblings -- --only` again keeps earlier local builds and their dependencies in the root and fixtures. Adding the WebSocket and Bun adapters no longer replaces the local uWS build with a same-version registry copy.
 - Local sibling installs preserve npm's record of tarball URLs so `npm ls uWebSockets.js` can verify the native dependency even after Vitest first fills its caches.

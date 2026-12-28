@@ -1,10 +1,14 @@
 // An isolated realtime instance with real WebSockets and the installed smooth
 // authority. Only coordinator transport is replaced by an ordered IPC link.
+import { once } from 'node:events';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { live, handleRpc, close, __register, _setSmoothRuntime, _resetSmooth } from '../../src/server.js';
 
-const instance = JSON.parse(process.argv[2]);
-_setSmoothRuntime(await import(instance.runtimeUrl || 'svelte-adapter-uws/plugins/smooth'));
+_setSmoothRuntime(await import(process.argv[3] || 'svelte-adapter-uws/plugins/smooth'));
+const start = once(process, 'message');
+process.send({ type: 'loaded' });
+const [instance] = await start;
+instance.instanceId = process.argv[2];
 let handlers;
 let owner = instance.instanceId === 'A';
 let epoch = '1';

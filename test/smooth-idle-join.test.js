@@ -1,8 +1,8 @@
 import { fork } from 'node:child_process';
 import { loadUws } from './helpers/uws.js';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it } from 'vitest';
 
 const native = await loadUws();
 const workers = [];
@@ -17,22 +17,64 @@ async function until(read, label, timeout = 5000) {
 	}
 	throw new Error('Timed out waiting for ' + label);
 }
+
+function waitForBoth(field, label, timeout) {
+	return until(() => {
+		for (const worker of workers) {
+			if (worker.failure) throw worker.failure;
+			if (!worker.connected) throw new Error('Realtime instance ' + worker.pid + ' disconnected before ' + field);
+		}
+		return workers.every(worker => worker[field]);
+	}, label, timeout);
+}
+
+// Fork and import outside the test clock. Neither server starts until both
+// processes have loaded the requested authority.
+const workerLoadTimeout = 90_000;
+beforeEach(async ({ task }) => {
+	for (const id of ['A', 'B']) {
+		const worker = fork(new URL('./helpers/smooth-cluster-instance.js', import.meta.url),
+			[id, task.meta.runtimeUrl || ''],
+			{ execArgv: [], windowsHide: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+		workers.push(worker);
+		worker.closed = new Promise(resolve => worker.once('close', (code, signal) => resolve({ code, signal })));
+		worker.on('error', error => { worker.failure ??= error; });
+		worker.stderr.on('data', data => {
+			worker.stderrText = ((worker.stderrText || '') + data).slice(-8192);
+			worker.failure ??= new Error(String(data));
+		});
+		worker.once('message', message => { worker.loaded = message.type === 'loaded'; });
+	}
+	await waitForBoth('loaded', 'both realtime imports', workerLoadTimeout);
+}, workerLoadTimeout + 5000);
+
+async function stop(worker) {
+	if (!worker.ready) {
+		// An incomplete start has no server to close over IPC.
+		worker.kill('SIGKILL');
+		await worker.closed;
+		return;
+	}
+	let expired = false;
+	const timer = setTimeout(() => { expired = true; worker.kill('SIGKILL'); }, 5000);
+	try {
+		const connected = worker.connected;
+		if (connected) worker.send({ type: 'stop' });
+		const { code, signal } = await worker.closed;
+		if (expired) throw new Error('Realtime instance did not stop');
+		if (!connected || code !== 0) {
+			const details = worker.stderrText ? ': ' + worker.stderrText : '';
+			throw new Error('Realtime instance ' + worker.pid + ' stopped unexpectedly (' + (signal ?? code) + ')' + details);
+		}
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 afterEach(async () => {
 	for (const client of clients.splice(0)) client.ws.close();
-	await Promise.all(workers.splice(0).map(worker => new Promise((resolve, reject) => {
-		if (worker.exitCode !== null || worker.signalCode !== null) {
-			if (worker.exitCode === 0) resolve();
-			else reject(new Error('Realtime instance stopped unexpectedly: ' + worker.stderrText));
-			return;
-		}
-		const timer = setTimeout(() => { worker.kill(); reject(new Error('Realtime instance did not stop')); }, 5000);
-		worker.once('exit', code => {
-			clearTimeout(timer);
-			if (code) reject(new Error('Realtime instance exited with code ' + code + ': ' + worker.stderrText));
-			else resolve();
-		});
-		worker.send({ type: 'stop' });
-	})));
+	const results = await Promise.allSettled(workers.splice(0).map(stop));
+	for (const result of results) if (result.status === 'rejected') throw result.reason;
 });
 
 async function pair(interest, options = {}) {
@@ -40,32 +82,19 @@ async function pair(interest, options = {}) {
 	urls.controls = new Set();
 	urls.applied = [];
 	urls.tickStates = [];
-	const errors = [];
-	const local = ['A', 'B'].map(instanceId => fork(
-		fileURLToPath(new URL('./helpers/smooth-cluster-instance.js', import.meta.url)),
-		[JSON.stringify({ instanceId, interest, ...options })],
-		{ execArgv: [], windowsHide: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] }
-	));
-	workers.push(...local);
+	const local = workers.slice();
 	urls.workers = local;
 	local.forEach((worker, i) => {
-		worker.on('error', error => errors.push(error));
-		worker.stderr.on('data', data => {
-			worker.stderrText = ((worker.stderrText || '') + data).slice(-8192);
-			errors.push(new Error(String(data)));
-		});
 		worker.on('message', message => {
-			if (message.type === 'ready') urls[i] = message.url;
+			if (message.type === 'ready') worker.ready = urls[i] = message.url;
 			else if (message.type === 'controlled') urls.controls.add(message.id);
 			else if (message.type === 'applied') urls.applied.push(message);
 			else if (message.type === 'tickState') urls.tickStates.push(message);
 			else if (message.type === 'relay' && local[1 - i].connected) local[1 - i].send(message);
 		});
+		worker.send({ interest, ...options });
 	});
-	await until(() => {
-		if (errors.length) throw errors[0];
-		return urls[0] && urls[1];
-	}, 'both realtime instances', 10000);
+	await waitForBoth('ready', 'both realtime instances', 10000);
 	return urls;
 }
 
@@ -130,12 +159,10 @@ it.skipIf(!native)('keeps stalled and replacement owners from interleaving local
 }, 30000);
 
 const budgetRuntime = process.env.REALTIME_SMOOTH_BUDGET_RUNTIME;
+const budgetCase = { timeout: 30000, meta: { runtimeUrl: budgetRuntime && pathToFileURL(resolve(budgetRuntime)).href } };
 
-for (const maxCommandsPerTick of [undefined, 1, 2]) it.skipIf(!native)('paces local and relayed command bursts on the owner (budget=' + maxCommandsPerTick + ')', async () => {
-	const pairState = await pair(false, {
-		reportStates: true, maxCommandsPerTick,
-		...(budgetRuntime && { runtimeUrl: pathToFileURL(resolve(budgetRuntime)).href })
-	});
+for (const maxCommandsPerTick of [undefined, 1, 2]) it.skipIf(!native)('paces local and relayed command bursts on the owner (budget=' + maxCommandsPerTick + ')', budgetCase, async () => {
+	const pairState = await pair(false, { reportStates: true, maxCommandsPerTick });
 	const local = await join(pairState[0]);
 	const remote = await join(pairState[1]);
 	const send = (client, count) => client.ws.send(JSON.stringify({
@@ -155,13 +182,10 @@ for (const maxCommandsPerTick of [undefined, 1, 2]) it.skipIf(!native)('paces lo
 		expect(ids).toEqual(expected.filter(id => ids.includes(id)));
 		expect(acks(client).map(ack => ack.state.x)).toEqual(ids);
 	}
-}, 30000);
+});
 
-it.skipIf(!native)('keeps trusted server injections unpaced beside relayed client commands', async () => {
-	const pairState = await pair(false, {
-		maxCommandsPerTick: 1, injectAfterCommand: true,
-		...(budgetRuntime && { runtimeUrl: pathToFileURL(resolve(budgetRuntime)).href })
-	});
+it.skipIf(!native)('keeps trusted server injections unpaced beside relayed client commands', budgetCase, async () => {
+	const pairState = await pair(false, { maxCommandsPerTick: 1, injectAfterCommand: true });
 	await join(pairState[0]);
 	const remote = await join(pairState[1]);
 	remote.ws.send(JSON.stringify({
@@ -176,7 +200,7 @@ it.skipIf(!native)('keeps trusted server injections unpaced beside relayed clien
 	const ids = acks().map(ack => ack.id);
 	expect(ids).toEqual([1, 2, 3].filter(id => ids.includes(id)));
 	expect(acks().map(ack => ack.state.x)).toEqual(ids.map(id => expected[id - 1]));
-}, 30000);
+});
 
 it.skipIf(!native)('keeps an owner alive and acknowledging after a relayed command makes apply throw', async () => {
 	const pairState = await pair(false);

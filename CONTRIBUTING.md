@@ -128,6 +128,11 @@ The client suite transforms the client and server modules during collection. Set
 
 When checking an outgoing RPC, reply to its request ID and await every caller, including calls that share a single request. A pending call can time out after the test has ended.
 
+Run `npx vitest run test/smooth-idle-join.test.js` to check two Smooth servers over real WebSockets.
+Each case forks a fresh pair. Both workers have 90 seconds to import their modules together.
+Once both report loaded, the servers have ten seconds to start. Command waits and graceful shutdown
+each have five seconds. A failed start stops both processes, including any worker still loading.
+
 ## Deterministic I/O budgets
 
 The deterministic I/O gates run with `npx vitest run test/io-budget.adapter.test.js`.
