@@ -97,6 +97,8 @@ async function startServer(id, { tenant, ...extra } = {}) {
 
 const settle = async (ms = 40) => {
 	for (let end = Date.now() + ms; Date.now() < end;) { link.pump(); await new Promise(resolve => setTimeout(resolve, 2)); }
+	// A tick can enqueue messages during the last sleep.
+	link.pump();
 };
 const keys = states => states.map(entry => entry.key).sort();
 const removals = (server, key) => server.platform.published.filter(m => JSON.stringify(m).includes(JSON.stringify(key))
@@ -113,7 +115,13 @@ describe.each(Object.entries(MODES))('erasing a visitor of another server (%s)',
 		const bob = await b.join('bob');
 		const eve = await b.join('eve');
 		await b.move(eve.ws, 1);
-		await settle();
+		// The RPC only forwarded the command. Wait for A's tick and the
+		// acknowledgement back on Eve's socket before testing a purge.
+		await vi.waitFor(() => {
+			link.pump();
+			const ack = b.platform.sent.find(m => m.ws === eve.ws && m.event === 'ack');
+			expect(ack?.data).toMatchObject({ id: 1, state: { x: 1, y: 0 } });
+		}, { interval: 2, timeout: 2000 });
 		expect(a.room().authority.get('eve').state).toEqual({ x: 1, y: 0 });
 		return { a, b, ann, bob, eve };
 	}

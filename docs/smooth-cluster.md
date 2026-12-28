@@ -136,6 +136,10 @@ Pass `data` on whole: in rooms with interest per viewer an update can carry
 `rest: true`, which tells the other servers that it repeats the last state of an
 entity that has stopped.
 
+When a server forwards a command, its RPC can finish before the room owner
+processes the input. The acknowledgement carries the owner's resulting state
+back to the player's connection after the tick.
+
 `onAck(topic, identity, payload, epoch)` and
 `onSyncReply(topic, correlation, payload, epoch)` also reject lower epochs. Their
 epoch is transport metadata; it does not change client state, acknowledgement,
