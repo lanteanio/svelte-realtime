@@ -119,7 +119,12 @@ it.each(['one server', 'two servers', 'two servers with the stop held back'])('s
 	cleanup.push(() => hand.close());
 	const heard = [];
 	hand.addEventListener('message', ({ data }) => { if (typeof data === 'string') heard.push(JSON.parse(data)); });
-	await until(() => hand.readyState === WebSocket.OPEN, 'the socket');
+	// A delayed poll can miss an open socket after its deadline.
+	await new Promise((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error('Timed out waiting for the drag socket')), 5000);
+		hand.onopen = () => { clearTimeout(timer); resolve(); };
+		hand.onerror = () => { clearTimeout(timer); reject(new Error('Could not open the drag socket')); };
+	}).finally(() => { hand.onopen = hand.onerror = null; });
 	const views = [];
 	// A paused event loop can paint before it delivers the next socket read.
 	// Measure that independently of position, including either timer order.
