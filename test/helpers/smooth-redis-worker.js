@@ -76,6 +76,7 @@ process.on('message', async (msg) => {
 			id: msg.id,
 			hasTopic: Boolean(rec),
 			owned: Boolean(rec?.owned),
+			...(cfg.nextTick !== undefined && { leaseUntil: rec?.ownerDeadline }),
 			authoritySize: rec?.authority.size ?? 0,
 			registrySize: rec?.registry.size ?? 0,
 			standbySize: rec?.standby?.size ?? 0,

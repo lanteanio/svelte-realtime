@@ -75,8 +75,10 @@ describe.skipIf(!url)('a live.smooth room that waits, on two servers', () => {
 		await sleep(2 * LEASE);
 		const after = await owner.inspect();
 		expect(after.owned).toBe(true);
-		// tickMs is 20, so 150 ticks. Two would do for a room that sleeps.
-		expect(after.ticks - before.ticks).toBeGreaterThan(50);
+		// The lease must survive without calling the app every 20 ms.
+		expect(after.leaseUntil - before.leaseUntil).toBeGreaterThan(LEASE);
+		expect(before.ticks).toBeGreaterThan(0);
+		expect(after.ticks).toBe(before.ticks);
 		expect(await edge.inspect()).toMatchObject({ owned: false, ticks: 0 });
 
 		await bob.move(1);
@@ -86,10 +88,12 @@ describe.skipIf(!url)('a live.smooth room that waits, on two servers', () => {
 		owner.child.kill('SIGKILL');
 		await gone;
 		await sleep(LEASE + 200);
-		await open(edge, 'cat');
+		const cat = await open(edge, 'cat');
 		await until(async () => {
 			const state = await edge.inspect('cat');
-			return state.owned && state.entityState && state.ticks > 5;
+			return state.owned && state.entityState && state.ticks > 0;
 		});
+		await cat.move(1);
+		await until(async () => (await edge.inspect('cat')).entityState?.x === 1);
 	}, 30_000);
 });

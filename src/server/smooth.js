@@ -1763,6 +1763,8 @@ function _armSmoothTick(rec, due) {
 		if (!rec.rearm) { rec.rearm = true; rec.tickDue += rec.tickMs; }
 		return;
 	}
+	// Input can interrupt a delayed hook even if a lease timer is already armed.
+	if (rec.world !== null) rec.world.waitUntil = null;
 	if (rec.timer !== null && !rec.waiting) return;
 	const now = monotonicNow();
 	if (rec.timer !== null) {
@@ -4046,6 +4048,7 @@ function _smoothCompareEpoch(a, b) {
 }
 
 function _smoothDemote(rec) {
+	if (rec.world !== null) rec.world.waitUntil = null;
 	_clearSmoothSleepers(rec);
 	_smoothClearHandovers(rec);
 	rec.displaced = null;
@@ -4973,7 +4976,9 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 		// settled states; its writes merge into this tick's updates/acks and land
 		// in the catalog taken below, so they broadcast, ring-record, and cull
 		// atomically with the drain.
-		worldRun = rec.world !== null ? rec.world.run(updates, acks, t) : null;
+		if (rec.world !== null && (rec.world.waitUntil === null || !idle || monotonicNow() >= rec.world.waitUntil)) {
+			worldRun = rec.world.run(updates, acks, t);
+		}
 		if (cluster && !_smoothOwnerValid(rec, epoch)) return;
 		if (rec.pendingJoins.size > 0) {
 			const changed = new Set(updates.map(update => update.key));
@@ -5186,6 +5191,12 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 	// with no commands and the default hold-position onMissing goes idle but must
 	// stay owned). Single-instance keeps the original demand-armed behavior.
 	if (cluster) {
+		// The lease needs the timer, but a quiet world that requested a
+		// deadline can skip the hook. A wake during the tick takes precedence.
+		if (rec.world !== null) {
+			if (rec.rearm) rec.world.waitUntil = null;
+			else if (worldRun !== null) rec.world.waitUntil = idle && !worldRun.rearm ? worldRun.wakeAt : null;
+		}
 		_armSmoothTick(rec);
 	} else if (!idle || (worldRun !== null && worldRun.rearm) || rec.interest?.owed) {
 		// World mutation, a pending world injection, or the hook returning true
@@ -6797,6 +6808,7 @@ function _smoothWorld(rec) {
 		}, { error: err, topic: rec.name });
 	};
 	return {
+		waitUntil: null,
 		/**
 		 * Bind the view to this tick's drain result and run the hook. Returns
 		 * `{ dirty, rearm, wakeAt }`: `dirty` = state actually changed this tick (counts

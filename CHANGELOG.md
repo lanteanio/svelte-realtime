@@ -125,6 +125,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Smooth cells can assign observers with interest.observer(identity, topic). Observers follow a camera without a player entity. Resync to promote or demote a participant. A failed role lookup rejects sync with UNAVAILABLE.
 - A player leaving a resting `live.smooth` room now starts a tick so `onTick` can see who remains.
 - The [clock example](docs/smoothed-entities.md#wait-for-a-moment) now stops its timer and clears the match when the last player leaves.
+- A cluster owner now respects a delay returned by `onTick` in a quiet room while it keeps renewing the lease.
 - `onTick` of `live.smooth` may return a number of milliseconds. The room then rests and ticks again after that time, or earlier when a command, a join, a shot or a camera starts a tick, so a turn that ends by the clock no longer needs `return true` and a tick every `tickMs`. With `platform.smooth` the room keeps ticking to hold its lease. A returned number used to count as `false`: check arrow functions that return one by accident, such as `onTick: (world) => scores.set(world.topic, 0).size`. See [wait for a moment](docs/smoothed-entities.md#wait-for-a-moment).
 - Smooth views can bundle commands at `cmdRate`, confirm relative input ids per binding, and send application actions through `sendAction` and `onAction`. Remounts start a fresh command sequence.
 - Smooth views support application state bytes with server `encodeBinary` and client `decodeBinary` for updates, cells and acknowledgements.

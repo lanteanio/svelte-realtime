@@ -332,7 +332,7 @@ describe('no timer stays behind', () => {
 	});
 });
 
-it('keeps ticking with platform.smooth, where the tick renews the lease of the room', async () => {
+it('keeps the lease tick while a cluster owner waits to run the hook again', async () => {
 	const lease = { epoch: '1', leaseMs: 60000 };
 	platform.smooth = {
 		ownershipVersion: 1, instanceId: 'one', onMessage() {},
@@ -346,5 +346,9 @@ it('keeps ticking with platform.smooth, where the tick renews the lease of the r
 		fire();
 		expect(next().at - from).toBe(2 * TICK);
 	}
-	expect(ticks).toHaveLength(20);
+	expect(ticks).toEqual([1020, 1400]);
+	await command();
+	fire();
+	expect(ticks.at(-1)).toBe(1420);
+	expect(rec().authority.get('player').state.x).toBe(1);
 });

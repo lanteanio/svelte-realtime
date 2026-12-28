@@ -5130,8 +5130,9 @@ export interface SmoothConfig {
 	 * milliseconds: the room ticks again after them, or earlier when a command, a
 	 * join, a shot or a camera starts a tick, and asks again on every tick. Up to
 	 * `tickMs`, also 0 and less, is the next tick; `Infinity` and `NaN` name no
-	 * time, like `false`. With `platform.smooth` the owner ticks on, because its
-	 * tick renews the lease. A throwing hook never kills the tick. Off by default.
+	 * time, like `false`. With `platform.smooth` the owner keeps its lease by
+	 * ticking while a numeric delay pauses this hook in a quiet room.
+	 * A throwing hook never kills the tick. Off by default.
 	 */
 	onTick?: (world: SmoothWorld, t: number) => void | boolean | number;
 	/**

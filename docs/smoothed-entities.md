@@ -591,7 +591,7 @@ export const match = live.smooth({
 - A command, a join, a shot or a camera starts a tick at the normal `tickMs`. When a player leaves, `onTick` gets a turn with the remaining entities. The last entity leaving closes the room. The room also ticks while an entity moves and once more to repeat its last state. Each call to `onTick` replaces its previous answer, so return the time left until the deadline.
 - A number up to `tickMs` means the next tick, also 0 and a negative one, so a moment that has just passed is not missed. `Infinity` and `NaN` name no moment, and the room rests as after `false`. `Math.min(...deadlines) - t` therefore works with an empty list.
 - The tick after a wait is one normal tick, like the first one of a room that was at rest. The wait is no lag and is not caught up, and `achievedHz` starts at `null` again. Use `t` for the time that has passed.
-- With `platform.smooth` the server that runs the room keeps ticking every `tickMs`, because the tick renews its lease on the room. `onTick` runs on each of these ticks whatever it returns, so compare with `t` as above.
+- With `platform.smooth` the owner keeps ticking every `tickMs` to renew its lease. A number lets the owner skip `onTick` until the first tick at or after the deadline, unless something happens earlier. Other return values keep the hook running on every owner tick.
 
 In a cluster only the topic owner runs `onTick`. Server entities live with that tick. After a handoff, call `ensure` again on the new owner's first tick. With `snapshot: true`, server entities recover through the same warm handoff as client entities.
 
