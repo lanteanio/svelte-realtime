@@ -4,6 +4,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mockWs } from './helpers/mock-ws.js';
 
+// Transform the server and adapter before the first case's clock starts.
+// Each server still loads its own copy after resetModules().
+import '../src/server.js';
+import 'svelte-adapter-uws/plugins/smooth';
+
 const position = state => ({ x: state.x, y: state.y });
 const MODES = {
 	plain: {},
