@@ -356,7 +356,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `live.access.org()` and `live.access.user()` now reject asynchronous `from` functions when declared and fail only the affected subscription if an extractor returns a promise. Use a custom async `access` predicate for lookups. See [access control](docs/access-control.md).
 - `live.smooth()` refuses async functions where state, positions, packed values, and shot geometry are needed immediately. Promises returned by plain functions follow the existing sync, tick, culling, and shot failure paths without an unhandled rejection.
 
-- Brief socket drops that cancel a retry before dispatch no longer increase a stream’s [reconnection delay](docs/reconnection.md).
+- Brief socket drops that cancel a retry before dispatch no longer increase a stream’s [reconnection delay](docs/reconnection.md). Regression tests cover terminal closure before the first retry and during backoff after an interrupted request.
 - A direct local `publish()` without replay, a bus or a custom wrapper no longer reads the clock twice for a stream with [`staleAfterMs`](docs/stream-lifecycle.md#staleness-watchdog-and-per-stream-onerror).
 - The cursor and presence routing example now shows how to select the uWS socket type with [multiple adapters installed](docs/compatibility.md).
 - The [offline queue](docs/offline-queue.md#retrying-a-busy-server) retries edits refused with `RATE_LIMITED` or `UNAVAILABLE` when the server sends `retryAfter`. A reconnect during the wait respects that deadline. A burst of edits on reconnect could lose every edit past the rate limit.

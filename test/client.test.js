@@ -10558,7 +10558,7 @@ describe('stream .error and .status', () => {
 		unsub();
 	});
 
-	it('a reconnect scheduled before the connection fails never runs', async () => {
+	it.each([false, true])('a reconnect scheduled before the connection fails never runs (first retry sent: %s)', async (sentRetry) => {
 		vi.useFakeTimers();
 		try {
 			const store = __stream('err/terminal-reconnect', { merge: 'crud', key: 'id' });
@@ -10569,21 +10569,29 @@ describe('stream .error and .status', () => {
 			const sent = sendQueuedFn.mock.calls[0][0];
 			simulateRpcResponse(sent.id, { ok: true, data: [{ id: 1 }], topic: 'errtermrc', merge: 'crud', key: 'id' });
 			const timers = vi.getTimerCount();
+			const [listener] = topicCallbacks.get('errtermrc');
 
-			// First bounce schedules a microtask resubscribe; a second bounce before
-			// the first completes arms the backoff timer; terminal failure cancels it.
+			// Only a retry that reached the adapter puts the next one on a timer.
 			simulateStatus('disconnected');
 			simulateStatus('open');
+			if (sentRetry) await flush();
+			expect(sendQueuedFn).toHaveBeenCalledTimes(sentRetry ? 2 : 1);
 			simulateStatus('disconnected');
+			const beforeOpen = vi.getTimerCount();
 			simulateStatus('open');
-			expect(vi.getTimerCount()).toBe(timers + 1);
+			expect(vi.getTimerCount()).toBe(beforeOpen + (sentRetry ? 1 : 0));
 			simulateStatus('failed');
 			expect(vi.getTimerCount()).toBe(timers);
 			await flush();
 			await vi.advanceTimersByTimeAsync(5_000);
 
-			expect(sendQueuedFn).toHaveBeenCalledTimes(1);
-			expect(errors.filter(Boolean).map((e) => e.code)).toEqual(['CONNECTION_CLOSED']);
+			// A stale microtask would remove the listener before the closed
+			// connection could prevent its next send.
+			if (!sentRetry) expect(topicCallbacks.get('errtermrc')?.has(listener)).toBe(true);
+			expect(sendQueuedFn).toHaveBeenCalledTimes(sentRetry ? 2 : 1);
+			expect(errors.filter(Boolean).map((e) => e.code)).toEqual(
+				sentRetry ? ['DISCONNECTED', 'CONNECTION_CLOSED'] : ['CONNECTION_CLOSED']
+			);
 			unsub();
 		} finally {
 			vi.useRealTimers();

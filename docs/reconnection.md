@@ -6,6 +6,8 @@ The first resubscription attempt runs in a microtask without a timer. Requests s
 
 A retry counts when the client dispatches the subscription to the WebSocket adapter, even if the server never answers. If the socket drops while a stream is waiting for its timer or its place in a batch, the next connection retries at the same step. A successful subscription resets the delay.
 
+A [terminal close](error-handling.md#connection-closed-for-good) cancels both a queued first retry and a retry waiting on a timer. The stream reports `CONNECTION_CLOSED` once. If a previous subscription request was interrupted while waiting for an answer, the stream may already have reported `DISCONNECTED` for that request.
+
 ## Catching up after a disconnect
 
 - A stream with a retained version can request a version delta.

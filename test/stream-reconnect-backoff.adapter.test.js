@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { connect, ready } from 'svelte-adapter-uws/client';
 import { createTestServer } from 'svelte-adapter-uws/testing';
-import { live, realtime, __register } from '../src/server.js';
+import { live, realtime, __register, _resetLifecycle } from '../src/server.js';
 import { __stream, simulateOffline, resumeOnline } from '../src/client.js';
 
 it('counts only dispatched stream requests towards reconnect backoff', async () => {
@@ -79,3 +79,55 @@ it('counts only dispatched stream requests towards reconnect backoff', async () 
 		await server.close();
 	}
 }, 25000);
+
+it.each([false, true])('a terminal close cancels a stream retry (first retry sent: %s)', async sentRetry => {
+	_resetLifecycle();
+	const server = await createTestServer({ handler: realtime() });
+	const conn = connect({ url: server.wsUrl });
+	const hold = Promise.withResolvers();
+	const path = 'close/list-' + sentRetry;
+	let loads = 0;
+	__register(path, live.public(live.stream('closing-' + sentRetry, async () => {
+		const n = ++loads;
+		if (n > 1) await hold.promise;
+		return [{ id: 1, n }];
+	}, { merge: 'crud', key: 'id' })));
+
+	const list = __stream(path, { merge: 'crud', key: 'id' });
+	const errors = [];
+	const unwatch = list.error.subscribe(error => { if (error) errors.push(error.code); });
+	const stop = list.subscribe(() => {});
+	// Listen after the stream so its reconnect microtask or timer is already
+	// scheduled. Close in the same turn, before either can run.
+	let closeOnOpen = false;
+	const off = conn.status.subscribe(s => {
+		if (s === 'open' && closeOnOpen) conn.close();
+	});
+	const wait = { timeout: 5000, interval: 5 };
+	try {
+		await ready();
+		await expect.poll(() => list.status.current, wait).toBe('connected');
+		if (sentRetry) {
+			simulateOffline();
+			resumeOnline();
+			await expect.poll(() => loads, wait).toBe(2);
+		}
+		simulateOffline();
+		closeOnOpen = true;
+		resumeOnline();
+		await expect.poll(() => list.error.current?.code, wait).toBe('CONNECTION_CLOSED');
+		hold.resolve();
+		// Let the first backoff (20–99 ms) expire and the held answer finish.
+		await new Promise(resolve => setTimeout(resolve, 120));
+		expect(errors).toEqual(sentRetry ? ['DISCONNECTED', 'CONNECTION_CLOSED'] : ['CONNECTION_CLOSED']);
+		expect(list.phase.current).toBe('failed');
+		expect(loads).toBe(sentRetry ? 2 : 1);
+	} finally {
+		hold.resolve();
+		off();
+		unwatch();
+		stop();
+		conn.close();
+		await server.close();
+	}
+}, 15000);
