@@ -340,6 +340,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - A custom bus whose `batch` or `publishBatched` returns a rejected promise now reports it, including a queued publish through that bus.
 - A custom bus whose `publish` returns a rejected promise during `ctx.batch(list)` or a collected list now reports the failure and leaves other calls working.
 - The `ClusterBus` type accepts custom wrapped publish methods that return a promise, including list methods. Rejected promises from queued and list publishes are reported independently of the handler result. See [Redis multi-instance](docs/redis.md#manual-wiring).
+- The server type examples now select uWS when checking cluster bus forwarding, Redis platform extensions and native subscriber sockets with several adapters installed. See [adapter startup checks](docs/compatibility.md#adapter-startup-checks).
 - TypeScript now flags an access ID extractor or stream migration that returns a promise when its return type is known.
 - **A generator function as a guard or access check no longer admits everybody.** Calling one returns an iterator without running its body, and that counted as a yes. `guard()`, `access`, `filter`, `live.scoped()` and `live.gate()` now refuse one where it is declared, and a plain function that returns such an iterator refuses the caller. See [what refuses](docs/access-control.md#what-refuses).
 - Synchronous callback options also refuse native async generators, whose iterator cannot supply an immediate value.

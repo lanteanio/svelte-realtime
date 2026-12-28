@@ -2,9 +2,16 @@ import { it, expect } from 'vitest';
 import ts from 'typescript';
 import { resolve } from 'node:path';
 
+// These consumers use uWS signatures even when other providers are installed.
+const uwsRegistration = `
+declare module 'svelte-realtime/server' {
+	interface Register { adapter: 'svelte-adapter-uws' }
+}
+`;
+
 it('accepts typed server options and rejects invalid values', () => {
 	const file = resolve(import.meta.dirname, 'smooth-config-consumer.ts').replaceAll('\\', '/');
-	const source = `
+	const source = uwsRegistration + `
 import { configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_REASONS, type RevocationConfig, type RevocationTarget, type RevocationTransport, configureForget, introspect, live, type SmoothConfig, type TenantConfig, type ClusterBus } from '../src/server.js';
 import { onError, onCronError, realtime, type ServerErrorHandler } from '../src/server.js';
 const syncBus: ClusterBus = { wrap(platform) { return platform; } };
@@ -584,7 +591,7 @@ hooks.init({ platform: { ...platform, redis: client.redis } });
 const store = ctx.platform.redis;
 if (store && 'key' in store) store.redis.hgetall(store.key('rooms'));
 `, options);
-	checkConsumer(file, imports + `
+	checkConsumer(file, imports + uwsRegistration + `
 declare module 'svelte-adapter-uws' {
 	interface Platform { redis: { appSpecific(): string } }
 }
@@ -592,6 +599,8 @@ const init: RealtimeHooks['init'] = ({ platform }) => {
 	const value: string = platform.redis.appSpecific();
 };
 const value: string = ctx.platform.redis.appSpecific();
+// @ts-expect-error the application's Redis method returns a string
+const wrong: number = ctx.platform.redis.appSpecific();
 `, options);
 }, 30000);
 
@@ -599,8 +608,10 @@ it('accepts test server hook contexts and preserves production platform types', 
 	const file = resolve(import.meta.dirname, 'hook-consumer.mts').replaceAll('\\', '/');
 	const source = `
 import { createTestServer } from 'svelte-adapter-uws/testing';
-import type { Platform, WebSocketHandler } from 'svelte-adapter-uws';
+import type { Platform as UwsPlatform, WebSocketHandler } from 'svelte-adapter-uws';
 import { _activateDerived, close, live, message, unsubscribe, type RealtimeHooks } from 'svelte-realtime/server';
+
+declare global { namespace App { interface Platform extends UwsPlatform {} } }
 
 await createTestServer({
 	authorizeWireSubscribe: 'strict',
@@ -629,7 +640,13 @@ close(ws, {});
 // @ts-expect-error an unsubscribe still requires a platform
 unsubscribe(ws, 'posts', { platform: {} });
 
-const platform: Platform = connection.platform;
+const platform: UwsPlatform = connection.platform;
+connection.platform.forEachSubscriber('posts', socket => {
+	const result: number = socket.ping();
+	const topics: string[] = socket.getTopics();
+	// @ts-expect-error native topics are strings
+	const bad: number[] = socket.getTopics();
+});
 platform.onPressure(() => {});
 platform.onPublishRate(() => {});
 const onUnsubscribe: RealtimeHooks['unsubscribe'] = (ws, topic, ctx) => {

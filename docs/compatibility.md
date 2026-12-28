@@ -93,6 +93,16 @@ Use the coordinated 0.6 builds. The ws and Bunserve adapters need their new plat
 
 With multiple providers installed, TypeScript uses your `App.Platform` declaration or the `adapter` field on `Register` in `svelte-realtime/server`. For example, set `adapter: 'svelte-adapter-ws'`.
 
+A standalone typecheck reads these declarations independently of Vite and environment variables. If you use uWS, add the following to `src/app.d.ts` to keep its subscriber sockets, cluster bus method signatures and any `Platform.redis` augmentation.
+
+```ts
+import 'svelte-realtime/server';
+
+declare module 'svelte-realtime/server' {
+	interface Register { adapter: 'svelte-adapter-uws' }
+}
+```
+
 Without either hint, stick to operations shared by all providers. These type hints leave the build selection unchanged. For example, when routing JSON messages to the uWS cursor and presence plugins, select `adapter: 'svelte-adapter-uws'` as shown on `onJsonMessage`. Otherwise the socket could be a Bunserve socket, whose `cork()` returns a different type.
 
 `realtime().init({ platform })` checks for worker methods available since `svelte-adapter-uws` `0.6.0-next.99`. The standard adapter needs no extra setup. For `PLATFORM_ACTIVATION_FAILED`, verify the version and each member named in the error.
