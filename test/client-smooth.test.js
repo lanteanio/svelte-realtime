@@ -6,17 +6,22 @@
 // does not drag in the whole browser client. The generated factory exercises a
 // real adapter channel. Smaller lifecycle tests drive the callbacks directly.
 
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, readdirSync } from 'fs';
 import { resolve } from 'path';
 import { pathToFileURL } from 'url';
 import { createTestServer } from 'svelte-adapter-uws/testing';
-import { connect, status } from 'svelte-adapter-uws/client';
+import * as network from 'svelte-adapter-uws/client';
+import * as runtime from 'svelte-adapter-uws/plugins/smooth';
 import * as adapter from 'svelte-adapter-uws/plugins/smooth/client';
 import { compileModule } from 'svelte/compiler';
+import { get } from 'svelte/store';
+import * as client from '../src/client.js';
+import * as api from '../src/server.js';
 import { _generateClientStubs } from '../src/vite/codegen-client.js';
 import { _generateTypeDeclarations } from '../src/vite/codegen-types.js';
 
+const { connect, status } = network;
 const SHIPPED_RUNE_PATH = resolve(import.meta.dirname, '../src/client-smooth.svelte.js');
 const runeProbeRoot = resolve(import.meta.dirname, '__smooth_rune__');
 const runeProbeDirs = [];
@@ -46,8 +51,16 @@ async function loadSmoothModule() {
 	return import(pathToFileURL(out).href + '?t=' + ++runeProbeCounter);
 }
 
+// Give each case a fresh rune. A cold transform must finish before the test
+// clock starts, or a timed-out case can resume and share the next one's socket.
+let smoothModule;
+beforeEach(async () => {
+	smoothModule = loadSmoothModule();
+	await smoothModule;
+}, 30_000);
+
 async function loadSmoothEntity() {
-	return (await loadSmoothModule()).SmoothEntity;
+	return (await smoothModule).SmoothEntity;
 }
 
 /** A mock adapter smooth channel capturing the rune's single onEvent consumer. */
@@ -120,7 +133,7 @@ function generatedFactory(createSmoothView, adapter, status, rpc, network = {}, 
 // Drive the generated transport independently of an adapter's prediction clock.
 // The spies observe ownership and binding decisions before codec compression.
 async function commandFixture() {
-	const { createSmoothView } = await loadSmoothModule();
+	const { createSmoothView } = await smoothModule;
 	const phases = new Set(), listeners = new Set();
 	const store = (set, initial) => ({ subscribe(fn) { set.add(fn); fn(initial); return () => set.delete(fn); } });
 	const sync = vi.fn(async () => ({ commandIngress: 2 }));
@@ -171,7 +184,7 @@ describe('SmoothEntity generated views and event delivery', () => {
 	});
 
 	it('drives the real channel through the generated pull factory and remounts with one reactive driver', async () => {
-		const { createSmoothView } = await loadSmoothModule();
+		const { createSmoothView } = await smoothModule;
 		const peer = { x: 10, y: 20, hp: 75 };
 		const send = vi.fn();
 		const sync = vi.fn(async room => ({ topic: room, t: Date.now(), you: 'me', states: [{ key: 'other', state: peer }] }));
@@ -252,7 +265,7 @@ describe('SmoothEntity generated views and event delivery', () => {
 	});
 
 	it('releases incompatible channels before registering a frame consumer', async () => {
-		const { createSmoothView } = await loadSmoothModule();
+		const { createSmoothView } = await smoothModule;
 		const ch = mockChannel();
 		const shape = generatedFactory(createSmoothView, { createSmoothChannel: () => ch }, statusStore, () => ({}));
 		expect(() => shape.smooth({ mode: 'pull' })).toThrow(/sample.*forEachRemote/);
@@ -350,7 +363,7 @@ describe('SmoothEntity generated views and event delivery', () => {
 	});
 
 	it('drives the installed command encoder through the generated pull view across lost receipts and remount', async () => {
-		const { createSmoothView } = await loadSmoothModule();
+		const { createSmoothView } = await smoothModule;
 		const frames = [], listeners = new Set(), targets = [];
 		const events = { subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
 		const network = {
@@ -430,11 +443,7 @@ describe('SmoothEntity generated views and event delivery', () => {
 		['v1 without attestation', true, true],
 		['v2 without attestation', true, { version: 2 }]
 	])('routes generated commands and actions across a socket remount (%s)', async (_, drop, binaryCommands) => {
-		const { createSmoothView } = await loadSmoothModule();
-		const runtime = await import('svelte-adapter-uws/plugins/smooth');
-		const network = await import('svelte-adapter-uws/client');
-		const client = await import('../src/client.js');
-		const api = await import('../src/server.js');
+		const { createSmoothView } = await smoothModule;
 		const applied = [], actions = [], receipts = [], bindings = [], frames = [];
 		const hooks = api.realtime();
 		const server = await createTestServer({ handler: {
@@ -477,7 +486,8 @@ describe('SmoothEntity generated views and event delivery', () => {
 					...(!drop && { mode: 'pull' }), binaryCommands, cmdRate: 0,
 					initial: { x: 0, y: 0 }, apply: state => ({ ...state, x: state.x + 1 })
 				});
-				await wait(() => expect(view.self).toBeTruthy());
+				await vi.waitFor(() => expect(get(connection.status)).toBe('open'), { timeout: 10_000, interval: 10 });
+				await wait(() => expect(view.self).toBe('alice'));
 				if (v2) await wait(() => expect(bindings.at(-1)?.live()).toBe(true));
 			};
 			await mount();
@@ -522,7 +532,7 @@ describe('SmoothEntity generated views and event delivery', () => {
 	}, 20000);
 
 	it('restores a pull center once after resync and drops pending reports across disposal and remount', async () => {
-		const { createSmoothView } = await loadSmoothModule();
+		const { createSmoothView } = await smoothModule;
 		const listeners = new Set();
 		const status = { subscribe(fn) { listeners.add(fn); fn('open'); return () => listeners.delete(fn); } };
 		const emit = value => listeners.forEach(fn => fn(value));
@@ -1083,7 +1093,7 @@ describe('SmoothEntity shoot', () => {
 	});
 
 	it('answers a server resync event in open and suspended tabs, falling back to transport.sync when channel.resync ignores suspended', async () => {
-		const { createSmoothView } = await loadSmoothModule();
+		const { createSmoothView } = await smoothModule;
 		let currentPhase = 'open';
 		const statusSubs = new Set();
 		const eventSubs = new Set();
@@ -1192,11 +1202,7 @@ describe('SmoothEntity shoot', () => {
 	});
 
 	it('reclaims entity over the real binary-negotiated adapter when a second tab closes', async () => {
-		const { createSmoothView } = await loadSmoothModule();
-		const runtime = await import('svelte-adapter-uws/plugins/smooth');
-		const network = await import('svelte-adapter-uws/client');
-		const client = await import('../src/client.js');
-		const api = await import('../src/server.js');
+		const { createSmoothView } = await smoothModule;
 		const hooks = api.realtime();
 		const server = await createTestServer({
 			handler: {
@@ -1293,7 +1299,7 @@ describe('SmoothEntity shoot', () => {
 	}, 20000);
 
 	it('sends __smooth/leave via .send() 5 s after destroy, waits for an in-flight join, and cancels on disconnect', async () => {
-		const { createSmoothView } = await loadSmoothModule();
+		const { createSmoothView } = await smoothModule;
 		vi.useFakeTimers();
 		let currentPhase = 'open';
 		const statusSubs = new Set();

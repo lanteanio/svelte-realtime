@@ -122,7 +122,7 @@ Cursor merge and `live.smooth` prediction are outside it: cursor frames are
 last-sample telemetry with no optimistic path, and smooth prediction reconciles
 against authoritative ticks rather than this queue (`test/client-smooth.test.js`).
 
-The smooth client tests load the real adapter when Vitest collects the file. The five-second test deadline covers the generated view, connection, commands and remount. Each generated board uses a separate directory.
+The Smooth client tests load the adapter, client and server when Vitest collects the file. A setup hook compiles and imports a fresh rune for each test with a 30-second limit. Each generated board uses a separate directory. The generated view checks keep their five-second deadline. The real command and action cases have 20 seconds for the whole test, including up to ten seconds for the socket to open and five seconds per mount or delivery check.
 
 The Smooth state test also loads both adapter clients during collection. Its five-second deadline covers the connection and delivery of three streams of updates. The interpolation check uses server timestamps. Two intervals at 20 Hz span 100 ms for aligned updates and about 33 ms for three staggered senders. An explicit 100 ms delay must hold even with staggered updates.
 
