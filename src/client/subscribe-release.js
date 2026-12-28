@@ -128,7 +128,7 @@ function _releaseWaiting() {
  * for its answer. `state` is 'queued' (in the microtask batch), 'sent', or
  * 'done' (answered, failed, withdrawn before the batch went out, or handed to
  * an orphan record); `topic` is the wire topic once the server names it.
- * @typedef {{ request: any, state: 'queued' | 'sent' | 'done', topic: string | null }} SubscribeTicket
+ * @typedef {{ request: any, state: 'queued' | 'sent' | 'done', topic: string | null, countReconnect?: () => void }} SubscribeTicket
  */
 
 /** The request goes out now. @param {SubscribeTicket} ticket */

@@ -1609,8 +1609,12 @@ describe('stream lifecycle ownership edges', () => {
 		expect(net.adapterQueue).toHaveLength(0);
 		expect(pending.size).toBe(0);
 		vi.advanceTimersByTime(500);
-		setStatus('open'); await ticks();
+		setStatus('open');
 		expect(subscribeFrames()).toHaveLength(0);
+		// The cancelled microtask consumed no retry. Check the original
+		// cursor age on the next microtask, without waiting for a timer.
+		await ticks();
+		expect(subscribeFrames()).toHaveLength(1);
 		vi.advanceTimersByTime(100); await ticks();
 		expect(subscribeFrames()).toHaveLength(1);
 		expect(subscribeFrames().at(-1).seq).toBeUndefined();

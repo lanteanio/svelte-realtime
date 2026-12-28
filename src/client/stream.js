@@ -200,6 +200,11 @@ function _flushSubscribeBatch(deferred) {
 		// disconnect rejected it. The server never sees it.
 		if (ticket.state !== 'queued') continue;
 		_subscribeSent(ticket);
+		if (ticket.countReconnect) {
+			ticket.countReconnect();
+			// A sent ticket can outlive its stream while waiting for a release.
+			ticket.countReconnect = undefined;
+		}
 		requests.push(ticket.request);
 	}
 	if (requests.length === 0) return;
@@ -1893,7 +1898,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 	/**
 	 * Fetch initial data and subscribe to live updates.
 	 */
-	function fetchAndSubscribe() {
+	function fetchAndSubscribe(reconnecting = false) {
 		if (fetching) return;
 		_cancelFallbackRetry();
 		_replay?.clearHeld();
@@ -1956,6 +1961,9 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		if (_schemaVersion !== undefined) request.schemaVersion = _schemaVersion;
 		/** @type {import('./subscribe-release.js').SubscribeTicket} */
 		const ticket = { request, state: 'queued', topic: null };
+		// A drop can cancel the timer, the microtask or this queued request.
+		// Count the retry when the batch dispatches it to the adapter.
+		if (reconnecting) ticket.countReconnect = () => { _reconnectAttempts++; };
 		_ticket = ticket;
 
 		const _startTime = now();
@@ -2607,13 +2615,12 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 						_dropResumeCursors();
 					}
 					// Only an answer refreshes the cursor; queuing while down does not.
-					fetchAndSubscribe();
+					fetchAndSubscribe(true);
 				};
 				// The adapter already spreads socket reconnects out. Queue the first
 				// attempt in a microtask so streams can share bounded batches.
 				// Keep jittered backoff for subsequent retries.
 				if (_reconnectAttempts === 0) {
-					_reconnectAttempts++;
 					microtask(runReconnect);
 				} else {
 					let delay;
@@ -2623,7 +2630,6 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 						const base = Math.min(1000 * Math.pow(2.2, _reconnectAttempts - 2), 300000);
 						delay = Math.floor(base * (0.75 + randomFloat() * 0.5));
 					}
-					_reconnectAttempts++;
 					_reconnectTimer = setTimer(() => {
 						_reconnectTimer = null;
 						runReconnect();
