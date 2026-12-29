@@ -40,6 +40,8 @@ Middleware and guards still run during `.load()` calls. Pass `{ user }` as the s
 
 ## Calling live functions on the server
 
+When one live file imports a live function by name from another through `$live/...`, the build warns once for that import. Use a relative path between live files.
+
 A `live()` function, an upload or a binary function runs with `ctx`, middleware and `_guard` only when a browser calls it over the WebSocket. In server code the import from `$live/...` therefore never runs it:
 
 | Where it is called | What happens |

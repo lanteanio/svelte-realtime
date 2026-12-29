@@ -1020,7 +1020,8 @@ export default function svelteRealtime(options) {
 		} catch { return; }
 		const calls = _callNames(_liveSource(_readCached(file), dir + '/' + relative(liveDir, file).split(sep).join('/').replace(/\.[jt]s$/, '')).scan);
 		const names = calls.filter(name => imported.includes(name));
-		const key = 'live-import\0' + importer + '\0' + specifier + '\0' + names;
+		// Vite can resolve the same import with both slash styles on Windows.
+		const key = 'live-import\0' + importer.split(sep).join('/') + '\0' + specifier + '\0' + names;
 		if (names.length === 0 || _warnedExports.has(key)) return;
 		_warnedExports.add(key);
 		const below = relative(resolve(importer, '..'), file).split(sep).join('/');

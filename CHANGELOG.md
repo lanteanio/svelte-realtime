@@ -193,6 +193,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - The [revocation guide](docs/revoke.md#several-servers) shows `createRevocation` of the Redis extensions for apps on several servers. With `CLUSTER_WORKERS` each worker needs an ID of its own, and the [clustering guide](docs/clustering.md#a-number-for-each-worker) shows how to get one.
 - The [delivery authorization guide](docs/delivery-authorization.md) starts with a policy that answers from memory. A policy that queries a database does so for each message and recipient.
 - A [dynamic import of a live file](docs/redaction.md#when-modules-with-a-policy-load) such as `await import('$live/members')` inside a page's `load` waits for `init` in `src/hooks.ws`. An early request could run the module before its database client existed and stop the server. An import made by `init` itself still runs immediately.
+- Windows builds no longer warn twice when Vite resolves one `$live` import between live files with two spellings of the same path.
 - The [undo guide](docs/undo-redo.md) says that undo changes only this tab and can hide the change of another user, and shows an undo that everyone sees.
 - Cancelling input method composition in the shared text example keeps the caret in place when another writer edits the note.
 - The [shared document guide](docs/shared-documents.md#text-fields) has a complete text field that keeps the caret when others type, and says that offsets count UTF-16 units: one inside an emoji destroys it for everybody.
