@@ -381,12 +381,25 @@ Two residuals to know: a command-less remote entity that `onMissing` teleports b
 For [lag compensation](rooms.md#lag-compensation), set `hitTest`. The server rewinds each candidate to its position when the client rendered the scene, tests against those positions and applies the result. It does not require bit-exact results across hosts.
 
 Enable `interest` first. It limits candidates to the viewer's replicated set or, with `cells: true`, the viewer's cell subscription.
+
+A page can send any command, including `damage`. This arena accepts only `{ angle }` from the page. The server calls `wire.command.unpack` for both commands and shots and drops the input if it throws. The wire format stays the same, so the page needs no encoder. Only `onHit` deals damage here. Its `ctx.applyTo` call stays on the server and skips `unpack`.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const arena = live.smooth({
   topic: (ctx, arenaId) => `arena:${arenaId}`,
   apply,
   initial: (key) => spawn(key),
+  wire: {
+    command: {
+      pack: (cmd) => cmd,
+      unpack(cmd) {
+        if (!Number.isFinite(cmd?.angle) || Object.keys(cmd).length !== 1) {
+          throw new Error('Expected only a shot angle');
+        }
+        return { angle: cmd.angle };
+      }
+    }
+  },
   interest: { radius: 1200, position: (s) => ({ x: s.x, y: s.y }) },
   hitTest: {
     shot: {
@@ -549,7 +562,7 @@ export const table = live.smooth({
 
 - An entity starts from `initial` again when its connection closes. Without the `Map`, reconnecting would give a new roll. A guest gets a new key with every connection, so a result that has to stay needs a signed-in user.
 - The `Map` lives in one process. Draw in a `live()` function and store the result in your database if it has to survive a restart or a move of the room to another server.
-- The page chooses the whole command, not only its id. `apply` cannot tell a command of the page from one that the server sends with `applyTo`: with `{ type: 'damage', amount: 25 }` as in [hit detection](#hit-detection), a changed page can send `amount: -900` and heal itself. Throw in [`wire.command.unpack`](#compact-wire-views) for commands that only the server may send. The server then drops them, and its own `applyTo` still works.
+- The page chooses the whole command. `apply` cannot tell whether the page sent it or the server called `applyTo`. Without the check in [hit detection](#hit-detection), a changed page could send `{ type: 'damage', amount: -900 }` and heal itself. Throw in [`wire.command.unpack`](#compact-wire-views) for commands that only the server may send. The server then drops them, and its own `applyTo` still works.
 
 ## Tick scheduling
 
