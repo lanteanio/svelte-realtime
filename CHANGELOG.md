@@ -669,6 +669,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Call `ctx.publish(event, data)` in typed room and multiplayer actions. The new `RoomActionContext` reflects the room topic supplied by the server.
 - The [upgrade guide](docs/0.6-upgrade.md#upgrading-from-060-next93) covers server jobs, request IDs, stream retries and tabs left open across the update.
 - Calling `createTestContext().batch()` without an argument now gives `VALIDATION`. Pass `[]` for an empty list, as in a real handler.
+- A custom replay store that publishes a change of room owner during erasure must now [return a receipt](docs/0.6-upgrade.md#tenant-scoped-erasure). A missing or boolean reply cannot confirm storage and delivery.
 - A logical publish now refuses the reserved `@s/` prefix. Use `ctx.shared.publish('news', event, data)` for a shared topic. An aggregate with `relayOutput: false` rejects replay because local output bypasses the buffer.
 - Fix misspelled `merge` values before starting the server. Streams, channels, derived streams, rooms and multiplayer rooms now reject unknown strategies at declaration. Derived streams using `crud` send recomputed rows as a `refreshed` snapshot, including an empty array after the last row disappears.
 - `live.rateLimit` rejects unknown options and invalid rules at declaration. Both per-handler and registry rules require positive finite numbers for `points` and `window` (milliseconds).
