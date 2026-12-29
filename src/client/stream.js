@@ -84,6 +84,9 @@ const _HIDDEN_FLUSH_MS = 1000;
 const _CURSOR_BATCH_MAX = 256;
 const _CURSOR_BATCH_MS = 100;
 
+// A lone stream can reuse the first slot without touching the set every frame.
+/** @type {(() => void) | null} */
+let _firstWaiter = null;
 /** @type {Set<() => void>} */
 const _visibilityWaiters = /* @__PURE__ */ new Set();
 /** @type {Document | null} */
@@ -94,12 +97,17 @@ function _isDocumentHidden() {
 }
 
 function _onVisibilityChange() {
-	for (const notify of [..._visibilityWaiters]) notify();
+	// A callback can remove another stream or schedule its next frame.
+	const rest = _visibilityWaiters.size ? [..._visibilityWaiters] : null;
+	_firstWaiter?.();
+	if (rest) for (const notify of rest) notify();
 }
 
 /** @param {() => void} fn */
 function _watchVisibility(fn) {
-	_visibilityWaiters.add(fn);
+	// Leave earlier waiters in order when the first one has already fired.
+	if (_firstWaiter === null && !_visibilityWaiters.size) _firstWaiter = fn;
+	else if (fn !== _firstWaiter) _visibilityWaiters.add(fn);
 	if (_visibilityDoc !== null && (typeof document === 'undefined' || _visibilityDoc !== document)) {
 		if (typeof _visibilityDoc.removeEventListener === 'function') {
 			_visibilityDoc.removeEventListener('visibilitychange', _onVisibilityChange);
@@ -114,8 +122,9 @@ function _watchVisibility(fn) {
 
 /** @param {() => void} fn */
 function _unwatchVisibility(fn) {
-	_visibilityWaiters.delete(fn);
-	if (_visibilityWaiters.size === 0 && _visibilityDoc !== null) {
+	if (fn === _firstWaiter) _firstWaiter = null;
+	else _visibilityWaiters.delete(fn);
+	if (_firstWaiter === null && !_visibilityWaiters.size && _visibilityDoc !== null) {
 		if (typeof _visibilityDoc.removeEventListener === 'function') {
 			_visibilityDoc.removeEventListener('visibilitychange', _onVisibilityChange);
 		}

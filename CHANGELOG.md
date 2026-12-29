@@ -142,6 +142,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- A stream waiting for a frame can track page visibility without adding its
+  callback to a set on every frame. Concurrent streams still share one listener.
 - Streams skip redundant cancellation when an animation frame or hidden-tab
   timer delivers a batch. Replacing the connection still discards pending updates.
 - The [worker guide](docs/clustering.md#what-each-worker-keeps-for-itself) lists which features report a missing capability and how session routing, rate limits and coalesced updates behave across workers.

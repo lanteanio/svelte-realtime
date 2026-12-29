@@ -32,6 +32,10 @@ model once for the batch. Each publication records one undo history entry
 when history is enabled. Appends, keyed rows and presence members stay in
 the model according to the stream's merge rules and configured row limit.
 
+Streams with a pending batch share one visibility listener. The first stream
+registers its callback directly. Other streams join in order, and the last
+one to finish removes the listener.
+
 While `document.hidden` is true, browsers may suspend animation frames. A
 stream with pending updates switches to a one-second timer instead of waiting
 for the next animation frame, including updates that were already waiting when
