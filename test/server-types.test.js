@@ -508,6 +508,20 @@ room.react('wave', new Uint8Array([1, 2]));
 room.react('wave', null);
 function forward<T extends Record<string, unknown>>(value: T) { room.react('wave', value); }
 function forwardPoint<T extends Point>(value: T) { room.react('wave', value); }
+interface IterablePoint extends Point, Iterable<number> {}
+function forwardVector<T extends IterablePoint>(value: T) {
+	room.react('wave', value);
+	room.here().react('wave', value);
+}
+forwardVector(new Vector());
+declare const readonlyMap: ReadonlyMap<string, number>;
+declare const readonlySet: ReadonlySet<number>;
+// @ts-expect-error a readonly map is still a collection
+room.react('wave', readonlyMap);
+// @ts-expect-error a readonly set is still a collection
+room.react('wave', readonlySet);
+// @ts-expect-error readonly tuples are arrays
+room.react('wave', [1, 2] as const);
 const load = (ctx: LiveContext, id: string) => [{ id, at: new Date() }];
 const options: StreamOptions = { merge: 'set' };
 const topic = (ctx: LiveContext, id: string) => 'docs:' + id;

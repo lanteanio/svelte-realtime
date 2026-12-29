@@ -518,7 +518,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   list after an explicit close starts empty. A reconnect to another topic
   discards old channel rows and requires a fresh stream snapshot. See
   [signing out](docs/error-handling.md#signing-out-and-switching-accounts).
-- TypeScript accepts a single explicit loader type on `live.stream`, `live.derived` and `pipe` again, including generic wrappers that forward a loader to `live.derived`. Narrow validator inputs and named interfaces for reaction metadata also work, including objects with an iterator.
+- TypeScript accepts a single explicit loader type on `live.stream`, `live.derived` and `pipe` again, including generic wrappers that forward a loader to `live.derived`. Narrow validator inputs and named interfaces for reaction metadata also work, including generic helpers that pass an iterable point to `room.react`.
 - Restored the `_getIdentityKey` export from `svelte-realtime/server` for existing callers. Use `getIdentityKey` for new code.
 
 - The first `onConnect` callback waits for a hidden tab to become visible. A later disconnect and reconnect still drains queued calls in the background without repeating the callback on visibility changes.

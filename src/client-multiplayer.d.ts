@@ -159,11 +159,12 @@ export interface MultiplayerRoom extends MultiplayerView {}
 
 // A named interface needs no string index signature. A generic constrained
 // by it can use the structural form while its conditional type is unresolved.
+// Arrays, maps and sets have both an iterator and forEach. A point may
+// implement just one of these and still serialize its own coordinates.
 type ReactionMetadata = object & {
-	[Symbol.iterator]?: never;
 	[Symbol.hasInstance]?: never;
 	[Symbol.toPrimitive]?: never;
-};
+} & ({ [Symbol.iterator]?: never } | { forEach?: never });
 type NonRecord = readonly unknown[] | Function | Date | ReadonlyMap<unknown, unknown> | ReadonlySet<unknown>;
 
 /**
