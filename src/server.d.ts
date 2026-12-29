@@ -2547,6 +2547,8 @@ interface DerivedOptions {
 	leaderOnly?: boolean;
 }
 type DynamicDerivedOptions<Sources extends DerivedSources> = Omit<DerivedOptions, 'leaderOnly'> & {
+	/** A dynamic source runs on the worker with its subscribers. */
+	leaderOnly?: false;
 	/** Defaults to authenticated identity or guest connection. Include permissions when different sessions see different data. */
 	scopeKey?: (ctx: LiveContext, ...args: Parameters<Sources>) => string | number;
 };

@@ -528,6 +528,13 @@ live.derived<typeof load>((id: number) => [String(id)], load);
 live.derived<typeof load>(sources, load, { scopeKey: (ctx, id) => id.toFixed() });
 // @ts-expect-error a dynamic source cannot restrict recomputation to the leader
 live.derived<typeof load>(sources, load, { leaderOnly: true });
+const onLeader = { debounce: 2, leaderOnly: true } as const;
+live.derived(['docs'], () => [], onLeader);
+// @ts-expect-error a named options object must also respect the dynamic source
+live.derived<typeof load>(sources, load, onLeader);
+// @ts-expect-error the same constraint applies with inferred types
+live.derived(sources, load, onLeader);
+live.derived(sources, load, { leaderOnly: false });
 live.derived<typeof sources>(sources, load);
 live.derived<typeof sources, typeof load>(sources, load);
 const names: string[] = live.derived<() => string[]>(() => ['docs'], () => ['name'])();
