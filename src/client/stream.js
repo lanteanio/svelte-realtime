@@ -2665,7 +2665,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		if (devtools) _devtoolsStreamError(path, _error);
 	}
 
-	function _waitForAttach() {
+	function _waitForAttach(paging = false) {
 		if (_phase === 'attached') return Promise.resolve();
 		// Already failed with no retry in flight (e.g. a FORBIDDEN denial):
 		// reject now instead of hanging - the caller decides whether to
@@ -2682,7 +2682,8 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 				} else if (p === 'detached' || p === 'failed') {
 					settled = true;
 					microtask(() => un());
-					if (p === 'detached') reject(new RpcError('CANCELLED', `Stream '${path}' detached during attach`));
+					if (p === 'detached' && paging) resolve(false);
+					else if (p === 'detached') reject(new RpcError('CANCELLED', `Stream '${path}' detached during attach`));
 					else reject(_error || new RpcError('STREAM_ERROR', `Stream '${path}' failed to attach`));
 				}
 			});

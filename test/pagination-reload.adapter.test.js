@@ -382,6 +382,60 @@ it.each(['hydrate', 'gap', 'reconnect'])('asks for page two again when the old p
 	expect([stream.hasMore, stream.cursor]).toEqual([true, 14]);
 });
 
+it.each(['detach', 'refuse'])('settles a page waiting for hydration when the reload cannot finish (%s)', async action => {
+	const reload = Promise.withResolvers();
+	const requests = [];
+	await open('hydrating-' + action, async ({ cursor }) => {
+		if (requests.push(cursor) > 1) {
+			await reload.promise;
+			if (action === 'refuse') throw new LiveError('FORBIDDEN', 'access changed');
+		}
+		return { data: rows(1), hasMore: true, cursor: 1 };
+	});
+	try {
+		stream.hydrate(rows(2));
+		await poll(() => requests).toEqual([null, null]);
+		const pending = stream.loadMore();
+		if (action === 'detach') {
+			const attaching = stream.attach();
+			stream.detach();
+			await Promise.all([
+				expect(pending).resolves.toBe(false),
+				expect(attaching).rejects.toMatchObject({ code: 'CANCELLED' })
+			]);
+		} else {
+			reload.resolve();
+			await expect(pending).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		}
+		expect(requests).toEqual([null, null]);
+	} finally { reload.resolve(); }
+});
+
+it('stops paging when the stream detaches after an old page answers during hydration', async () => {
+	const rpc = listen('__rpc');
+	const page = Promise.withResolvers();
+	const reload = Promise.withResolvers();
+	const requests = [];
+	await open('detached-retry', async ({ cursor }) => {
+		const count = requests.push(cursor);
+		if (count === 2) await page.promise;
+		if (count === 3) await reload.promise;
+		return { data: rows((cursor ?? 0) + 1), hasMore: true, cursor: (cursor ?? 0) + 1 };
+	});
+	try {
+		const pending = stream.loadMore();
+		await poll(() => requests.length).toBe(2);
+		stream.hydrate(rows(3));
+		await poll(() => requests.length).toBe(3);
+		const answers = rpc.length;
+		page.resolve();
+		await poll(() => rpc.length).toBeGreaterThan(answers);
+		stream.detach();
+		await expect(pending).resolves.toBe(false);
+		expect(requests).toEqual([null, 1, null]);
+	} finally { page.resolve(); reload.resolve(); }
+});
+
 it('ends paging on a refreshed event with plain rows', async () => {
 	const topic = 'plain-refreshed';
 	await open(topic, ({ cursor }) => ({ data: rows((cursor ?? 0) + 1), hasMore: true, cursor: (cursor ?? 0) + 1 }));

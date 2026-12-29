@@ -111,7 +111,7 @@ export function createPaging(core) {
 		 */
 		async loadMore(extraArgs) {
 			core.enterSession();
-			if (core.hydratingPage && core.subscribers > 0) await core.waitForAttach();
+			if (core.hydratingPage && core.subscribers > 0 && await core.waitForAttach(true) === false) return false;
 			if (loadingMore?.generation === core.pageGeneration || !core.hasMore || core.cursor == null) return false;
 			if (clientState.terminated) {
 				throw new RpcError('CONNECTION_CLOSED', 'Connection permanently closed');
@@ -151,9 +151,9 @@ export function createPaging(core) {
 					if (loadingMore !== mine) { resolve(false); return false; }
 					if (mine.generation === core.pageGeneration) { loadingMore = null; return true; }
 					// The snapshot with the new cursor can still be on its way.
-					const attached = core.subscribers > 0 && core.phase === 'attaching' ? core.waitForAttach() : Promise.resolve();
-					resolve(attached.then(() => {
-						if (loadingMore !== mine || !core.hasMore || core.cursor == null) return false;
+					const attached = core.subscribers > 0 && core.phase === 'attaching' ? core.waitForAttach(true) : Promise.resolve();
+					resolve(attached.then(ready => {
+						if (ready === false || loadingMore !== mine || !core.hasMore || core.cursor == null) return false;
 						if (retries++ === 3) throw new RpcError('OVERLOADED', `Stream '${core.path}' changed repeatedly during loadMore`);
 						return request();
 					}));
