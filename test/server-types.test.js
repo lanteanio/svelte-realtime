@@ -566,6 +566,12 @@ live.derived(sources, load, onLeader);
 live.derived(sources, load, { leaderOnly: false });
 const local = { debounce: 4, leaderOnly: false };
 live.derived(sources, load, local);
+const explicitLocal = { debounce: 4, leaderOnly: false } as const;
+live.derived<typeof load>(sources, load, explicitLocal);
+live.derived<typeof sources>(sources, load, explicitLocal);
+live.derived<typeof sources, typeof load>(sources, load, explicitLocal);
+// @ts-expect-error a named true flag cannot target a dynamic source
+live.derived<typeof sources, typeof load>(sources, load, onLeader);
 // @ts-expect-error a known true flag still requires a fixed source list
 live.derived(sources, load, { debounce: 4, leaderOnly: true });
 live.derived<typeof sources>(sources, load);
