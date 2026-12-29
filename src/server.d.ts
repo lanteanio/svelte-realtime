@@ -4988,7 +4988,8 @@ export interface SmoothConfig {
 	 * `ctx.firstTime`, and randomness must come from `ctx.rng` (reseeded per
 	 * command id - identical on prediction, replay, and the server). The page
 	 * knows these numbers before it sends a command, and a changed page can pick
-	 * them. Draw what has value on the server, for example in `onTick`.
+	 * them. Draw what has value on the server in `onTick`, `onHit` or a
+	 * `live()` function.
 	 * `ctx.key` names the entity whose command is being applied - the
 	 * attribution handle for authoritative side effects (who fired the shot);
 	 * the same value on the authority and on the owner's own prediction (null
