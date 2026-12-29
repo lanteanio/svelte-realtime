@@ -514,6 +514,25 @@ function forwardVector<T extends IterablePoint>(value: T) {
 	room.here().react('wave', value);
 }
 forwardVector(new Vector());
+interface Vec extends IterablePoint {
+	forEach(fn: (n: number) => void): void;
+}
+function send<T extends Vec>(v: T) {
+	room.react('wave', v);
+	room.here().react('wave', v);
+}
+class Pair extends Vector {
+	forEach(fn: (n: number) => void) { fn(this.x); fn(this.y); }
+}
+send(new Pair());
+class IndexedPair extends Pair {
+	keys() { return [0, 1].values(); }
+	values() { return [this.x, this.y].values(); }
+	entries() { return [this.x, this.y].entries(); }
+}
+function sendIndexed<T extends IndexedPair>(v: T) { room.react('wave', v); }
+sendIndexed(new IndexedPair());
+function sendBytes<T extends Uint8Array>(v: T) { room.here().react('wave', v); }
 declare const readonlyMap: ReadonlyMap<string, number>;
 declare const readonlySet: ReadonlySet<number>;
 // @ts-expect-error a readonly map is still a collection

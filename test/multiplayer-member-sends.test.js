@@ -139,6 +139,12 @@ describe('multiplayer sends through the real dispatch path come from members onl
 		['a function as a coordinate', { x() {}, y: 2 }, { y: 2 }],
 		['the other coordinate as a function', { x: 1, y() {} }, { x: 1 }],
 		['an iterable point', new class { x = 3; y = 5; *[Symbol.iterator]() { yield this.x; yield this.y; } }(), { x: 3, y: 5 }],
+		['a point with both an iterator and forEach', new class {
+			x = 3;
+			y = 5;
+			*[Symbol.iterator]() { yield this.x; yield this.y; }
+			forEach(fn) { fn(this.x); fn(this.y); }
+		}(), { x: 3, y: 5 }],
 		['functions and symbols in fields', { x: 1, y: 2, draw() {}, tag: Symbol('tag'), gone: { toJSON() {} } }, { x: 1, y: 2 }],
 		['an object without a prototype', Object.assign(Object.create(null), { x: 1, empty: Object.create(null) }), { x: 1, empty: {} }],
 		['an array', [5, 6], { value: [5, 6] }],
