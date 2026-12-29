@@ -666,7 +666,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - The example scaffold declares its shared counter public, so it starts without the missing-guard warning. The authentication reminder still applies.
 - Import `DocView` from `svelte-realtime/doc` at runtime to check document handles and containers with `instanceof`. Obtain concrete views from a mounted document.
 - Call `ctx.publish(event, data)` in typed room and multiplayer actions. The new `RoomActionContext` reflects the room topic supplied by the server.
-- A logical publish now refuses the reserved `@s/` prefix. Use `ctx.shared.publish('news', event, data)` for a shared topic. An aggregate with `relayOutput: false` rejects replay because local output bypasses the buffer. See [upgrading from next.93](docs/0.6-upgrade.md#upgrading-from-060-next93).
+- The [upgrade guide](docs/0.6-upgrade.md#upgrading-from-060-next93) covers server jobs, request IDs, stream retries and tabs left open across the update.
+- A logical publish now refuses the reserved `@s/` prefix. Use `ctx.shared.publish('news', event, data)` for a shared topic. An aggregate with `relayOutput: false` rejects replay because local output bypasses the buffer.
 - Fix misspelled `merge` values before starting the server. Streams, channels, derived streams, rooms and multiplayer rooms now reject unknown strategies at declaration. Derived streams using `crud` send recomputed rows as a `refreshed` snapshot, including an empty array after the last row disappears.
 - `live.rateLimit` rejects unknown options and invalid rules at declaration. Both per-handler and registry rules require positive finite numbers for `points` and `window` (milliseconds).
 - Scaffold verification now names the fixture install command when dependencies are missing.
