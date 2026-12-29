@@ -99,7 +99,11 @@ describe('leaderOnly multi-node gating for reactive watchers', () => {
 		const reducers = { n: { init: () => 0, reduce: (n) => n + 1 } };
 		expect(() => live.derived((room) => ['room:' + room], () => 1, { leaderOnly: true })).toThrow(/cannot combine leaderOnly with a source function/);
 		expect(() => live.aggregate('orders', reducers, { topic: 'total', leaderOnly: true, relayOutput: false })).toThrow(/cannot combine leaderOnly with relayOutput: false/);
-		live.derived((room) => ['room:' + room], () => 1, { leaderOnly: false });
+		const local = { debounce: 4, leaderOnly: false };
+		const derived = live.derived((room) => ['room:' + room], () => 1, local);
+		expect(derived()).toBe(1);
+		local.leaderOnly = true;
+		expect(() => live.derived((room) => ['room:' + room], () => 1, local)).toThrow(/cannot combine leaderOnly with a source function/);
 		live.aggregate('orders', reducers, { topic: 'total', leaderOnly: false, relayOutput: false });
 	});
 

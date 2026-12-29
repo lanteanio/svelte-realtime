@@ -540,6 +540,10 @@ live.derived<typeof load>(sources, load, onLeader);
 // @ts-expect-error the same constraint applies with inferred types
 live.derived(sources, load, onLeader);
 live.derived(sources, load, { leaderOnly: false });
+const local = { debounce: 4, leaderOnly: false };
+live.derived(sources, load, local);
+// @ts-expect-error a known true flag still requires a fixed source list
+live.derived(sources, load, { debounce: 4, leaderOnly: true });
 live.derived<typeof sources>(sources, load);
 live.derived<typeof sources, typeof load>(sources, load);
 const names: string[] = live.derived<() => string[]>(() => ['docs'], () => ['name'])();

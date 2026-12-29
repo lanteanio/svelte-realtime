@@ -2546,9 +2546,9 @@ interface DerivedOptions {
 	 */
 	leaderOnly?: boolean;
 }
-type DynamicDerivedOptions<Sources extends DerivedSources> = Omit<DerivedOptions, 'leaderOnly'> & {
+type DynamicDerivedOptions<Sources extends DerivedSources, Leader extends boolean = false> = Omit<DerivedOptions, 'leaderOnly'> & {
 	/** A dynamic source runs on the worker with its subscribers. */
-	leaderOnly?: false;
+	leaderOnly?: Leader & (false extends Leader ? unknown : never);
 	/** Defaults to authenticated identity or guest connection. Include permissions when different sessions see different data. */
 	scopeKey?: (ctx: LiveContext, ...args: Parameters<Sources>) => string | number;
 };
@@ -4127,11 +4127,12 @@ export namespace live {
 		& { readonly __derivedSourceFactory: LoaderSources<T> };
 	function derived<
 		Sources extends DerivedSources,
-		T extends (ctx: LiveContext, ...args: Parameters<Sources>) => any = (ctx: LiveContext, ...args: Parameters<Sources>) => any
+		T extends (ctx: LiveContext, ...args: Parameters<Sources>) => any = (ctx: LiveContext, ...args: Parameters<Sources>) => any,
+		Leader extends boolean = false
 	>(
 		sources: Sources,
 		fn: T,
-		options?: DynamicDerivedOptions<Sources>
+		options?: DynamicDerivedOptions<Sources, Leader>
 	): T & { readonly __derivedSourceFactory: Sources };
 	function derived<T extends () => any>(sources: string[], fn: T, options?: DerivedOptions): T;
 
