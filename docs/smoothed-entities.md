@@ -383,12 +383,19 @@ For [lag compensation](rooms.md#lag-compensation), set `hitTest`. The server rew
 Enable `interest` first. It limits candidates to the viewer's replicated set or, with `cells: true`, the viewer's cell subscription.
 
 A page can send any command, including `damage`. This arena accepts only `{ angle }` from the page. The server calls `wire.command.unpack` for both commands and shots and drops the input if it throws. The wire format stays the same, so the page needs no encoder. Only `onHit` deals damage here. Its `ctx.applyTo` call stays on the server and skips `unpack`.
+
+The two players have keys `alice` and `bob`. They start 100 units apart with 100 hit points each. [Share this `apply` function](#share-the-update-function) with the page.
 <!-- doc-code: ambient names="live" -->
 ```js
+function apply(state, cmd) {
+  if (cmd.type !== 'damage') return state;
+  return { ...state, hp: Math.max(0, state.hp - cmd.amount) };
+}
+
 export const arena = live.smooth({
   topic: (ctx, arenaId) => `arena:${arenaId}`,
   apply,
-  initial: (key) => spawn(key),
+  initial: (key) => ({ x: key === 'alice' ? 0 : 100, y: 0, hp: 100 }),
   wire: {
     command: {
       pack: (cmd) => cmd,
@@ -420,7 +427,7 @@ export const arena = live.smooth({
 
 ```svelte
 <script>
-  const view = arena.smooth(arenaId, { apply, initial: { x: 0, y: 0 } });   // client: initial is a plain placeholder value (the server may use (key) => state)
+  const view = arena.smooth(arenaId, { apply, initial: { x: 0, y: 0, hp: 100 } });   // client: initial is a plain placeholder value (the server may use (key) => state)
   view.onEvent((e) => { if (e.type === 'hit') spark(e.data.at); });
 
   function onfire(angle) {
