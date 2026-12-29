@@ -4125,7 +4125,7 @@ export namespace live {
 		fn: NoInfer<T> & ((ctx: LiveContext, ...args: Parameters<LoaderSources<NoInfer<T>>>) => any),
 		options?: DynamicDerivedOptions<LoaderSources<NoInfer<T>>>
 	): NoInfer<T> & (NoInfer<T> extends () => string[] ? ((ctx: LiveContext) => ReturnType<T>) : unknown)
-		& { readonly __derivedSourceFactory: LoaderSources<T> };
+		& { readonly __derivedSourceFactory: LoaderSources<T, any[]> };
 	function derived<T extends (ctx: LiveContext, ...args: any[]) => any = never>(
 		sources: LoaderSources<NoInfer<T>, any[]>,
 		fn: NoInfer<T> & ((ctx: LiveContext, ...args: Parameters<LoaderSources<NoInfer<T>, any[]>>) => any),

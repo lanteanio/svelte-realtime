@@ -546,6 +546,8 @@ const forwardedId: string = forwardDerived(load)(ctx, 'a')[0].id;
 // @ts-expect-error a generic wrapper cannot supply the wrong source argument
 const wrongDerived = <T extends typeof load>(handler: T) => live.derived<T>((n: number) => [String(n)], handler);
 live.derived<typeof load>((id: string, page: number) => [id, String(page)], load);
+const paged = live.derived<typeof load>((id: string, page = 1) => [id, String(page)], load);
+const pageArgs: import('svelte-realtime/server').StreamClientArgs<typeof paged> = ['a', 2];
 live.derived<typeof load>(id => [id.toUpperCase()], load);
 // @ts-expect-error the forwarded loader still takes a string
 forwardDerived(load)(ctx, 42);
