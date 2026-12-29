@@ -7,15 +7,17 @@ import { _warnedExports } from './source-cache.js';
  * Literal imports and re-exports that survive TypeScript erasure, including
  * lazy imports. Text in comments and examples is not a dependency.
  * @param {string} source
+ * @param {(node: any) => void} [dynamic]
  * @returns {Set<string>}
  */
-export function _runtimeImports(source) {
+export function _runtimeImports(source, dynamic) {
 	const ids = new Set();
 	const { program } = parse(source, { sourceType: 'module', plugins: ['typescript'], createImportExpressions: true });
 	/** @type {any[]} */
 	const pending = [program];
 	while (pending.length) {
 		const node = pending.pop();
+		if (node.type === 'ImportExpression') dynamic?.(node);
 		if (node.source?.type === 'StringLiteral' && node.importKind !== 'type' && node.exportKind !== 'type') {
 			if (!node.specifiers?.length || node.specifiers.some((/** @type {any} */ spec) => spec.importKind !== 'type' && spec.exportKind !== 'type')) {
 				ids.add(node.source.value);
@@ -28,6 +30,35 @@ export function _runtimeImports(source) {
 		}
 	}
 	return ids;
+}
+
+/**
+ * Keep the literal import visible to Vite. Its promise must start only after
+ * setup, before even the first read of the module's namespace.
+ * @param {string} code
+ */
+export function _holdLiveImports(code) {
+	if (!/\bimport\s*[(\/]/.test(code) || (!code.includes('$live/') && !code.includes('\\'))) return null;
+	/** @type {{start: number, end: number}[]} */
+	const imports = [];
+	try {
+		_runtimeImports(code, node => {
+			// Options may contain await, yield or another import. They must
+			// keep their original evaluation order and lexical scope.
+			if (node.options || node.phase) return;
+			const src = node.source;
+			const name = src.type === 'StringLiteral' ? src.value :
+				src.type === 'TemplateLiteral' && !src.expressions.length ? src.quasis[0].value.cooked : null;
+			if (name?.startsWith('$live/') && !/\.shared(\.[jt]s)?$/.test(name)) imports.push(node);
+		});
+	} catch { return null; } // Vite reports syntax errors.
+	if (!imports.length) return null;
+	let helper = '__importLiveModule';
+	while (code.includes(helper)) helper += '_';
+	for (const { start, end } of imports.sort((a, b) => b.start - a.start)) {
+		code = code.slice(0, start) + helper + '(() => ' + code.slice(start, end) + ')' + code.slice(end);
+	}
+	return code + "\nimport { __importLive as " + helper + " } from 'svelte-realtime/server';\n";
 }
 
 /** Words that an export list can give as a name, but that no variable of a module can have. */

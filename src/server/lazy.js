@@ -9,6 +9,7 @@ import { emitRuntimeFailure, printDevStack } from './runtime-failure.js';
 import { isNativeError } from 'node:util/types';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { _holdForPolicies } from './publish-helpers.js';
+import { LiveError } from './live-error.js';
 import { heldPublishes, _dropHeld, _sendHeld, _startHolding } from './held-publishes.js';
 
 // Seam: the register fns _resolveAllLazy dispatches to live in server.js (and
@@ -267,6 +268,25 @@ const _isInitNeeded = () => _policiesPending || _lazyQueue.some(item => item.typ
  */
 function _isStarting() {
 	return _initHold !== null && _initHold.isLate && !_initHold.isPastLimit && _initHold.finishing === null && _insideInit.getStore() === undefined && _isInitNeeded();
+}
+
+/**
+ * An SSR import also evaluates the real module for its plain exports. Waiting
+ * in .load() alone would let Node remember a failed import until the restart.
+ * @template T
+ * @param {() => Promise<T>} load
+ */
+export async function __importLive(load) {
+	const hold = _initHold;
+	if (hold?.isRunning) {
+		const caller = _insideInit.getStore();
+		if (caller !== true) {
+			await (caller === _BACKGROUND ? hold.others : hold.calls).promise;
+			// Even a file without a policy can capture a client at module scope.
+			if (hold === _initHold && !hold.isPastLimit) throw new LiveError('UNAVAILABLE', 'The server is still starting; retry');
+		}
+	}
+	return load();
 }
 
 function _reportInitWait() {

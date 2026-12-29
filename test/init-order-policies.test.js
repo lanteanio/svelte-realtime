@@ -111,6 +111,7 @@ async function withServer(root, order, mode, use) {
 		/** @param {number} id */
 		publish: (id) => fetch(`${origin}/pub?id=${id}`, { signal: AbortSignal.timeout(15_000) }).then((answer) => answer.status),
 		page: () => fetch(origin, { signal: AbortSignal.timeout(15_000) }).then((answer) => answer.status),
+		load: () => fetch(origin + '/load', { signal: AbortSignal.timeout(45_000) }).then(async (answer) => [answer.status, await answer.text()]),
 		/** @returns {number[]} */
 		created: () => frames.map((frame) => JSON.parse(frame)).filter((frame) => frame.topic === 'members' && frame.event === 'created').map((frame) => frame.data.id)
 	};
@@ -170,17 +171,31 @@ function check(root, orders) {
 }
 
 describe('own setup', () => {
-	withApp({ 'src/hooks.ws.js': INIT }, (root) => {
+	withApp({
+		'src/hooks.ws.js': INIT,
+		'src/routes/load/+server.js': `export async function GET({ platform }) {
+	try {
+		const { list } = await import('$live/members');
+		const rows = await list.load(platform);
+		return Response.json(rows);
+	} catch (error) {
+		return new Response(error.code, { status: 503 });
+	}
+}`
+	}, (root) => {
 		check(root, Object.keys(ORDERS));
 
 		it('longer than calls wait: they are refused, and the server lives on', async () => {
 			await withServer(root(), 'slow', 'build', async (app) => {
 				await app.connect();
 				expect(await app.publish(3)).toBe(200);
+				const load = app.load();
 				await new Promise((done) => setTimeout(done, 31_000));
+				expect(await load).toEqual([503, 'UNAVAILABLE']);
 				expect([await app.call('other/ping'), await app.call('members/list', true)]).toEqual(['OVERLOADED', 'OVERLOADED']);
 				expect(app.log()).not.toContain('INIT DONE');
 				await expect.poll(() => app.created().filter((id) => id === 2 || id === 3), { timeout: 15_000 }).toEqual([3, 2]);
+				expect(await app.load()).toEqual([200, '[{"id":1}]']);
 				await works(app);
 			});
 		}, 90_000);

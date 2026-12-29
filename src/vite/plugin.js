@@ -9,7 +9,7 @@ import { _writeTypeDeclarations } from './codegen-types.js';
 import { _checkHooksFile, _buildTopicsRegistry, _generateRegistry, _needsPolicyImportResolution, _resolvePolicyImports, _resolveFile } from './codegen-registry.js';
 import { _callNames, _generateSsrStubs, _starExportNames } from './codegen-ssr.js';
 import { _opaqueSsrExports } from './opaque-ssr-exports.js';
-import { _findInCode } from './scanner.js';
+import { _findInCode, _holdLiveImports } from './scanner.js';
 import { _hasServerInit, _holdInit } from './hooks-exports.js';
 import { _moduleExports, _liveSource } from './extract-options.js';
 import { _generateServerCalls, _serverVariant, KIT_SERVER, SERVER_VARIANTS } from './codegen-server-calls.js';
@@ -716,7 +716,7 @@ export default function svelteRealtime(options) {
 				// The page asks for its modules once the hooks have run.
 				if (!file.startsWith('../')) void _noticeOwnTopics(code, file, async () => (await import('../server/state.js')).state.authorizeWireSubscribe);
 			}
-			const guarded = _guardStoreCalls(code, id, liveDir, dir);
+			let guarded = _guardStoreCalls(code, id, liveDir, dir);
 			if (serverGraph(this, options)) {
 				const names = _routeNames(code, id, liveDir, dir);
 				if (names) return { code: names[0] + (guarded?.code ?? code) + names[1], map: guarded?.map ?? null };
@@ -750,6 +750,10 @@ export default function svelteRealtime(options) {
 			const inRoot = _respellUnder(rootNorm, clean, '/');
 			if (!inRoot) return guarded;
 			const hooksPath = inRoot.slice(rootNorm.endsWith('/') ? rootNorm.length : rootNorm.length + 1);
+			if (!testing && hooksPath.startsWith('src/') && /\.[cm]?[jt]s$/.test(hooksPath)) {
+				const held = _holdLiveImports(guarded?.code ?? code);
+				if (held !== null) guarded = { code: held, map: null };
+			}
 			// SvelteKit runs this init with the first request in development. Live
 			// files that use what it prepares wait for it.
 			if (isDev && !testing && /^src\/hooks\.server(?:\/index)?\.(?:js|ts)$/.test(hooksPath)) {

@@ -9,8 +9,29 @@ import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
+import { compileModule } from 'svelte/compiler';
+import { parse } from '@babel/parser';
 import { execFileSync, removeFixture } from './process-fixtures.js';
 import { _holdInit } from '../src/vite/hooks-exports.js';
+import { _holdLiveImports } from '../src/vite/scanner.js';
+
+it('holds literal live imports without changing comments, shared modules, or the scope of options', () => {
+	const source = `// import('$live/comment')
+const __importLiveModule = 'local';
+export const load = async () => [import('$live/item'), import(\`$live/other\`), import('$live/item.shared.js'), __importLiveModule];`;
+	const held = _holdLiveImports(source);
+	expect(held).toContain("__importLiveModule_(() => import('$live/item'))");
+	expect(held).toContain("__importLiveModule_(() => import(`$live/other`))");
+	expect(held).toContain("// import('$live/comment')");
+	expect(held).toContain(", import('$live/item.shared.js'), __importLiveModule]");
+	expect(compileModule(held, { generate: 'server', filename: 'helper.svelte.js' }).js.code).toContain('import(');
+	const options = `export const load = async () => import('$live/a', {with: await options()});`;
+	expect(_holdLiveImports(options)).toBeNull();
+	expect(_holdLiveImports("export const load = () => import('\\u0024live/data');")).toContain('__importLiveModule(() => import(');
+	const nested = _holdLiveImports("export const load = () => import('$live/a', {with: (import('$live/meta')).metadata});");
+	expect(nested).toContain("import('$live/meta')");
+	expect(() => parse(nested, { sourceType: 'module' })).not.toThrow();
+});
 
 const VITE = resolve('node_modules/vite/bin/vite.js');
 const APP = {
@@ -28,7 +49,13 @@ const rows = globalThis.db.rows;
 export const list = live.stream('members', async () => rows(), { public: true, piiRedact: { fields: { email: 'omit' } } });
 export const count = live.public(async () => rows().length);
 `,
-	'src/routes/+page.server.js': "import { plain } from '$live/other';\nexport const load = async ({ platform }) => ({ rows: await plain.load(platform) });\n",
+	'src/routes/+page.server.js': `import { plain } from '$live/other';
+export const load = async ({ platform, url }) => {
+	if (!url.searchParams.has('members')) return { rows: await plain.load(platform) };
+	const { list } = await import('$live/members');
+	return { rows: await list.load(platform) };
+};
+`,
 	'src/routes/+page.svelte': '<script>let { data } = $props();</script>{data.rows.length} rows'
 };
 // This one has no stream policy, and waits for the end of init all the same.
@@ -65,7 +92,7 @@ describe.each(Object.entries(HOOKS))('%s', (order, hooks) => {
 		mkdirSync(join(root, 'node_modules'));
 		symlinkSync(resolve('.'), join(root, 'node_modules/svelte-realtime'), 'junction');
 		// init reads a stream of another file itself, which must not wait for init.
-		const files = { ...APP, ...(order.includes('after') ? { 'src/live/members.js': LIMITS } : {}), 'src/hooks.ws.js': `import { realtime } from 'svelte-realtime/server';\nimport { plain } from '$live/other';\nconst list = (platform) => plain.load(platform);\n${hooks}` };
+		const files = { ...APP, ...(order.includes('after') ? { 'src/live/members.js': LIMITS } : {}), 'src/hooks.ws.js': `import { realtime } from 'svelte-realtime/server';\nconst list = async (platform) => (await import('$live/other')).plain.load(platform);\n${hooks}` };
 		for (const [name, text] of Object.entries(files)) {
 			mkdirSync(dirname(join(root, name)), { recursive: true });
 			writeFileSync(join(root, name), text);
@@ -103,10 +130,17 @@ describe.each(Object.entries(HOOKS))('%s', (order, hooks) => {
 				socket.send(JSON.stringify({ rpc, id, args: [], ...(stream ? { stream: true } : {}) }));
 			});
 			expect(log).not.toContain('INIT DONE');
-			const early = Promise.all([call('other/ping'), call('members/count'), call('members/list', true), fetch(env.ORIGIN).then((page) => page.text())]);
-			const [ping, count, list, page] = await early;
+			const readMembers = async () => {
+				const response = await fetch(env.ORIGIN + '/?members');
+				expect(response.status, log).toBe(200);
+				return response.text();
+			};
+			const early = Promise.all([call('other/ping'), call('members/count'), call('members/list', true), fetch(env.ORIGIN).then((page) => page.text()), readMembers()]);
+			const [ping, count, list, page, members] = await early;
 			expect([ping, count, list], log).toEqual(['pong', 1, [{ id: 1 }]]);
 			expect(page).toContain('0 rows');
+			expect(members).toContain('1 rows');
+			expect(await readMembers()).toContain('1 rows');
 			expect(log).toContain('INIT DONE');
 			// init read a stream itself, which would hang if it waited for its own end.
 			expect(Date.now() - started).toBeLessThan(20_000);

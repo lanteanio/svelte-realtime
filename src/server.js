@@ -122,6 +122,7 @@ import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierF
 import { _reportEarlyLost } from './server/early-events.js';
 import { _queueLazy, _queuePolicy, _startPolicies, _startReloadedPolicies, _untilInitEnds, _whenPoliciesLoaded, _snapshotPolicies, _resetPolicies, _loadPolicies, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload as _beginReload, _isHmrReloading, _loadForEvents, _waitForHmrReload, __holdForInit, __holdForServerInit, __expectServerInit } from './server/lazy.js';
 export { __holdForInit, __holdForServerInit, __expectServerInit };
+export { __importLive } from './server/lazy.js';
 export { _isHmrReloading };
 export function _beginHmrReload(timeoutMs) {
 	const finish = _beginReload(timeoutMs);

@@ -7216,6 +7216,9 @@ export function __holdForServerInit<T>(hook: T): T;
  */
 export function __expectServerInit(): void;
 
+/** Wait for the app's init before a dynamic server import of a live module. @internal */
+export function __importLive<T>(load: () => Promise<T>): Promise<T>;
+
 /**
  * Load a live module at startup because it declares stream policies. Called by the Vite-generated registry module.
  * @internal
