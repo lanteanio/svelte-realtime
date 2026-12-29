@@ -159,12 +159,12 @@ export interface MultiplayerRoom extends MultiplayerView {}
 
 // A named interface needs no string index signature. A generic constrained
 // by it can use the structural form while its conditional type is unresolved.
-// A point may support every traversal method. Arrays also expose
-// Symbol.unscopables, while maps and sets support membership checks.
-type ReactionMetadata = object & {
-	[Symbol.hasInstance]?: never;
-	[Symbol.toPrimitive]?: never;
-} & ({ [Symbol.iterator]?: never } | { forEach?: never } | { [Symbol.unscopables]?: never; has?: never });
+// Iteration, membership checks and primitive conversion do not prevent
+// a point from sending its own x and y. Arrays and dates serialize differently.
+type ReactionMetadata = object & { [Symbol.hasInstance]?: never } & (
+	| ({ [Symbol.toPrimitive]?: never } & ({ [Symbol.iterator]?: never } | { forEach?: never }))
+	| ({ [Symbol.unscopables]?: never; getTime?: never } & ({ has?: never } | { x: number; y: number }))
+);
 type NonRecord = readonly unknown[] | Function | Date | ReadonlyMap<unknown, unknown> | ReadonlySet<unknown>;
 
 /**

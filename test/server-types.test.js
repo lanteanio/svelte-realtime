@@ -532,6 +532,14 @@ class IndexedPair extends Pair {
 }
 function sendIndexed<T extends IndexedPair>(v: T) { room.react('wave', v); }
 sendIndexed(new IndexedPair());
+class Coordinates extends IndexedPair {
+	size = 2;
+	has(n: number) { return this.x === n || this.y === n; }
+}
+function sendCoordinates<T extends Coordinates>(v: T) { room.react('wave', v); }
+sendCoordinates(new Coordinates());
+function sendPosition<T extends Position>(v: T) { room.here().react('wave', v); }
+sendPosition(new Position());
 function sendBytes<T extends Uint8Array>(v: T) { room.here().react('wave', v); }
 declare const readonlyMap: ReadonlyMap<string, number>;
 declare const readonlySet: ReadonlySet<number>;
@@ -541,6 +549,12 @@ room.react('wave', readonlyMap);
 room.react('wave', readonlySet);
 // @ts-expect-error readonly tuples are arrays
 room.react('wave', [1, 2] as const);
+// @ts-expect-error coordinates on an array do not make it an object on the wire
+room.react('wave', Object.assign([1, 2], point));
+// @ts-expect-error dates serialize to strings even with own coordinates
+room.here().react('wave', Object.assign(new Date(), point));
+// @ts-expect-error coordinates do not make a function a data object
+room.react('wave', Object.assign(() => {}, point));
 const load = (ctx: LiveContext, id: string) => [{ id, at: new Date() }];
 const options: StreamOptions = { merge: 'set' };
 const topic = (ctx: LiveContext, id: string) => 'docs:' + id;
