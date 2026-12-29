@@ -210,6 +210,38 @@ describe.skipIf(!url)('durable Redis cluster erasure', () => {
 		expect(await left.beginOrJoin('alpha', a, next)).toBe(next.id);
 	});
 
+	it('retires only an open job with every worker stopped and never confirms it', async () => {
+		const { first: left, second: right, redis, prefix } = await fixture({ maxPending: 1 });
+		await left.join('alpha', a);
+		await right.join('bravo', b);
+		const request = intent(), { id } = request;
+		await left.beginOrJoin('alpha', a, request);
+		await left.record('alpha', a, id, completed);
+		await right.record('bravo', b, id, failed);
+		await left.leave('alpha', a);
+		await expect(left.abandon(id)).rejects.toThrow(/held/);
+		expect(await right.pending('bravo', b, 1)).toEqual([request]);
+		await right.leave('bravo', b);
+		expect(await left.abandon(id)).toBe(true);
+		expect(await right.abandon(id)).toBe(false);
+		expect(await right.get(id)).toBeNull();
+		expect(await redis.hexists(prefix + 'intents', id)).toBe(0);
+		expect(await redis.hlen(prefix + 'workers')).toBe(1);
+		await right.join('bravo', b);
+		expect(await right.pending('bravo', b, 1)).toEqual([]);
+		await expect(right.record('bravo', b, id, completed)).rejects.toThrow(/unknown/);
+		await left.join('alpha', a);
+		await expect(left.beginOrJoin('alpha', a, request)).rejects.toThrow(/duplicate/);
+		const fresh = intent();
+		expect(await left.beginOrJoin('alpha', a, fresh)).toBe(fresh.id);
+		await left.record('alpha', a, fresh.id, completed);
+		await right.record('bravo', b, fresh.id, completed);
+		await left.leave('alpha', a);
+		await right.leave('bravo', b);
+		expect(await left.abandon(fresh.id)).toBe(false);
+		expect(await right.get(fresh.id)).toMatchObject({ id: fresh.id });
+	});
+
 	it('keeps the latest erasure of each document, also from two workers at once', async () => {
 		const { first: store, second: other } = await fixture();
 		const [one, two, never] = [...'abc'].map(letter => letter.repeat(43));

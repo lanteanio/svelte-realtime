@@ -47,7 +47,7 @@ if op == 'leave' then
   if holder ~= incarnation then return {'left', 0} end
   return {'left', redis.call('HDEL', meta, field)}
 end
-if op ~= 'get' and holder ~= incarnation then return fail('worker ownership lost') end
+if op ~= 'get' and op ~= 'abandon' and holder ~= incarnation then return fail('worker ownership lost') end
 
 if op == 'pending' then
   local result = {'pending'}
@@ -94,6 +94,24 @@ if op == 'get' then
   if not origin then return {'missing'} end
   return result
 end
+local function removeIntent()
+  local match = redis.call('HGET', job, 'match')
+  if match then
+    redis.call('HDEL', meta, match)
+    redis.call('HDEL', job, 'match')
+  end
+  redis.call('HDEL', intents, id)
+end
+if op == 'abandon' then
+  for _, slot in ipairs(workers) do
+    if redis.call('HEXISTS', meta, 'holder:' .. slot) == 1 then return fail('worker slot still held') end
+  end
+  if not open then return {'abandoned', 0} end
+  for i = 1, #workers do redis.call('ZREM', KEYS[4 + i], id) end
+  removeIntent()
+  redis.call('DEL', job)
+  return {'abandoned', 1}
+end
 if op == 'begin' then
   if retired then return fail('duplicate erasure id') end
   if ARGV[8] then
@@ -120,12 +138,7 @@ redis.call('HSET', job, 'slot:' .. worker, ARGV[6])
 if ARGV[7] == 'completed' then
   redis.call('ZREM', KEYS[4 + tonumber(ARGV[8])], id)
   if owed == 1 then
-    local match = redis.call('HGET', job, 'match')
-    if match then
-      redis.call('HDEL', meta, match)
-      redis.call('HDEL', job, 'match')
-    end
-    redis.call('HDEL', intents, id)
+    removeIntent()
     redis.call('EXPIRE', job, ARGV[9])
   end
 end
@@ -206,9 +219,11 @@ export function createRedisForgetClusterStore(redis, { namespace, workers, maxPe
 	}
 
 	async function call(op, worker, incarnation, id, ...args) {
-		if (op !== 'get') slot(worker);
-		if (op !== 'owner' && op !== 'get') check(uuid(incarnation), 'invalid incarnation');
-		if (['get', 'begin', 'record'].includes(op)) check(uuid(id), 'invalid erasure id');
+		if (op !== 'get' && op !== 'abandon') {
+			slot(worker);
+			if (op !== 'owner') check(uuid(incarnation), 'invalid incarnation');
+		}
+		if (['get', 'begin', 'record', 'abandon'].includes(op)) check(uuid(id), 'invalid erasure id');
 		const reply = await redis.eval(SCRIPT, 4 + queues.length, ...keys, prefix + 'receipt:' + id, ...queues,
 			roster, op, worker, incarnation, id, ...args);
 		check(Array.isArray(reply) && reply.length > 0);
@@ -269,6 +284,11 @@ export function createRedisForgetClusterStore(redis, { namespace, workers, maxPe
 		},
 		async beginOrJoin(worker, incarnation, intent) {
 			return admit(worker, incarnation, intent, true);
+		},
+		async abandon(id) {
+			const reply = await call('abandon', '', '', id);
+			check(reply.length === 2 && reply[0] === 'abandoned' && (reply[1] === 0 || reply[1] === 1));
+			return reply[1] === 1;
 		},
 		async pending(worker, incarnation, limit) {
 			check(count(limit) && limit > 0, 'invalid pending limit');

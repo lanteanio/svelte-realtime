@@ -6640,6 +6640,8 @@ export interface ForgetClusterStore {
 	begin(worker: string, incarnation: string, intent: ForgetClusterIntent): Promise<boolean>;
 	/** Atomically join a matching open intent or enqueue this one. Return the admitted job UUID. */
 	beginOrJoin?(worker: string, incarnation: string, intent: ForgetClusterIntent): Promise<string>;
+	/** Retire an open job without confirming it. Requires every worker slot to be vacant. */
+	abandon?(id: string): Promise<boolean>;
 	/** Return outstanding work in admission order without consuming it. */
 	pending(worker: string, incarnation: string, limit: number): Promise<ForgetClusterIntent[]>;
 	/** A completed receipt is final. Failed work remains pending for retry. */
@@ -6659,6 +6661,7 @@ export interface ForgetClusterStore {
 
 /** Redis exposes the current owner for explicit worker replacement. */
 export interface RedisForgetClusterStore extends ForgetClusterStore {
+	abandon(id: string): Promise<boolean>;
 	beginOrJoin(worker: string, incarnation: string, intent: ForgetClusterIntent): Promise<string>;
 	owner(worker: string): Promise<string | null>;
 }
