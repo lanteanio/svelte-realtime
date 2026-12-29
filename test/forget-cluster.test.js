@@ -365,6 +365,22 @@ it('tries a failing request again after one second, then after twice as long eac
 	expect(now).toBeGreaterThan(10 * 3600000);
 	expect(tries).toBeLessThanOrEqual(24);
 	expect((await client.status(error.job)).workers.local.status).toBe('failed');
+	const alerts = [];
+	const restore = setOperationalEventSink(record => {
+		if (record.event === 'forget-cluster.needs-attention') alerts.push(record);
+	});
+	try {
+		for (tries++; tries <= 25; tries++) {
+			await expect(client.drain()).rejects.toMatchObject({ job: error.job });
+			expect(alerts).toHaveLength(tries < 24 ? 0 : 1);
+		}
+		expect(alerts[0].attributes).toEqual({ job: error.job, slot: 'local' });
+		expect(JSON.stringify(alerts)).not.toMatch(/target|private/);
+		now += 3600000;
+		await polled();
+		expect(purgeUser).toHaveBeenCalledTimes(26);
+		expect(alerts).toHaveLength(1);
+	} finally { restore(); }
 });
 
 it('tries a failing request at once on an explicit drain and completes it once the cause is gone', async () => {

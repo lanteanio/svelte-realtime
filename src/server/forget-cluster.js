@@ -5,6 +5,7 @@ import { _setForgetClusterActive, _issueAggregateErasure } from './aggregate-gen
 import { _currentEvaluation, _isShuttingDown, _isViteDev, _onRelease } from './lifecycle.js';
 import { _endDocWrites } from './crdt.js';
 import { newErasureTime, shareDocErasures } from './doc-erasure.js';
+import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 
 const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
@@ -121,6 +122,13 @@ export async function _startCluster({ store, worker, replace, pollIntervalMs = 2
 						state.pause = Math.min(RETRY_MAX_MS, state.pause ? state.pause * 2 : RETRY_MIN_MS);
 						state.retryAt = monotonicNow() + state.pause;
 						state.unrecorded = true;
+						state.failures = (state.failures ?? 0) + 1;
+						if (state.failures === 24) emitOperationalEvent({
+							source: 'svelte-realtime', component: 'server.forget', event: 'forget-cluster.needs-attention',
+							severity: 'error', dataClass: 'operational',
+							message: 'A cluster erasure failed 24 times. Check the failing steps and run cluster.drain() after repair.',
+							attributes: { job: id, slot: worker }
+						});
 					}
 				).finally(() => { state.applying = undefined; });
 				// Stop waiting on a stalled step, but keep its real promise.

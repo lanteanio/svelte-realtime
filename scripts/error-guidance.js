@@ -637,6 +637,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None. Records stored before the function is fixed stay without a user until they expire or are removed.',
 		nextAction: 'Return a string, a finite number or a bigint, or `null` for a record that belongs to nobody. Convert other ids, such as a database object id, with `String()`.'
 	}),
+	'forget-cluster.needs-attention': Object.freeze({
+		cause: 'The worker named in `slot` failed to finish `job` on 24 consecutive attempts.',
+		consequence: 'The request remains open. Keep writes fenced until every worker confirms completion.',
+		automaticRecovery: 'The worker keeps trying once an hour. It reports this event once while it retains the job in memory.',
+		nextAction: 'Check the failed steps, repair their stores or policies and call `await cluster.drain()` on the worker.'
+	}),
 	'forget-cluster.slot-kept': Object.freeze({
 		cause: 'A server that takes part in cluster erasure stopped, or ended a refused start, and its erasure store did not take the slot back within 5 seconds, or a loaded shared document could not be saved. Often Redis or PostgreSQL was away, or an erasure step was still running. The slot is in the `slot` attribute.',
 		consequence: 'The slot stays held by the process that is stopping. A start without `replace` is refused with the name of the slot and its holder. Erasures wait for the slot.',

@@ -340,6 +340,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- After 24 failed attempts a cluster erasure worker reports the job and slot once and continues its hourly retries.
 - A room's first member keeps seeing the current owner after a replay gap. Reloading the owner on the original connection could restore the first claim when the replay store refused a transfer. Rooms with local membership now also check the replayed owner against their current host.
 - If Redis cannot read a room's owner, an open page keeps its last value while the server retries. It could previously show an outdated owner from replay.
 - The minimal app browser check now reads both counter examples from the packaged manual setup guide.
