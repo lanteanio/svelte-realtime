@@ -259,7 +259,8 @@ export async function _coordinateForget(run, shared, documents) {
 			: undefined);
 	}
 	const { worker, store, slots, incarnation, timeoutMs, pollIntervalMs } = member;
-	const id = randomUuid();
+	const proposed = randomUuid();
+	let id = proposed;
 	let workers = Object.fromEntries(slots.map(slot => [slot, { status: 'pending' }]));
 	try { run.cascade = snapshot(run.cascade); }
 	catch { throw new LiveError('INVALID_REQUEST', 'live.forget: cluster cascade must contain only JSON data'); }
@@ -270,11 +271,16 @@ export async function _coordinateForget(run, shared, documents) {
 		if (token) run.aggregateErasure = token;
 		run.at = await bounded(newErasureTime(documents), remaining());
 		if (!member.ready || !remaining()) throw incomplete();
-		if (await bounded(store.begin(worker, incarnation, { id, origin: worker, run, shared }), remaining()) !== true) throw incomplete();
+		const intent = { id, origin: worker, run, shared };
+		if (store.beginOrJoin) {
+			const admitted = await bounded(store.beginOrJoin(worker, incarnation, intent), remaining());
+			if (!uuid(admitted)) throw unanswered();
+			id = admitted;
+		} else if (await bounded(store.begin(worker, incarnation, intent), remaining()) !== true) throw incomplete();
 		let local = member.drain().catch(() => {});
 		while (remaining()) {
 			const result = await bounded(store.get(id), remaining());
-			if (result?.origin !== worker) throw incomplete();
+			if (id === proposed && result?.origin !== worker) throw incomplete();
 			workers = outcomes(result, id, slots);
 			const receipts = Object.values(workers);
 			if (receipts.every(r => r.status === 'completed')) {

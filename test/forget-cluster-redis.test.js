@@ -74,13 +74,13 @@ describe.skipIf(!url)('durable Redis cluster erasure', () => {
 		const opts = { ...options, namespace, ...extra };
 		const prefix = 'svelte-realtime:{forget:' + namespace + '}:';
 		spaces.push(prefix);
-		const pair = [0, 1].map(() => createRedisClient({ url, autoShutdown: false }));
+		const pair = [0, 1].map(() => createRedisClient({ url, keyPrefix: prefix, autoShutdown: false }));
 		clients.push(...pair);
 		await Promise.all(pair.map(client => client.redis.ping()));
 		const [redis, other] = pair.map(client => client.redis);
 		return {
 			first: createStore(redis, opts), second: createStore(other, { ...opts, workers: [...opts.workers].reverse() }),
-			redis, other, opts, prefix
+			redis, other, opts, prefix, client: pair[0]
 		};
 	}
 	afterEach(async () => {
@@ -128,6 +128,86 @@ describe.skipIf(!url)('durable Redis cluster erasure', () => {
 		expect(await first.leave('alpha', replacement)).toBe(true);
 		expect(await second.owner('alpha')).toBeNull();
 		expect(await second.join('alpha', b, await second.owner('alpha'))).toBe(true);
+	});
+
+	it('keeps three calls to live.forget on one failed job without retrying its purge', async () => {
+		const { createAggregateGenerationStore } = await import('svelte-adapter-uws-extensions/redis/aggregate-generations');
+		const { configureForget, live, realtime, startForgetCluster } = await import('../src/server.js');
+		const { setRuntimeEnv, resetRuntimeEnv } = await import('../src/shared/runtime.js');
+		const { setOperationalEventSink } = await import('../src/shared/diagnostic.js');
+		const { _setForgetClusterActive } = await import('../src/server/aggregate-generation.js');
+		const { first, redis, prefix, client } = await fixture({ maxPending: 2 });
+		const generations = createAggregateGenerationStore(client, { namespace: 'main' });
+		realtime({ aggregateGenerationStore: generations });
+		const profiles = prefix + 'profiles', reports = [];
+		// Redis rejects HDEL until the backing store has its expected type.
+		await redis.set(profiles, 'unavailable');
+		const restore = setOperationalEventSink(event => reports.push(event));
+		configureForget({ store: { purgeUser: (_, user) => redis.hdel(profiles, user) } });
+		let cluster;
+		setRuntimeEnv({ clock: { monotonic: () => 0 } });
+		try {
+			cluster = await startForgetCluster({ worker: 'alpha', store: first });
+			const call = user => live.forget(user, { tenantId: null, cascade: { crdt: ['profile'] } }).catch(error => error);
+			const initial = await call('target');
+			expect(initial).toMatchObject({ code: 'FORGET_INCOMPLETE', workers: { alpha: { status: 'failed' } } });
+			const pending = () => first.pending('alpha', cluster.incarnation, 2);
+			const [original] = await pending();
+			expect(original.run.aggregateErasure).toEqual({ namespace: 'main', sequence: '1' });
+			const marks = await redis.hgetall(prefix + 'documents');
+			expect(Object.keys(marks)).toHaveLength(1);
+			for (let i = 0; i < 2; i++) expect(await call('target')).toMatchObject({ job: initial.job, code: initial.code });
+			expect(await pending()).toEqual([original]);
+			expect(await redis.hgetall(prefix + 'documents')).toEqual(marks);
+			expect((await generations.readGeneration('output')).sequence).toBe('0');
+			expect(await redis.hlen(prefix + 'intents')).toBe(1);
+			expect(reports.filter(e => e.event === 'forget.incomplete')).toHaveLength(1);
+			expect((await call('other')).job).not.toBe(initial.job);
+			expect(await redis.hlen(prefix + 'intents')).toBe(2);
+			await redis.del(profiles);
+			await redis.hset(profiles, 'target', '1', 'other', '1');
+			await cluster.drain();
+			expect(await redis.hlen(profiles)).toBe(0);
+			expect((await cluster.status(initial.job)).workers.alpha.status).toBe('completed');
+		} finally {
+			await cluster?.close();
+			resetRuntimeEnv();
+			_setForgetClusterActive(false);
+			configureForget(null);
+			realtime({ aggregateGenerationStore: null });
+			restore();
+		}
+	});
+
+	it('joins the same open erasure across workers before checking capacity', async () => {
+		const { first: left, second: right } = await fixture({ maxPending: 1 });
+		await left.join('alpha', a);
+		await right.join('bravo', b);
+		const firstRequest = intent(), other = intent('bravo');
+		firstRequest.run.cascade.sharedCrdt = ['shared'];
+		other.run.cascade = { sharedCrdt: ['shared'], crdt: firstRequest.run.cascade.crdt };
+		other.run.at = 42;
+		other.run.aggregateErasure.sequence = '9007199254740994';
+		const [id, joined] = await Promise.all([
+			left.beginOrJoin('alpha', a, firstRequest), right.beginOrJoin('bravo', b, other)
+		]);
+		expect(joined).toBe(id);
+		const original = id === firstRequest.id ? firstRequest : other;
+		expect(await left.pending('alpha', a, 2)).toStrictEqual([original]);
+		await left.record('alpha', a, id, completed);
+		await right.record('bravo', b, id, failed);
+		expect(await left.pending('alpha', a, 2)).toEqual([]);
+		const repeat = () => ({ ...firstRequest, id: randomUUID() });
+		expect(await left.beginOrJoin('alpha', a, repeat())).toBe(id);
+		expect(await right.pending('bravo', b, 2)).toStrictEqual([original]);
+		await expect(left.beginOrJoin('alpha', b, repeat())).rejects.toThrow(/ownership/);
+		for (const change of [{ userId: 'other' }, { tenantId: null }, { cascade: true },
+			{ cascade: { ...firstRequest.run.cascade, sharedCrdt: ['other'] } }]) {
+			await expect(left.beginOrJoin('alpha', a, { ...repeat(), run: { ...firstRequest.run, ...change } })).rejects.toThrow(/capacity/);
+		}
+		await right.record('bravo', b, id, completed);
+		const next = repeat();
+		expect(await left.beginOrJoin('alpha', a, next)).toBe(next.id);
 	});
 
 	it('keeps the latest erasure of each document, also from two workers at once', async () => {

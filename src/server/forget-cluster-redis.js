@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 // Every operation is one Redis script, including the roster and ownership
 // checks. Only the open-intent hash holds erasure payloads. Queue members,
 // retired IDs and receipt keys are opaque UUIDs. A worker slot has no lease:
@@ -94,6 +96,10 @@ if op == 'get' then
 end
 if op == 'begin' then
   if retired then return fail('duplicate erasure id') end
+  if ARGV[8] then
+    local match = redis.call('HGET', meta, ARGV[8])
+    if match and redis.call('HEXISTS', intents, match) == 1 then return {'joined', match} end
+  end
   if redis.call('HLEN', intents) >= tonumber(ARGV[6]) then return fail('pending capacity reached') end
   -- The ID set is append-only, so its cardinality is a monotonic order even
   -- when multiple callers enqueue in the same millisecond.
@@ -101,6 +107,10 @@ if op == 'begin' then
   local order = redis.call('SCARD', seen)
   redis.call('HSET', intents, id, ARGV[7])
   redis.call('HSET', job, 'origin', worker)
+  if ARGV[8] then
+    redis.call('HSET', meta, ARGV[8], id)
+    redis.call('HSET', job, 'match', ARGV[8])
+  end
   for i = 1, #workers do redis.call('ZADD', KEYS[4 + i], order, id) end
   return {'ok'}
 end
@@ -110,6 +120,11 @@ redis.call('HSET', job, 'slot:' .. worker, ARGV[6])
 if ARGV[7] == 'completed' then
   redis.call('ZREM', KEYS[4 + tonumber(ARGV[8])], id)
   if owed == 1 then
+    local match = redis.call('HGET', job, 'match')
+    if match then
+      redis.call('HDEL', meta, match)
+      redis.call('HDEL', job, 'match')
+    end
     redis.call('HDEL', intents, id)
     redis.call('EXPIRE', job, ARGV[9])
   end
@@ -206,6 +221,29 @@ export function createRedisForgetClusterStore(redis, { namespace, workers, maxPe
 		return true;
 	}
 
+	async function admit(worker, incarnation, intent, join) {
+		const value = intentBody(intent, intent?.id, slots);
+		check(value.origin === worker, 'origin must own the initiating worker');
+		const serialized = JSON.stringify(value);
+		const copy = intentBody(JSON.parse(serialized), value.id, slots);
+		check(copy.origin === worker, 'invalid serialized origin');
+		const args = [maxPending, serialized];
+		if (join) {
+			// Compare JSON data, ignoring object key order, the origin and per-call times and tokens.
+			const { userId, tenantId, cascade } = copy.run;
+			const key = JSON.stringify([userId, tenantId, cascade, copy.shared], (_, value) => object(value)
+				? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+			args.push('match:' + createHash('sha256').update(key).digest('hex'));
+		}
+		const reply = await call('begin', worker, incarnation, copy.id, ...args);
+		if (join && reply[0] === 'joined') {
+			check(reply.length === 2 && uuid(reply[1]));
+			return reply[1];
+		}
+		check(reply.length === 1 && reply[0] === 'ok');
+		return copy.id;
+	}
+
 	return Object.freeze({
 		workers: slots,
 		async owner(worker) {
@@ -226,12 +264,11 @@ export function createRedisForgetClusterStore(redis, { namespace, workers, maxPe
 			return reply[1] === 1;
 		},
 		async begin(worker, incarnation, intent) {
-			const value = intentBody(intent, intent?.id, slots);
-			check(value.origin === worker, 'origin must own the initiating worker');
-			const serialized = JSON.stringify(value);
-			const copy = intentBody(JSON.parse(serialized), value.id, slots);
-			check(copy.origin === worker, 'invalid serialized origin');
-			return write('begin', worker, incarnation, copy.id, maxPending, serialized);
+			await admit(worker, incarnation, intent, false);
+			return true;
+		},
+		async beginOrJoin(worker, incarnation, intent) {
+			return admit(worker, incarnation, intent, true);
 		},
 		async pending(worker, incarnation, limit) {
 			check(count(limit) && limit > 0, 'invalid pending limit');

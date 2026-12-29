@@ -6610,7 +6610,7 @@ export interface ForgetClusterIntent {
 	run: {
 		userId: string;
 		tenantId: string | null;
-		cascade: boolean | { crdt?: string[] };
+		cascade: boolean | { crdt?: string[]; sharedCrdt?: string[] };
 		aggregateErasure?: AggregateErasureToken;
 		/** When the erasure was requested, in epoch milliseconds. */
 		at?: number;
@@ -6638,6 +6638,8 @@ export interface ForgetClusterStore {
 	leave(worker: string, incarnation: string): Promise<boolean>;
 	/** Atomically persist a unique intent and enqueue it for every worker. */
 	begin(worker: string, incarnation: string, intent: ForgetClusterIntent): Promise<boolean>;
+	/** Atomically join a matching open intent or enqueue this one. Return the admitted job UUID. */
+	beginOrJoin?(worker: string, incarnation: string, intent: ForgetClusterIntent): Promise<string>;
 	/** Return outstanding work in admission order without consuming it. */
 	pending(worker: string, incarnation: string, limit: number): Promise<ForgetClusterIntent[]>;
 	/** A completed receipt is final. Failed work remains pending for retry. */
@@ -6657,6 +6659,7 @@ export interface ForgetClusterStore {
 
 /** Redis exposes the current owner for explicit worker replacement. */
 export interface RedisForgetClusterStore extends ForgetClusterStore {
+	beginOrJoin(worker: string, incarnation: string, intent: ForgetClusterIntent): Promise<string>;
 	owner(worker: string): Promise<string | null>;
 }
 
