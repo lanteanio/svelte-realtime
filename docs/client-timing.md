@@ -38,6 +38,11 @@ for the next animation frame, including updates that were already waiting when
 the tab became hidden. When the tab becomes visible again, a pending timer
 switches back to the next animation frame.
 
+When a [change of account](error-handling.md#signing-out-and-switching-accounts)
+resets a stream, it also cancels the pending frame or timer and drops the
+unpublished batch. A frame from the previous account cannot publish rows
+into the new list.
+
 While a stream waits for its subscribe answer, it holds at most 1,024 topic
 frames and 4 MiB of estimated payloads. The estimate charges each envelope,
 its nested entries, string lengths and binary backing buffers. If the next

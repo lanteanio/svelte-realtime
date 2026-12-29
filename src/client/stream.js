@@ -1286,7 +1286,8 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 	}
 
 	function _flushEvents() {
-		_cancelScheduledFlush();
+		// The frame or timer already cleared its handle. Only the visibility listener remains.
+		_unwatchVisibility(_onVisibilityChanged);
 		_cursorDirect = false;
 		_publishFrame(false);
 	}
