@@ -71,7 +71,8 @@ export class MergingDoc extends Y.Doc {
 
 	get gc() {
 		const transaction = this._observed;
-		if (transaction) {
+		// During format cleanup a nested transaction can still read the deleted text.
+		if (transaction && this._transaction === null) {
 			this._observed = null;
 			const { store } = this, { deleteSet, _mergeStructs } = transaction;
 			// Yjs merges what a deleted container had lost before one by one as well.

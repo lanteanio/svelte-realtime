@@ -1,12 +1,30 @@
 import { afterEach, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import { live, _resetCrdt } from '../src/server.js';
+import { MergingDoc } from '../src/server/merging-doc.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 
 const PAIRS = 2000;
 
 afterEach(() => _resetCrdt());
+
+it('keeps deleted text available when a format observer reads the garbage collection setting', () => {
+	const doc = new MergingDoc();
+	const text = doc.getText('t');
+	doc.transact(() => {
+		for (let i = 0; i < PAIRS; i++) text.insert(0, 'ab', i % 2 ? { bold: true } : {});
+	});
+	const peer = new Y.Doc();
+	Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc));
+	const vector = Y.encodeStateVector(peer);
+	peer.getText('t').delete(3, 2 * PAIRS - 6);
+	const settings = [];
+	doc.on('beforeTransaction', () => { settings.push(doc.gc); });
+	Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer, vector), 'peer');
+	expect(settings).toEqual([true, true]);
+	expect(text.toDelta()).toEqual(peer.getText('t').toDelta());
+});
 
 // Yjs takes each merged item out of the row of its writer with a splice that
 // moves everything behind it. How many entries that moves is the same on every
