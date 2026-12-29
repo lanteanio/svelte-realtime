@@ -527,6 +527,14 @@ live.stream<typeof load>('docs', load, { piiRedact: true });
 const first: Date = pipe<typeof byId>(byId, pipe.limit(3))(ctx, 'a')[0].at;
 const id: string = live.derived<typeof load>((id: string) => ['docs:' + id], load)(ctx, 'a')[0].id;
 const sources = (id: string) => ['docs:' + id];
+const forwardDerived = <T extends typeof load>(handler: T) => live.derived<T>(sources, handler);
+const forwardedId: string = forwardDerived(load)(ctx, 'a')[0].id;
+// @ts-expect-error a generic wrapper cannot supply the wrong source argument
+const wrongDerived = <T extends typeof load>(handler: T) => live.derived<T>((n: number) => [String(n)], handler);
+live.derived<typeof load>((id: string, page: number) => [id, String(page)], load);
+live.derived<typeof load>(id => [id.toUpperCase()], load);
+// @ts-expect-error the forwarded loader still takes a string
+forwardDerived(load)(ctx, 42);
 // @ts-expect-error a numeric source cannot supply the loader's string id
 live.derived<typeof load>((id: number) => [String(id)], load);
 // @ts-expect-error scopeKey receives the loader's string id

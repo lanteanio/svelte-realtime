@@ -2523,8 +2523,8 @@ export interface ResolvedTopicName {
 
 type DerivedSources = (...args: any[]) => string[];
 // A source can require an argument the loader defaults or accepts more broadly.
-type LoaderSources<T> = T extends (ctx: any, ...args: infer Args) => any
-	? { sources(...args: [...Args, ...any[]]): string[] }['sources'] : never;
+type LoaderArgs<T> = T extends (ctx: any, ...args: infer Args) => any ? Args : never;
+type LoaderSources<T, Extra extends any[] = []> = { sources(...args: [...LoaderArgs<T>, ...Extra]): string[] }['sources'];
 interface DerivedOptions {
 	/** For `latest`, each array replaces the rows and each single value appends one entry. */
 	merge?: StreamOptions['merge'];
@@ -4118,13 +4118,20 @@ export namespace live {
 	 * );
 	 * ```
 	 */
-	// Keep the single explicit loader form alongside source-driven inference.
+	// Compare the exact argument tuple first so a generic wrapper can pass its
+	// loader through. A source may also take extra arguments the loader ignores.
 	function derived<T extends (ctx: LiveContext, ...args: any[]) => any = never>(
 		sources: LoaderSources<NoInfer<T>>,
 		fn: NoInfer<T> & ((ctx: LiveContext, ...args: Parameters<LoaderSources<NoInfer<T>>>) => any),
 		options?: DynamicDerivedOptions<LoaderSources<NoInfer<T>>>
 	): NoInfer<T> & (NoInfer<T> extends () => string[] ? ((ctx: LiveContext) => ReturnType<T>) : unknown)
 		& { readonly __derivedSourceFactory: LoaderSources<T> };
+	function derived<T extends (ctx: LiveContext, ...args: any[]) => any = never>(
+		sources: LoaderSources<NoInfer<T>, any[]>,
+		fn: NoInfer<T> & ((ctx: LiveContext, ...args: Parameters<LoaderSources<NoInfer<T>, any[]>>) => any),
+		options?: DynamicDerivedOptions<LoaderSources<NoInfer<T>, any[]>>
+	): NoInfer<T> & (NoInfer<T> extends () => string[] ? ((ctx: LiveContext) => ReturnType<T>) : unknown)
+		& { readonly __derivedSourceFactory: LoaderSources<T, any[]> };
 	function derived<
 		Sources extends DerivedSources,
 		T extends (ctx: LiveContext, ...args: Parameters<Sources>) => any = (ctx: LiveContext, ...args: Parameters<Sources>) => any,
