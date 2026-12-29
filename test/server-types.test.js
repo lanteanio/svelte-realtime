@@ -500,6 +500,11 @@ declare const room: MultiplayerRoom;
 interface Point { x: number; y: number }
 const point: Point = { x: 2, y: 3 };
 room.react('wave', point);
+class Vector { x = 1; y = 2; *[Symbol.iterator]() { yield this.x; yield this.y; } }
+class Position { x = 1; y = 2; [Symbol.toPrimitive]() { return 'position'; } }
+room.react('wave', new Vector());
+room.react('wave', new Position());
+room.react('wave', new Uint8Array([1, 2]));
 room.react('wave', null);
 function forward<T extends Record<string, unknown>>(value: T) { room.react('wave', value); }
 function forwardPoint<T extends Point>(value: T) { room.react('wave', value); }
@@ -563,6 +568,8 @@ room.react('wave', () => true);
 room.react('wave', new Date());
 // @ts-expect-error a map is not JSON metadata
 room.react('wave', new Map());
+// @ts-expect-error a set is not JSON metadata
+room.react('wave', new Set());
 // @ts-expect-error the declared loader still takes a string
 docs(ctx, 42);
 // @ts-expect-error the explicit type must match the loader

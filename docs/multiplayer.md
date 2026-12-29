@@ -272,7 +272,7 @@ If an effect releases a lock in cleanup, use `room.here()` for both calls. See [
 
 ### Reactions
 
-Send an emote with `room.react('heart', { x, y })`. Use a non-empty token of at most 256 UTF-8 bytes. Optional metadata such as `{ x, y, color }` must be an object, not an array or text. It is copied by the [rules of cursor samples](#cursor-sample-limits). The client and server limit the serialized `{ token, ...metadata }` to 2,048 UTF-8 bytes after removing reserved fields and before adding the sender's key.
+Send an emote with `room.react('heart', { x, y })`. Use a non-empty token of at most 256 UTF-8 bytes. Optional metadata such as `{ x, y, color }` must be an object, not an array or text. A named TypeScript interface needs no string index signature. An object with an iterator can still send its own fields. It is copied by the [rules of cursor samples](#cursor-sample-limits). The client and server limit the serialized `{ token, ...metadata }` to 2,048 UTF-8 bytes after removing reserved fields and before adding the sender's key.
 
 Each tap sends a separate reaction. While a join is pending, the view keeps the latest 64 taps in order. `room.reactions` holds a bounded list of recent emotes and drops older ones as new ones arrive.
 
