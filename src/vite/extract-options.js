@@ -978,7 +978,7 @@ function _resolveValue(source, text, depth) {
 
 /**
  * Strip what wraps an expression without changing the object it gives:
- * parentheses around the whole of it, a leading TypeScript `<Type>`
+ * parentheses around all of it, a leading TypeScript `<Type>`
  * assertion and a leading `await`.
  * @param {string} v
  * @returns {string}

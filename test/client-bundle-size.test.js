@@ -207,7 +207,7 @@ export const view = live.smooth({ topic: 'view', apply, initial: { x: 0 } });`;
 		expect(result.modules).not.toContain('src/client/devtools-instrument.js');
 	});
 
-	it('imports the whole of svelte only without the client runtime from the plugin', async () => {
+	it('imports all of svelte only without the client runtime from the plugin', async () => {
 		const source = "import { __stream } from '#/client.js'; export const stream = __stream('todos');";
 		// An import of the namespace keeps every export in the app's bundle.
 		const namespace = /import\s*\*\s*as\s*[\w$]+\s*from\s*["']svelte["']/;

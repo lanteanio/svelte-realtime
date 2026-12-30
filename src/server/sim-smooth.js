@@ -68,7 +68,7 @@ function seededRng(seed) {
 // Install a seeded, fixed-clock env on the runtime seam. The resolution path takes
 // every timestamp as a caller argument, so the seeded clock + rng are hygiene rather
 // than the determinism source - that comes from seed -> rng -> explicit stamps. The
-// timer primitive IS load-bearing, though: a hit arms the demand tick via setTimer, and
+// timer primitive IS needed, though: a hit arms the demand tick via setTimer, and
 // the sim drives ticks itself, so a real setTimeout firing mid-run would double-record
 // the ring. Closing set/clear to no-ops (queueMicrotask stays native, the async flow
 // needs it) makes that structurally impossible. force:true because a run may execute
@@ -207,7 +207,7 @@ export async function runSmoothSim(config = {}) {
 		// is armed only under faultMode so the OFF path stays the common (always-on gap
 		// guard) geometry. Declared through the real `live.smooth` normalizer so the cfg
 		// (including the hitTest.position -> interest.position default the ring-space gate
-		// keys on) is exactly what production builds.
+		// keys on) is what production builds.
 		const shape = _smoothRegister({
 			topic: (ctx, roomId) => 'shape:' + roomId,
 			topicArgs: 1,

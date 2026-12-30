@@ -100,7 +100,7 @@ export default function svelteRealtime(options) {
 		throw new Error('[svelte-realtime] realtime({ offline }): must be true, false or omitted');
 	}
 	// Decided after Vite merges its build and environment options,
-	// and what the decision rests on.
+	// and what the decision depends on.
 	/** @type {import('./offline-flag.js').OfflineDecision} */
 	let offline = { leftOut: false, reason: null, scanned: false, sourceFiles: [], dependents: false, dependentFolders: [], watchFiles: [], htmlEntries: [], componentExtensions: [] };
 	let offlineReported = false;

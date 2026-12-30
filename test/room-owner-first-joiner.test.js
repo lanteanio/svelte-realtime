@@ -7,7 +7,7 @@
 // asserts the delivered response - so it exercises fn.__hasOwner -> the claim
 // barrier -> the data-join -> the :owner loader end to end, and fails if any
 // link is broken (including the __hasOwner flag being set on the wrong object,
-// which silently no-ops the barrier and is exactly what a hand-simulated test
+// which silently no-ops the barrier and is what a hand-simulated test
 // could not catch).
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';

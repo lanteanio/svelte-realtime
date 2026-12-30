@@ -55,7 +55,7 @@ export const shape = live.smooth({
 });
 ```
 
-And the component constructs the view with the same `apply` - the generated module can only carry paths and literals, so the shared function travels through the app's own import, which is exactly what makes client and server provably identical:
+And the component constructs the view with the same `apply` - the generated module can only carry paths and literals, so the shared function travels through the app's own import, which is what makes client and server provably identical:
 
 ```svelte
 <script>
@@ -467,7 +467,7 @@ The default is competitive and defender-friendly for a ~60Hz topic (it fully com
 
 Other knobs (all optional): `teleportThreshold` (position units - abort the rewind for a candidate whose path jumps more than this across the rewind bracket; off by default, since the always-on gap guard already covers respawns), `broadphase: { maxDist, cone }` (tune the distance / cone-of-fire cull; `cone` is a cosine in `[-1, 1]`), `position` (the function the rewind and candidate gate read; defaults to `interest.position`), and `detectionHook`.
 
-The interpolation leg of the reach is **server-measured and never client-trusted** by design - that is the trust boundary the whole rewind window rests on. For application-owned projectiles, see [custom projectile simulation](custom-projectiles.md).
+The interpolation leg of the reach is **server-measured and never client-trusted** by design - that is the trust boundary the whole rewind window depends on. For application-owned projectiles, see [custom projectile simulation](custom-projectiles.md).
 
 > **Coordinate spaces.** Leave `hitTest.position` unset or reuse the same function as `interest.position` to check membership at the instant of rewind. A different function, even one returning the same coordinates, uses membership at receipt time. The same fallback applies when the shooter's rewound position is missing.
 

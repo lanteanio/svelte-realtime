@@ -51,7 +51,7 @@ const PACK_RUN = [
 	"'sha256=' + $sha256 >> $env:GITHUB_OUTPUT"
 ].join(' ');
 
-// The transfer between the two jobs is the one place the verified bytes leave
+// The transfer between the two jobs is the only place the verified bytes leave
 // this workflow's control. download-artifact's own digest check reports a
 // mismatch as a warning and lets the job continue, so only an explicit
 // comparison can stop a publication. Whole-body equality again: an added line

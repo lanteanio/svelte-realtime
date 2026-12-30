@@ -11486,7 +11486,7 @@ describe('stream .phase and attach()/detach()', () => {
 			await vi.advanceTimersByTimeAsync(6_000);
 
 			// The store instance is cached and outlives its own session reset,
-			// so a cold-started store rests on the release value.
+			// so a cold-started store depends on the release value.
 			expect(phases).toEqual(['initialized', 'attaching', 'attached', 'detached']);
 			phaseUnsub();
 		} finally {

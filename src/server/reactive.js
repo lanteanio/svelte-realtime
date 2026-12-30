@@ -591,7 +591,7 @@ function _aggregatePublishing(topic) {
  * inherit the mutation via prototype chain without forcing the base
  * platform to live longer than the adapter intends - entries clear
  * naturally when the platform itself becomes GC-eligible. The WeakSet
- * is the single source of truth for "is this platform's publish path
+ * is the only source for "is this platform's publish path
  * framework-owned?" - consulted by `_ensureWrap` (the universal idempotent
  * installer), referenced indirectly by every publish surface (RPC, cron,
  * reactive, top-level `publish()`).

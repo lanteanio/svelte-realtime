@@ -1,6 +1,6 @@
 // The transient spatial index behind area-of-interest relevancy: distance-
 // squared radius cull, the deliver-all clamp, always-visible passthrough, and
-// the load-bearing invariant that the indexed cull returns exactly the same set
+// the needed invariant that the indexed cull returns exactly the same set
 // as the flat cull (so the INDEX_CROSSOVER switch never changes WHO is relevant,
 // only the cost).
 

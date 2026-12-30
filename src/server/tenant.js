@@ -14,7 +14,7 @@ import { _assertPlainOption, _plainValue } from './plain-value.js';
  *
  * The tenant id is NEVER read off the wire. It comes only from the resolver over
  * the authenticated `ctx.user` (= `ws.getUserData()`), the same server-trusted
- * identity the guard system already rests on.
+ * identity the guard system already depends on.
  */
 
 // Tenant ids are validated to this charset at the trust boundary so the prefix

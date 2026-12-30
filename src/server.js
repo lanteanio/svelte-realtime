@@ -671,7 +671,7 @@ let _lateMiddlewareReported = false;
 
 /**
  * Copy stream metadata from a source function to a wrapper.
- * Single source of truth for all metadata properties - add new fields here.
+ * Only source for all metadata properties - add new fields here.
  * @param {any} target
  * @param {any} source
  */

@@ -468,7 +468,7 @@ describe('piiRedact - declaration-time coverage (zero-subscriber + out-of-band)'
 describe('piiRedact - cluster-transient DYNAMIC topic (never-subscribed instance)', () => {
 	// A recording bus mirroring the extensions' redis/pubsub `wrap`: records a
 	// relay for each publish where `options.relay !== false`. The relayed frame
-	// is exactly what reaches a PEER instance that DOES hold the subscriber, so
+	// is what reaches a PEER instance that DOES hold the subscriber, so
 	// asserting it stays redacted proves the cluster-transient leak is closed at
 	// the source (send-side, before the wire).
 	const makeRecordingBus = () => {
@@ -513,7 +513,7 @@ describe('piiRedact - cluster-transient DYNAMIC topic (never-subscribed instance
 		expect(_resolveRedactor('room')).toBeNull();         // prefix only, no variable segment
 	});
 
-	it('skips a pure pass-through (x) => x topic - no match-everything footgun', () => {
+	it('skips a pure pass-through (x) => x topic - no match-everything trap', () => {
 		__register('pii/passthrough', live.stream((ctx, x) => x, async () => ({}), { merge: 'set', piiRedact: true }));
 		// The derived pattern is {arg0} alone (no literal anchor); registering it
 		// would redact every topic, so it is intentionally not registered.
@@ -540,7 +540,7 @@ describe('piiRedact - cluster-transient DYNAMIC topic (never-subscribed instance
 		expect(platform.published[0].data).toEqual({ secret: 'KEEP-ME', count: 42 });
 	});
 
-	it('skips a variable-first-with-suffix factory (broad blast radius)', () => {
+	it('skips a variable-first-with-suffix factory (broad reach)', () => {
 		// (ctx, x) => x + ':chat' derives `{arg1}:chat` -> `^.+:chat$`, matching
 		// any co-located topic ending in :chat; treated like variable-first.
 		__register('pii/suffix', live.stream((ctx, x) => x + ':chat', async () => ({}), { merge: 'set', piiRedact: true }));

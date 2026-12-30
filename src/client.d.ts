@@ -472,7 +472,7 @@ export interface StreamStore<T = any> extends CurrentReadable<T> {
 	 * arrays at the top level - users should `.map()` over the array
 	 * field themselves).
 	 *
-	 * Avoids the `$derived(() => ...)` footgun: the value is a store, not a
+	 * Avoids the `$derived(() => ...)` trap: the value is a store, not a
 	 * function reference, so no rune-helper confusion is possible.
 	 *
 	 * @example

@@ -78,7 +78,7 @@ async function measure(label, run, messages = 0) {
 		issued = delivered = 0;
 		const start = performance.now();
 		await run();
-		// Include deferred work, notably the async hook cleanup on Node 22.
+		// Include deferred work, mainly the async hook cleanup on Node 22.
 		await nextTurn();
 		const elapsed = performance.now() - start;
 		if (issued !== messages || delivered !== messages) throw new Error(label + ' delivered ' + delivered + ' of ' + messages);

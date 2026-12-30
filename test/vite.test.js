@@ -2564,7 +2564,7 @@ export const inbox = live.stream(
 	it('SSR stub uses factory shape for ctx + client-arg topic (parity with client stub)', () => {
 		// Mirror of the above for the genuinely-dynamic case: when the topic
 		// function takes a client arg in addition to ctx, both SSR and client
-		// stubs emit factory shape. Single source of truth via
+		// stubs emit factory shape. Only source via
 		// `_isDynamicExport`.
 		setup({
 			'rooms.js': `

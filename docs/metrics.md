@@ -21,7 +21,7 @@ Register the metrics endpoint where you configure routes on your uWS app.
 app.get('/metrics', metrics.handler);
 ```
 
-Realtime adapts the extensions registry's positional create methods automatically and forwards its own explicit duration histogram `buckets` (seconds-valued bounds from 1 ms to 10 s, preserving that range independently of the registry's generic 1 s default). Once a metric is registered, every increment, observation, and gauge update flows directly to the extensions registry, so the emitted Prometheus output is exactly what `metrics.serialize()` produces.
+Realtime adapts the extensions registry's positional create methods automatically and forwards its own explicit duration histogram `buckets` (seconds-valued bounds from 1 ms to 10 s, preserving that range independently of the registry's generic 1 s default). Once a metric is registered, every increment, observation, and gauge update flows directly to the extensions registry, so the emitted Prometheus output is what `metrics.serialize()` produces.
 
 See the [registered series](#registered-metrics) for per-function `svelte_realtime_rpc_inflight` and `svelte_realtime_rpc_queued` admission gauges, cohorts, `live.perfBudget` and `lifeline`. Cron, alarms, polls, derived streams, effects, outbound webhooks and dead-letter replays share the [background metrics](background-metrics.md) exported as `BACKGROUND_METRICS`.
 

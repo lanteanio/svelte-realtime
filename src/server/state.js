@@ -422,7 +422,7 @@ export const state = {
 	privacySecret: null,
 
 	/**
-	 * Process-wide cluster bus. Single source of truth consulted by every
+	 * Process-wide cluster bus. Only source consulted by every
 	 * publish surface in the framework (RPC `ctx.publish`, cron tick,
 	 * reactive watchers' publish wrap, top-level `publish()` helper). When
 	 * set, outbound publishes relay to other cluster instances via

@@ -117,7 +117,7 @@ it.each([false, true])('a terminal close cancels a stream retry (first retry sen
 		resumeOnline();
 		await expect.poll(() => list.error.current?.code, wait).toBe('CONNECTION_CLOSED');
 		hold.resolve();
-		// Let the first backoff (20–99 ms) expire and the held answer finish.
+		// Let the first backoff (20-99 ms) expire and the held answer finish.
 		await new Promise(resolve => setTimeout(resolve, 120));
 		expect(errors).toEqual(sentRetry ? ['DISCONNECTED', 'CONNECTION_CLOSED'] : ['CONNECTION_CLOSED']);
 		expect(list.phase.current).toBe('failed');
