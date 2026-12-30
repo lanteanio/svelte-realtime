@@ -47,9 +47,9 @@ For erasure, fence new writes across the cluster and drain outstanding operation
 
 ## Migrating a coordinator
 
-**Unreleased.** The first Realtime release containing this change accepts both
-`Uint8Array` and `number[]` in all three inbound handlers. Upgrade every
-Realtime worker before switching an existing provider to typed vectors.
+From 0.6.0 on, all three inbound handlers accept both `Uint8Array` and
+`number[]`. Upgrade every Realtime worker before switching an existing provider
+to typed vectors.
 Older workers can mistake a typed vector for a request for the entire document.
 
 Existing coordinators that send arrays continue to receive arrays. To receive
