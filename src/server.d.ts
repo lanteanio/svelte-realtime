@@ -3073,7 +3073,15 @@ export namespace live {
 	 */
 	interface IdempotencyStore {
 		acquire(key: string, ttlSec: number): Promise<
-			| { acquired: true; commit(value: any): Promise<void>; abort(): Promise<void> }
+			| {
+				acquired: true;
+				commit(value: any): Promise<void>;
+				abort(): Promise<void>;
+				/** Supply both members to keep a pending claim alive while a handler runs. */
+				readonly renewAfterMs?: number;
+				/** Return false if the claim has expired or changed hands. */
+				renew?(): Promise<boolean>;
+			}
 			| { pending: true }
 			| { result: any }
 		>;

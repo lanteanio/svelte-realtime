@@ -86,8 +86,8 @@ export const CODE_GUIDANCE = Object.freeze({
 	IDEMPOTENCY_COMMIT_UNKNOWN: Object.freeze({
 		cause: 'The handler wrapped by `live.idempotent` finished successfully, but the store\'s `commit` threw, so the runtime cannot tell whether the result was recorded.',
 		consequence: 'The call rejects with an IDEMPOTENCY_COMMIT_UNKNOWN LiveError carrying the store error as its cause. The handler\'s side effect may already have happened, and the slot is left for the store to resolve.',
-		automaticRecovery: 'None. The claim is not released, so a retry cannot run the handler at once. A durable store lets an unconfirmed claim run out after its claim time (`acquireTtl`, 60 seconds by default); a retry after that runs the handler again unless the commit landed.',
-		nextAction: 'Check whether the effect happened before you retry. Investigate the store failure. A retry with the same key returns the cached result if the commit actually landed. A call that takes longer than the store\'s claim time ends this way too: raise `acquireTtl` above the longest call.'
+		automaticRecovery: 'Renewals stop. A durable claim expires one claim time (`acquireTtl`, 60 seconds by default) after acquisition or its last successful renewal. A retry after expiry runs the handler again unless the commit landed.',
+		nextAction: 'Check whether the effect happened before you retry. Investigate the store failure. A retry with the same key returns the cached result if the commit actually landed. Allow for database delays and event-loop pauses in `acquireTtl`. For stores without renewal, set it above the longest call.'
 	}),
 	IDEMPOTENCY_RESULT_NOT_KEPT: Object.freeze({
 		cause: 'A call repeats an idempotency key whose handler already ran, and the store could not keep the answer of that run: it was larger than the store\'s `maxResultBytes` or has no JSON form, such as a BigInt.',

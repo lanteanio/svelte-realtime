@@ -545,8 +545,8 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 
 - Cause: The handler wrapped by `live.idempotent` finished successfully, but the store's `commit` threw, so the runtime cannot tell whether the result was recorded.
 - Consequence: The call rejects with an IDEMPOTENCY_COMMIT_UNKNOWN LiveError carrying the store error as its cause. The handler's side effect may already have happened, and the slot is left for the store to resolve.
-- Automatic recovery: None. The claim is not released, so a retry cannot run the handler at once. A durable store lets an unconfirmed claim run out after its claim time (`acquireTtl`, 60 seconds by default); a retry after that runs the handler again unless the commit landed.
-- Next action: Check whether the effect happened before you retry. Investigate the store failure. A retry with the same key returns the cached result if the commit actually landed. A call that takes longer than the store's claim time ends this way too: raise `acquireTtl` above the longest call.
+- Automatic recovery: Renewals stop. A durable claim expires one claim time (`acquireTtl`, 60 seconds by default) after acquisition or its last successful renewal. A retry after expiry runs the handler again unless the commit landed.
+- Next action: Check whether the effect happened before you retry. Investigate the store failure. A retry with the same key returns the cached result if the commit actually landed. Allow for database delays and event-loop pauses in `acquireTtl`. For stores without renewal, set it above the longest call.
 - Message patterns: <code>the idempotency record could not be confirmed committed after the handler ran; the effect may have applied - reconcile before retrying rather than re-running</code>
 - Owning sources: [src/server/idempotency.js](../src/server/idempotency.js)
 

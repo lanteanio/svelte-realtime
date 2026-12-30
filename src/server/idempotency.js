@@ -672,6 +672,36 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 	};
 }
 
+// Only a caller that actually runs the handler keeps the slot alive. An
+// acquire that finishes after the pending wait timed out must still expire.
+function _renewIdempotencyClaim(slot, started) {
+	const delay = slot.renewAfterMs;
+	if (!Number.isSafeInteger(delay) || delay < 1 || typeof slot.renew !== 'function') return;
+	let timer;
+	function schedule() {
+		// The store starts the clock before the reply reaches us. Count
+		// that time too, but never send overlapping renewal requests.
+		const left = delay - (monotonicNow() - started);
+		timer = setTimer(renew, Math.max(1, Math.min(left, 0x7fffffff)));
+		timer?.unref?.();
+	}
+	async function renew() {
+		started = monotonicNow();
+		try {
+			if (!await slot.renew()) return;
+		} catch {
+			// A lost acknowledgement leaves ownership uncertain. Only the
+			// conditional commit can confirm the result. Never acquire again.
+		}
+		if (timer !== null) schedule();
+	}
+	schedule();
+	return () => {
+		if (timer !== null) clearTimer(timer);
+		timer = null;
+	};
+}
+
 // Durable stores report a held slot rather than parking the caller. Bound the
 // entire follow-up wait, including a slow store read, without touching its owner.
 function _waitPendingIdempotency(store, key, ttlSec, meta) {
@@ -1125,67 +1155,75 @@ const _liveIdempotent = function idempotent(config, fn) {
 		if (store === _defaultIdempotencyStore) {
 			acquireMeta = { ...(acquireMeta || { tenant: ctx.tenantId ?? null }), connection: _connectionId(ctx.ws), origin: _workOrigin(ctx), shared: !!keyFrom };
 		}
+		const started = customStore ? monotonicNow() : 0;
 		let slot = await store.acquire(key, ttlSec, acquireMeta);
 		for (;;) {
 			if (slot && slot.acquired) {
-				let data, run;
-				const held = inside && { inside, store, key, outer: around, over: false };
+				const stopRenewing = customStore && _renewIdempotencyClaim(slot, started);
 				try {
-					if (held) {
-						data = await _held.run(held, () => {
+					let data, run;
+					const held = inside && { inside, store, key, outer: around, over: false };
+					try {
+						if (held) {
+							data = await _held.run(held, () => {
+								if (falls) run = _callTracked(target, ctx, args, breaker);
+								return run ? run.answer : target(ctx, ...args);
+							});
+						} else {
 							if (falls) run = _callTracked(target, ctx, args, breaker);
-							return run ? run.answer : target(ctx, ...args);
-						});
-					} else {
-						if (falls) run = _callTracked(target, ctx, args, breaker);
-						data = await (run ? run.answer : target(ctx, ...args));
+							data = await (run ? run.answer : target(ctx, ...args));
+						}
+					} catch (err) {
+						// PRE-COMMIT handler failure: nothing was recorded, so release the
+						// slot and let a legitimate retry run the handler again.
+						stopRenewing?.();
+						try { await slot.abort(); } catch {}
+						throw err;
+					} finally {
+						if (held) held.over = true;
 					}
-				} catch (err) {
-					// PRE-COMMIT handler failure: nothing was recorded, so release the
-					// slot and let a legitimate retry run the handler again.
-					try { await slot.abort(); } catch {}
-					throw err;
-				} finally {
-					if (held) held.over = true;
-				}
-				// A breaker answered and the handler did not run, so a retry has to.
-				if (run?.fallback) {
-					_passOn(run);
-					try { await (store === _defaultIdempotencyStore ? slot.commit({ [_ENV]: 1, [_FP]: fp, [_VAL]: data }, true) : slot.abort()); } catch {}
+					// A breaker answered and the handler did not run, so a retry has to.
+					if (run?.fallback) {
+						_passOn(run);
+						stopRenewing?.();
+						try { await (store === _defaultIdempotencyStore ? slot.commit({ [_ENV]: 1, [_FP]: fp, [_VAL]: data }, true) : slot.abort()); } catch {}
+						return data;
+					}
+					// Handler succeeded; its effect has run. A commit failure now is
+					// AMBIGUOUS - the store may have durably applied the record and only
+					// lost the acknowledgement, or it may have rejected before writing.
+					// Aborting here would delete a possibly-committed record and let a
+					// retry re-run the handler and DOUBLE-APPLY the effect, so the commit
+					// is deliberately OUTSIDE the abort scope. The slot is left intact for
+					// the store to reconcile, and the caller gets a typed
+					// IDEMPOTENCY_COMMIT_UNKNOWN so it reconciles rather than blindly retrying.
+					try {
+						// Always wrap the result in a tagged internal envelope carrying its
+						// request fingerprint so user-controlled return objects can never
+						// masquerade as the envelope on replay.
+						await slot.commit({ [_ENV]: 1, [_FP]: fp, [_VAL]: data });
+					} catch (err) {
+						// A store that refused the answer has recorded nothing, and its
+						// claim runs out after the store's claim time: the next call with
+						// this key would run the handler again. Record under the same claim
+						// that the work is done. This caller still gets its answer.
+						if (_answerRefused(err, data)) {
+							try {
+								await slot.commit({ [_ENV]: _DONE, [_FP]: fp });
+								return data;
+							} catch { /* The claim is gone or the store is down: unknown, as below. */ }
+						}
+						const unknown = new LiveError(
+							'IDEMPOTENCY_COMMIT_UNKNOWN',
+							'the idempotency record could not be confirmed committed after the handler ran; the effect may have applied - reconcile before retrying rather than re-running'
+						);
+						/** @type {any} */ (unknown).cause = err;
+						throw unknown;
+					}
 					return data;
+				} finally {
+					stopRenewing?.();
 				}
-				// Handler succeeded; its effect has run. A commit failure now is
-				// AMBIGUOUS - the store may have durably applied the record and only
-				// lost the acknowledgement, or it may have rejected before writing.
-				// Aborting here would delete a possibly-committed record and let a
-				// retry re-run the handler and DOUBLE-APPLY the effect, so the commit
-				// is deliberately OUTSIDE the abort scope. The slot is left intact for
-				// the store to reconcile, and the caller gets a typed
-				// IDEMPOTENCY_COMMIT_UNKNOWN so it reconciles rather than blindly retrying.
-				try {
-					// Always wrap the result in a tagged internal envelope carrying its
-					// request fingerprint so user-controlled return objects can never
-					// masquerade as the envelope on replay.
-					await slot.commit({ [_ENV]: 1, [_FP]: fp, [_VAL]: data });
-				} catch (err) {
-					// A store that refused the answer has recorded nothing, and its
-					// claim runs out after the store's claim time: the next call with
-					// this key would run the handler again. Record under the same claim
-					// that the work is done. This caller still gets its answer.
-					if (_answerRefused(err, data)) {
-						try {
-							await slot.commit({ [_ENV]: _DONE, [_FP]: fp });
-							return data;
-						} catch { /* The claim is gone or the store is down: unknown, as below. */ }
-					}
-					const unknown = new LiveError(
-						'IDEMPOTENCY_COMMIT_UNKNOWN',
-						'the idempotency record could not be confirmed committed after the handler ran; the effect may have applied - reconcile before retrying rather than re-running'
-					);
-					/** @type {any} */ (unknown).cause = err;
-					throw unknown;
-				}
-				return data;
 			}
 			if (slot && slot.pending) {
 				slot = await _waitPendingIdempotency(store, key, ttlSec, acquireMeta);

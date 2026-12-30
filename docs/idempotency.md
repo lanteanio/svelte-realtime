@@ -60,7 +60,7 @@ Realtime uses `keyFrom(ctx, ...args)` when defined, then the client envelope's `
 | Successful handler and commit | Reuse the key with the same arguments to get the cached result. |
 | Handler throws before commit | The slot is released. The next caller runs the handler again. |
 | A `live.breaker` around the handler answers with its `fallback` | The caller gets the fallback and the slot is released. See [circuit breaker](circuit-breaker.md#combine-with-idempotency). |
-| `IDEMPOTENCY_COMMIT_UNKNOWN` | The handler already ran. A lost acknowledgement can hide a durable commit. The claim is not released. With a durable store it runs out after `acquireTtl` (60 seconds by default), and a retry after that runs the handler again unless the commit landed. Reconcile the effect before retrying. |
+| `IDEMPOTENCY_COMMIT_UNKNOWN` | The handler already ran. A lost acknowledgement can hide a durable commit. The claim is not released. With a durable store it expires `acquireTtl` (60 seconds by default) after acquisition or the last successful renewal. A later retry runs the handler again unless the commit landed. Reconcile the effect before retrying. |
 | `IDEMPOTENCY_RESULT_NOT_KEPT` | The handler ran once, but the store could not keep its answer: it was larger than the store's `maxResultBytes` or has no JSON form. Only the first call was given it. The handler is not run again. Read the result from your own data. |
 | `IDEMPOTENCY_KEY_REUSED` | The request payload changed. Send the original arguments or start a new operation with a fresh key. Fingerprints ignore object key order. |
 
@@ -75,7 +75,16 @@ For [several workers or servers](#several-workers-or-servers), pass `store: crea
 The durable stores have two limits that the in-process store does not have, so a development setup does not show them.
 
 - **Answer size.** They keep an answer of at most `maxResultBytes` (262,144 by default) that has a JSON form. The first call still gets a larger answer, and the handler does not run again; a retry gets `IDEMPOTENCY_RESULT_NOT_KEPT`. Return an id or a count instead of the rows. A retry gets the same code for an answer without a JSON form, such as a BigInt, which cannot be sent to the browser in the first place.
-- **Claim time.** A running call holds its key for `acquireTtl` (60 seconds by default). A call that takes longer loses the claim: a retry runs the handler a second time, and the first call ends with `IDEMPOTENCY_COMMIT_UNKNOWN`. Set `acquireTtl` above your longest call, for example for uploads.
+- **Claim time.** `acquireTtl` (60 seconds by default) limits the time between renewals. With a renewable Redis or PostgreSQL slot, `live.idempotent` keeps the claim while the handler runs and the result is being stored. A retry can still time out waiting for the result. If the worker stops, the pending key becomes available within one `acquireTtl` of its last successful renewal. Set the interval long enough to cover database delays and event-loop pauses. A missed deadline can let another worker run the handler again.
+
+A custom store can supply both `renewAfterMs` (a positive integer in milliseconds)
+and `renew(): Promise<boolean>` on an acquired slot. The server schedules one
+timer per such call, counting from the start of acquisition and then the start of
+each renewal. Only extend the current, unexpired owner. Return `false` to stop
+renewing if ownership is lost. After a rejected renewal the server tries again
+on the same slot and relies on the conditional commit to confirm the result.
+Timers stop on completion or failure. With older stores, including extensions
+through `0.6.0-next.66`, set `acquireTtl` above the longest call.
 
 Store keys now start with `rpc2:`. They separate the tenant, RPC path, caller and request key without NUL bytes, so PostgreSQL can store them as text. Anonymous calls, authenticated calls and application-defined `keyFrom` values use separate namespaces. Treat the full stored key as opaque.
 
