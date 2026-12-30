@@ -173,13 +173,16 @@ describe('document work that takes long', () => {
 	it('lets others through while one connection sends many edits, and applies all of them in order', async () => {
 		const path = declare();
 		const one = await editor(path), other = await editor(path);
-		cost.edit = 15;
+		// Some servers deliver one frame per turn. At 18 ms per edit, even
+		// with the allowance and recovery, a dozen back-to-back edits use
+		// up the 200 ms budget. Leave room for the merged update below.
+		cost.edit = 18;
 		const stop = await visit();
 		for (let i = 0; i < 100; i++) one.list.push([i]);
 		one.flush();
 		await until(async () => (await stored(path)).getArray('list').length === 100, 'the last edit');
 		const slowest = await stop();
-		// One after the other they take 1,500 ms.
+		// One after the other they take 1,800 ms.
 		expect(slowest).toBeLessThan(300);
 		expect(count.edit).toBeLessThan(15);
 		const seen = new Y.Doc();
