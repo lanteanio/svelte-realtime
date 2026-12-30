@@ -128,6 +128,8 @@ The Smooth client tests load the adapter, client and server when Vitest collects
 
 The Smooth state test also loads both adapter clients during collection. Its five-second deadline covers the connection and delivery of three streams of updates. The interpolation check uses server timestamps. Two intervals at 20 Hz span 100 ms for aligned updates and about 33 ms for three staggered senders. An explicit 100 ms delay must hold even with staggered updates.
 
+The early stream release tests transform the client during collection, then reload it with a fresh connection for each test. A setup hook that times out must leave the next test's state alone. Register cleanup with `onTestFinished` as soon as the test environment exists so it also runs if registration fails.
+
 The client suite transforms the client and server modules during collection. Setup resets the modules and loads a fresh client for each test. The multiplayer ordering tests also load a fresh server after each reset and register cleanup only after adding the test member to its roster.
 
 When checking an outgoing RPC, reply to its request ID and await every caller, including calls that share a single request. A pending call can time out after the test has ended.
