@@ -142,6 +142,10 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- A stream waiting for a frame can track page visibility without adding its
+  callback to a set on every frame. Concurrent streams still share one listener.
+- Streams skip redundant cancellation when an animation frame or hidden-tab
+  timer delivers a batch. Replacing the connection still discards pending updates.
 - The [worker guide](docs/clustering.md#what-each-worker-keeps-for-itself) lists which features report a missing capability and how session routing, rate limits and coalesced updates behave across workers.
 - A missing server capability, such as an adapter without the smooth plugin, answers `INTERNAL_ERROR`. Earlier 0.6 prereleases answered `INTERNAL`, 0.5 had neither. Change the name if your code compares `error.code` with it or groups metrics by it.
 - A production build gives each page only the parts of the stream client it uses: the merge kinds and numbered events its live files declare, and the code for `mutate()`, paging, undo, `hydrate()` and `when()` where the page or a dependency names the method. A page that only calls functions of a live file loads no stream client, also when another page shows a stream of that file. Nothing has to be configured; see [what a page loads](docs/vite.md#what-a-page-loads). The sizes below are what Realtime and the adapter released with it add to a page of a SvelteKit 3 app with one kind of page, minified and compressed with Brotli:
