@@ -2,14 +2,17 @@
 // authority is the adapter's own, and each edit, answer or load also keeps the
 // thread busy for a fixed time, so that a fast machine sees the same as a slow one.
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
-import { createTestServer } from 'svelte-adapter-uws/testing';
-import * as replica from 'svelte-adapter-uws/plugins/crdt/replica';
-import * as codec from 'svelte-adapter-uws/plugins/crdt';
 import { live, realtime, __register, _prepareHmr, _resetCrdt, _setCrdtRuntime } from '../src/server.js';
 import { _purgeCrdtDocs } from '../src/server/crdt.js';
 import { _waitingDocBytes, docWorkWaits, expectDocWork, queueDocWork } from '../src/server/doc-turns.js';
+
+// Run the same suite under Bun with its own server and event loop.
+const bun = !!process.versions.bun;
+const { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } = bun ? await import('bun:test') : await import('vitest');
+const { createTestServer } = bun ? await import('svelte-adapter-bunserve/testing') : await import('svelte-adapter-uws/testing');
+const replica = bun ? await import('svelte-adapter-bunserve/plugins/crdt/replica') : await import('svelte-adapter-uws/plugins/crdt/replica');
+const codec = bun ? await import('svelte-adapter-bunserve/plugins/crdt') : await import('svelte-adapter-uws/plugins/crdt');
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const busy = (ms) => { for (const end = performance.now() + ms; performance.now() < end;); };
@@ -238,7 +241,7 @@ describe('document work that takes long', () => {
 		const waits = [];
 		cost.sync = 40;
 		let going = true;
-		for (const one of others) void (async () => { while (going) await one.call(path + '/__doc/sync', 'a', [0], 1); })();
+		const calls = others.map(async (one) => { while (going) await one.call(path + '/__doc/sync', 'a', [0], 1); });
 		for (let i = 0; i < 15; i++) {
 			const sent = performance.now();
 			typist.list.push([i]);
@@ -248,6 +251,8 @@ describe('document work that takes long', () => {
 			await sleep(20);
 		}
 		going = false;
+		// Finish the pending calls before teardown resets the document queue.
+		await Promise.all(calls);
 		// One answer for each of them takes 800 ms together.
 		expect(Math.max(...waits)).toBeLessThan(500);
 	});

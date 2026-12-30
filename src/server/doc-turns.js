@@ -240,18 +240,43 @@ function pump() {
 function rest() {
 	const left = Math.max(1, restUntil - monotonicNow());
 	const before = left > LOOK_MS ? performance.eventLoopUtilization?.() : undefined;
-	timer = setTimer(() => {
-		if (before !== undefined) {
-			const { idle, utilization } = performance.eventLoopUtilization(before);
-			if (idle === 0 || utilization > IDLE) {
-				timer = setTimer(watch, Math.max(1, restUntil - monotonicNow()));
+	if (before === undefined) {
+		timer = setTimer(watch, left);
+	} else if (before.idle === 0 && before.active === 0 && process.threadCpuUsage) {
+		// Bun reports zero for both counters. Let the previous turn finish
+		// before sampling the thread, then wait at least one CPU accounting
+		// tick (up to 16 ms on Windows). A shorter pause can just expire.
+		const look = process.platform === 'win32' ? 18 : 6;
+		timer = setTimer(() => {
+			const remaining = restUntil - monotonicNow();
+			if (remaining <= 0 || _isShuttingDown()) return watch();
+			if (remaining <= look) {
+				timer = setTimer(watch, remaining);
 				return;
 			}
-			free = true;
-			restUntil = 0;
-			pump();
-		} else watch();
-	}, before === undefined ? left : LOOK_MS);
+			const cpu = process.threadCpuUsage();
+			timer = setTimer(() => {
+				const { user, system } = process.threadCpuUsage(cpu);
+				resume(user + system > look * 1000 * IDLE);
+			}, look);
+		}, 1);
+	} else {
+		timer = setTimer(() => {
+			const { idle, utilization } = performance.eventLoopUtilization(before);
+			resume(idle === 0 || utilization > IDLE);
+		}, LOOK_MS);
+	}
+}
+
+/** @param {boolean} busy */
+function resume(busy) {
+	if (busy) {
+		timer = setTimer(watch, Math.max(1, restUntil - monotonicNow()));
+		return;
+	}
+	free = true;
+	restUntil = 0;
+	pump();
 }
 
 /** @param {object} owner @param {Waiting} own @param {boolean} sharing @returns {boolean} whether a turn was given away */

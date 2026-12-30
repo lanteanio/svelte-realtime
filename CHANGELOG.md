@@ -341,6 +341,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Shared documents on Bun now use spare server time to finish queued edits and syncs. They still yield to other visitors when the worker is busy. See [large documents and other visitors](docs/shared-documents.md#large-documents-and-other-visitors).
 - After stopping every worker, operators can retire an unfinished Redis cluster erasure with `store.abandon(id)`. This removes pending data without reporting a successful erasure.
 - Repeated cluster erasures for the same user, tenant and cascade now join one open job on Redis and stores with `beginOrJoin`, even across workers.
 - After 24 failed attempts a cluster erasure worker reports the job and slot once and continues its hourly retries.

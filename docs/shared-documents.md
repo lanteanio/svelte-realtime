@@ -290,6 +290,8 @@ Opening or syncing a large document, or editing one that tens of thousands of pe
 - Up to 2 MiB of edits wait for one connection and 64 MiB for a worker. Further ones are answered with `OVERLOADED`, stay in the editor and arrive with its next sync.
 - `guard` is asked again after a sync has waited.
 
+During longer pauses, the server checks for spare time. Node reports how busy the event loop was. On Bun, where those counters stay at zero, the server checks how much CPU time the worker thread used during the pause.
+
 There is nothing to configure, and small edits never wait on a server with room. One piece of work is not interrupted: loading a document of 1 MiB from storage took about 0.15 s in our measurement. A lower `maxDocumentBytes` keeps that short.
 
 `svelte-adapter-uws` releases after `0.6.0-next.99` also close a connection with `4429` when it [keeps everybody else waiting](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/errors.md#adapter-err-loop-held) with more than 8 MiB of messages. That is for floods of messages, and turns are for few messages with much work. A large paste reaches neither limit: the client sends it in parts and waits for an answer to each.
