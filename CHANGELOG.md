@@ -711,6 +711,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - [Failure modes](docs/failure-modes.md#send-buffer-overflow) say what happens to a page that reads too slowly. With `svelte-adapter-uws` later than 0.6.0-next.99 its streams load again. Before, it kept old rows.
 - [Smoothed entities](docs/smoothed-entities.md#set-a-rewind-limit) say how late a view draws the others with `broadcastHz`, and that `maxRewindMs` has to be above that. In development, `live.smooth()` warns when it is not. With `svelte-adapter-uws` later than 0.6.0-next.99 the views of players who move keep that delay too. They used a shorter one, and the others jumped. For a shorter delay, set `interpolationMs`.
 - In a `live.smooth()` room with `interest` on several servers, visitors on a server that does not run the room get every update. They got about 12 of 20 a second, late by up to a tick, and shots of players who moved missed. After the last movement the exact position of far entities now takes one and a half broadcast intervals instead of one.
+- `npx svelte-realtime my-app --template demo` works with pnpm 11 and later. The install ended with `ERR_PNPM_IGNORED_BUILDS`, because `esbuild` was not allowed to run its build script.
 
 ## [0.6.0-next.93] - 2026-12-11
 

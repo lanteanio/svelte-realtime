@@ -199,7 +199,7 @@ if (template === 'demo') {
 	if (agent === 'yarn') useNodeModulesLinker(dest);
 
 	if (agent !== 'pnpm') {
-		p.log.step('Installing the audited dependency tuple');
+		p.log.step('Installing the tested package versions');
 		run(agent, [add, SCAFFOLD_ADAPTER_SPEC, DEMO_EXTENSIONS_SPEC, SCAFFOLD_REALTIME_SPEC], dest);
 		run(agent, [add, nativeInstallSpec(agent)], dest);
 	}
@@ -342,7 +342,9 @@ function configurePnpm(dest, demo) {
 	const workspace = join(dest, 'pnpm-workspace.yaml');
 	const version = Number(process.env.npm_config_user_agent?.match(/pnpm\/(\d+)/)?.[1]);
 	if (!(version < 11)) {
-		const settings = 'allowBuilds:\n  svelte-adapter-uws: true\noverrides:\n  "svelte-adapter-uws>uWebSockets.js": "-"\n';
+		// The demo builds with esbuild, and an install with a build script that is
+		// neither allowed nor refused ends with an error.
+		const settings = 'allowBuilds:\n  svelte-adapter-uws: true\n' + (demo ? '  esbuild: true\n' : '') + 'overrides:\n  "svelte-adapter-uws>uWebSockets.js": "-"\n';
 		if (existsSync(workspace)) {
 			p.cancel('The template already has pnpm-workspace.yaml. Keep its settings and merge these before installing:\n' + settings);
 			process.exit(1);

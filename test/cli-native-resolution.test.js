@@ -100,6 +100,7 @@ describe('pnpm scaffold installs', () => {
 		}
 		expect(commands.map((c) => c.args)).toEqual([['install'], ['run', 'build']]);
 		expect(commands[0].workspace).toContain('svelte-adapter-uws: true');
+		expect(commands[0].workspace.includes('\n  esbuild: true\n')).toBe(template === 'demo');
 		expect(commands[0].workspace).toContain('"svelte-adapter-uws>uWebSockets.js": "-"');
 		expect(workspace).toBe(commands[0].workspace);
 		expect(commands[0].manifest.dependencies['uWebSockets.js']).toBe(SCAFFOLD_UWS_SPEC);
