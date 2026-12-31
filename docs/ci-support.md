@@ -17,7 +17,7 @@ CI runs the baseline patch and the latest patch of each configured Node major
 allowed by [the package engines](../package.json). Each runtime runs the unit,
 simulation, browser and DevTools suites, scaffold checks, native smooth-stack
 tests, smoke tests, locked Kit fixtures, production lifecycle and recovery
-tests. Native preflight runs before the unit suite.
+tests.
 
 The browser and recovery suites use SvelteKit 3 and Vite 8 in `test/fixture`.
 Install it with `npm ci --prefix test/fixture` after the root `npm ci`.

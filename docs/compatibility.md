@@ -32,7 +32,7 @@ npm install --save-exact svelte-adapter-uws@0.6.0-next.99 svelte-realtime@0.6.0-
 npm install --save-exact svelte-adapter-uws@0.6.0-next.99 svelte-adapter-uws-extensions@0.6.0-next.66 svelte-realtime@0.6.0-next.93
 ```
 
-The adapter brings its native addon. If you installed uWebSockets.js directly for 0.5, run `npm uninstall uWebSockets.js` after the upgrade. Install `ws` for development, then check the dependency tree and run the native preflight.
+The adapter brings its native addon. If you installed uWebSockets.js directly for 0.5, run `npm uninstall uWebSockets.js` after the upgrade. Install `ws` for development, then check the dependency tree.
 
 If your environment blocks GitHub archives, use the [ws adapter](#adapter-startup-checks) from the coordinated release.
 
@@ -58,7 +58,7 @@ Follow the [0.6 upgrade guide](0.6-upgrade.md#installation) for source edits and
 
 - The client works in current Chromium, Firefox and WebKit browsers.
 - The scaffolder and SvelteKit 3 require Node 22.17+ on 22.x or Node 24+. SvelteKit 2 also works.
-- The pinned native server needs Node 22+ and a binary for your OS and architecture. Run the preflight above before building. It checks the addon, Node, OS, architecture and libc.
+- The pinned native server needs Node 22+ and a binary for your OS and architecture.
 - Use glibc 2.38+ on Linux. musl distributions such as Alpine cannot run this addon.
 
 ## Svelte versions
@@ -88,7 +88,7 @@ Without the plugin, these setups default to `svelte-adapter-uws`, which you must
 
 Use only one provider plugin. The build stops if two are present or if a plugin conflicts with a recognized adapter name. Before SvelteKit 2.62, add the plugin for ws or Bunserve so Vite can select it before SvelteKit reports the name.
 
-Use the coordinated 0.6 builds. The ws and Bunserve adapters need their new platform and plugin entry points. Only uWS needs the native preflight.
+Use the coordinated 0.6 builds. The ws and Bunserve adapters need their new platform and plugin entry points.
 
 With multiple providers installed, TypeScript uses your `App.Platform` declaration or the `adapter` field on `Register` in `svelte-realtime/server`. For example, set `adapter: 'svelte-adapter-ws'`.
 

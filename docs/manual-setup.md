@@ -6,9 +6,7 @@ Plain WebSockets need only the adapter. Follow [its WebSocket guide](https://git
 
 ## Step 1: Install everything
 
-Run the install and native preflight commands in [Version compatibility](compatibility.md).
-
-Continue when the last command prints `preflight OK`. On failure it names the missing prerequisite and the install or platform change to make.
+Run the install commands in [Version compatibility](compatibility.md).
 
 **Yarn users** can follow the adapter's [package-manager table](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/native-security.md#package-managers). The scaffolder handles these steps for new Yarn apps.
 
@@ -166,6 +164,6 @@ Reloading the server module also resets the counter. Before deployment,
 replace the demo identity and use durable storage for any data you need
 to retain.
 
-If the button stays disabled, check the browser console and terminal. Confirm the hook exports from step 3 and both Vite plugins, then reload. Use Vite's printed URL if the port is busy. For native-addon or Node errors, rerun the preflight in step 1.
+If the button stays disabled, check the browser console and terminal. Confirm the hook exports from step 3 and both Vite plugins, then reload. Use Vite's printed URL if the port is busy. For native-addon or Node errors, repeat step 1.
 
 To check the production build, run `npm run build`, then `node build/index.js`. Stop the server with Ctrl+C.
