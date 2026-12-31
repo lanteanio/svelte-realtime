@@ -5,7 +5,7 @@ All notable changes to `svelte-realtime` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.17] - Unreleased
+## [0.5.17] - 2026-12-31
 
 The last release of the 0.5 line. Nothing has to change in an app that updates, but read the Security entries: some checks refuse visitors now that they used to let in.
 
