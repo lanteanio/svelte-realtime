@@ -17,7 +17,7 @@
 ## Quick start
 
 ```bash
-npx svelte-realtime@0.6.0-next.93 my-app --template example
+npx svelte-realtime@latest my-app --template example
 cd my-app
 npm run dev
 ```

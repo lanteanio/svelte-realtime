@@ -2,9 +2,9 @@
 
 ## Supported versions
 
-Security fixes target the current stable release under npm's `latest` tag
-and the current prerelease under `next`. These are the `0.5.x` and
-`0.6.0-next.x` lines. The npm tags identify the exact supported versions.
+Security fixes target the current stable release under npm's `latest` tag,
+which is the `0.6.x` line, and the current prerelease under `next` when there
+is a newer one. The npm tags identify the exact supported versions.
 Older releases are unsupported. When possible, confirm the problem on the
 current release from the affected channel.
 

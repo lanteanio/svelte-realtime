@@ -10,7 +10,7 @@ Run the install commands in [Version compatibility](compatibility.md).
 
 **Yarn users** can follow the adapter's [package-manager table](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/native-security.md#package-managers). The scaffolder handles these steps for new Yarn apps.
 
-1. Set `"resolutions": { "uWebSockets.js": "https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz" }` in `package.json`.
+1. Set `"resolutions": { "uWebSockets.js": "https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.72.0.tar.gz" }` in `package.json`.
 2. Set `nodeLinker: node-modules` in `.yarnrc.yml`.
 3. Add `uWebSockets.js@<archive URL>` using that same archive.
 

@@ -33,11 +33,11 @@ const VALID_TEMPLATES = ['minimal', 'example', 'demo'];
 // lower bound, so keep the tested adapter and native archive explicit.
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const extensions = pkg.devDependencies?.['svelte-adapter-uws-extensions'];
-export const SCAFFOLD_ADAPTER_SPEC = 'svelte-adapter-uws@0.6.0-next.99';
+export const SCAFFOLD_ADAPTER_SPEC = 'svelte-adapter-uws@0.6.0';
 export const SCAFFOLD_REALTIME_SPEC = 'svelte-realtime@' + pkg.version;
 export const SCAFFOLD_EXTENSIONS_SPEC = extensions && 'svelte-adapter-uws-extensions@' + extensions.replace(/^\^/, '');
 export const SCAFFOLD_UWS_SPEC =
-	'https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz';
+	'https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.72.0.tar.gz';
 // Pinned so generated configuration stays on the SvelteKit 3 scaffold this
 // release was verified against.
 export const SCAFFOLD_SV_SPEC = 'sv@1.1.1';

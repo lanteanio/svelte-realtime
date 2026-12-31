@@ -5,16 +5,14 @@ Match the adapter and extensions to your Realtime release. Check the [CI support
 | `svelte-adapter-uws` | `svelte-realtime` | `svelte-adapter-uws-extensions` | Notes |
 | --- | --- | --- | --- |
 | `0.4.x` | `0.4.x` | `0.4.x` | Legacy. |
-| `^0.5.11` | `0.5.x` | `0.5.x` | Stable. Node `>=22.0.0` required. |
-| `0.6.0-next.99` | `0.6.0-next.93` | `0.6.0-next.66` | Minimum uWS adapter for current development. Node `>=22.0.0` required; Vite 8 / Rolldown development needs Node 22.12 or later. |
+| `^0.5.11` | `0.5.x` | `0.5.x` | Previous line. Node `>=22.0.0` required. |
+| `^0.6.0` | `0.6.x` | `0.6.x` | Stable. Node `>=22.0.0` required; Vite 8 / Rolldown development needs Node 22.12 or later. |
 
 For uWS, choose one of the installs below. Pin the three packages together and commit the lockfile. If you skip extensions, pin just the adapter and Realtime.
 
-npm checks peer ranges, so even one install command can resolve a combination outside this table. Published Realtime `0.6.0-next.93` requires `svelte-adapter-uws@^0.6.0-next.97`, `svelte` and `@sveltejs/kit` as peers. npm 7 and later install missing required peers by default. Only `vite` is optional in that release.
+All adapters, Svelte and SvelteKit are optional peers of Realtime. npm does not install them on its behalf, so list your adapter, Svelte and SvelteKit in your app. The range of all three adapters is `^0.6.0`. Releases before 0.6.0 of `svelte-adapter-ws` and `svelte-adapter-bunserve` do not match.
 
-In releases after `0.6.0-next.93` all three are optional peers. An app upgrading from `next.93` should list its adapter, Svelte and SvelteKit explicitly, because npm does not install them on Realtime's behalf. The uWS peer range is `^0.6.0-next.99`, which accepts later prereleases of 0.6.0 and compatible stable releases.
-
-Realtime has no extensions peer. Extensions declares its own adapter range. For example, npm also accepts extensions `0.6.0-next.65` with the versions in the last row because its adapter range starts at `0.6.0-next.97`.
+Realtime has no extensions peer. Extensions declares its own adapter range, which is `^0.6.0` as well.
 
 A conflict can produce a warning or stop installation. If your app names an adapter below the peer range, npm stops with `ERESOLVE`, so upgrade the packages in one command.
 
@@ -23,13 +21,13 @@ Even after a successful install, compare `npm ls --all` with the table. The star
 **Without extensions**
 
 ```bash
-npm install --save-exact svelte-adapter-uws@0.6.0-next.99 svelte-realtime@0.6.0-next.93
+npm install --save-exact svelte-adapter-uws@0.6.0 svelte-realtime@0.6.0
 ```
 
 **With extensions**
 
 ```bash
-npm install --save-exact svelte-adapter-uws@0.6.0-next.99 svelte-adapter-uws-extensions@0.6.0-next.66 svelte-realtime@0.6.0-next.93
+npm install --save-exact svelte-adapter-uws@0.6.0 svelte-adapter-uws-extensions@0.6.0 svelte-realtime@0.6.0
 ```
 
 The adapter brings its native addon. If you installed uWebSockets.js directly for 0.5, run `npm uninstall uWebSockets.js` after the upgrade. Install `ws` for development, then check the dependency tree.
@@ -104,7 +102,7 @@ declare module 'svelte-realtime/server' {
 
 Without either hint, stick to operations shared by all providers. These type hints leave the build selection unchanged. For example, when routing JSON messages to the uWS cursor and presence plugins, select `adapter: 'svelte-adapter-uws'` as shown on `onJsonMessage`. Otherwise the socket could be a Bunserve socket, whose `cork()` returns a different type.
 
-`realtime().init({ platform })` checks for worker methods available since `svelte-adapter-uws` `0.6.0-next.99`. The standard adapter needs no extra setup. For `PLATFORM_ACTIVATION_FAILED`, verify the version and each member named in the error.
+`realtime().init({ platform })` checks for worker methods available since `svelte-adapter-uws` `0.6.0`. The standard adapter needs no extra setup. For `PLATFORM_ACTIVATION_FAILED`, verify the version and each member named in the error.
 
 For an alternate adapter, build a declaration with `definePlatformContract` from `svelte-adapter-uws/platform-contract` and pass it to `realtime({ platformContract })`.
 

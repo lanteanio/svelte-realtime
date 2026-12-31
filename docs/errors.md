@@ -14,15 +14,15 @@ The generator follows codes and messages through local constants and helper func
 
 This is the svelte-realtime part of the ecosystem index. The sibling packages generate and ship their own references:
 
-- [svelte-adapter-uws errors](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/errors.md)
-- [svelte-adapter-uws-extensions errors](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/dev/docs/errors.md)
+- [svelte-adapter-uws errors](https://github.com/lanteanio/svelte-adapter-uws/blob/main/docs/errors.md)
+- [svelte-adapter-uws-extensions errors](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/main/docs/errors.md)
 
 Message patterns show the literal text the runtime prints. `<name>` stands for a computed value, named after the variable or property it comes from; search for the literal text around it. Escaped `\n` and `\r` stand for actual newlines and carriage returns. Code and event anchors stay stable when message text changes.
 
 ## Worker activation
 
 - `INVALID_PLATFORM_CONTRACT` stops `realtime()` construction. Correct the worker-level declarations in `platformContract`, including publish, send and the authorization methods your configuration uses.
-- `PLATFORM_ACTIVATION_FAILED` stops startup. Install a supported `svelte-adapter-uws` version starting at `0.6.0-next.99`. For an alternate adapter, implement the listed members or supply an accurate [platform contract](compatibility.md#adapter-startup-checks). Restart the worker after correcting the mismatch.
+- `PLATFORM_ACTIVATION_FAILED` stops startup. Install a supported `svelte-adapter-uws` version starting at `0.6.0`. For an alternate adapter, implement the listed members or supply an accurate [platform contract](compatibility.md#adapter-startup-checks). Restart the worker after correcting the mismatch.
 
 <a id="stable-ids"></a>
 ## Stable IDs

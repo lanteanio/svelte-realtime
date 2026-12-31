@@ -57,7 +57,7 @@ Local checks and publication need no new archive entry.
 
 The CLI's `DEMO_REPO` and full 40-character `DEMO_COMMIT` in `src/cli.js` bind
 the demo source to the npm artifact. Its current source is
-[796a3152286cedb96af228cbc58cbe1e26370415](https://github.com/lanteanio/svelte-realtime-demo/commit/796a3152286cedb96af228cbc58cbe1e26370415).
+[0c9d308390a2fbd2e3d5fd8b62f78b2a238bf621](https://github.com/lanteanio/svelte-realtime-demo/commit/0c9d308390a2fbd2e3d5fd8b62f78b2a238bf621).
 The fetch performs no default-branch checkout, detaches at that exact commit,
 and compares the resulting HEAD before any package-manager lifecycle
 or build code runs. A missing or mismatched commit stops scaffolding.

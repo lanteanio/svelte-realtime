@@ -9,9 +9,9 @@
   "dependencies": {
     "@sveltejs/kit": "3.4.1",
     "svelte": "5.57.1",
-    "svelte-adapter-uws": "0.6.0-next.99",
+    "svelte-adapter-uws": "0.6.0",
     "svelte-realtime": "file:../../..",
-    "uWebSockets.js": "github:uNetworking/uWebSockets.js#v20.69.0",
+    "uWebSockets.js": "https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.72.0.tar.gz",
     "ws": "8.23.0"
   },
   "devDependencies": {

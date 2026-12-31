@@ -33,7 +33,7 @@ const git = {
 	tagObject: 'a'.repeat(40),
 	head: 'b'.repeat(40),
 	clean: true,
-	sourceBranch: 'origin/dev',
+	sourceBranch: 'origin/main',
 	sourceContainsHead: true
 };
 
@@ -397,8 +397,8 @@ describe('release source identity', () => {
 		const stableTag = stable.name + '@' + stable.version;
 		const stableContext = { ...context, GITHUB_REF_NAME: stableTag, GITHUB_REF: 'refs/tags/' + stableTag };
 		expect(validateReleaseContext(stableContext, stable, { ...git, sourceBranch: 'origin/main' }, { realtime: stableTag })).toEqual([]);
-		expect(validateReleaseContext(stableContext, stable, git).join('\n')).toContain('origin/main');
-		expect(validateReleaseContext(context, { ...pkg, publishConfig: { tag: 'latest' } }, git).join('\n')).toContain('version channel');
+		expect(validateReleaseContext(stableContext, stable, { ...git, sourceBranch: 'origin/dev' }).join('\n')).toContain('origin/main');
+		expect(validateReleaseContext(context, { ...pkg, publishConfig: { tag: 'next' } }, git).join('\n')).toContain('version channel');
 	});
 	it('accepts only the canonical annotated version tag on a clean exact commit', () => {
 		expect(validateReleaseContext(context, pkg, git)).toEqual([]);
@@ -455,7 +455,7 @@ describe('release source identity', () => {
 			[context, { ...git, clean: false }],
 			[context, { ...git, tagCommit: 'c'.repeat(40) }],
 			[context, { ...git, sourceContainsHead: false }],
-			[context, { ...git, sourceBranch: 'origin/main' }]
+			[context, { ...git, sourceBranch: 'origin/dev' }]
 		];
 		for (const [env, details] of cases) {
 			expect(validateReleaseContext(env, pkg, details).length).toBeGreaterThan(0);
