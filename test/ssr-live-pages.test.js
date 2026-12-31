@@ -36,7 +36,7 @@ export default {
 	'src/lib/api.js': `${LIST}\nexport async function first() { await null; return (await list())[0]; }\n`,
 	// A module that makes the call while it is loaded, before any request reaches it.
 	'src/lib/cache.svelte.js': `${LIST}\nexport const cache = $state({ text: 'waiting' });\nlist().then((rows) => { cache.text = rows[0]; });\n`,
-	'src/routes/+page.svelte': 'home',
+	'src/routes/+page.svelte': 'front page',
 	'src/routes/then/+page.svelte': page('list().then((rows) => text = rows[0]);'),
 	'src/routes/later/+page.svelte': page('async function go() { await Promise.resolve(); text = (await list())[0]; } go();'),
 	'src/routes/shared/+page.svelte': `<script>import { first } from '../../lib/api.js'; let text = $state('waiting'); async function go() { await null; text = await first(); } go();</script>{text}`,
@@ -92,25 +92,27 @@ describe.each([['without experimental.async', false], ['with experimental.async'
 		const ended = once(child, 'exit');
 		let log = '';
 		for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => { log += chunk; });
+		// vite dev prints file paths on its error page, so the texts must not be
+		// names of folders above the app.
 		const visit = async (path, timeout = 20_000) => {
 			const answer = await fetch(env.ORIGIN + path, { signal: AbortSignal.timeout(timeout) });
-			return `${answer.status} ${(await answer.text()).match(/waiting|home|loaded|SECRET/)?.[0] ?? ''}`.trim();
+			return `${answer.status} ${(await answer.text()).match(/waiting|front page|loaded|SECRET/)?.[0] ?? ''}`.trim();
 		};
 		try {
 			// Only the first request can meet the two files half loaded.
 			let first;
 			await expect.poll(async () => (first = await visit('/cycle').catch(() => log)), { timeout: 30_000, interval: 100 }).toMatch(/^200/);
 			expect(first).toBe('200 loaded');
-			expect(await visit('/'), log).toBe('200 home');
+			expect(await visit('/'), log).toBe('200 front page');
 			const cases = { '/then': '200 waiting', '/later': '200 waiting', '/shared': '200 waiting', '/loaded': '200 waiting', '/each': '200 waiting', '/label': '200 loaded', '/load': '500', '/load-shared': '500', '/api': '500', ...(async ? { '/slow': '200 waiting', '/boundary': '200 waiting' } : {}) };
 			for (const [path, expected] of Object.entries(cases)) {
 				expect([path, ...await Promise.all([visit(path), visit(path)])], log).toEqual([path, expected, expected]);
-				expect(await visit('/'), log).toBe('200 home');
+				expect(await visit('/'), log).toBe('200 front page');
 			}
 			if (async) {
 				// Nothing can render this page. It must not take the others with it.
 				await expect(visit('/top', 1000)).rejects.toThrow(/timeout/);
-				expect(await visit('/'), log).toBe('200 home');
+				expect(await visit('/'), log).toBe('200 front page');
 			}
 			// One line for each page, however often it is visited.
 			for (const path of ['/then', '/later', '/shared', '/each', ...(async ? ['/slow', '/top'] : [])]) {
