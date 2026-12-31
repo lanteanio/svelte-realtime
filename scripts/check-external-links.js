@@ -188,6 +188,9 @@ export async function crawlUrl(startUrl, options = {}) {
 	const seen = new Set();
 	let current = normalizedHttpUrl(startUrl);
 	if (!current) return { ok: false, kind: 'invalid-url', url: startUrl, redirects, detail: 'URL is not HTTP(S)' };
+	// GitHub refuses the list of commits to addresses of data centers with 429.
+	// It serves the feed of the same list to everybody.
+	if (/^https:\/\/github\.com\/[^/]+\/[^/]+\/commits\/[^?#]+(?<!\.atom)$/.test(current)) current += '.atom';
 
 	for (;;) {
 		if (!allowPrivate) {

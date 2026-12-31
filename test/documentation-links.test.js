@@ -75,6 +75,13 @@ describe('documentation link gates', () => {
 			await new Promise(resolve => site.close(resolve));
 		}
 	}, 10000);
+	it('checks a list of commits on GitHub by its feed', async () => {
+		const fetchImpl = async url => new Response('', { status: !url.endsWith('.atom') ? 429 : url.includes('/main') ? 200 : 404 });
+		const check = path => crawlUrl('https://github.com/owner/repo/' + path, { fetchImpl });
+		expect((await check('commits/main')).ok).toBe(true);
+		expect(await check('commits/gone')).toMatchObject({ ok: false, kind: 'http-error', url: 'https://github.com/owner/repo/commits/gone' });
+		expect(await check('tree/main')).toMatchObject({ ok: false, kind: 'rate-limited' });
+	});
 	it('accepts a GitHub sign-in wall only in front of a public repository', async () => {
 		const signIn = (url) => new Response(null, { status: 302, headers: { location: 'https://github.com/login?return_to=' + encodeURIComponent(url) } });
 		const fetchImpl = async (url) => {
