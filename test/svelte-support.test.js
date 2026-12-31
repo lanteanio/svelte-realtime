@@ -36,7 +36,7 @@ describe('locked Svelte 4 compatibility profile', () => {
 		expect(() => validateProfile(incompatible)).toThrow(/engines/);
 	});
 
-	it('requires native preflight before building and checks types, stores and real browsers', () => {
+	it('requires the build before the checks of types, stores and real browsers', () => {
 		const extra = structuredClone(workflow);
 		extra.jobs.svelte4.steps.splice(2, 0, { run: 'node --version' });
 		expect(() => validateWorkflow(extra)).not.toThrow();
@@ -48,9 +48,9 @@ describe('locked Svelte 4 compatibility profile', () => {
 		expect(() => validateWorkflow(missing)).toThrow(/Svelte 4 CI command/);
 		const reversed = structuredClone(workflow);
 		const steps = reversed.jobs.svelte4.steps;
-		const preflight = steps.findIndex((step) => step.run === 'npm exec -- svelte-adapter-uws-preflight');
 		const build = steps.findIndex((step) => step.run === 'npm run build');
-		[steps[preflight], steps[build]] = [steps[build], steps[preflight]];
+		const check = steps.findIndex((step) => step.run === 'npm run check');
+		[steps[build], steps[check]] = [steps[check], steps[build]];
 		expect(() => validateWorkflow(reversed)).toThrow(/Svelte 4 CI command/);
 	});
 

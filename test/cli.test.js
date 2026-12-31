@@ -12,7 +12,6 @@ import {
 	parseArgs,
 	detectAgent,
 	formatScaffoldAuthWarning,
-	packageExecArgs,
 	renderScaffoldAuthWarningStatement,
 	renderViteConfig,
 	renderFirstRunTranscript,
@@ -172,15 +171,6 @@ describe('detectAgent', () => {
 // - deterministic first-success route --------------------------------------
 
 describe('newcomer scaffold contract', () => {
-	it.each([
-		['npm', ['exec', '--', 'svelte-adapter-uws-preflight']],
-		['pnpm', ['exec', 'svelte-adapter-uws-preflight']],
-		['yarn', ['exec', 'svelte-adapter-uws-preflight']],
-		['bun', ['x', 'svelte-adapter-uws-preflight']]
-	])('runs the installed prerequisite gate with %s', (agent, expected) => {
-		expect(packageExecArgs(agent, 'svelte-adapter-uws-preflight')).toEqual(expected);
-	});
-
 	it('generates one consolidated current-sv configuration', () => {
 		const config = renderViteConfig();
 		expect(config).toContain("import adapter from 'svelte-adapter-uws'");
@@ -207,7 +197,7 @@ describe('newcomer scaffold contract', () => {
 		expect(withoutAdapterAuto({ name: 'bare' })).toEqual({ name: 'bare' });
 	});
 
-	it('executes preflight and build in order through the injected real runner contract', () => {
+	it('executes only the build through the injected real runner contract', () => {
 		const events = [];
 		runScaffoldVerification({
 			agent: 'npm',
@@ -217,12 +207,6 @@ describe('newcomer scaffold contract', () => {
 			onSuccess: (message) => events.push({ success: message })
 		});
 		expect(events).toEqual([
-			{ step: 'Checking Node, OS, architecture, libc, and uWebSockets.js' },
-			{
-				file: 'npm',
-				args: ['exec', '--', 'svelte-adapter-uws-preflight'],
-				cwd: 'fresh-app'
-			},
 			{ step: 'Building the production app' },
 			{ file: 'npm', args: ['run', 'build'], cwd: 'fresh-app' },
 			{ success: 'Production build verified' }
@@ -317,7 +301,6 @@ describe('init scaffold security', () => {
 describe('accepted first-run transcript', () => {
 	it('contains every owned success checkpoint and the canonical warning once', () => {
 		const transcript = renderFirstRunTranscript();
-		expect(transcript).toContain('preflight OK');
 		expect(transcript).toContain('Production build verified');
 		expect(transcript).toContain('Verified. cd my-app && npm run dev');
 		expect(transcript.match(/SR-ONBOARD-001/g)).toHaveLength(1);

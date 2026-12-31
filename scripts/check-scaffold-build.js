@@ -11,7 +11,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const defaultFixture = join(root, 'test', 'fixture');
 const vite = join(root, 'node_modules', 'vite', 'bin', 'vite.js');
 
-function installedPreflight(fixture, log) {
+function installedAdapter(fixture) {
 	const require = createRequire(join(fixture, 'package.json'));
 	let directory = dirname(require.resolve('svelte-adapter-uws'));
 	while (true) {
@@ -20,10 +20,7 @@ function installedPreflight(fixture, log) {
 			const pkg = JSON.parse(readFileSync(manifest, 'utf8'));
 			if (pkg.name === 'svelte-adapter-uws') {
 				const app = dirname(dirname(directory));
-				log('Scaffold: ' + (fixture === defaultFixture ? matrixAdapter(root, app) : installedBuild(app)));
-				const bin = pkg.bin?.['svelte-adapter-uws-preflight'];
-				if (typeof bin !== 'string') throw new Error('The installed adapter has no native preflight command.');
-				return resolve(directory, bin);
+				return fixture === defaultFixture ? matrixAdapter(root, app) : installedBuild(app);
 			}
 		}
 		const parent = dirname(directory);
@@ -40,12 +37,12 @@ export function checkScaffoldBuild({ fixture = defaultFixture, run = spawnSync, 
 	const config = join(fixture, '.scaffold-build-' + process.pid + '.mjs');
 	const output = join(fixture, 'build');
 	const entry = join(output, 'index.js');
-	const preflight = installedPreflight(fixture, log);
-	const execute = (args, showOutput = false) => {
+	log('Scaffold: ' + installedAdapter(fixture));
+	const execute = (args) => {
 		const result = run(process.execPath, args, {
 			cwd: fixture, encoding: 'utf8', env: { ...process.env, NODE_ENV: 'production' }
 		});
-		if (showOutput || result.status !== 0) {
+		if (result.status !== 0) {
 			if (result.stdout) log(result.stdout.trimEnd());
 			if (result.stderr) log(result.stderr.trimEnd());
 		}
@@ -56,12 +53,6 @@ export function checkScaffoldBuild({ fixture = defaultFixture, run = spawnSync, 
 		runScaffoldVerification({
 			agent: 'npm', dest: fixture, onStep: log, onSuccess: log,
 			run(_file, args) {
-				if (args[0] === 'exec') {
-					// Use the project's installed bin directly, including its native
-					// load probe; no package-manager fallback can download another one.
-					execute([preflight], true);
-					return;
-				}
 				if (args.join(' ') !== 'run build') throw new Error('Unexpected scaffold verification command.');
 				if (dirname(output) !== fixture) throw new Error('refusing to clean an unexpected build path');
 				rmSync(output, { recursive: true, force: true });

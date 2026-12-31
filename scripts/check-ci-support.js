@@ -144,7 +144,6 @@ export function validateSupport(input) {
 	for (const name of ['verify', 'smoke', 'kit']) runtimeJob(workflow.jobs[name]);
 	runtimeJob(workflow.jobs.peers, peersExpression, peerSchedule);
 	requiredCommand(workflow.jobs.peers, 'node scripts/run-peer-compat.js --combination "${{ matrix.combination }}" --target "${{ matrix.target }}" --edge "${{ matrix.edge }}"');
-	requiredCommand(workflow.jobs.verify, 'npm exec -- svelte-adapter-uws-preflight');
 	requiredCommand(workflow.jobs.verify, 'npm run verify:pr');
 	requiredCommand(workflow.jobs.verify, 'npm run verify:browser');
 	requiredCommand(workflow.jobs.verify, 'npm run test:smooth-stack');

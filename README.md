@@ -153,7 +153,7 @@ Every connected visitor shares this public counter until the server restarts.
 
 **Reference** | [Server](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/server-api.md) | [Client](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/client-api.md) | [Vite](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/vite.md) | [Imports](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/package-exports.md) | [Errors](https://github.com/lanteanio/svelte-realtime/blob/dev/docs/errors.md)
 
-**Running it in production** | [Translation](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/translating.md) | [Privacy](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/privacy-integration.md) | [Operations](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/operations/v1/README.md) | [Capacity planning](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/capacity/v1/README.md)
+**Running it in production** | [Translation](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/translating.md) | [Privacy](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/privacy-integration.md) | [Operations](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/operations/v1/README.md)
 
 <a id="version-compatibility"></a>
 

@@ -13,7 +13,6 @@ const fixturePath = 'test/fixtures/svelte4';
 const exact = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const commands = [
 	'npm ci --install-links',
-	'npm exec -- svelte-adapter-uws-preflight',
 	'npm exec -- playwright install --with-deps chromium',
 	'npm run build', 'npm run check', 'npm run stores', 'npm run smoke'
 ];

@@ -1,8 +1,8 @@
 import { afterEach, expect, it } from 'vitest';
 import { spawnSync, PROCESS_TEST_TIMEOUT, removeFixture } from './process-fixtures.js';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { adapterNewerThan } from './helpers/adapter-features.js';
 import { checkScaffoldBuild } from '../scripts/check-scaffold-build.js';
 import { scaffoldPlatformError } from '../src/cli-utils.js';
 
@@ -69,34 +69,46 @@ it.each(['missing', 'empty'])('names the missing fixture install with a %s depen
 	expect(existsSync(join(fixture, 'build'))).toBe(false);
 });
 
-it.each([
-	['Node below the supported floor', { nodeVersion: '20.0.0' }, /node.*requires/i],
-	['older glibc', { platform: 'linux', arch: 'x64', libc: { name: 'glibc', version: '2.37' } }, /glibc.*2\.38/i],
-	['musl', { platform: 'linux', arch: 'x64', libc: { name: 'musl', version: null } }, /musl/i],
-	['unsupported architecture', { platform: 'linux', arch: 'ppc64', libc: { name: 'glibc', version: '2.38' } }, /ppc64/i]
-])('stops before building on %s using the installed adapter preflight', (_name, profile, expected) => {
+// Fails the way the real addon does on a system with an older glibc.
+const OLD_GLIBC = `const Module = require('node:module');
+const load = Module._load;
+Module._load = function (request, ...rest) {
+	if (request === 'uWebSockets.js') throw new Error("libc.so.6: version \`GLIBC_2.38' not found");
+	return load.call(this, request, ...rest);
+};
+`;
+
+// Adapters through 0.6.0-next.99 carry the addon in their own package.
+it.runIf(adapterNewerThan('0.6.0-next.99'))('stops at the build and says what to change when the native addon does not load', () => {
 	const fixture = mkdtempSync(join(import.meta.dirname, '.scaffold-prerequisite-'));
 	fixtures.push(fixture);
-	const dependency = join(fixture, 'node_modules', 'svelte-realtime');
-	mkdirSync(dependency, { recursive: true });
-	copyFileSync(join(import.meta.dirname, '..', 'package.json'), join(dependency, 'package.json'));
-	writeFileSync(join(fixture, 'package.json'), '{"private":true,"type":"module"}');
-	const logs = [], commands = [];
-	expect(() => checkScaffoldBuild({ fixture, log: line => logs.push(line), run(file, args, options) {
-		commands.push(args);
-		if (args[0].endsWith('preflight.js')) {
-			// Execute the installed policy and native import in a fresh process,
-			// supplying one unsupported host dimension at its public probe seam.
-			const code = `import { runPreflight } from ${JSON.stringify(pathToFileURL(args[0]).href)};
-const result = await runPreflight(${JSON.stringify(profile)});
-if (!result.ok) process.exitCode = 1;`;
-			return spawnSync(file, ['--input-type=module', '-e', code], options);
-		}
-		throw new Error('The build ran before prerequisites passed');
-	} })).toThrow(/Scaffold verification command failed/);
-	expect(commands).toHaveLength(1);
-	expect(logs.join('\n')).toMatch(expected);
-	expect(logs.join('\n')).toContain('preflight FAILED at prerequisite boundary');
-	expect(logs.join('\n')).not.toContain('Building the production app');
+	const files = {
+		'package.json': '{"private":true,"type":"module"}',
+		'src/app.html': '<!doctype html><html><head>%sveltekit.head%</head><body>%sveltekit.body%</body></html>',
+		'src/routes/+page.svelte': '<h1>svelte-realtime</h1>',
+		'old-glibc.cjs': OLD_GLIBC
+	};
+	for (const [file, text] of Object.entries(files)) {
+		mkdirSync(dirname(join(fixture, file)), { recursive: true });
+		writeFileSync(join(fixture, file), text);
+	}
+	const link = join(fixture, 'node_modules', 'svelte-realtime');
+	mkdirSync(dirname(link));
+	symlinkSync(join(import.meta.dirname, '..'), link, 'junction');
+	const logs = [];
+	try {
+		expect(() => checkScaffoldBuild({ fixture, log: line => logs.push(line), run(file, args, options) {
+			return spawnSync(file, ['--require', join(fixture, 'old-glibc.cjs'), ...args], {
+				...options, env: { ...options.env, VITEST: undefined }, timeout: 90_000
+			});
+		} })).toThrow(/Scaffold verification command failed/);
+	} finally {
+		unlinkSync(link);
+	}
+	const output = logs.join('\n');
+	expect(output).toContain('Building the production app');
+	expect(output).toContain('[ADAPTER-ERR-NATIVE-LOAD]');
+	expect(output).toContain('Use a system with glibc 2.38 or newer');
+	expect(output).not.toContain('Production build verified');
 	expect(existsSync(join(fixture, 'build'))).toBe(false);
 }, PROCESS_TEST_TIMEOUT);

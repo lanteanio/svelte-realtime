@@ -98,7 +98,7 @@ describe('pnpm scaffold installs', () => {
 		if (template !== 'demo') {
 			expect(calls.some((call) => call.name === 'pnpm' && call.args[0] === 'dlx' && call.args.includes('create'))).toBe(true);
 		}
-		expect(commands.map((c) => c.args)).toEqual([['install'], ['exec', 'svelte-adapter-uws-preflight'], ['run', 'build']]);
+		expect(commands.map((c) => c.args)).toEqual([['install'], ['run', 'build']]);
 		expect(commands[0].workspace).toContain('svelte-adapter-uws: true');
 		expect(commands[0].workspace).toContain('"svelte-adapter-uws>uWebSockets.js": "-"');
 		expect(workspace).toBe(commands[0].workspace);
@@ -266,7 +266,7 @@ describe('yarn installs the release archive with the node-modules linker', () =>
 		expect(adds.map((call) => call.args)).toContainEqual(['add', 'uWebSockets.js@' + SCAFFOLD_UWS_SPEC]);
 		expect(adds.flatMap((call) => call.args)).not.toContain(SCAFFOLD_UWS_SPEC);
 		expect(calls.slice(-2).map(({ name, args }) => [name, ...args])).toEqual([
-			['yarn', 'exec', 'svelte-adapter-uws-preflight'],
+			['yarn', 'add', '-D', 'ws'],
 			['yarn', 'run', 'build']
 		]);
 		expect(yarnrc).toBe(LINKER);

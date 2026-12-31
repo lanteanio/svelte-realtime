@@ -16,7 +16,6 @@ Run these commands from the repository root.
 ~~~sh
 cd test/fixtures/svelte4
 npm ci --install-links
-npm exec -- svelte-adapter-uws-preflight
 npm exec -- playwright install --with-deps chromium
 npm run build
 npm run check

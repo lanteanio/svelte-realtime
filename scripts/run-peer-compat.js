@@ -139,7 +139,6 @@ async function run() {
 		assert.deepEqual(installed, report.versions, 'Installed peer versions differ from the requested tuple');
 		report.sourceHash = await sourceDigest(resolve(root, 'src'));
 		assert.equal(await sourceDigest(resolve(fixture, 'node_modules/svelte-realtime/src')), report.sourceHash, 'Installed realtime sources differ from the checkout');
-		await command([process.execPath, resolve(fixture, 'node_modules/svelte-adapter-uws/scripts/preflight.js')], fixture, resolve(directory, 'native.log'));
 		if (row.svelte === 4) {
 			for (const step of ['build', 'check', 'stores', 'smoke']) await command([process.execPath, npm, 'run', step], fixture, resolve(directory, step + '.log'));
 		} else {

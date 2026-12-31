@@ -2,8 +2,8 @@
 import { win32, join } from 'node:path';
 import { lstatSync, readFileSync, rmSync } from 'node:fs';
 
-// Keep this dependency-free. The installed adapter probes the actual addon
-// after installation, but its platform requirements apply before sv or git runs.
+// Keep this dependency-free. The production build loads the actual addon, but
+// its platform requirements apply before sv or git runs.
 /**
  * @param {string} platform
  * @param {string} arch
@@ -163,17 +163,6 @@ export function renderScaffoldAuthWarningStatement() {
 }
 
 /**
- * Execute a binary provided by the freshly installed project.
- * @param {'npm' | 'pnpm' | 'yarn' | 'bun'} agent
- * @param {string} binary
- */
-export function packageExecArgs(agent, binary) {
-	if (agent === 'npm') return ['exec', '--', binary];
-	if (agent === 'bun') return ['x', binary];
-	return ['exec', binary];
-}
-
-/**
  * Command and arguments that run `sv create` using the detected package
  * manager. Bun-only environments have no npx; Yarn 1 has no yarn dlx.
  * @param {'npm' | 'pnpm' | 'yarn' | 'bun'} agent
@@ -189,8 +178,9 @@ export function svCreateCommand(agent, svSpec, name) {
 }
 
 /**
- * The one verification path shared by every template. Keeping the command
- * runner injected makes the real order executable under test without invoking
+ * The one verification path shared by every template. The build also loads
+ * the native addon and stops when that fails. Keeping the command runner
+ * injected makes the real order executable under test without invoking
  * package managers or the network.
  * @param {{
  *   agent: 'npm' | 'pnpm' | 'yarn' | 'bun',
@@ -207,8 +197,6 @@ export function runScaffoldVerification({
 	onStep = () => {},
 	onSuccess = () => {}
 }) {
-	onStep('Checking Node, OS, architecture, libc, and uWebSockets.js');
-	run(agent, packageExecArgs(agent, 'svelte-adapter-uws-preflight'), dest);
 	onStep('Building the production app');
 	run(agent, ['run', 'build'], dest);
 	onSuccess('Production build verified');
@@ -324,8 +312,6 @@ export function windowsCommand(name, args, env, isFile) {
  */
 export function renderFirstRunTranscript({ name = 'my-app', agent = 'npm' } = {}) {
 	return [
-		'Checking Node, OS, architecture, libc, and uWebSockets.js',
-		'preflight OK - Node, platform/libc, and the pinned native addon are ready.',
 		'Building the production app',
 		'Production build verified',
 		`Verified. cd ${name} && ${agent} run dev`,

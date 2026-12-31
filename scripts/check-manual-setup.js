@@ -150,9 +150,6 @@ try {
 		if (process.platform === 'win32') writeFileSync(join(app, 'node_modules/.bin/vite.cmd'), `@"${process.execPath}" "${viteEntry}" %*\r\n`);
 		else symlinkSync(viteEntry, join(app, 'node_modules/.bin/vite'));
 	}
-	const adapter = JSON.parse(readFileSync(join(app, 'node_modules/svelte-adapter-uws/package.json'), 'utf8'));
-	const preflight = run([join(app, 'node_modules/svelte-adapter-uws', adapter.bin['svelte-adapter-uws-preflight'])]);
-	assert.match(preflight, /preflight OK/);
 	browser = await chromium.launch({ headless: true });
 	const devPort = await port();
 	console.log('manual setup: checking dev server');
@@ -165,7 +162,7 @@ try {
 	await twoTabs(await start(['build/index.js'], productionPort));
 	await stop();
 	await twoTabs(await start(['build/index.js'], productionPort));
-	console.log(`manual setup: setup guide files, native preflight, two tabs, reload, production build and restart pass for SvelteKit ${dependencies['@sveltejs/kit']} on Node ${process.versions.node} (${freshInstall ? 'fresh install/cache' : 'packed local packages'})`);
+	console.log(`manual setup: setup guide files, two tabs, reload, production build and restart pass for SvelteKit ${dependencies['@sveltejs/kit']} on Node ${process.versions.node} (${freshInstall ? 'fresh install/cache' : 'packed local packages'})`);
 } catch (error) {
 	console.error(error.stack || error);
 	if (output) console.error(output);

@@ -39,7 +39,6 @@ If your environment blocks GitHub archives, use the [ws adapter](#adapter-startu
 ```bash
 npm install -D ws
 npm ls --all
-npm exec -- svelte-adapter-uws-preflight
 ```
 
 **pnpm 11 and 12** can report `ERR_PNPM_EXOTIC_SUBDEP` if the adapter uses an upstream Git or archive URL. Keep the default `blockExoticSubdeps` policy. Remove only the adapter's optional transitive copy in the root `pnpm-workspace.yaml`.
@@ -49,7 +48,7 @@ overrides:
   "svelte-adapter-uws>uWebSockets.js": "-"
 ```
 
-In the `package.json` of the app, not the one of the workspace root, add `uWebSockets.js` as a direct production dependency. `pnpm deploy` copies only what the app itself declares. Use the upstream archive URL for the version your adapter requires. Then run `pnpm install` and `pnpm exec svelte-adapter-uws-preflight`.
+In the `package.json` of the app, not the one of the workspace root, add `uWebSockets.js` as a direct production dependency. `pnpm deploy` copies only what the app itself declares. Use the upstream archive URL for the version your adapter requires. Then run `pnpm install`.
 
 You need both changes. A direct dependency alone leaves the blocked transitive URL in the graph. Setting `blockExoticSubdeps: false` allows transitive URLs across the entire workspace.
 
