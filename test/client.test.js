@@ -5002,9 +5002,9 @@ describe('__rpc() issues', () => {
 	});
 });
 
-// - Bug #4: Dynamic stream subscribe wrapper stability ---------------
+// - Dynamic stream subscribe wrapper stability -----------------------
 
-describe('__stream() dynamic subscribe wrapper (Bug #4 fix)', () => {
+describe('__stream() dynamic subscribe wrapper', () => {
 	it('does not nest wrappers on repeated cache hits', () => {
 		const factory = __stream('bug4/test', { merge: 'crud', key: 'id' }, true);
 
@@ -5024,7 +5024,7 @@ describe('__stream() dynamic subscribe wrapper (Bug #4 fix)', () => {
 	});
 });
 
-// - Bug #5: batch() cleanup on throw --------------------------------
+// - batch() cleanup on throw ----------------------------------------
 
 describe('batch() devtools instrumentation', () => {
 	// The batch branch returns before the normal `_devtoolsStart`, so it must
@@ -5069,7 +5069,7 @@ describe('batch() devtools instrumentation', () => {
 	});
 });
 
-describe('batch() cleanup on throw (Bug #5 fix)', () => {
+describe('batch() cleanup on throw', () => {
 	it('cleans up if fn() throws synchronously', async () => {
 		expect(() => {
 			batch(() => { throw new Error('sync boom'); });

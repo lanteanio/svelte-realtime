@@ -1873,10 +1873,7 @@ describe('live.upload()', () => {
 		handleRpc(ws, buildUploadChunkFrame({
 			streamId: 200, seq: 2, payload: new Uint8Array(10)
 		}), platform);
-		// queue.length is now 2 (chunk 0 was consumed at start? actually no - handler
-		// awaits abort instead of reading. So queue holds chunks from seq 1 and 2, both
-		// queued because handler never called .next()).
-		// Actually first chunk 0 payload was push()ed; seq 1 queued; queueLength now 2.
+		// The handler waits for the abort and never reads, so the chunks stay queued.
 		handleRpc(ws, buildUploadChunkFrame({
 			streamId: 200, seq: 3, payload: new Uint8Array(10)
 		}), platform);
@@ -4151,7 +4148,7 @@ describe('0.5.7 single-wrap invariant (every publish relays exactly once)', () =
 	});
 
 	it('late reactive registration during an in-flight RPC does NOT cause a double-relay window', async () => {
-		// The 0.5.6 audit identified a narrow race: if _activateDerived
+		// There was a narrow race: if _activateDerived
 		// gated out (empty registry, no lazy queue) and the wrap was
 		// installed LATER by `_maybeLateActivate` (triggered by a runtime
 		// `__registerEffect` from inside an RPC handler), the in-flight

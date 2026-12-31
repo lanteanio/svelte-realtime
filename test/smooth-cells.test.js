@@ -13,8 +13,7 @@ import { live, handleRpc, __register, _setSmoothRuntime, _resetSmooth } from '..
 import { enforceClusterPublishPolicy } from './helpers/cluster-publish-policy.js';
 // Namespace import: the cell-codec exports are new in the adapter, so a stale
 // installed adapter (predating the cell codec) must not fail this module's load -
-// a namespace access yields undefined and the suite skips (the publish-order
-// dependency: adapter ships the cell codec first, then this feature works).
+// a namespace access yields undefined and the suite skips.
 import * as smoothPlugin from 'svelte-adapter-uws/plugins/smooth';
 const { createSmoothAuthority, createSmoothWireCodec, SMOOTH_TOPIC_PREFIX } = smoothPlugin;
 const createCellWireCodec = smoothPlugin.createCellWireCodec;

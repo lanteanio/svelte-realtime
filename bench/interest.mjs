@@ -8,7 +8,7 @@
 //      subscriber is delivered, and what does that pass cost, as the entity count
 //      climbs from one arena to a whole lobby.
 //
-//   2. The performance merge blocker: turning interest OFF must cost nothing. The
+//   2. Turning interest OFF must cost nothing. The
 //      publish loop gains exactly one `rec.interest && updates.length > 0` gate
 //      (false) and one `if (relevancy)` gate (false) per tick, plus one extra
 //      falsy check per update. This measures that the interest-off publish loop is

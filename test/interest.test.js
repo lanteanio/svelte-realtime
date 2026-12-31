@@ -90,7 +90,7 @@ describe('interest relevancy', () => {
 	});
 
 	it('delivers an idle entity a subscriber moves into range of (first-sight catch-up, no update of its own)', () => {
-		// The critical case a green suite missed: X is stationary far away; A walks
+		// The critical case: X is stationary far away; A walks
 		// toward it. X never changes its state object, so it produces no "update" -
 		// yet the moment X enters A's radius it must be marked for delivery, so A is
 		// caught up to X's current position instead of rendering it at a stale spot.
