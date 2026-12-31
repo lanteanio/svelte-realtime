@@ -13,11 +13,8 @@ export const biSecondScheduled = live.cron('*/2 * * * * *', 'compat:audit-clock'
 	cronSlots.sec[slot] = (cronSlots.sec[slot] || 0) + 1;
 });
 export const minuteScheduled = live.cron('* * * * *', 'compat:minute-clock', () => {
-	const now = Date.now(), slot = Math.floor(now / 60000), runs = cronSlots.min;
-	// A server that starts in the last second of a minute can run the job for that
-	// minute in its last millisecond. The clock already reads the next one here.
-	if (now % 60000 < 50 && runs[slot] === 1 && !runs[slot - 1]) runs[slot - 1] = 1;
-	else runs[slot] = (runs[slot] || 0) + 1;
+	const slot = String(Math.floor(Date.now() / 60000));
+	cronSlots.min[slot] = (cronSlots.min[slot] || 0) + 1;
 });
 export const cronTicks = live(() => scheduledTicks);
 export const onReloadEffect = live.effect(['compat:reload-effect'], () => {

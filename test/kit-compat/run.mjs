@@ -365,6 +365,13 @@ async function runFixture() {
 	} else {
 		launch = [[vite, '--force', '--host', '127.0.0.1', '--port', String(port), '--strictPort']];
 	}
+	// A server that registers its jobs in the last second of a minute can run them
+	// for that minute in its last millisecond and for the next one right after. The
+	// app counts by its own clock, where both can fall into the same minute.
+	if (kit === '3' && hmr) {
+		const left = 60000 - Date.now() % 60000;
+		if (left < 10000) await pause(left);
+	}
 	child = start(...launch);
 	await check('server startup', async () => {
 		await waitForFixture({ child, origin, token: readinessToken });
