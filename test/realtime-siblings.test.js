@@ -34,6 +34,8 @@ it('preserves the first local build across sequential --only installs at the loc
 		env.GIT_CONFIG_GLOBAL = join(root, 'empty.gitconfig');
 		writeFileSync(env.GIT_CONFIG_GLOBAL, '');
 		env.npm_config_offline = 'true';
+		// npm run --silent hands its log level down, and npm ls then says nothing about the mismatch.
+		env.npm_config_loglevel = 'error';
 		const run = (cwd, file, ...args) => execFileSync(file, args, {
 			cwd, env, encoding: 'utf8', stdio: 'pipe', timeout: PROCESS_TEST_TIMEOUT
 		}).trim();
