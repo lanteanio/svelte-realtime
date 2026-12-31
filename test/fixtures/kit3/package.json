@@ -12,7 +12,7 @@
     "svelte-adapter-uws": "0.6.0",
     "svelte-realtime": "file:../../..",
     "uWebSockets.js": "https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.72.0.tar.gz",
-    "ws": "8.23.0"
+    "ws": "8.23.4"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "7.0.0",
