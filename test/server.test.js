@@ -5654,9 +5654,9 @@ describe('live.room()', () => {
 	});
 
 	it('stream RPC routes through platform.subscribe so the adapter sees the subscription', async () => {
-		// Regression for the codex H1 audit finding: the stream RPC path
-		// must call `platform.subscribe(ws, topic)` (atomic gate + ws.subscribe
-		// + cap + adapter-side state update) rather than raw `ws.subscribe`.
+		// The stream RPC path must call `platform.subscribe(ws, topic)` (atomic
+		// gate + ws.subscribe + cap + adapter-side state update) rather than raw
+		// `ws.subscribe`.
 		// Without this, the adapter's `MAX_SUBSCRIPTIONS_PER_CONNECTION`
 		// cap is bypassed and stream-RPC subscriptions are invisible to
 		// the close-hook's `ctx.subscriptions` set and to `totalSubscriptions`.
@@ -9962,10 +9962,10 @@ describe('live.idempotent()', () => {
 		expect(platform.sent[0].data.data).toBe('from-custom-store');
 	});
 
-	// Pre-fix bug: live.idempotent() used the raw client envelope key
-	// as the cache slot. Two different RPCs with the same client-supplied
-	// idempotencyKey shared a slot - a public RPC returned a private
-	// RPC's cached result. Codex's round-5 PoC confirmed this end-to-end.
+	// live.idempotent() keys its cache slot by the registered RPC path plus
+	// the client-supplied idempotencyKey, so two different RPCs called with the
+	// same key never share a slot: a public RPC cannot return a private RPC's
+	// cached result.
 	it('cross-RPC isolation: same userKey on two paths returns DIFFERENT cached results', async () => {
 		const acquireCalls = [];
 		const cachePerKey = new Map();

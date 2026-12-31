@@ -29,7 +29,7 @@ import type { Readable } from 'svelte/store';
  * **Why this lives in `/test-client` and not the main client surface:**
  * a public client-side API for "pin my schema version" would let
  * production code chain through migrations on every fetch, which is
- * wasteful and confusing. Schema migration is fundamentally about
+ * wasteful and confusing. Schema migration is about
  * long-disconnected clients catching up, not opt-in version pinning.
  * The `/test-client` import path makes the test/demo intent loud.
  *

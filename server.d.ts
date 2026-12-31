@@ -2433,7 +2433,7 @@ export function setCronPlatform(platform: Platform): void;
  * a wrap method works.
  *
  * Setting `leader` without `bus` emits a single dev warning at
- * `configureCron` time pointing at this footgun: cluster intent
+ * `configureCron` time pointing at this trap: cluster intent
  * declared, cluster fan-out missing.
  *
  * @example
