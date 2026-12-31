@@ -10,7 +10,7 @@ For `interest: { cells: true }`, adapters with grouped cell frames can share
 up to 256 ordered changes per cell in one publish. A single change keeps its
 own frame. Adapters with numeric entity keys use a room-wide assignment sent
 on sync and when an entity enters a subscribed cell. Application keys stay
-strings. A missing assignment prompts a resync. Deploy the same prerelease
+strings. A missing assignment prompts a resync. Deploy the same version
 on clients and every server in the cluster.
 
 For application-specific binary state, pass a synchronous `encodeBinary(packed)`
