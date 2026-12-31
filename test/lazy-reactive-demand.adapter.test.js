@@ -19,6 +19,7 @@ import { _carriesLock } from '../src/server/lock-signal.js';
 import { _enterInFlight, _exitInFlight, inFlightCount } from '../src/server/lifecycle.js';
 import { _getCtxHelpers } from '../src/server/ctx.js';
 import { _lazyWatchers, aggregateRegistry } from '../src/server/state.js';
+import { holdCronClock } from './helpers/cron-clock.js';
 
 const serverUrl = pathToFileURL(path.resolve('src/server.js')).href;
 let server, webhookServer, restoreSink, tempDir;
@@ -366,6 +367,7 @@ it('caps buffered events at 10,000, drops later events and reports overflow once
 });
 
 it('does not buffer or load non-reactive lazy queues (cron or room-actions only)', async () => {
+	holdCronClock();
 	server = await createTestServer({ handler: realtime() });
 	const id = ++serial;
 	let cronLoaded = 0;

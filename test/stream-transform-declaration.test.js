@@ -27,6 +27,7 @@ import { mockPlatform } from './helpers/mock-platform.js';
 import { _getCtxHelpers } from '../src/server/ctx.js';
 import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
 import { createTestEnv } from '../src/testing.js';
+import { holdCronClock } from './helpers/cron-clock.js';
 
 let env;
 
@@ -336,6 +337,7 @@ describe('declared stream transforms', () => {
 	});
 
 	it('projects and redacts cron, derived and aggregate output exactly once', async () => {
+		holdCronClock();
 		const platform = mockPlatform();
 		const transform = vi.fn(value => ({ id: value.n, extra: value.secret }));
 		const outputs = ['cron/out', 'derived/out', 'rollup', 'window:total'];

@@ -72,6 +72,7 @@ import { monotonicNow } from '../src/shared/runtime.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { toArrayBuffer } from './helpers/encode.js';
+import { holdCronClock } from './helpers/cron-clock.js';
 
 const flush = () => new Promise((r) => setTimeout(r, 15));
 
@@ -666,6 +667,7 @@ describe('reactive families, flags, cron, webhooks, Vite codegen, and alarms on 
 	});
 
 	it('routes live.effect, live.cron, live.webhook, and live.webhooks.outbound with scope: shared', async () => {
+		holdCronClock();
 		_setTenantResolver((u) => u?.org ?? null);
 		const platform = mockPlatform();
 		_activateDerived(platform);

@@ -4,6 +4,7 @@ import { connect } from 'svelte-adapter-uws/client';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
 import { live, LiveError, publish, realtime, __register, __registerCron, __registerDerived, _activateDerived, _prepareHmr, _resetLifecycle, _tickCron, setOperationalEventSink } from '../src/server.js';
 import { __rpc, __stream, configure, simulateOffline, resumeOnline } from '../src/client.js';
+import { holdCronClock } from './helpers/cron-clock.js';
 
 let server, conn, stream;
 const stops = [];
@@ -168,9 +169,9 @@ it.each([['with a policy', { transform: drop }, rows(1)], ['without one', {}, [{
 	const watch = __stream('pages/watch-' + topic, { merge: 'crud' });
 	stops.push(() => watch.detach());
 	await watch.attach();
-	const at = new Date();
+	holdCronClock();
 	__registerCron('pages/cron-' + topic, live.cron('* * * * *', topic, () => page(2)));
-	await _tickCron(at);
+	await _tickCron();
 	await poll(() => frames.length).toBe(1);
 	const next = expected.map(row => ({ ...row, id: 2 }));
 	expect(frames[0]).toMatchObject({ event: 'refreshed', data: { data: next, hasMore: true, cursor: 2 } });
