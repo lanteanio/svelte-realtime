@@ -57,25 +57,25 @@ A production build gives each page the parts of the stream client it uses. Nothi
 
 What Realtime and the adapter add to a page of a SvelteKit 3 app, minified and compressed with Brotli. The adapter is the one released with this version. In an app with one kind of page:
 
-| Page | `0.5.12` | `0.6.0-next.93` | Now, at the start | Now, all files |
+| Page | `0.5.17` | `0.6.0` | Now, at the start | Now, all files |
 |---|---|---|---|---|
-| Calls a function | 5.9 KB | 18.6 KB | 11.9 KB | 11.9 KB |
-| Shows rows | 10.6 KB | 32.0 KB | 30.3 KB | 30.3 KB |
-| Shows rows and changes them with `mutate()` | 10.6 KB | 32.0 KB | 36.4 KB | 36.4 KB |
-| Imports such a list after the start | - | - | 1.4 KB | 36.8 KB |
+| Calls a function | 5.8 KB | 12.1 KB | 10.9 KB | 10.9 KB |
+| Shows rows | 10.2 KB | 30.1 KB | 25.8 KB | 25.8 KB |
+| Shows rows and changes them with `mutate()` | 10.2 KB | 36.1 KB | 28.4 KB | 28.4 KB |
+| Imports such a list after the start | - | 1.3 KB | 1.2 KB | 28.8 KB |
 
-A bundler shares code between pages by whole files, so a page starts with more when other pages of the app use other parts. The seven kinds here are calls, calls next to a stream, rows, rows with page data, rows with `mutate()`, a room and a smooth view. The app for `0.5.12` has the first five:
+A bundler shares code between pages by whole files, so a page starts with more when other pages of the app use other parts. The seven kinds here are calls, calls next to a stream, rows, rows with page data, rows with `mutate()`, a room and a smooth view. The app for `0.5.17` has the first five:
 
-| Page, in an app with seven kinds of pages | `0.5.12` | `0.6.0-next.93` | Now, at the start |
+| Page, in an app with seven kinds of pages | `0.5.17` | `0.6.0` | Now, at the start |
 |---|---|---|---|
-| Calls a function | 12.5 KB | 35.4 KB | 18.3 KB |
-| Shows rows | 12.7 KB | 35.6 KB | 37.9 KB |
-| Shows rows and changes them with `mutate()` | 12.7 KB | 35.6 KB | 44.9 KB |
-| Shows a `live.smooth()` view | - | 46.6 KB | 48.8 KB |
+| Calls a function | 12.3 KB | 19.0 KB | 18.4 KB |
+| Shows rows | 12.5 KB | 38.6 KB | 32.8 KB |
+| Shows rows and changes them with `mutate()` | 12.5 KB | 45.5 KB | 36.1 KB |
+| Shows a `live.smooth()` view | - | 50.2 KB | 49.5 KB |
 
 ### Load a list after the start
 
-To show the page before the client is there, put the list into a component of its own and import that in `onMount()`: `({ default: List } = await import('./List.svelte'))`, with `let List = $state.raw()`. In an app with only that page it then starts with 1.4 KB, but the rows arrive one download later and are not in the HTML from the server. If the import fails, for example without a network, it rejects: catch that, show a button, and import again when it is pressed, which loads the list in Chromium.
+To show the page before the client is there, put the list into a component of its own and import that in `onMount()`: `({ default: List } = await import('./List.svelte'))`, with `let List = $state.raw()`. In an app with only that page it then starts with 1.2 KB, but the rows arrive one download later and are not in the HTML from the server. If the import fails, for example without a network, it rejects: catch that, show a button, and import again when it is pressed, which loads the list in Chromium.
 
 ## Which exports count
 

@@ -10,7 +10,7 @@ import { brotliCompressSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, relative, sep } from 'node:path';
 
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { _generateClientStubs } from '../src/vite/codegen-client.js';
 import { _writeOfflineFlag } from '../src/vite/offline-flag.js';
@@ -150,23 +150,24 @@ export const board = live.room({ topic: (ctx, id) => 'board:' + id, init: () => 
 	});
 
 	describe('a page pays for what it uses', () => {
-		const LIVE = `// realtime-allow-public
+		const ORDERS = `// realtime-allow-public
 import { live } from 'svelte-realtime/server';
 export const create = live.public(() => 1);
-export const orders = live.stream('orders', () => []);
+export const orders = live.stream('orders', () => []);`;
+		const LIVE = ORDERS + `
 export const total = live.stream('total', () => 0, { merge: 'set' });
 export const history = live.stream('history', () => [], { replay: true });
 export const people = live.room({ topic: (ctx, id) => 'people:' + id, init: () => [], presence: () => ({}), cursors: true });
 export const view = live.smooth({ topic: 'view', apply, initial: { x: 0 } });`;
 		/** One page of a build: the generated module, the part helper and the page's own code. */
-		async function page(code) {
+		async function page(code, live = LIVE, withAdapter = false) {
 			const folder = mkdtempSync(join(tmpdir(), 'realtime-page-size-'));
 			try {
-				writeFileSync(join(folder, 'orders.js'), LIVE);
+				writeFileSync(join(folder, 'orders.js'), live);
 				const client = join(root, 'src/client.js').split(sep).join('/');
 				const stubs = _generateClientStubs(join(folder, 'orders.js'), 'orders', 'src/live', undefined, undefined, true);
 				const { plugin } = _streamPartsHelper();
-				return await measure(code, true, true, false, [
+				return await measure(code, true, true, withAdapter, [
 					{ name: 'pages', resolveId: (id) => id === '$live/orders' ? '\0live:orders' : id === 'svelte-realtime/client' ? client : null, load: (id) => id === '\0live:orders' ? { code: stubs, moduleSideEffects: false } : null },
 					plugin
 				]);
@@ -175,13 +176,16 @@ export const view = live.smooth({ topic: 'view', apply, initial: { x: 0 } });`;
 			}
 		}
 		const parts = (/** @type {{ modules: string[] }} */ { modules }) => modules.filter((id) => /client\/stream-(?!page-parts|order|arrivals)/.test(id)).map((id) => id.slice('src/client/stream-'.length, -3));
+		const CALL = "import { create } from '$live/orders'; create();";
+		const ROWS = "import { orders } from '$live/orders'; orders.subscribe(show);";
+		const EDITS = "import { create, orders } from '$live/orders'; orders.mutate(() => create(), change);";
 		// Bytes after Brotli, up to two percent above what each page needs today.
 		it.each([
-			['only calls a function', "import { create } from '$live/orders'; create();", 4_950, []],
-			['shows rows', "import { orders } from '$live/orders'; orders.subscribe(show);", 15_740, ['merge-crud']],
+			['only calls a function', CALL, 4_950, []],
+			['shows rows', ROWS, 15_740, ['merge-crud']],
 			['shows one value', "import { total } from '$live/orders'; total.subscribe(show);", 14_970, ['merge-set']],
 			['shows numbered rows', "import { history } from '$live/orders'; history.subscribe(show);", 18_190, ['merge-crud', 'replay']],
-			['edits rows', "import { create, orders } from '$live/orders'; orders.mutate(() => create(), change);", 20_130, ['edits', 'merge-crud']],
+			['edits rows', EDITS, 20_130, ['edits', 'merge-crud']],
 			['uses everything', "import { configure, onSignal } from 'svelte-realtime/client'; import { create, history, orders, people, total } from '$live/orders'; configure({}); onSignal('a', show); for (const s of [history, orders, total, people.data(1), people.presence(1), people.cursors(1)]) { s.mutate(create, change); s.loadMore(); s.undo(); s.when(true); }", 26_180, ['edits', 'merge-crud', 'merge-cursor', 'merge-presence', 'merge-set', 'paging', 'replay', 'undo', 'when']],
 			['shows a smooth view', "import { view } from '$live/orders'; view.smooth({}).current;", 9_410, []]
 		])('that %s', async (_what, code, limit, wanted) => {
@@ -191,6 +195,21 @@ export const view = live.smooth({ topic: 'view', apply, initial: { x: 0 } });`;
 			expect(result.brotli).toBeLessThanOrEqual(limit);
 			// A limit far above the page would no longer notice growth.
 			expect(result.brotli).toBeGreaterThan(limit * 0.95);
+		});
+
+		// The same with the client of the adapter, everything but Svelte that such a
+		// page loads. It may grow by three percent. An adapter with
+		// getSendConnection() brings less, so each has a size of its own.
+		const core = readFileSync(fileURLToPath(import.meta.resolve('svelte-adapter-uws/client/core')), 'utf8');
+		it.each([
+			['only calls a function', CALL, { whole: 11_314, inParts: 10_795 }],
+			['shows rows', ROWS, { whole: 26_150, inParts: 22_447 }],
+			['edits rows', EDITS, { whole: 30_316, inParts: 26_600 }]
+		])('that %s, together with the adapter', async (_what, code, sizes) => {
+			const size = sizes[core.includes('getSendConnection') ? 'inParts' : 'whole'];
+			const { brotli } = await page(code, ORDERS, true);
+			expect(brotli).toBeLessThanOrEqual(Math.floor(size * 1.03));
+			expect(brotli).toBeGreaterThan(size * 0.97);
 		});
 	});
 
