@@ -24,11 +24,11 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `checkSimGoldens` is not `ok` if a seed that is missing from the baseline fails, if the replay of a seed gave another outcome, or if the baseline is empty. A swarm that ran no seed is not `ok` either.
 - `runLiveSim` reports `live.stream-unobserved` for a topic with an expected state that nobody subscribed to. It compares the expected state with everything a subscriber shows, so name the rows of the loader too. `api.expect` throws after the run has ended.
 - Pages load less of the client. In an app with one kind of page, one that shows rows
-  and changes them with `mutate()` goes from 36.1 to 28.4 KB, one that only shows
-  rows from 30.1 to 25.8 KB, and one that only calls functions from 12.1 to 10.9 KB.
-  `optimistic()`, `rune()` and the updates of `.current` come with the pages that name
-  them, see [what a page loads](docs/vite.md#what-a-page-loads). About 2 KB of it
-  need the adapter that comes after 0.6.0.
+  and changes them with `mutate()` goes from 36.1 to 26.5 KB, one that only shows
+  rows from 30.1 to 23.8 KB, and one that only calls functions from 12.1 to 10.8 KB.
+  `optimistic()`, `rune()`, the updates of `.current` and `with()` of a function come
+  with the pages that name them, see [what a page loads](docs/vite.md#what-a-page-loads).
+  Up to 3.7 KB of it need the adapter that comes after 0.6.0.
 - The console warning about a proxy that drops the cookies of the WebSocket upgrade is shorter.
 - A page that shows rows no longer loads the code of a `live.smooth` view (7 KB) or a `live.multiplayer` room (9 KB) that the same live file declares.
 
