@@ -1574,9 +1574,14 @@ function _trackStreamSub(ws, topic, fn, ctx, route) {
 	if (!topicMap) { topicMap = new Map(); _wsStreamOwners.set(ws, topicMap); }
 	let owners = topicMap.get(topic);
 	const isFirstSubForTopic = !owners;
-	if (!owners) { owners = []; topicMap.set(topic, owners); }
-	let owner = owners.find(o => o.fn === fn);
-	if (owner) { owner.count++; } else { owner = { fn, count: 1, tenantId: ctx.tenantId, user: ctx.user }; owners.push(owner); }
+	let owner = owners?.find(o => o.fn === fn);
+	if (owner) owner.count++;
+	else {
+		owner = { fn, count: 1, tenantId: ctx.tenantId, user: ctx.user };
+		// A push() into an empty array would make room for 17.
+		if (owners) owners.push(owner);
+		else topicMap.set(topic, owners = [owner]);
+	}
 	if (isFirstSubForTopic) {
 		// An explicit unsubscribe records the topic so close() does not drain
 		// its hooks a second time. A fresh subscribe makes the topic live again

@@ -150,7 +150,8 @@ export function _refreshAggregateTopology() {
  * @param {any} platform @param {boolean} [startup] */
 export function _captureAggregateCoordinator(platform, startup = false) {
 	if (!platform || !startup && (clusterCoordinator || inspectedPlatforms.has(platform))) return;
-	inspectedPlatforms.add(platform);
+	// The publish wrap asks once for each platform and keeps its own record.
+	if (startup) inspectedPlatforms.add(platform);
 	const names = coordinatorNames(platform);
 	const installed = names.length > 0;
 	if (startup) coordinatorSignals.clear();

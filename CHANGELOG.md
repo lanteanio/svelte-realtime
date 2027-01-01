@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Published artifact identities are recorded in the [release manifest](docs/release-manifest.md).
 
+## [Unreleased]
+
+### Changed
+
+- A page that follows a stream takes 1.9 kB less memory on the server, and 0.4 kB less for each room it joins.
+
 ## [0.6.0] - 2026-12-31
 
 <!-- consumer-release-summary:start -->

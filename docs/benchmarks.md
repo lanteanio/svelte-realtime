@@ -24,6 +24,16 @@ The merge examples use `Map<key, index>` lookups and array copies. CRUD and pres
 
 Before timing starts, the benchmark checks each rejection fixture against the real dispatcher. An invalid RPC outcome fails the run and never counts toward successful throughput.
 
+## Memory of a connected page
+
+On a real test server, 750 pages connect, follow a shared list and join a room of 50. The result is what each of these steps adds to the heap of the server for one page, including the part of the adapter. Name other checkouts or installed copies of the package to compare them with this one.
+
+```bash
+node bench/connection-memory.mjs ../svelte-realtime-0.6.0
+```
+
+Runs differ by less than one percent. The buffers of uWebSockets.js and of the operating system are not in it. It ends with an error if this checkout needs more than 3 percent above the first folder.
+
 ## Updates to a 1,000-row list
 
 Run the production client against a local WebSocket server. For an A/B comparison, put the other checkout's `src/` under a directory that resolves the same installed adapter and pass that directory to `--baseline`.

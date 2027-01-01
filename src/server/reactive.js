@@ -903,9 +903,10 @@ export function _armWireSubscribeStatus(platform, ws, failClosed = false, early 
 	const owner = _wireSubscribeOwner(platform);
 	const memoKey = owner || platform;
 	if (memoKey !== platform && _wireArmedVia.has(memoKey)) {
-		_wireArmedVia.add(platform);
-		if (early) _wireEarlyArmedVia.add(memoKey);
+		// The record of the socket answers first, so one record is enough.
 		if (socket !== null) _wireArmedSockets.add(socket);
+		else _wireArmedVia.add(platform);
+		if (early) _wireEarlyArmedVia.add(memoKey);
 		return 1;
 	}
 	// Nothing here may throw out of a hook or frame handler: a getter or Proxy

@@ -299,6 +299,9 @@ describe('platform capability activation contracts', () => {
 			expect(caps.requestTopic).toBe(false);
 		}
 
+		// Every connection has a view of its own, and they share one table.
+		expect(getPlatformCapabilities(Object.create(base))).toBe(getPlatformCapabilities(connView));
+
 		// Own-property shadowing on a derived view cannot re-enable a connection-scoped or omitted capability,
 		// while explicitly narrowing an inherited worker capability is respected.
 		const shadowed = Object.create(base);
@@ -310,6 +313,7 @@ describe('platform capability activation contracts', () => {
 		expect(hasPlatformCapability(shadowed, 'publish')).toBe(false);
 		expect(getPlatformCapabilities(shadowed).publishWire).toBe(false);
 		expect(getPlatformCapabilities(shadowed).publish).toBe(false);
+		expect(getPlatformCapabilities(connView).publish).toBe(true);
 
 		// Partial plain-object wrappers linked to an activated platform never claim methods they omit
 		// and never re-enable excluded methods they copy.

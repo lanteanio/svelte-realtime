@@ -302,10 +302,11 @@ export const _roomRegister = function room(config) {
 		if (!ctx.ws) return;
 		let members = socketMembers.get(ctx.ws);
 		if (!members) { members = new Map(); socketMembers.set(ctx.ws, members); }
-		let slots = members.get(topic);
-		if (!slots) { slots = new Set(); members.set(topic, slots); }
-		const slot = { ref: null };
-		slots.add(slot);
+		// Nearly always one, and a Set for it would take 150 bytes.
+		const slots = members.get(topic), slot = { ref: null };
+		if (!slots) members.set(topic, slot);
+		else if (slots instanceof Set) slots.add(slot);
+		else members.set(topic, new Set([slots, slot]));
 		subscriptionMembers.set(ctx, slot);
 	};
 	const rememberMember = (ctx, member) => {
@@ -743,9 +744,11 @@ export const _roomRegister = function room(config) {
 				const slots = members?.get(topic);
 				// Rollback carries the subscribe ctx, so it must release that
 				// attempt rather than an earlier successful sub on this socket.
-				const slot = subscriptionMembers.get(ctx) || slots?.values().next().value;
-				const acquired = slots?.delete(slot) ? slot.ref : null;
-				if (slots?.size === 0) members.delete(topic);
+				const several = slots instanceof Set;
+				const slot = subscriptionMembers.get(ctx) || (several ? slots.values().next().value : slots);
+				const held = several ? slots.delete(slot) : !!slots && slots === slot;
+				const acquired = held ? slot.ref : null;
+				if (held && (!several || slots.size === 0)) members.delete(topic);
 				if (members?.size === 0) socketMembers.delete(ctx.ws);
 				if (ref !== acquired) return;
 			}
