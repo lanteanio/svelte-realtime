@@ -22,7 +22,6 @@
  * @module svelte-realtime/shared/assert
  */
 
-import { formatDiagnostic } from './diagnostic-format.js';
 
 const _IS_TEST_MODE = !!(typeof process !== 'undefined' && process && process.env && (process.env.VITEST || process.env.NODE_ENV === 'test'));
 
@@ -31,6 +30,27 @@ const counters = new Map();
 
 /** @type {((category: string, severity: 'soft' | 'fatal') => void) | null} */
 let onViolation = null;
+
+/**
+ * Count a violation, tell the metrics hook and write the diagnostic line. The
+ * line is the one of `formatDiagnostic`, written here in short form because
+ * every page with optimistic edits carries it.
+ * @param {string} category
+ * @param {Record<string, unknown> | undefined} context
+ * @param {boolean} [isFatal]
+ * @returns {string} the category and its context as JSON, for the error of a test run
+ */
+function report(category, context, isFatal) {
+	counters.set(category, (counters.get(category) || 0) + 1);
+	try { onViolation?.(category, isFatal ? 'fatal' : 'soft'); } catch { /* hook best-effort */ }
+	const attributes = context === undefined ? { category } : { category, context };
+	const payload = JSON.stringify(isFatal ? { ...attributes, severity: 'fatal' } : attributes);
+	const names = { source: 'svelte-realtime', component: 'runtime.assertion', event: 'invariant.violated', severity: isFatal ? 'fatal' : 'warn' };
+	const text = Object.entries(names).map(([name, value]) => name + '=' + value).join(' ');
+	const record = { schemaVersion: 1, occurredAt: null, ...names, level: names.severity, dataClass: 'operational', message: category, attributes };
+	console.error('[lantean/diagnostic ' + text + '] ' + category + ' ' + JSON.stringify(record).replace(/[\u007f-\uffff]/g, (character) => '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0')));
+	return payload;
+}
 
 // Process exit code for a hard-tier invariant violation. Matches the adapter's
 // FATAL_EXIT_CODE so one supervisor restart policy can tell crash-on-bad-state
@@ -67,22 +87,8 @@ function _isTestModeNow() {
  */
 export function assert(cond, category, context) {
 	if (cond) return;
-	counters.set(category, (counters.get(category) || 0) + 1);
-	if (onViolation) {
-		try { onViolation(category, 'soft'); } catch { /* hook best-effort */ }
-	}
-	const payload = JSON.stringify(context === undefined ? { category } : { category, context });
-	console.error(formatDiagnostic({
-		source: 'svelte-realtime',
-		component: 'runtime.assertion',
-		event: 'invariant.violated',
-		severity: 'warn',
-		message: category,
-		attributes: context === undefined ? { category } : { category, context }
-	}));
-	if (_IS_TEST_MODE) {
-		throw new Error('realtime assertion failed: ' + category + ' ' + payload);
-	}
+	const payload = report(category, context);
+	if (_IS_TEST_MODE) throw new Error('realtime assertion failed: ' + category + ' ' + payload);
 }
 
 /**
@@ -111,19 +117,7 @@ export function assert(cond, category, context) {
  */
 export function fatal(cond, category, context) {
 	if (cond) return;
-	counters.set(category, (counters.get(category) || 0) + 1);
-	if (onViolation) {
-		try { onViolation(category, 'fatal'); } catch { /* hook best-effort */ }
-	}
-	const payload = JSON.stringify(context === undefined ? { category, severity: 'fatal' } : { category, context, severity: 'fatal' });
-	console.error(formatDiagnostic({
-		source: 'svelte-realtime',
-		component: 'runtime.assertion',
-		event: 'invariant.violated',
-		severity: 'fatal',
-		message: category,
-		attributes: context === undefined ? { category } : { category, context }
-	}));
+	const payload = report(category, context, true);
 	if (_isTestModeNow()) {
 		throw new Error('realtime fatal: ' + category + ' ' + payload);
 	}

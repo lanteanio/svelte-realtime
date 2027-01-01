@@ -13,9 +13,9 @@
  * harness running the same client code under node can still swap in seeded
  * virtual implementations via `setRuntimeEnv`.
  *
- * In production the helpers bind the native globals with zero measurable
- * overhead: one read over a frozen, never-swapped environment object that V8
- * keeps monomorphic and inlines straight through to the native calls.
+ * Without a virtual environment each helper calls the native global itself, so
+ * a page ships only the helpers it uses. The full environment object is there
+ * for the three functions at the end.
  *
  * @module svelte-realtime/client-runtime
  */
@@ -24,9 +24,20 @@
 // so reading `Date.now()` per call preserves their existing behavior (and lets a
 // test's fake-timer Date mock propagate directly). `performance.now()` drives
 // monotonic duration math when present, falling back to the wall clock when not.
-const _hasPerf = typeof globalThis.performance !== 'undefined' && typeof globalThis.performance.now === 'function';
-const _processStartEpoch = _hasPerf ? Date.now() - globalThis.performance.now() : 0;
-const _webcrypto = (typeof globalThis.crypto !== 'undefined') ? globalThis.crypto : undefined;
+const monotonic = /* @__PURE__ */ systemClock();
+function systemClock() {
+	if (typeof globalThis.performance === 'undefined' || typeof globalThis.performance.now !== 'function') return () => Date.now();
+	// Fix the epoch once so a wall clock step cannot change a duration.
+	const epoch = Date.now() - globalThis.performance.now();
+	return () => epoch + globalThis.performance.now();
+}
+
+const enqueue = /* @__PURE__ */ systemMicrotask();
+function systemMicrotask() {
+	return typeof globalThis.queueMicrotask === 'function'
+		? (cb) => globalThis.queueMicrotask(cb)
+		: (cb) => Promise.resolve().then(cb);
+}
 
 // v4-shaped fallback when Web Crypto randomUUID is unavailable (non-secure
 // context / old browser). Uses the env RNG so a seeded run still reproduces it.
@@ -41,58 +52,67 @@ function _uuidFallback(rngFloat) {
 	return out;
 }
 
-// One frozen environment object, one stable hidden class. In production
-// `current === defaultEnv` for the whole page lifetime (no override ever
-// installs), so V8 sees a monomorphic shape and inlines the helpers to the
-// native primitives - zero measurable overhead on the hot path.
-const defaultEnv = /* @__PURE__ */ Object.freeze({
-	clock: /* @__PURE__ */ Object.freeze({
-		now: () => Date.now(),                                                  // wall, direct read
-		monotonic: _hasPerf ? () => _processStartEpoch + globalThis.performance.now() : () => Date.now(), // strictly-forward duration math
-		wallEpoch: () => Date.now()                                             // exact wall clock; identity baseline
-	}),
-	rng: /* @__PURE__ */ Object.freeze({
-		float: () => Math.random(),
-		u32: () => (Math.random() * 0x100000000) >>> 0,
-		uuid: (_webcrypto && typeof _webcrypto.randomUUID === 'function')
-			? () => _webcrypto.randomUUID()
-			: () => _uuidFallback(() => Math.random()),
-		bytes: (_webcrypto && typeof _webcrypto.getRandomValues === 'function')
-			? (n) => _webcrypto.getRandomValues(new Uint8Array(n))
-			: (n) => { const a = new Uint8Array(n); for (let i = 0; i < n; i++) a[i] = (Math.random() * 256) | 0; return a; }
-	}),
-	timers: /* @__PURE__ */ Object.freeze({
-		set: (cb, ms, ...a) => setTimeout(cb, ms, ...a),
-		setInterval: (cb, ms, ...a) => setInterval(cb, ms, ...a),
-		// No setImmediate in the browser: a zero-delay macrotask is the closest.
-		setImmediate: (cb, ...a) => setTimeout(cb, 0, ...a),
-		clear: (h) => clearTimeout(h),
-		clearInterval: (h) => clearInterval(h),
-		queueMicrotask: (typeof globalThis.queueMicrotask === 'function')
-			? (cb) => globalThis.queueMicrotask(cb)
-			: (cb) => Promise.resolve().then(cb)
-	}),
-	tz: undefined // effective timezone for cron evaluation; undefined = real local TZ
-});
+const uuid = /* @__PURE__ */ systemUuid();
+function systemUuid() {
+	const source = globalThis.crypto;
+	return typeof source?.randomUUID === 'function' ? () => source.randomUUID() : () => _uuidFallback(() => Math.random());
+}
 
-let current = defaultEnv;
+const bytes = /* @__PURE__ */ systemBytes();
+function systemBytes() {
+	const source = globalThis.crypto;
+	return typeof source?.getRandomValues === 'function'
+		? (n) => source.getRandomValues(new Uint8Array(n))
+		: (n) => { const a = new Uint8Array(n); for (let i = 0; i < n; i++) a[i] = (Math.random() * 256) | 0; return a; };
+}
 
-// The named helpers are the ONLY thing browser client code imports. Each is a
-// one-line read over `current` - monomorphic in prod, inlined by V8.
-export const now = () => current.clock.now();
-export const monotonicNow = () => current.clock.monotonic();
-export const wallEpoch = () => current.clock.wallEpoch();
-export const randomFloat = () => current.rng.float();
-export const randomU32 = () => current.rng.u32();
-export const randomUuid = () => current.rng.uuid();
-export const randomBytes = (n) => current.rng.bytes(n);
-export const setTimer = (cb, ms, ...a) => current.timers.set(cb, ms, ...a);
-export const setIntervalTimer = (cb, ms, ...a) => current.timers.setInterval(cb, ms, ...a);
-export const setImmediateTimer = (cb, ...a) => current.timers.setImmediate(cb, ...a);
-export const clearTimer = (h) => current.timers.clear(h);
-export const clearIntervalTimer = (h) => current.timers.clearInterval(h);
-export const microtask = (cb) => current.timers.queueMicrotask(cb);
-export const effectiveTimeZone = () => current.tz;
+// Only the simulator and introspection need a complete frozen object. These
+// methods always read the host, even while an override is active.
+function createDefaultEnv() {
+	return Object.freeze({
+		clock: Object.freeze({
+			now: () => Date.now(),
+			monotonic,
+			wallEpoch: () => Date.now() // exact wall clock; identity baseline
+		}),
+		rng: Object.freeze({
+			float: () => Math.random(),
+			u32: () => (Math.random() * 0x100000000) >>> 0,
+			uuid,
+			bytes
+		}),
+		timers: Object.freeze({
+			set: (cb, ms, ...a) => setTimeout(cb, ms, ...a),
+			setInterval: (cb, ms, ...a) => setInterval(cb, ms, ...a),
+			// No setImmediate in the browser: a zero-delay macrotask is the closest.
+			setImmediate: (cb, ...a) => setTimeout(cb, 0, ...a),
+			clear: (h) => clearTimeout(h),
+			clearInterval: (h) => clearInterval(h),
+			queueMicrotask: enqueue
+		}),
+		tz: undefined // effective timezone for cron evaluation; undefined = real local TZ
+	});
+}
+const defaultEnv = /* @__PURE__ */ createDefaultEnv();
+
+// The named helpers are the ONLY thing browser client code imports. In a
+// browser the overrides stay unset and unused helpers drop out.
+/** @type {any} */
+let current, clock, rng, timers;
+export const now = () => (clock ?? Date).now();
+export const monotonicNow = () => clock ? clock.monotonic() : monotonic();
+export const wallEpoch = () => clock ? clock.wallEpoch() : Date.now();
+export const randomFloat = () => rng ? rng.float() : Math.random();
+export const randomU32 = () => rng ? rng.u32() : (Math.random() * 0x100000000) >>> 0;
+export const randomUuid = () => rng ? rng.uuid() : uuid();
+export const randomBytes = (n) => rng ? rng.bytes(n) : bytes(n);
+export const setTimer = (cb, ms, ...a) => timers ? timers.set(cb, ms, ...a) : setTimeout(cb, ms, ...a);
+export const setIntervalTimer = (cb, ms, ...a) => timers ? timers.setInterval(cb, ms, ...a) : setInterval(cb, ms, ...a);
+export const setImmediateTimer = (cb, ...a) => timers ? timers.setImmediate(cb, ...a) : setTimeout(cb, 0, ...a);
+export const clearTimer = (h) => timers ? timers.clear(h) : clearTimeout(h);
+export const clearIntervalTimer = (h) => timers ? timers.clearInterval(h) : clearInterval(h);
+export const microtask = (cb) => timers ? timers.queueMicrotask(cb) : enqueue(cb);
+export const effectiveTimeZone = () => current?.tz;
 
 /**
  * Install a virtual environment (the simulator / test harness only). Refuses in
@@ -122,17 +142,15 @@ export function setRuntimeEnv(env, opts) {
 		timers: Object.freeze({ ...defaultEnv.timers, ...(env && env.timers) }),
 		tz: env && Object.prototype.hasOwnProperty.call(env, 'tz') ? env.tz : defaultEnv.tz
 	});
+	({ clock, rng, timers } = current);
 	return current;
 }
 
-/**
- * Restore the native environment. Cheap wholesale reassignment (no per-field
- * mutation), so the hidden class stays stable.
- */
-export function resetRuntimeEnv() { current = defaultEnv; }
+/** Restore the native environment. */
+export function resetRuntimeEnv() { current = clock = rng = timers = undefined; }
 
 /**
  * Read-only accessor for the active environment (test / sim introspection only).
  * @returns {object} The active frozen environment.
  */
-export function getRuntimeEnv() { return current; }
+export function getRuntimeEnv() { return current ?? defaultEnv; }

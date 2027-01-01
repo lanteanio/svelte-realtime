@@ -22,6 +22,9 @@ export interface ProtocolMismatchMetadata {
 export function copyErrorMetadata(value: unknown): ErrorMetadata;
 
 /** @internal */
+export function readOwn(object: unknown, key: string): any;
+
+/** @internal */
 export function copyErrorIssues(value: unknown): any[] | undefined;
 
 /** @internal */
