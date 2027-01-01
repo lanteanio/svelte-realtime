@@ -210,7 +210,9 @@ Failed writes cover the current scope; the built-in store also reports unreadabl
 
 Persisted mutations expire after seven days by default. Set `offline.retentionMs` to a positive finite duration to change this, including while the page stays open.
 
-Each time IndexedDB opens, it reads every namespace in one pass. One write transaction deletes expired readable rows, including those from retired accounts, only when needed. Each step times out after five seconds. Unreadable records stay degraded until explicitly erased.
+An expired edit is deleted and never sent. `onReplayError` gets it with `STALE`, also when it expired while the page was closed: then the next page with the same `persistKey` reports it. Expired edits of other accounts are deleted without a report.
+
+Each time IndexedDB opens, it reads every namespace in one pass. One write transaction deletes the expired readable rows of other accounts, only when needed. The queue in use deletes its own and reports them. Each step times out after five seconds. Unreadable records stay degraded until explicitly erased.
 
 Checkpoints renew their expiry on write. Expired checkpoints disappear once the namespace has no queued rows. A checkpoint without an expiry gets one at first open.
 

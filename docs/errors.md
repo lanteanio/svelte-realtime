@@ -841,7 +841,7 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 - Automatic recovery: None. Dropped mutations are not re-queued.
 - Next action: Check `maxAge`, retention, `beforeReplay` and `replay` logic. Make `beforeReplay` synchronous and non-throwing, and surface dropped edits to the user via `onReplayError`.
 - Message patterns: <code>Offline mutation dropped by beforeReplay filter</code>; <code>Offline mutation dropped by the replay function</code>; <code>Offline mutation dropped: beforeReplay returned a promise</code>; <code>Offline mutation dropped: beforeReplay threw</code>; <code>Offline mutation dropped: its stored args cannot be sent</code>; <code>Offline mutation dropped: the replay function gave it args that cannot be sent</code>; <code>Offline mutation expired</code>; <code>Offline mutation expired: the server asked to retry it after its retention ends</code>
-- Owning sources: [src/client/misc.js](../src/client/misc.js)
+- Owning sources: [src/client/misc.js](../src/client/misc.js), [src/client/offline.js](../src/client/offline.js)
 
 <a id="live-error-stream-error"></a>
 ### `STREAM_ERROR`

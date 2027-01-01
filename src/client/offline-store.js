@@ -70,6 +70,14 @@ const STORAGE_TIMEOUT_MS = 5000;
  */
 const _STORE_META = Symbol.for('svelte-realtime.offlineStore');
 export function _offlineStoreHealth(store) { return store?.[_STORE_META]?.health; }
+/**
+ * Expired rows of `persistKey` are left to the queue that restores them, which
+ * tells the app what it deletes.
+ */
+export function _leaveExpired(store, persistKey) {
+	const meta = store?.[_STORE_META];
+	if (meta) meta.restoredBy = persistKey;
+}
 export function _markOfflineRowsErased(store, keys) {
 	const health = _offlineStoreHealth(store);
 	if (health) for (const key of keys) health.unreadable.delete(key);
@@ -169,6 +177,19 @@ export function createIndexedDbStore() {
 	let dbPromise = null;
 	let cleanupPromise = null;
 	const health = { unreadable: new Set(), failedErasure: false };
+	/** @type {{ durable: boolean, health: any, restoredBy?: string }} */
+	const meta = { durable: true, health };
+	/**
+	 * The namespaces this page has read. A store of the app that hands its calls
+	 * to this one does not say whose queue it is, but every restore begins with a
+	 * scan, which is also what opens the database.
+	 * @type {Set<string>}
+	 */
+	const scanned = new Set();
+	/** @param {string} prefix */
+	const noteScan = (prefix) => { if (prefix.startsWith('q:')) scanned.add(prefix.slice(2, -1)); };
+	/** @param {string} namespace */
+	const restoredHere = (namespace) => meta.restoredBy === undefined ? scanned.has(namespace) : namespace === meta.restoredBy;
 
 	function open() {
 		if (dbPromise) return dbPromise;
@@ -406,7 +427,8 @@ export function createIndexedDbStore() {
 	/**
 	 * Open-time retention across every namespace: one keys-only scan, one
 	 * read-only pass over the values, and a read-write transaction only when
-	 * something is due. That transaction checks each row again before
+	 * something is due. Rows of the queue that is being restored are left to it.
+	 * That transaction checks each row again before
 	 * deleting it, so a row another tab replaced meanwhile stays. Checkpoints
 	 * expire with their namespace: one past its `expiresAt` goes once no
 	 * queue row of that namespace remains, and one written before
@@ -428,8 +450,9 @@ export function createIndexedDbStore() {
 			const dueRows = [];
 			const live = new Set();
 			for (const key of queueKeys) {
-				if (values.has(key) && _offlineExpiry(values.get(key), undefined) <= at) dueRows.push(key);
-				else live.add(_namespaceOfRow(key));
+				const namespace = _namespaceOfRow(key);
+				if (!restoredHere(namespace) && values.has(key) && _offlineExpiry(values.get(key), undefined) <= at) dueRows.push(key);
+				else live.add(namespace);
 			}
 			const dueCheckpoints = checkpointKeys.filter(key => values.has(key) && _checkpointDue(values.get(key), at, live.has(key.slice(2))));
 			if (dueRows.length === 0 && dueCheckpoints.length === 0) return;
@@ -466,9 +489,9 @@ export function createIndexedDbStore() {
 		} catch { health.failedErasure = true; }
 	}
 	const store = {
-		[_STORE_META]: { durable: true, health },
-		getAll(prefix) { return read(prefix); },
-		keys(prefix) { return read(prefix, true); },
+		[_STORE_META]: meta,
+		getAll(prefix) { noteScan(prefix); return read(prefix); },
+		keys(prefix) { noteScan(prefix); return read(prefix, true); },
 		get(key) { return read(key, false, true); },
 		async deleteExpired(key, options) {
 			return withDb((db) => deleteExpiredDb(db, key, options.now, options.retentionMs));

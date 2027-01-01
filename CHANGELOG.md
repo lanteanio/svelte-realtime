@@ -14,6 +14,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Fixed
 
 - Calls with the same idempotency key in one turn share a request, but each now waits for its own `timeout`, also in the offline queue. The later ones used to get that of the first.
+- An edit that expired while the page was closed is reported to `onReplayError` with `STALE` by the next page. It used to disappear without a word.
 
 ## [0.6.0] - 2026-12-31
 

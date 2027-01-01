@@ -12,7 +12,7 @@
 import { _withCurrent, _localValue } from './current.js';
 import { randomUuid, now, setTimer, clearTimer } from '../client-runtime.js';
 import { _offlineQueue, RpcError, _IS_DEV, clientState } from './internal-state.js';
-import { resolveOfflineStore, _isDurableStore, _isTabScopedStore, _offlineStoreHealth, _markOfflineRowsErased, _offlineExpiry, DEFAULT_RETENTION_MS } from './offline-store.js';
+import { resolveOfflineStore, _isDurableStore, _isTabScopedStore, _offlineStoreHealth, _markOfflineRowsErased, _leaveExpired, _offlineExpiry, DEFAULT_RETENTION_MS } from './offline-store.js';
 
 // A replay in a different tab must return its actual outcome to the caller.
 // Address only this queue lifetime. Results never enter persistent storage.
@@ -550,13 +550,35 @@ export function clearOffline({ persistKey = _scope.persistKey } = {}) {
  * reloaded), so their settle surfaces only through onReplayError/onConflict.
  * Entries queued meanwhile get their seq and their write once the counter is
  * past the stored rows, before the promise a drain awaits resolves.
+ *
+ * An edit that expired is deleted and reported once the restore has ended, so
+ * the hook finds a queue it can use. Also when the restore failed or the app
+ * moved on to another queue meanwhile: nothing else knows of the edit any more.
  */
 async function _rehydrate(scope, isRecovery = false) {
+	const hook = clientState.config.offline?.onReplayError;
+	/** @type {Array<{ path: string, args: any[], queuedAt: number }>} */
+	const lost = [];
+	try { await _restore(scope, isRecovery, lost); }
+	finally {
+		for (const call of lost) {
+			// After clearOffline() the app wants to hear of none.
+			if (!scope.erased) _notifyReplayError(call, new RpcError('STALE', 'Offline mutation expired'), scope === _scope ? undefined : hook ?? null);
+		}
+	}
+}
+
+/**
+ * @param {any} scope @param {boolean} isRecovery
+ * @param {Array<{ path: string, args: any[], queuedAt: number }>} lost takes the edits it deletes
+ */
+async function _restore(scope, isRecovery, lost) {
 	let read = false;
 	let rowsRead = false;
 	let restoredCount = 0;
 	try {
 		if (!scope.store) return;
+		_leaveExpired(scope.store, scope.persistKey);
 		const erasure = _erasures.get(scope.store)?.get(scope.persistKey);
 		if (erasure) { await erasure; if (scope !== _scope) return; }
 		const stored = Promise.resolve(_isDurableStore(scope.store));
@@ -582,16 +604,18 @@ async function _rehydrate(scope, isRecovery = false) {
 			// over it.
 			if (seq > maxSeq) maxSeq = seq;
 			const value = row.value;
-			if (!value || typeof value.path !== 'string' || !Array.isArray(value.args)) continue;
-			const queuedAt = Number.isFinite(value.queuedAt) ? value.queuedAt : 0;
+			const valid = value && typeof value.path === 'string' && Array.isArray(value.args);
+			const queuedAt = Number.isFinite(value?.queuedAt) ? value.queuedAt : 0;
 			const expiresAt = _offlineExpiry(value, scope.retentionMs);
 			if (expiresAt <= restoreTime) {
-				expired.push(row.key);
+				expired.push({ key: row.key, call: valid ? { path: value.path, args: value.args, queuedAt } : null });
+				if (!valid) continue;
 				scope.batch.failedSeq = Math.min(scope.batch.failedSeq, seq);
 				scope.batch.clean = false;
 				scope.checkpointDirty = true;
 				continue;
 			}
+			if (!valid) continue;
 			restored.push({
 				path: value.path,
 				args: value.args,
@@ -609,23 +633,41 @@ async function _rehydrate(scope, isRecovery = false) {
 			});
 		}
 		if (expired.length) {
-			try {
-				const conditional = typeof scope.store.deleteExpired === 'function';
-				for (let i = 0; i < expired.length; i += 10) {
-					if (scope !== _scope || scope.erased) return;
-					await Promise.all(expired.slice(i, i + 10).map(key => _write(scope.store, key, async () => {
-						if (!conditional) return scope.store.delete(key);
-						const removed = await scope.store.deleteExpired(key, { now: restoreTime, retentionMs: scope.retentionMs });
-						if (typeof removed !== 'boolean') throw new Error('offline store deleteExpired must return a boolean');
-					})));
+			const { store } = scope;
+			const conditional = typeof store.deleteExpired === 'function';
+			/** @type {typeof expired} */
+			const deleted = [];
+			for (let i = 0; i < expired.length; i += 10) {
+				if (scope !== _scope || scope.erased) return;
+				// Each on its own: one that fails must not hide that another is gone.
+				await Promise.all(expired.slice(i, i + 10).map(async (row) => {
+					try {
+						await _write(store, row.key, async () => {
+							if (!conditional) {
+								await store.delete(row.key);
+								deleted.push(row);
+								return;
+							}
+							const removed = await store.deleteExpired(row.key, { now: restoreTime, retentionMs: scope.retentionMs });
+							if (typeof removed !== 'boolean') throw new Error('offline store deleteExpired must return a boolean');
+							// Only one of several tabs deletes it, and that one reports it.
+							if (removed && row.call) lost.push(row.call);
+						});
+					} catch { scope.failedErasure = true; }
+				}));
+			}
+			// Conditional stores confirm their transaction and may retain a
+			// fresh replacement. Legacy stores need a separate verification. Without
+			// an answer to it their word counts: silence would hide a lost edit.
+			if (deleted.length) {
+				/** @type {Set<string>} */
+				let remaining = new Set();
+				try { remaining = new Set(await _storedKeys(store, prefix)); } catch { scope.failedErasure = true; }
+				for (const { key, call } of deleted) {
+					if (remaining.has(key)) scope.failedErasure = true;
+					else if (call) lost.push(call);
 				}
-				// Conditional stores confirm their transaction and may retain a
-				// fresh replacement. Legacy stores need a separate verification.
-				if (!conditional) {
-					const remaining = new Set(await _storedKeys(scope.store, prefix));
-					scope.failedErasure = expired.some(key => remaining.has(key));
-				}
-			} catch { scope.failedErasure = true; }
+			}
 			if (scope !== _scope) return;
 		}
 		rowsRead = true;
@@ -885,9 +927,9 @@ export function _queueLimit(offlineOpts) {
  * be applied. An observer: an error it throws is ignored.
  * @param {{ path: string, args: any[], queuedAt: number }} call
  * @param {any} err
+ * @param {Function | null} [hook] that of a queue the app has left since
  */
-export function _notifyReplayError(call, err) {
-	const hook = clientState.config.offline?.onReplayError;
+export function _notifyReplayError(call, err, hook = clientState.config.offline?.onReplayError) {
 	if (typeof hook !== 'function') return;
 	try {
 		hook(call, err);
