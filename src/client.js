@@ -13,7 +13,8 @@ export { configure, combine, onSignal, onPush, _resetPushHandlers } from './clie
 export { pendingMutations, uploading, offlineCheckpoint, offlinePersistence, clearOffline, _resetOffline } from './client/offline.js';
 export { createIndexedDbStore, createMemoryStore } from './client/offline-store.js';
 export { __stream, _createStreamAtSchemaVersion } from './client/stream-whole.js';
-export { __pageStream } from './client/stream.js';
+export { __pageStream, __pageStreams } from './client/stream.js';
+export { __addForms } from './client/stream-forms.js';
 export { createReactiveStream, __addRune } from './client/stream-rune.js';
 export { __addCurrent } from './client/stream-current.js';
 export { __allMerges } from './client/stream-merges.js';

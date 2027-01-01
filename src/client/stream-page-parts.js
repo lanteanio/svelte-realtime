@@ -25,3 +25,17 @@
 
 /** @type {StreamParts} */
 export const pageParts = { edits: null, optimistic: null, paging: null, undo: null, hydrate: null, when: null, rune: null };
+
+/** The same for the functions of a page, see rpc-forms.js. @type {{ with: Function | null, createOptimistic: Function | null }} */
+export const callForms = { with: null, createOptimistic: null };
+
+/**
+ * @template T
+ * @param {T | null} part
+ * @param {string} method
+ * @returns {T}
+ */
+export function named(part, method) {
+	if (part) return part;
+	throw new Error('[svelte-realtime] .' + method + '() is missing from this bundle, because none of its modules names it. Write the method name in the code that calls it, or in the bundle the stream or function comes from.');
+}

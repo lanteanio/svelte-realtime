@@ -105,16 +105,22 @@ describe('a page of a live file whose live has other defaults', () => {
 	}, 30000);
 });
 
-describe('an effect that reads .current in a built page', () => {
+describe('a built page', () => {
+	const LIVE = `// realtime-allow-public
+import { live } from 'svelte-realtime/server';
+export const create = live(async (ctx, row) => row);
+export const rows = live.stream('rows', async () => [], { key: 'id' });
+export const byRoom = live.stream((ctx, id) => 'room:' + id, async () => [], { key: 'id' });`;
 	const ADAPTER = `import { writable } from 'svelte/store';
 export const status = writable('open'), failure = writable(null), revoked = writable(null);
 const topics = new Map();
 const topic = (name) => { if (!topics.has(name)) topics.set(name, writable(null)); return topics.get(name); };
-const send = (frame) => { queueMicrotask(() => topic('__rpc').set({ topic: '__rpc', event: frame.id, data: { ok: true, data: [{ id: 1 }], topic: 'rows', merge: 'crud', key: 'id' } })); return true; };
+const answer = ({ id, rpc, args, stream, ...rest }) => queueMicrotask(() => topic('__rpc').set({ topic: '__rpc', event: id, data: stream ? { ok: true, data: [{ id: 1 }], topic: args.length ? 'room:' + args : 'rows', merge: 'crud', key: 'id' } : { ok: true, data: { args, ...rest } } }));
+const send = (frame) => { for (const one of frame.batch ?? [frame]) answer(one); return true; };
 const connection = { status, failure, revoked, denials: writable(null), events: writable(null), send, sendQueued: send, onRequest: () => () => {}, bufferedAmount: 0, on: topic };
 export const connect = () => connection, on = topic, setTopicManaged = () => {};
 export const publish = (data) => topic('rows').set({ topic: 'rows', event: 'created', data });`;
-	const page = (/** @type {string} */ read) => `import { rows } from '$live/orders';
+	const reads = (/** @type {string} */ read) => `import { rows } from '$live/orders';
 import { publish } from 'svelte-adapter-uws/client';
 const seen = [], errors = [], turn = () => new Promise((resolve) => setTimeout(resolve, 20));
 console.error = (message) => errors.push(message);
@@ -128,9 +134,9 @@ stop();
 stopRows();
 console.log(JSON.stringify({ seen, errors: errors.length, text: errors[0], value: ${read}.length }));
 process.exit();`;
-	/** @param {string} read how the page reads the rows */
-	async function run(read) {
-		const root = project({ 'src/live/orders.js': "// realtime-allow-public\nimport { live } from 'svelte-realtime/server';\nexport const rows = live.stream('rows', async () => [], { key: 'id' });", 'adapter.js': ADAPTER, 'core.js': 'export {};', 'entry.svelte.js': page(read) });
+	/** @param {string} page */
+	async function run(page) {
+		const root = project({ 'src/live/orders.js': LIVE, 'adapter.js': ADAPTER, 'core.js': 'export {};', 'entry.svelte.js': page });
 		const { svelte } = await import('@sveltejs/vite-plugin-svelte');
 		await build({
 			root, configFile: false, logLevel: 'silent', plugins: [svelte({ configFile: false }), realtimePlugin({ typedImports: false, devtools: false })],
@@ -142,14 +148,48 @@ process.exit();`;
 		return JSON.parse(stdout.trim().split('\n').at(-1));
 	}
 
-	it('runs again with every event of the store', async () => {
-		expect(await run('rows.current')).toEqual({ seen: [1, 2], errors: 0, value: 2 });
+	it('runs an effect that reads .current again with every event of the store', async () => {
+		expect(await run(reads('rows.current'))).toEqual({ seen: [1, 2], errors: 0, value: 2 });
 	}, 30000);
 
 	it('says once why it does not, when no code names it', async () => {
-		const { seen, errors, text, value } = await run("rows[['cur', 'rent'].join('')]");
+		const { seen, errors, text, value } = await run(reads("rows[['cur', 'rent'].join('')]"));
 		expect({ seen, errors, value }).toEqual({ seen: [1], errors: 1, value: 2 });
 		expect(text).toContain('.current does not update this page, because no module of this bundle names it');
+	}, 30000);
+
+	it('calls a function with options and shares the request, and says why when no code names with()', async () => {
+		const calls = (/** @type {string} */ bind) => `import { create } from '$live/orders';
+const keyed = () => ${bind}({ idempotencyKey: 'k', timeout: 50 })({ id: 2 });
+let out;
+try { const [a, b] = await Promise.all([keyed(), keyed()]); out = { same: a === b, a, plain: await create({ id: 3 }) }; } catch (error) { out = { message: error.message }; }
+console.log(JSON.stringify(out));
+process.exit();`;
+		expect(await run(calls('create.with'))).toEqual({ same: true, a: { args: [{ id: 2 }], idempotencyKey: 'k' }, plain: { args: [{ id: 3 }] } });
+		expect((await run(calls("create[['wi', 'th'].join('')]"))).message).toContain('.with() is missing from this bundle, because none of its modules names it');
+	}, 60000);
+
+	it('edits the rows of a stream with createOptimistic() of a function', async () => {
+		expect(await run(`import { create, rows } from '$live/orders';
+const seen = [], turn = () => new Promise((resolve) => setTimeout(resolve, 20));
+rows.subscribe((value) => seen.push(value?.map((row) => row.id).join()));
+await turn();
+await create.createOptimistic(rows, [{ id: 2 }], (now, [row]) => [...now, row]);
+console.log(JSON.stringify(seen.slice(0, 3)));
+process.exit();`)).toEqual([null, '1', '1,2']);
+	}, 30000);
+
+	it('keeps one stream for each argument next to a stream without any', async () => {
+		expect(await run(`import { byRoom, rows } from '$live/orders';
+import { publish } from 'svelte-adapter-uws/client';
+const seen = [], turn = () => new Promise((resolve) => setTimeout(resolve, 20));
+rows.subscribe((value) => seen.push(['rows', value?.length]));
+byRoom(7).subscribe((value) => seen.push(['room', value?.length]));
+await turn();
+publish({ id: 2 });
+await turn();
+console.log(JSON.stringify({ seen, same: byRoom(7) === byRoom(7), other: byRoom(7) === byRoom(8) }));
+process.exit();`)).toEqual({ seen: [['rows', null], ['room', null], ['rows', 1], ['room', 1], ['rows', 2]], same: true, other: false });
 	}, 30000);
 });
 
@@ -157,7 +197,7 @@ describe('a server with options the page was built without', () => {
 	afterEach(() => { vi.doUnmock('svelte-adapter-uws/client'); vi.restoreAllMocks(); vi.resetModules(); });
 
 	/** A page with rows and no numbers, on a server that answers each request with `answer(request)`. */
-	async function page(/** @type {(request: any) => any} */ answer) {
+	async function page(/** @type {(request: any) => any} */ answer, /** @type {any[] | undefined} */ rendered) {
 		vi.resetModules();
 		const status = writable('open'), listeners = new Map(), requests = /** @type {any[]} */ ([]);
 		const emit = (/** @type {string} */ topic, /** @type {any} */ frame) => { for (const fn of [...listeners.get(topic) ?? []]) fn({ topic, ...frame }); };
@@ -174,10 +214,11 @@ describe('a server with options the page was built without', () => {
 		vi.doMock('svelte-adapter-uws/client', () => ({ connect: () => connection, on: connection.on, status, failure: connection.failure, revoked: connection.revoked, setTopicManaged() {} }));
 		const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
 		const client = await import('../src/client.js');
-		const rows = client.__pageStream('a/rows', { merge: 'crud', key: 'id' }, false, { crud: client.__mergeCrud });
-		const stop = rows.subscribe(() => {});
-		await vi.waitFor(() => expect(rows.status.current).not.toBe('loading'));
-		return { rows, errors, requests, stop, emit, async reconnect() { status.set('disconnected'); expect(rows.status.current).toBe('reconnecting'); status.set('open'); await vi.waitFor(() => expect(rows.status.current).toBe('connected')); } };
+		if (rendered) client.__addHydrate();
+		const rows = client.__pageStream('a/rows', { merge: 'crud', key: 'id' }, { crud: client.__mergeCrud });
+		const stop = (rendered ? rows.hydrate(rendered) : rows).subscribe(() => {});
+		if (!rendered) await vi.waitFor(() => expect(rows.status.current).not.toBe('loading'));
+		return { client, rows, errors, requests, stop, emit, status, async reconnect() { status.set('disconnected'); expect(rows.status.current).toBe('reconnecting'); status.set('open'); await vi.waitFor(() => expect(rows.status.current).toBe('connected')); } };
 	}
 
 	it.each(['latest', 'constructor'])('says so and shows no rows for the merge kind %s', async (merge) => {
@@ -186,6 +227,45 @@ describe('a server with options the page was built without', () => {
 		expect(rows.error.current.message).toContain("Stream 'a/rows' needs the merge kind " + merge);
 		expect(errors.mock.calls).toEqual([['[svelte-realtime] ' + rows.error.current.message]]);
 		expect(rows.current).toBeUndefined();
+		stop();
+	});
+
+	it('stops an open page visibly when a deployment changes the merge kind, and goes on after a rollback', async () => {
+		let merge = 'crud', row = { id: 1 };
+		const { client, rows, stop, emit, status, requests } = await page(() => ({ data: [row], merge }));
+		const settled = vi.fn();
+		const stopQuiescent = client.quiescent.subscribe(settled);
+		expect([rows.current, rows.status.current, rows.error.current]).toEqual([[{ id: 1 }], 'connected', null]);
+
+		merge = 'latest';
+		for (const attempt of [2, 3]) {
+			status.set('disconnected');
+			status.set('open');
+			// A stream asks again after a random delay that grows with each try.
+			await vi.waitFor(() => expect(requests).toHaveLength(attempt), { timeout: 15000 });
+			await vi.waitFor(() => expect(rows.status.current).toBe('error'));
+			expect(rows.error.current).toMatchObject({ code: 'STREAM_ERROR', message: expect.stringContaining('needs the merge kind latest') });
+			expect(rows.current).toEqual([{ id: 1 }]);
+			expect(settled).toHaveBeenLastCalledWith(true);
+			// Events of the new kind leave the rows alone.
+			emit('rows', { event: 'set', data: [{ id: 9 }] });
+			expect([rows.current, rows.status.current]).toEqual([[{ id: 1 }], 'error']);
+		}
+
+		merge = 'crud';
+		row = { id: 2 };
+		status.set('disconnected');
+		status.set('open');
+		await vi.waitFor(() => expect(rows.status.current).toBe('connected'), { timeout: 15000 });
+		expect([rows.current, rows.error.current]).toEqual([[{ id: 2 }], null]);
+		stopQuiescent();
+		stop();
+	}, 40000);
+
+	it('keeps the rows of the server render next to the error', async () => {
+		const { rows, stop } = await page(() => ({ data: [{ id: 2 }], merge: 'latest' }), [{ id: 1 }]);
+		await vi.waitFor(() => expect(rows.status.current).toBe('error'));
+		expect([rows.current, rows.error.current.code]).toEqual([[{ id: 1 }], 'STREAM_ERROR']);
 		stop();
 	});
 

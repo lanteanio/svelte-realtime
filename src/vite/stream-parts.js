@@ -13,6 +13,7 @@ import { VIRTUAL_PREFIX } from './constants.js';
 /** Names that need a part, as an app writes them on a stream. */
 const PARTS = {
 	edits: ['mutate', 'createOptimistic'],
+	forms: ['with', 'createOptimistic'],
 	optimistic: ['optimistic'],
 	paging: ['loadMore'],
 	undo: ['enableHistory', 'undo', 'redo', 'pauseHistory', 'resumeHistory'],
@@ -22,13 +23,16 @@ const PARTS = {
 	current: ['current', 'hasMore', 'cursor', 'canUndo', 'canRedo']
 };
 
+/** Names that count only where a property stands, because a variable or a word of the language has them too. */
+const PROPERTIES = new Set(['with', ...PARTS.current]);
+
 /** Words an app also uses for something else: not when they stand in a sentence. */
-const COMMON = new Set(['when', 'rune', ...PARTS.current]);
+const COMMON = new Set(['when', 'rune', ...PROPERTIES]);
 
 const PUBLIC_PREFIX = 'virtual:svelte-realtime/stream-';
-/** @type {Map<string, string>} */
-const PART_OF = new Map(Object.entries(PARTS).flatMap(([part, names]) => names.map((name) => /** @type {[string, string]} */ ([name, part]))));
-const NAMES = new RegExp('(?<![\\w$])(?:' + [...PART_OF.keys()].join('|') + ')(?![\\w$])', 'g');
+/** @param {string} name */
+const partsOf = (name) => Object.entries(PARTS).flatMap(([part, names]) => names.includes(name) ? [part] : []);
+const NAMES = new RegExp('(?<![\\w$])(?:' + [...new Set(Object.values(PARTS).flat())].join('|') + ')(?![\\w$])', 'g');
 
 // These define the names or use them for something else, and never call them
 // on a stream of the app: the framework, the parser it reads page data with
@@ -49,6 +53,7 @@ const SLIM = ['getSendConnection', 'withManagedTopics'];
 /** @type {Record<string, { code: string, needs?: string[] }>} */
 const IN_A_BUILD = {
 	'current-default.js': { code: 'export const addByDefault = null;' },
+	'rpc-forms-default.js': { code: 'export const addByDefault = null;' },
 	'adapter-link.js': { code: "export * from './adapter-link-core.js';", needs: CORE },
 	'adapter-open.js': { code: "export { getSendConnection as openShared } from 'svelte-adapter-uws/client/core';", needs: SLIM },
 	'topic-plane.js': { code: "export * from './managed-topics.js';", needs: [...CORE, ...SLIM] },
@@ -74,12 +79,13 @@ async function adapterHas(context, importer, names) {
  * counts wherever it could lead to the method: as an identifier, a property or
  * inside a string. Comments do not, and neither does the English word "when"
  * inside a sentence. `current` and the like are properties to read, so a
- * variable of that name does not count.
+ * variable of that name does not count, and neither does the `with` of an
+ * import attribute.
  * @param {string} code
  * @returns {string[]}
  */
 export function _namedStreamParts(code) {
-	const parts = new Set(Array.from(code.matchAll(NAMES), ([name]) => PART_OF.get(name)));
+	const parts = new Set(Array.from(code.matchAll(NAMES), ([name]) => partsOf(name)).flat());
 	if (parts.size === 0) return [];
 	/** @type {any} */
 	let tokens;
@@ -94,12 +100,14 @@ export function _namedStreamParts(code) {
 		if (compiled && token.value === 'mutate' && tokens[i - 2]?.value === '$') return;
 		for (const [name] of token.value.matchAll(NAMES)) {
 			if (COMMON.has(name) && token.value !== name) continue;
-			const part = PART_OF.get(name);
-			if (part !== 'current' || token.type.label !== 'name' || isProperty(tokens, i)) parts.add(part);
+			if (!PROPERTIES.has(name) || !isWord(token) || isProperty(tokens, i)) for (const part of partsOf(name)) parts.add(part);
 		}
 	});
 	return /** @type {string[]} */ ([...parts]);
 }
+
+/** Whether a token is a name or a keyword, and not a text. @param {any} token */
+const isWord = ({ type }) => type.label === 'name' || !!type.keyword;
 
 /**
  * Whether a name stands where a property does: after a dot, or between the

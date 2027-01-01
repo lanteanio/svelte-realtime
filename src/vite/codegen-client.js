@@ -51,14 +51,15 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 	/** @param {string} name */
 	const safeModulePath = (name) => JSON.stringify(modulePath + '/' + name);
 	const declared = lean ? _declaredStreams(source) : null;
-	const streamImport = lean ? '__pageStream as __stream' : '__stream';
+	/** What makes a stream, or the streams of a topic with arguments. @param {boolean} dynamic */
+	const streamImport = (dynamic) => !lean ? '__stream' : dynamic ? '__pageStreams as __streams' : '__pageStream as __stream';
 	/**
 	 * A stream of the module.
 	 * @param {string} path @param {any} options @param {boolean} dynamic
 	 * @param {{ merge: string, replay: boolean }} [known] - missing when its options could not be read
 	 */
 	const stream = (path, options, dynamic, known) => {
-		imports.add(streamImport);
+		imports.add(streamImport(dynamic));
 		let kinds = '';
 		if (lean) {
 			const merge = declared && known?.merge === options.merge ? MERGE_KINDS[/** @type {keyof typeof MERGE_KINDS} */ (options.merge)] : undefined;
@@ -66,7 +67,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			if (merge && known?.replay) imports.add('__replay');
 			kinds = ', ' + (merge ? `{ ${options.merge}: ${merge}${known?.replay ? ', replay: __replay' : ''} }` : '__allMerges');
 		}
-		return `__stream(${JSON.stringify(path)}, ${JSON.stringify(options)}${dynamic ? ', true' : lean ? ', false' : ''}${kinds})`;
+		return `${lean && dynamic ? '__streams' : '__stream'}(${JSON.stringify(path)}, ${JSON.stringify(options)}${dynamic && !lean ? ', true' : ''}${kinds})`;
 	};
 	/** @param {string} name */
 	const timeoutArgument = (name) => {
@@ -273,7 +274,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 		if (!/^\w+$/.test(name)) continue;
 		if (!exportedNames.has(name)) {
 			exportedNames.add(name);
-			imports.add(streamImport);
+			imports.add(streamImport(true));
 			imports.add('__rpc');
 			imports.add('status');
 			imports.add('__mpFields');
@@ -456,7 +457,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 		if (!/^\w+$/.test(name)) continue;
 		if (!exportedNames.has(name)) {
 			exportedNames.add(name);
-			imports.add(streamImport);
+			imports.add(streamImport(true));
 			imports.add('__rpc');
 			// Room generates a namespace object with data, presence, cursors, and actions
 			// Extract room config to determine which sub-streams exist
@@ -620,7 +621,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 	let body = lines.join('\n') + '\n';
 	// Vite 8 drops an unused object only when each call in it says it is pure,
 	// so the streams of a room would stay on pages that do not show the room.
-	if (lean) body = body.replace(/^(  \w+: )(?=__(?:rpc|stream)\()/gm, '$1/* @__PURE__ */ ');
+	if (lean) body = body.replace(/^(  \w+: )(?=__(?:rpc|streams?)\()/gm, '$1/* @__PURE__ */ ');
 	return importLine + reexport + body + hmrAccept;
 }
 

@@ -5,7 +5,9 @@ import { __devtools, _devtoolsStart, _devtoolsEnd, _devtoolsVolatileSent } from 
 import { _conn, ensureListener, ensureDisconnectListener, _getTimeout, _connectionClosedError } from './connection.js';
 import { formatTimeout } from './rpc-error.js';
 import { clientState, RpcError, _connectionLost, PendingEntry, pending, DEFAULT_MAX_PENDING_CALLS, _clientOverloaded, _nextId, _dedupMap, _dedupCoalesceWarned, _IS_DEV, _textEncoder, _offlineQueue, _publishRateHintWarned, _publishRateWindows, _PUBLISH_RATE_HINT_THRESHOLD, _PUBLISH_RATE_HINT_WINDOW_MS, _PUBLISH_RATE_HINT_DEDUP_MAX } from './internal-state.js';
-import { _enqueuePersist, _trimQueue, _queueLimit, _settleDropped, _storeAgain, _lostBefore, _noteIfLost, _noteFound, _sentBefore } from './offline.js';
+import { _enqueuePersist, _trimQueue, _queueLimit, _settleDropped, _lostBefore, _noteIfLost, _noteFound, _sentBefore } from './offline.js';
+import { callForms, named } from './stream-page-parts.js';
+import { addByDefault } from './rpc-forms-default.js';
 
 // A local flag lets bundlers drop recording hooks before minification.
 const devtools = import.meta.env?.DEV === true && __devtools;
@@ -26,7 +28,7 @@ const _OFFLINE_BUILD = typeof __SVELTE_REALTIME_OFFLINE__ === 'undefined' || __S
  *
  * @param {string} path
  */
-function _warnCoalesceOnce(path) {
+export function _warnCoalesceOnce(path) {
 	if (!_IS_DEV) return;
 	if (_dedupCoalesceWarned.has(path)) return;
 	_dedupCoalesceWarned.add(path);
@@ -125,7 +127,7 @@ export function _resetClientPublishRateWarning() {
  * @param {string} [serialized]
  * @returns {string}
  */
-function _buildDedupKey(path, args, serialized) {
+export function _buildDedupKey(path, args, serialized) {
 	if (args.length === 0) return path;
 	if (args.length === 1) {
 		const a = args[0];
@@ -140,7 +142,7 @@ function _buildDedupKey(path, args, serialized) {
 }
 
 /** Capture object arguments as JSON once, before deduplication or queuing. */
-function _serializeArgs(args, path) {
+export function _serializeArgs(args, path) {
 	if (_IS_DEV) _checkArgs(path, args);
 	for (const arg of args) {
 		const type = typeof arg;
@@ -160,6 +162,7 @@ function _serializeArgs(args, path) {
  * @returns {((...args: any[]) => Promise<any>) & { fresh: (...args: any[]) => Promise<any>, with: (opts: { idempotencyKey?: string, timeout?: number }) => (...args: any[]) => Promise<any> }}
  */
 /* @__NO_SIDE_EFFECTS__ */ export function __rpc(path, defaults) {
+	if (!callForms.with) addByDefault?.();
 	const textPrefix = '{"rpc":' + JSON.stringify(path) + ',"id":';
 	function rpcCall(...args) {
 		let serialized;
@@ -286,6 +289,8 @@ function _serializeArgs(args, path) {
 		_conn().sendQueued({ rpc: path, args });
 	};
 
+	// The forms below are in rpc-forms.js, which a build brings to the pages that
+	// name them.
 	/**
 	 * Attach per-call options. Returns a callable bound to those options.
 	 *
@@ -302,32 +307,7 @@ function _serializeArgs(args, path) {
 	 *
 	 * Calling with no options returns the base callable unchanged.
 	 */
-	rpcCall.with = function withOptions(opts) {
-		const idempotencyKey = opts && opts.idempotencyKey;
-		if (!idempotencyKey && !opts?.timeout) return rpcCall;
-		const timeout = opts?.timeout ?? defaults?.timeout;
-		return function withCall(...args) {
-			let serialized;
-			try { serialized = _serializeArgs(args, path); }
-			catch (cause) { return _invalidArgs(path, args, cause); }
-			// Dedup only when an idempotency key is bound, and only the same
-			// arguments: another payload has its own answer.
-			if (!clientState.batchCollector && idempotencyKey) {
-				const dedupKey = _buildDedupKey(path + '\0K' + idempotencyKey, args, serialized);
-				const existing = _dedupMap.get(dedupKey);
-				if (existing) {
-					_warnCoalesceOnce(path);
-					return _shareCall(path, existing, timeout || _getTimeout());
-				}
-				_started = null;
-				const promise = _sendRpc(path, args, idempotencyKey, timeout, undefined, true, serialized, textPrefix);
-				_dedupMap.set(dedupKey, { promise, started: _started, timeout: timeout || _getTimeout() });
-				microtask(() => _dedupMap.delete(dedupKey));
-				return promise;
-			}
-			return _sendRpc(path, args, idempotencyKey, timeout, undefined, true, serialized, textPrefix);
-		};
-	};
+	rpcCall.with = (opts) => named(callForms.with, 'with')(rpcCall, path, defaults, textPrefix, opts);
 
 	/**
 	 * Bind this RPC to a stream store as an optimistic mutation. Equivalent
@@ -351,36 +331,7 @@ function _serializeArgs(args, path) {
 	 * @returns {Promise<any> | ((...callArgs: any[]) => Promise<any>)}
 	 *   Direct form returns a Promise; curried form returns a callable.
 	 */
-	rpcCall.createOptimistic = function createOptimisticCall(store, callArgsOrChange, optimisticChange) {
-		if (!store || typeof store.mutate !== 'function') {
-			throw new Error('[svelte-realtime] createOptimistic: first argument must be a stream store with a .mutate() method');
-		}
-		// Curry detection: 2 args means (store, change), return a callable.
-		if (arguments.length === 2) {
-			const change = callArgsOrChange;
-			if (change == null) {
-				throw new Error('[svelte-realtime] createOptimistic: optimisticChange is required (use { event, data } or (current, args) => newValue)');
-			}
-			return function curriedCreateOptimistic(...callArgs) {
-				const wrapped = typeof change === 'function'
-					? /** @param {any} current */ (current) => /** @type {any} */ (change)(current, callArgs)
-					: change;
-				return store.mutate(() => rpcCall(...callArgs), wrapped);
-			};
-		}
-		// Direct form: (store, callArgs, change)
-		const callArgs = callArgsOrChange;
-		if (!Array.isArray(callArgs)) {
-			throw new Error('[svelte-realtime] createOptimistic: callArgs must be an array (got ' + (callArgs === null ? 'null' : typeof callArgs) + ')');
-		}
-		if (optimisticChange == null) {
-			throw new Error('[svelte-realtime] createOptimistic: optimisticChange is required (use { event, data } or (current, args) => newValue)');
-		}
-		const wrapped = typeof optimisticChange === 'function'
-			? (current) => optimisticChange(current, callArgs)
-			: optimisticChange;
-		return store.mutate(() => rpcCall(...callArgs), wrapped);
-	};
+	rpcCall.createOptimistic = (...args) => named(callForms.createOptimistic, 'createOptimistic')(rpcCall, args);
 
 	return rpcCall;
 }
@@ -491,7 +442,7 @@ function _observeInBatch(promise) {
 }
 
 /** @param {string} path @param {any[]} args @param {unknown} cause */
-function _invalidArgs(path, args, cause) {
+export function _invalidArgs(path, args, cause) {
 	const error = _serializationError(cause);
 	if (clientState.batchCollector) clientState.batchCollector.error ??= error;
 	if (devtools) {
@@ -511,93 +462,18 @@ function _rejectSend(id, cause) {
 	entry.reject(_serializationError(cause));
 }
 
-/** What `_sendRpc` started last for a call with a key: the id of a request, or a queued call. @type {any} */
+/** What `_sendRpc` started last: the id of a request, or a queued call. @type {any} */
 let _started = null;
 
-/**
- * The time limits of a queued call, if its callers differ in them, with what
- * ends the wait of each.
- * @type {WeakMap<object, Map<number, (e: any) => void>>}
- */
-const _queuedLimits = /* @__PURE__ */ new WeakMap();
-
-/**
- * The promise for one more caller of a call made in this turn. Callers with the
- * same time limit share one. The others are in one flat list, so that the answer
- * reaches the last caller as directly as the first.
- * @param {string} path
- * @param {{ promise: Promise<any>, started: any, timeout: number, callers?: Map<number, any> }} shared
- * @param {number} timeout
- */
-function _shareCall(path, shared, timeout) {
-	const { promise, started } = shared;
-	const entry = _OFFLINE_BUILD && started?.queuedAt ? started : pending.get(started);
-	if (!entry || entry.settled || timeout === shared.timeout) return promise;
-	let { callers } = shared;
-	if (!callers) {
-		const list = callers = shared.callers = new Map();
-		if (_OFFLINE_BUILD && entry === started) {
-			_queuedLimits.set(entry, new Map([[shared.timeout, entry.reject]]));
-			entry.timeout = shared.timeout;
-		}
-		for (const end of ['resolve', 'reject']) {
-			const first = entry[end];
-			entry[end] = (/** @type {any} */ value) => {
-				first(value);
-				for (const caller of list.values()) {
-					clearTimer(caller.timer);
-					caller[end](value);
-				}
-			};
-		}
-	}
-	let caller = callers.get(timeout);
-	if (!caller) {
-		/** @type {any} */
-		const added = caller = {};
-		callers.set(timeout, added);
-		added.promise = new Promise((resolve, reject) => {
-			added.resolve = resolve;
-			added.reject = reject;
-		});
-		if (_OFFLINE_BUILD && entry === started) {
-			_queuedLimits.get(entry)?.set(timeout, added.reject);
-			if (timeout > entry.timeout) {
-				// The request waits for the longest of them. Stored once for the turn.
-				if (entry.timeout === shared.timeout) microtask(() => { void _storeAgain(entry); });
-				entry.timeout = timeout;
-			}
-		} else {
-			entry.others++;
-			added.timer = _armTimeout(path, started, timeout, added.reject);
-		}
-	}
-	return caller.promise;
-}
-
-/**
- * @internal A queued call was just sent. A caller whose time limit is shorter than
- * that of the request stops waiting at its own; the call itself goes on.
- * @param {any} entry
- * @returns {(() => void) | undefined} what to call once the request has ended
- */
-export function _startCallerLimits(entry) {
-	const limits = _queuedLimits.get(entry);
-	if (!limits) return undefined;
-	const since = now();
-	/** @type {any[]} */
-	const timers = [];
-	for (const [timeout, reject] of limits) {
-		if (timeout < entry.timeout) timers.push(setTimer(() => {
-			// After a device sleep the call goes up again, and its time starts over.
-			if (!_slept(since, timeout)) reject(_timedOut(entry.path, timeout));
-		}, timeout));
-	}
-	return () => timers.forEach(clearTimer);
+/** What `_sendRpc` started since this was last asked. */
+export function _takeStarted() {
+	const started = _started;
+	_started = null;
+	return started;
 }
 
 /** @param {string} path @param {number} timeout */
-function _timedOut(path, timeout) {
+export function _timedOut(path, timeout) {
 	return new RpcError('TIMEOUT', `RPC '${path}' timed out after ${formatTimeout(timeout)}`);
 }
 
@@ -607,7 +483,7 @@ function _timedOut(path, timeout) {
  * misfire. Floor at 90s preserves the original heuristic for the 30s default.
  * @param {number} since @param {number} timeout
  */
-function _slept(since, timeout) {
+export function _slept(since, timeout) {
 	return now() - since > Math.max(timeout * 3, 90000);
 }
 
@@ -616,7 +492,7 @@ function _slept(since, timeout) {
  * the last of its callers.
  * @param {string} path @param {string} id @param {number} timeout @param {(e: any) => void} reject
  */
-function _armTimeout(path, id, timeout, reject) {
+export function _armTimeout(path, id, timeout, reject) {
 	const since = now();
 	return setTimer(() => {
 		const slept = _slept(since, timeout);

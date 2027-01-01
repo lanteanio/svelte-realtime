@@ -12,7 +12,10 @@ describe('names that bring a part of the stream client into a page', () => {
 		['todos?.optimistic("created", row)', ['optimistic']],
 		['const { mutate } = todos;', ['edits']],
 		['todos["mutate"](call, change)', ['edits']],
-		['send.createOptimistic(todos, [1], change)', ['edits']],
+		['send.createOptimistic(todos, [1], change)', ['edits', 'forms']],
+		['send.with({ idempotencyKey: id })(text)', ['forms']],
+		['const { with: bind } = send;', ['forms']],
+		['send?.["with"]({ timeout: 5 })', ['forms']],
 		['const methods = "loadMore,undo".split(",");', ['paging', 'undo']],
 		['todos\n\t.when(visible)', ['when']],
 		['const { /* only while shown */ when } = todos;', ['when']],
@@ -33,6 +36,8 @@ describe('names that bring a part of the stream client into a page', () => {
 		'show("Tell me when you are ready");',
 		'let current = 1; current += step(current);',
 		'show("Move the cursor to the current row");',
+		'import rows from "./rows.json" with { type: "json" };',
+		'show("Call them with care");',
 		'todos.mutated();',
 		'import * as $ from "svelte/internal/client";\n$.mutate(items, $.get(items).length = 0);'
 	])('finds none in %j', (code) => {
@@ -89,7 +94,7 @@ describe('the helper in a browser build', () => {
 	});
 
 	it('does not take the names in the generated module of a live file for calls', async () => {
-		const code = "export const undo = __rpc('board/undo'); export const cursors = __pageStream('board/cursors', { merge: 'cursor' }, true, { cursor: __mergeCursor });";
+		const code = "export const undo = __rpc('board/undo'); export const cursors = __pageStreams('board/cursors', { merge: 'cursor' }, { cursor: __mergeCursor });";
 		expect(await started().plugin.transform.call(browser, code, '\0live:board')).toBeNull();
 		expect(await started().plugin.transform.call(browser, code, '/app/src/lib/board.js')).not.toBeNull();
 	});
@@ -161,6 +166,7 @@ describe('the helper in a browser build', () => {
 			for (const name of Object.keys(files)) expect(await built(name, core), name).toBe(name === 'adapter-link.js' ? './adapter-link-core.js' : null);
 			// Reads of .current come with the pages that name it, with every adapter.
 			expect(await built('current-default.js', '')).toBe('');
+			expect(await built('rpc-forms-default.js', '')).toBe('');
 		} finally {
 			rmSync(folder, { recursive: true, force: true });
 		}
@@ -249,7 +255,7 @@ export const orders = live.stream('orders', load, { merge: 'set' });
 export const board = live.room({ topic: (ctx, id) => 'board:' + id, init: load, presence: who, cursors: true });
 export const maintenance = live.flag('maintenance', false);`);
 			const code = _generateClientStubs(file, 'orders', 'src/live', undefined, undefined, true);
-			const streams = code.match(/__stream\(".*/g);
+			const streams = code.match(/__streams?\(".*/g);
 			expect(streams).toHaveLength(5);
 			for (const call of streams) expect(call).toMatch(/, __allMerges\)[;,]$/);
 		} finally {
@@ -271,15 +277,15 @@ export const board = live.room({ topic: (ctx, id) => 'board:' + id, init: load, 
 export const log = live.stream('log', load, { merge: 'latest', replay: true });
 export const maintenance = live.flag('maintenance', false);`);
 			const code = _generateClientStubs(file, 'orders', 'src/live', undefined, undefined, true);
-			expect(code).toContain('export const orders = __stream("orders/orders", {"merge":"crud","key":"id"}, false, { crud: __mergeCrud });');
-			expect(code).toContain('export const total = __stream("orders/total", {"merge":"set"}, true, { set: __mergeSet });');
-			expect(code).toContain('export const shared = __stream("orders/shared", {"merge":"crud","key":"id"}, false, __allMerges);');
-			expect(code).toContain('presence: /* @__PURE__ */ __stream("orders/board/__presence", {"merge":"presence"}, true, { presence: __mergePresence }),');
-			expect(code).toContain('cursors: /* @__PURE__ */ __stream("orders/board/__cursors", {"merge":"cursor"}, true, { cursor: __mergeCursor }),');
-			expect(code).toContain('export const log = __stream("orders/log", {"merge":"latest","replay":true}, false, { latest: __mergeLatest, replay: __replay });');
-			expect(code).toContain('export const maintenance = __stream("orders/maintenance", {"merge":"set"}, false, { set: __mergeSet, replay: __replay });');
+			expect(code).toContain('export const orders = __stream("orders/orders", {"merge":"crud","key":"id"}, { crud: __mergeCrud });');
+			expect(code).toContain('export const total = __streams("orders/total", {"merge":"set"}, { set: __mergeSet });');
+			expect(code).toContain('export const shared = __stream("orders/shared", {"merge":"crud","key":"id"}, __allMerges);');
+			expect(code).toContain('presence: /* @__PURE__ */ __streams("orders/board/__presence", {"merge":"presence"}, { presence: __mergePresence }),');
+			expect(code).toContain('cursors: /* @__PURE__ */ __streams("orders/board/__cursors", {"merge":"cursor"}, { cursor: __mergeCursor }),');
+			expect(code).toContain('export const log = __stream("orders/log", {"merge":"latest","replay":true}, { latest: __mergeLatest, replay: __replay });');
+			expect(code).toContain('export const maintenance = __stream("orders/maintenance", {"merge":"set"}, { set: __mergeSet, replay: __replay });');
 			const names = /^import \{ ([^}]*) \} from 'svelte-realtime\/client';$/m.exec(code)[1].split(', ').sort();
-			expect(names).toEqual(['__allMerges', '__mergeCrud', '__mergeCursor', '__mergeLatest', '__mergePresence', '__mergeSet', '__pageStream as __stream', '__replay', '__rpc']);
+			expect(names).toEqual(['__allMerges', '__mergeCrud', '__mergeCursor', '__mergeLatest', '__mergePresence', '__mergeSet', '__pageStream as __stream', '__pageStreams as __streams', '__replay', '__rpc']);
 			expect(_generateClientStubs(file, 'orders', 'src/live')).toContain('export const orders = __stream("orders/orders", {"merge":"crud","key":"id"});');
 		} finally {
 			rmSync(folder, { recursive: true, force: true });
@@ -296,13 +302,27 @@ describe('a stream without its parts', () => {
 		['enableHistory', '__addUndo'], ['undo', '__addUndo'], ['redo', '__addUndo'], ['pauseHistory', '__addUndo'], ['resumeHistory', '__addUndo'], ['hydrate', '__addHydrate'], ['when', '__addWhen'], ['rune', '__addRune']
 	])('says why %s() cannot work, and has it once the part is there', async (method, add) => {
 		const client = await import('../src/client.js');
-		const rows = client.__pageStream('a/rows', { merge: 'crud', key: 'id' }, false, { crud: client.__mergeCrud });
+		const rows = client.__pageStream('a/rows', { merge: 'crud', key: 'id' }, { crud: client.__mergeCrud });
 		expect(() => rows[method]()).toThrow('[svelte-realtime] .' + method + '() is missing from this bundle, because none of its modules names it.');
 		expect([rows.canUndo, rows.canRedo, rows.hasMore, rows.cursor]).toEqual([false, false, false, null]);
 		client[add]();
 		let message = '';
 		try { await rows[method](true); } catch (error) { message = error.message; }
 		expect(message).not.toContain('missing from this bundle');
+	});
+
+	it.each(['with', 'createOptimistic'])('says why %s() of a function cannot work, and has it once the part is there', async (method) => {
+		vi.doMock('../src/client/rpc-forms-default.js', () => ({ addByDefault: null }));
+		try {
+			const client = await import('../src/client.js');
+			const send = client.__rpc('a/send');
+			expect(() => send[method]()).toThrow('[svelte-realtime] .' + method + '() is missing from this bundle, because none of its modules names it.');
+			client.__addForms();
+			if (method === 'with') expect(send.with()).toBe(send);
+			else expect(() => send.createOptimistic()).toThrow('first argument must be a stream store');
+		} finally {
+			vi.doUnmock('../src/client/rpc-forms-default.js');
+		}
 	});
 
 	it('are all in the stream of a direct import', async () => {

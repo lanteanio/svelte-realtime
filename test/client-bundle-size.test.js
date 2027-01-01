@@ -181,13 +181,13 @@ export const view = live.smooth({ topic: 'view', apply, initial: { x: 0 } });`;
 		const EDITS = "import { create, orders } from '$live/orders'; orders.mutate(() => create(), change);";
 		// Bytes after Brotli, up to two percent above what each page needs today.
 		it.each([
-			['only calls a function', CALL, 4_950, []],
-			['shows rows', ROWS, 15_740, ['merge-crud']],
-			['shows one value', "import { total } from '$live/orders'; total.subscribe(show);", 14_970, ['merge-set']],
-			['shows numbered rows', "import { history } from '$live/orders'; history.subscribe(show);", 18_190, ['merge-crud', 'replay']],
-			['edits rows', EDITS, 20_130, ['edits', 'merge-crud']],
-			['uses everything', "import { configure, onSignal } from 'svelte-realtime/client'; import { create, history, orders, people, total } from '$live/orders'; configure({}); onSignal('a', show); for (const s of [history, orders, total, people.data(1), people.presence(1), people.cursors(1)]) { s.mutate(create, change); s.loadMore(); s.undo(); s.when(true); }", 26_180, ['edits', 'merge-crud', 'merge-cursor', 'merge-presence', 'merge-set', 'paging', 'replay', 'undo', 'when']],
-			['shows a smooth view', "import { view } from '$live/orders'; view.smooth({}).current;", 9_410, []]
+			['only calls a function', CALL, 4_650, []],
+			['shows rows', ROWS, 15_400, ['merge-crud']],
+			['shows one value', "import { total } from '$live/orders'; total.subscribe(show);", 14_630, ['merge-set']],
+			['shows numbered rows', "import { history } from '$live/orders'; history.subscribe(show);", 17_800, ['merge-crud', 'replay']],
+			['edits rows', EDITS, 19_460, ['edits', 'merge-crud']],
+			['uses everything', "import { configure, onSignal } from 'svelte-realtime/client'; import { create, history, orders, people, total } from '$live/orders'; configure({}); onSignal('a', show); for (const s of [history, orders, total, people.data(1), people.presence(1), people.cursors(1)]) { s.mutate(create, change); s.loadMore(); s.undo(); s.when(true); }", 25_820, ['edits', 'merge-crud', 'merge-cursor', 'merge-presence', 'merge-set', 'paging', 'replay', 'undo', 'when']],
+			['shows a smooth view', "import { view } from '$live/orders'; view.smooth({}).current;", 9_080, []]
 		])('that %s', async (_what, code, limit, wanted) => {
 			const result = await page(code);
 			expect(parts(result)).toEqual(wanted);
@@ -202,9 +202,9 @@ export const view = live.smooth({ topic: 'view', apply, initial: { x: 0 } });`;
 		// getSendConnection() brings less, so each has a size of its own.
 		const core = readFileSync(fileURLToPath(import.meta.resolve('svelte-adapter-uws/client/core')), 'utf8');
 		it.each([
-			['only calls a function', CALL, { whole: 11_314, inParts: 10_795 }],
-			['shows rows', ROWS, { whole: 26_150, inParts: 22_447 }],
-			['edits rows', EDITS, { whole: 30_316, inParts: 26_600 }]
+			['only calls a function', CALL, { whole: 10_998, inParts: 10_469 }],
+			['shows rows', ROWS, { whole: 25_800, inParts: 22_066 }],
+			['edits rows', EDITS, { whole: 29_648, inParts: 25_912 }]
 		])('that %s, together with the adapter', async (_what, code, sizes) => {
 			const size = sizes[core.includes('getSendConnection') ? 'inParts' : 'whole'];
 			const { brotli } = await page(code, ORDERS, true);

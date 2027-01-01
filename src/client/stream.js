@@ -7,7 +7,7 @@ import { mergeKeyField, rebuildIndex, dedupeRows, isPage, limitRows, prepareRows
 import { sanitizeRowData, hasReservedKey } from '../shared/safe-assign.js';
 import { now, monotonicNow, randomFloat, setTimer, clearTimer, microtask } from '../client-runtime.js';
 import { createJitterDispatch } from './jitter-dispatch.js';
-import { pageParts } from './stream-page-parts.js';
+import { named as _part, pageParts } from './stream-page-parts.js';
 import { setManaged } from './topic-plane.js';
 import { _managedRefAcquire, _listenToTopic, _sendManagedRelease, _subscribeSent, _subscribeNamed, _subscribeDone, _orphanSubscribe } from './subscribe-release.js';
 import { envelopeWeight, WAITING_WEIGHT_MAX } from './payload-weight.js';
@@ -227,128 +227,124 @@ const _evictable = /* @__PURE__ */ new Set();
  * brought, see stream-page-parts.js.
  * @param {string} path
  * @param {any} options
- * @param {boolean | undefined} isDynamic
  * @param {import('./stream-page-parts.js').MergeKinds} kinds - The merge kind the live file declares
  * @internal
  */
-/* @__NO_SIDE_EFFECTS__ */ export function __pageStream(path, options, isDynamic, kinds) {
-	return _stream(path, options, isDynamic, pageParts, kinds);
+/* @__NO_SIDE_EFFECTS__ */ export function __pageStream(path, options, kinds) {
+	return _createStream(path, options, undefined, undefined, pageParts, kinds);
 }
 
 /**
- * @template T
- * @param {T | null} part
- * @param {string} method
- * @returns {T}
- */
-function _part(part, method) {
-	if (part) return part;
-	throw new Error('[svelte-realtime] .' + method + '() is missing from this bundle, because none of its modules names it. Write the method name in the code that calls it, or in the bundle the stream comes from.');
-}
-
-/**
- * A stream store, or for a dynamic stream the function that makes and caches
- * one for each set of arguments. See `__stream` in stream-whole.js.
+ * `__pageStream` for a topic with arguments: the function that gives the store
+ * for each set of them.
  * @param {string} path
  * @param {any} options
- * @param {boolean | undefined} isDynamic
+ * @param {import('./stream-page-parts.js').MergeKinds} kinds
+ * @internal
+ */
+/* @__NO_SIDE_EFFECTS__ */ export function __pageStreams(path, options, kinds) {
+	return _dynamicStream(path, options, pageParts, kinds);
+}
+
+/**
+ * The function that makes and caches a stream store for each set of arguments.
+ * See `__stream` in stream-whole.js.
+ * @param {string} path
+ * @param {any} options
  * @param {import('./stream-page-parts.js').StreamParts} parts
  * @param {import('./stream-page-parts.js').MergeKinds} kinds
  */
-export function _stream(path, options, isDynamic, parts, kinds) {
-	if (isDynamic) {
-		// Escape control characters once so a path cannot end inside an argument tag.
-		const prefix = JSON.stringify(path).slice(1, -1);
-		const stringPrefix = prefix + '\x01';
-		const numberPrefix = prefix + '\x02';
-		const jsonPrefix = prefix + '\0';
-		const dynamicStream = function dynamicStream(...args) {
-			let cacheKey;
-			if (args.length === 1) {
-				const arg = args[0];
-				if (typeof arg === 'number') cacheKey = numberPrefix + arg;
-					else if (typeof arg === 'string') cacheKey = stringPrefix + arg;
-				else if (arg === undefined) cacheKey = prefix + '\x03';
+export function _dynamicStream(path, options, parts, kinds) {
+	// Escape control characters once so a path cannot end inside an argument tag.
+	const prefix = JSON.stringify(path).slice(1, -1);
+	const stringPrefix = prefix + '\x01';
+	const numberPrefix = prefix + '\x02';
+	const jsonPrefix = prefix + '\0';
+	const dynamicStream = function dynamicStream(...args) {
+		let cacheKey;
+		if (args.length === 1) {
+			const arg = args[0];
+			if (typeof arg === 'number') cacheKey = numberPrefix + arg;
+			else if (typeof arg === 'string') cacheKey = stringPrefix + arg;
+			else if (arg === undefined) cacheKey = prefix + '\x03';
+		}
+		cacheKey ??= jsonPrefix + JSON.stringify(args);
+		const cached = _streamCache.get(cacheKey);
+		if (cached) return cached.store;
+
+		// Check overflow dedupe for active stores that didn't fit in the main cache
+		const overflow = _streamOverflow.get(cacheKey);
+		if (overflow) return overflow.store;
+
+		const store = _createStream(path, options, args, undefined, parts, kinds);
+		const rawSubscribe = store.subscribe.bind(store);
+
+		if (_streamCache.size >= _STREAM_CACHE_MAX) {
+			for (const k of _evictable) {
+				_streamCache.delete(k);
+				_evictable.delete(k);
+				if (_streamCache.size < _STREAM_CACHE_MAX) break;
 			}
-			cacheKey ??= jsonPrefix + JSON.stringify(args);
-			const cached = _streamCache.get(cacheKey);
-			if (cached) return cached.store;
+		}
 
-			// Check overflow dedupe for active stores that didn't fit in the main cache
-			const overflow = _streamOverflow.get(cacheKey);
-			if (overflow) return overflow.store;
-
-			const store = _createStream(path, options, args, undefined, parts, kinds);
-			const rawSubscribe = store.subscribe.bind(store);
-
-			if (_streamCache.size >= _STREAM_CACHE_MAX) {
-				for (const k of _evictable) {
-					_streamCache.delete(k);
-					_evictable.delete(k);
-					if (_streamCache.size < _STREAM_CACHE_MAX) break;
+		if (_streamCache.size < _STREAM_CACHE_MAX) {
+			_streamCache.set(cacheKey, { store, refCount: 0 });
+			_evictable.add(cacheKey);
+		} else {
+			if (_streamOverflow.size >= _STREAM_CACHE_MAX) {
+				for (const [k, e] of _streamOverflow) {
+					if (e.refCount <= 0) { _streamOverflow.delete(k); break; }
 				}
 			}
+			_streamOverflow.set(cacheKey, { store, refCount: 0 });
+		}
 
-			if (_streamCache.size < _STREAM_CACHE_MAX) {
-				_streamCache.set(cacheKey, { store, refCount: 0 });
+		function releaseCacheRef() {
+			const mainEntry = _streamCache.get(cacheKey);
+			if (mainEntry && mainEntry.store === store && --mainEntry.refCount <= 0) {
 				_evictable.add(cacheKey);
-			} else {
-				if (_streamOverflow.size >= _STREAM_CACHE_MAX) {
-					for (const [k, e] of _streamOverflow) {
-						if (e.refCount <= 0) { _streamOverflow.delete(k); break; }
-					}
-				}
-				_streamOverflow.set(cacheKey, { store, refCount: 0 });
 			}
-
-			function releaseCacheRef() {
-				const mainEntry = _streamCache.get(cacheKey);
-				if (mainEntry && mainEntry.store === store && --mainEntry.refCount <= 0) {
-					_evictable.add(cacheKey);
-				}
-				const overflowEntry = _streamOverflow.get(cacheKey);
-				if (overflowEntry && overflowEntry.store === store && --overflowEntry.refCount <= 0) {
-					_streamOverflow.delete(cacheKey);
-				}
+			const overflowEntry = _streamOverflow.get(cacheKey);
+			if (overflowEntry && overflowEntry.store === store && --overflowEntry.refCount <= 0) {
+				_streamOverflow.delete(cacheKey);
 			}
+		}
 
-			store.subscribe = function cachedSubscribe(fn) {
-				const mainEntry = _streamCache.get(cacheKey);
-				if (mainEntry && mainEntry.store === store) {
-					mainEntry.refCount++;
-					_evictable.delete(cacheKey);
-				}
-				const overflowEntry = _streamOverflow.get(cacheKey);
-				if (overflowEntry && overflowEntry.store === store) overflowEntry.refCount++;
+		store.subscribe = function cachedSubscribe(fn) {
+			const mainEntry = _streamCache.get(cacheKey);
+			if (mainEntry && mainEntry.store === store) {
+				mainEntry.refCount++;
+				_evictable.delete(cacheKey);
+			}
+			const overflowEntry = _streamOverflow.get(cacheKey);
+			if (overflowEntry && overflowEntry.store === store) overflowEntry.refCount++;
 
-				let unsub;
-				try {
-					unsub = rawSubscribe(fn);
-				} catch (err) {
-					releaseCacheRef();
-					throw err;
-				}
-				return () => {
-					if (!unsub) return;
-					const release = unsub;
-					unsub = null;
-					release();
-					releaseCacheRef();
-				};
+			let unsub;
+			try {
+				unsub = rawSubscribe(fn);
+			} catch (err) {
+				releaseCacheRef();
+				throw err;
+			}
+			return () => {
+				if (!unsub) return;
+				const release = unsub;
+				unsub = null;
+				release();
+				releaseCacheRef();
 			};
-
-			return store;
 		};
-		// Stamp metadata so test-affordances like `subscribeAt` (from
-		// `svelte-realtime/testing/client`) can construct a parallel store
-		// at a chosen `schemaVersion` without needing the user to pass
-		// the path string by hand.
-		/** @type {any} */ (dynamicStream).__streamPath = path;
-		/** @type {any} */ (dynamicStream).__streamOptions = options;
-		/** @type {any} */ (dynamicStream).__streamIsDynamic = true;
-		return dynamicStream;
-	}
-	return _createStream(path, options, undefined, undefined, parts, kinds);
+
+		return store;
+	};
+	// Stamp metadata so test-affordances like `subscribeAt` (from
+	// `svelte-realtime/testing/client`) can construct a parallel store
+	// at a chosen `schemaVersion` without needing the user to pass
+	// the path string by hand.
+	/** @type {any} */ (dynamicStream).__streamPath = path;
+	/** @type {any} */ (dynamicStream).__streamOptions = options;
+	/** @type {any} */ (dynamicStream).__streamIsDynamic = true;
+	return dynamicStream;
 }
 
 /**
