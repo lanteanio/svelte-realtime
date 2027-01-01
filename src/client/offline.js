@@ -28,6 +28,25 @@ function _closeReplies() {
 	_scope.replies = null;
 	_scope.clears?.close();
 	_scope.clears = null;
+	_scope.following = false;
+}
+
+/**
+ * Show the checkpoint of the tab that replays calls of this page. It stores it
+ * for both, and only it knows which calls belong to the batch and whether the
+ * batch ended clean, so nothing is worked out here.
+ * @param {any} scope
+ * @param {{ checkpoint?: any, ended?: boolean }} message from the other tab; an
+ *   older version sends neither. The flag is settled only when its upload has
+ *   ended, after the last answer.
+ */
+function _followCheckpoint(scope, { checkpoint, ended }) {
+	// Once this page uploads itself, it has read what the other tab left, and a
+	// message that comes late is older than that.
+	if (scope.leads || !checkpoint || typeof checkpoint !== 'object') return;
+	if (_validSeq(checkpoint.lastUploadedSeq)) scope.checkpoint.lastUploadedSeq = Math.max(scope.checkpoint.lastUploadedSeq, checkpoint.lastUploadedSeq);
+	scope.checkpoint.gapDetected = checkpoint.gapDetected === true;
+	scope.following = !ended;
 }
 
 function _settlePeer(scope, entry, data) {
@@ -50,8 +69,14 @@ function _listenForReplies(scope) {
 	if (!scope.tabId || scope.replies || pageHidden || !_pageShowInstalled || typeof globalThis.BroadcastChannel !== 'function') return;
 	try {
 		const channel = scope.replies = new globalThis.BroadcastChannel(replyPrefix + scope.tabId);
-		channel.onmessage = ({ data }) => {
-			if (scope !== _scope || channel !== scope.replies || typeof data?.ok !== 'boolean' || typeof data.key !== 'string') return;
+		channel.onmessage = ({ data: message }) => {
+			if (scope !== _scope || channel !== scope.replies || !message) return;
+			const { checkpoint, ended, ...data } = message;
+			_followCheckpoint(scope, { checkpoint, ended });
+			if (typeof data.ok !== 'boolean' || typeof data.key !== 'string') {
+				if (ended) _bumpPending();
+				return;
+			}
 			const index = _offlineQueue.findIndex(e => !e.restored && e.rowKey === data.key);
 			const entry = index >= 0 ? _offlineQueue[index] : [...scope.entries].find(e => !e.restored && e.rowKey === data.key);
 			if (_settlePeer(scope, entry, data)) _bumpPending();
@@ -67,7 +92,13 @@ function _listenForReplies(scope) {
 				if (!keys.has(entry.rowKey)) continue;
 				settled = _settlePeer(scope, entry, { ok: false, code: 'OFFLINE_CLEARED', message: 'Offline mutation was cleared' }) || settled;
 			}
-			if (settled) _bumpPending();
+			if (settled) {
+				// The other tab erased the checkpoint along with the calls.
+				scope.checkpoint = { lastUploadedSeq: 0, gapDetected: false };
+				scope.batch = { failedSeq: Infinity, clean: true };
+				scope.following = false;
+				_bumpPending();
+			}
 		};
 	} catch {
 		scope.replies?.close();
@@ -77,18 +108,29 @@ function _listenForReplies(scope) {
 	}
 }
 
-function _sendReply(key, ok, result) {
-	const id = /:t([0-9a-f]{12})$/.exec(key)?.[1];
-	if (!id || !_pageShowInstalled || typeof globalThis.BroadcastChannel !== 'function') return;
+/** @param {string} tabId @param {any} message */
+function _postToTab(tabId, message) {
+	if (!_pageShowInstalled || typeof globalThis.BroadcastChannel !== 'function') return;
 	let channel;
 	try {
-		channel = new globalThis.BroadcastChannel(replyPrefix + id);
-		// Copy only public error fields. Error.message is non-enumerable.
-		channel.postMessage(ok ? { key, ok, result } : {
-			key, ok, ...new RpcError(result.code, result.message, result), message: result.message
-		});
+		channel = new globalThis.BroadcastChannel(replyPrefix + tabId);
+		channel.postMessage(message);
 	} catch { /* Never retry a committed mutation to recover its response. */ }
 	finally { channel?.close(); }
+}
+
+/**
+ * Tell the tab that made a call how it ended here, with the checkpoint after it.
+ * @param {any} scope @param {any} checkpoint @param {string} key @param {boolean} ok @param {any} result
+ */
+function _sendReply(scope, checkpoint, key, ok, result) {
+	const id = /:t([0-9a-f]{12})$/.exec(key)?.[1];
+	if (!id) return;
+	// A call dropped by a full queue belongs to no upload that could still end.
+	const ended = !scope.draining;
+	if (!ended) scope.repliedTo.add(id);
+	// Copy only public error fields. Error.message is non-enumerable.
+	_postToTab(id, { ...(ok ? { result } : { ...new RpcError(result.code, result.message, result), message: result.message }), key, ok, checkpoint: { ...checkpoint }, ended });
 }
 
 function _sendClear(persistKey, keys) {
@@ -172,6 +214,9 @@ function _newScope(store = null, persistKey = 'default', persist = undefined) {
 		recoveryFailures: 0, recoveryRetryAt: 0,
 		batch: { failedSeq: Infinity, clean: true }, droppedUnnumbered: false,
 		checkpointDirty: false, checkpointUnknown: false, entries: new Set(), peerSettled: false,
+		// The tabs whose calls this page replays, whether another tab replays calls
+		// of this one, and whether the shared checkpoint is this page's to write.
+		repliedTo: new Set(), following: false, leads: false,
 		unreadableRows: 0, failedWrites: 0, failedErasure: false, retentionMs: DEFAULT_RETENTION_MS, erased: false
 	};
 }
@@ -185,13 +230,27 @@ export const _isHeldAfterClose = (entry) => _heldAfterClose.has(entry);
 // can finish against a newer lifetime of the same namespace without replacing
 // that lifetime's checkpoint. Entries leave this set when their drain ends.
 const _retiredScopes = /* @__PURE__ */ new Set();
-export function _startOfflineDrain(scope) { scope.draining = true; scope.peerSettled = false; }
+export function _startOfflineDrain(scope) { scope.draining = true; scope.peerSettled = false; scope.leads = false; }
 /** Capture ownership only when calls leave the current queue for replay. */
 export function _ownOfflineReplay(scope, entries) {
 	scope.entries = new Set(entries);
 	for (const entry of entries) _entryScopes.set(entry, scope);
 }
-export function _finishOfflineDrain(scope) { scope.draining = false; scope.entries.clear(); _retiredScopes.delete(scope); }
+export function _finishOfflineDrain(scope) {
+	scope.draining = scope.leads = false;
+	scope.entries.clear();
+	_retiredScopes.delete(scope);
+	_endReplies(scope);
+}
+/**
+ * @internal The upload has ended: give its checkpoint to the tabs whose calls
+ * went up with it. Before the next tab gets the lock, which goes on from there.
+ */
+export function _endReplies(scope) {
+	const { checkpoint } = scope.successor || scope;
+	for (const id of scope.repliedTo) _postToTab(id, { ended: true, checkpoint: { ...checkpoint } });
+	scope.repliedTo.clear();
+}
 /** @internal A drain captures this identity so a later scope cannot borrow it. */
 export function _offlineScope() { return _scope; }
 
@@ -305,7 +364,7 @@ export const uploading = /* @__PURE__ */ _readonlyStore(_uploadingStore);
 
 /** @internal Recompute the pending count from the live queue. */
 export function _bumpPending() {
-	if (!_offlineQueue.length && !_scope.draining) _closeReplies();
+	if (!_offlineQueue.length && !_scope.draining && !_scope.following) _closeReplies();
 	_pendingStore.set(_offlineQueue.length);
 }
 
@@ -892,9 +951,14 @@ export function _settlePersist(entry, success, hadEarlierFailure, result) {
 	if (original.store && typeof entry.rowKey === 'string') {
 		const store = original.store;
 		const key = entry.rowKey;
-		if (entry.restored) _sendReply(key, success, result);
 		void _write(store, key, () => store.delete(key)).catch(() => {});
 	}
+	_settleCheckpoint(scope, entry, success, hadEarlierFailure);
+	if (entry.restored && original.store && typeof entry.rowKey === 'string') _sendReply(original, scope.checkpoint, entry.rowKey, success, result);
+}
+
+/** @param {any} scope @param {any} entry @param {boolean} success @param {boolean} [hadEarlierFailure] */
+function _settleCheckpoint(scope, entry, success, hadEarlierFailure) {
 	if (typeof entry.seq !== 'number') return;
 	if (entry.seq > scope.seq) scope.seq = entry.seq;
 	if (success) {
@@ -1102,7 +1166,10 @@ function _dropClosed(entry, makeError) {
 	const i = _offlineQueue.indexOf(entry);
 	if (i === -1) return;
 	_offlineQueue.splice(i, 1);
-	(_entryScopes.get(entry) || _scope).entries.delete(entry);
+	const scope = _entryScopes.get(entry) || _scope;
+	scope.entries.delete(entry);
+	// It never goes up, like a call that a full queue dropped.
+	if (scope === _scope && typeof entry.seq === 'number') _noteBatchFailure(entry.seq);
 	_bumpPending();
 	entry.reject(makeError());
 }
@@ -1212,13 +1279,15 @@ export async function _reconcileOfflineBeforeDrain(scope) {
 		const cp = _rowsOf(await scope.store.getAll(_checkpointKey(scope)));
 		if (scope === _scope) {
 			scope.unverified = false;
+			scope.leads = true;
 			for (const row of cp) {
 				const value = row && row.value;
 				if (row && row.key === _checkpointKey(scope) && value && (value.lastUploadedSeq === 0 || _validSeq(value.lastUploadedSeq))) {
 					const storedAdvanced = value.lastUploadedSeq > scope.checkpoint.lastUploadedSeq;
 					scope.checkpoint = {
 						lastUploadedSeq: Math.max(scope.checkpoint.lastUploadedSeq, value.lastUploadedSeq),
-						gapDetected: storedAdvanced ? !!value.gapDetected : (scope.checkpoint.gapDetected || !!value.gapDetected)
+						// What this page follows is a copy from before the other tab's upload ended.
+						gapDetected: storedAdvanced || scope.following ? !!value.gapDetected : (scope.checkpoint.gapDetected || !!value.gapDetected)
 					};
 					const storedFailedSeq = value.batchFailedSeq === 0 || _validSeq(value.batchFailedSeq) ? value.batchFailedSeq : Infinity;
 					scope.batch = {
@@ -1229,6 +1298,7 @@ export async function _reconcileOfflineBeforeDrain(scope) {
 					if (scope.batch.failedSeq !== Infinity && scope.batch.failedSeq > scope.seq) scope.seq = scope.batch.failedSeq;
 				}
 			}
+			scope.following = false;
 		}
 	} catch {}
 	if (!missing || scope !== _scope) return false;

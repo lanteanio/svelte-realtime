@@ -15,6 +15,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Calls with the same idempotency key in one turn share a request, but each now waits for its own `timeout`, also in the offline queue. The later ones used to get that of the first.
 - An edit that expired while the page was closed is reported to `onReplayError` with `STALE` by the next page. It used to disappear without a word.
+- `offlineCheckpoint().gapDetected` is also set when a later edit succeeds after one that expired while the page was closed, that a final close rejected or that another tab reported as failed. Tabs whose calls go up together show the same checkpoint.
 
 ## [0.6.0] - 2026-12-31
 

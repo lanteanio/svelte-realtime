@@ -253,7 +253,9 @@ Use the two readable stores to show upload progress.
 - `lastUploadedSeq` is the highest enqueue sequence number that replayed successfully.
 - `gapDetected` flags a successful upload with an earlier mutation that failed or was dropped in the same upload batch. Either call can settle first. A failure below a sequence number already uploaded also flags a gap. Consider refetching the affected data.
 
-An upload batch includes the calls replayed on one reconnect and any later replays needed to finish after a disconnect or page close. If a full queue drops a call, the drop counts toward the next batch.
+An upload batch includes the calls replayed on one reconnect and any later replays needed to finish after a disconnect or page close. A call that a full queue dropped, that expired while the page was closed or that a [final close](error-handling.md#connection-closed-for-good) rejected counts toward the next batch. If another tab replays the calls of this page, this page shows the checkpoint of that tab.
+
+A call that fails as the last one of its batch sets no flag, since nothing went up after it. `onReplayError` reports each failure.
 
 A later batch clears `gapDetected` only when it finishes without failures or interruptions and leaves the queue empty.
 

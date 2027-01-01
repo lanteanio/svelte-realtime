@@ -416,6 +416,7 @@ describe('cross-tab IndexedDB offline queue isolation and coordination', () => {
 			expect(lockHub.activeCount).toBe(0);
 			await flush(60);
 			expect(results).toEqual([{ code: 'OFFLINE_CLEARED' }, { code: 'OFFLINE_CLEARED' }]);
+			expect(tabA.mod.offlineCheckpoint()).toEqual({ lastUploadedSeq: 0, gapDetected: false });
 			expect(sent).toHaveLength(2);
 			expect([...idb.map.keys()].filter(k => k === 'c:default' || k.startsWith('q:default:'))).toEqual([]);
 		} finally {
@@ -805,6 +806,61 @@ describe('cross-tab IndexedDB offline queue isolation and coordination', () => {
 		await until(() => [...idb.map.keys()].filter((k) => k.startsWith('q:')).length === 0);
 		expect(idb.map.get('c:default')?.lastUploadedSeq).toBe(2);
 		expect(tabB.mod.offlineCheckpoint().lastUploadedSeq).toBe(2);
+	});
+
+	it('shows the outcome of calls that another tab replayed in the checkpoint', async () => {
+		const idb = createSharedIndexedDb();
+		vi.stubGlobal('indexedDB', idb);
+		vi.stubGlobal('navigator', { locks: createSharedLocks().locks });
+		vi.stubGlobal('BroadcastChannel', createBroadcastBus().MockBroadcastChannel);
+		const sent = [];
+		const tabA = await spawnTab(sent);
+		tabA.mod.configure({ offline: { queue: true, persist: true } });
+		await until(() => tabA.mod.offlinePersistence().status === 'ready');
+		tabA.setStatus('disconnected');
+		const calls = [1, 2].map((n) => tabA.mod.__rpc('orders/create')({ n }));
+		const outcomes = Promise.allSettled(calls);
+		await until(() => [...idb.map.keys()].filter((key) => key.startsWith('q:')).length === 2);
+
+		const tabB = await spawnTab(sent);
+		tabB.mod.configure({ offline: { queue: true, persist: true } });
+		tabB.setStatus('disconnected');
+		await until(() => tabB.mod.offlinePersistence().status === 'ready');
+		tabB.setStatus('open');
+		await until(() => sent.length === 1);
+		sent[0].reply({ ok: false, code: 'VALIDATION', error: 'no' });
+		await until(() => sent.length === 2);
+		sent[1].reply({ ok: true, data: 'saved' });
+		expect(await outcomes).toMatchObject([{ reason: { code: 'VALIDATION' } }, { value: 'saved' }]);
+		expect(tabA.mod.offlineCheckpoint()).toEqual({ lastUploadedSeq: 2, gapDetected: true });
+		const uploaded = async (tab) => {
+			let busy = true;
+			const off = tab.mod.uploading.subscribe((value) => { busy = value; });
+			await until(() => !busy);
+			off();
+		};
+		await uploaded(tabB);
+		await flush();
+		expect(tabB.mod.offlineCheckpoint()).toEqual({ lastUploadedSeq: 2, gapDetected: true });
+		expect(tabA.mod.offlineCheckpoint()).toEqual({ lastUploadedSeq: 2, gapDetected: true });
+
+		// The next upload goes up in full, so the flag goes out in both tabs: in
+		// the one that uploads at its end, and with that in the one that waits.
+		const third = tabA.mod.__rpc('orders/create')({ n: 3 });
+		await until(() => [...idb.map.keys()].filter((key) => key.startsWith('q:')).length === 1);
+		tabB.mod.configure({ offline: { queue: true, persist: true, persistKey: 'elsewhere' } });
+		tabB.setStatus('disconnected');
+		tabB.mod.configure({ offline: { queue: true, persist: true, persistKey: 'default' } });
+		await until(() => tabB.mod.offlinePersistence().status === 'ready');
+		tabB.setStatus('open');
+		await until(() => sent.length === 3);
+		sent[2].reply({ ok: true, data: 'saved' });
+		await expect(third).resolves.toBe('saved');
+		await uploaded(tabB);
+		await flush();
+		expect(tabB.mod.offlineCheckpoint()).toEqual({ lastUploadedSeq: 3, gapDetected: false });
+		expect(tabA.mod.offlineCheckpoint()).toEqual({ lastUploadedSeq: 3, gapDetected: false });
+		expect([...idb.map].find(([key]) => key === 'c:default')[1]).toMatchObject({ lastUploadedSeq: 3, gapDetected: false });
 	});
 
 	it('preserves tab-unique keys, cross-tab locks, and health when createIndexedDbStore is decorated with object spread', async () => {

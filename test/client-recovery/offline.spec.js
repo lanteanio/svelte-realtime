@@ -308,6 +308,30 @@ for (const [what, parameters, tabs] of [['the next page', {}, 1], ['one of two t
 	});
 }
 
+test('two tabs show the same gap, and the same end of it', async ({ browser }) => {
+	const room = randomUUID(), owner = await openActor(browser, 'reader', room, 'queue'), { page } = owner;
+	const url = process.env.REALTIME_GAP_BASE_URL + '/queue?' + new URLSearchParams({ room });
+	const checkpoint = tab => tab.evaluate(() => window.__gapTest.read().checkpoint);
+	try {
+		await page.evaluate(async () => {
+			const q = window.__gapTest;
+			await q.pause(); q.queue('refused', true); q.queue('second');
+			await Promise.all([q.waitPersisted('refused'), q.waitPersisted('second')]);
+		});
+		const peer = await owner.context.newPage();
+		await peer.goto(url);
+		await expect(page.getByTestId('pending')).toHaveText('0');
+		await drain(peer);
+		for (const tab of [peer, page]) await expect.poll(() => checkpoint(tab)).toEqual({ lastUploadedSeq: 2, gapDetected: true });
+		await peer.goto('about:blank');
+		await page.evaluate(async () => { const q = window.__gapTest; q.queue('third'); await q.waitPersisted('third'); });
+		await peer.goto(url);
+		await expect(page.getByTestId('pending')).toHaveText('0');
+		await drain(peer);
+		for (const tab of [peer, page]) await expect.poll(() => checkpoint(tab)).toEqual({ lastUploadedSeq: 3, gapDetected: false });
+	} finally { await releaseActors([owner]); }
+});
+
 test('a missing row reports an unknown outcome and leaves a gap before a later success', async ({ browser }) => {
 	const room = randomUUID(), owner = await openActor(browser, 'reader', room, 'queue');
 	try {

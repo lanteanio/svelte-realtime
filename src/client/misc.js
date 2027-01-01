@@ -7,7 +7,7 @@ import { clientState, RpcError, _offlineQueue, _IS_DEV, _isConnectionLoss } from
 import { _sendRpc, _startCallerLimits } from './rpc.js';
 import { _conn, _closedForGoodNow, _connectionClosedError } from './connection.js';
 import { _ensureProtocolNotices } from './protocol-notices.js';
-import { _configureOfflinePersistence, _offlineReady, _offlineScope, _startOfflineDrain, _finishOfflineDrain, _ownOfflineReplay, _keepIfStored, _isHeldAfterClose, _settlePersist, _bumpPending, _setUploading, _clearGapIfClean, _trimQueue, _batchState, _beginBatch, _noteBatchFailure, _carryBatch, _endBatch, _queueLimit, _notifyReplayError, _settleDropped, _setRetryAt, _onOfflineReset, _onOfflineRecover, _withOfflineFlushLock, _reconcileOfflineBeforeDrain, _flushOfflineWrites } from './offline.js';
+import { _configureOfflinePersistence, _offlineReady, _offlineScope, _startOfflineDrain, _finishOfflineDrain, _ownOfflineReplay, _keepIfStored, _isHeldAfterClose, _settlePersist, _bumpPending, _setUploading, _clearGapIfClean, _trimQueue, _batchState, _beginBatch, _noteBatchFailure, _carryBatch, _endBatch, _queueLimit, _notifyReplayError, _settleDropped, _endReplies, _setRetryAt, _onOfflineReset, _onOfflineRecover, _withOfflineFlushLock, _reconcileOfflineBeforeDrain, _flushOfflineWrites } from './offline.js';
 
 // The plugin inlines this guard before bundling so dependency prebundles
 // and production builds agree. Direct imports keep the default queue.
@@ -830,6 +830,7 @@ async function _drainOfflineQueue() {
 				else _endBatch();
 			}
 		}
+		_endReplies(scope);
 		if (lock.shared && !lock.isReleased()) await _flushOfflineWrites(scope);
 		});
 		if (!lockOutcome.acquired && !lockOutcome.released && scope === _offlineScope() && !closed() && !clientState.isOffline && !clientState.terminated && clientState.socketUp && _offlineQueue.length > 0) {
