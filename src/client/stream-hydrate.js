@@ -1,8 +1,9 @@
 // @ts-check
-// What `hydrate()` of a stream needs besides putting page data on the screen:
-// whether the data differs, and the rows it replaced until the server has
-// answered. The stream creates this part with the first hydrate().
+// `hydrate()` of a stream: put page data on the screen, ask the server again if
+// it differs, and keep the rows it replaced until the server has answered. The
+// stream creates this part with the first hydrate().
 import { isPage } from '../shared/merge.js';
+import { _IS_DEV } from './internal-state.js';
 import { envelopeWeight, WAITING_WEIGHT_MAX } from './payload-weight.js';
 import { sameData } from './same-data.js';
 import { pageParts } from './stream-page-parts.js';
@@ -50,9 +51,28 @@ export function createHydration(core) {
 		if (page.later.length > _LATER_MAX || page.weight > WAITING_WEIGHT_MAX) replaced = null;
 	}
 
+	/**
+	 * Page data takes the place of the rows.
+	 * @param {any} given @param {any} value the rows so far
+	 * @param {{ change: any, handle: any }[]} edits local ones that `value` lacks
+	 * @param {boolean} reload whether the stream asks the server again
+	 */
+	function replace(given, value, edits, reload) {
+		if (!reload && replaced === null) return;
+		// Live events write into the array on the page.
+		if (Array.isArray(given)) given = given.slice();
+		// The rows before still count when nothing took their place, or only what
+		// the page was given, with its changes or as page data once more.
+		if (replaced && (value === undefined || sameData(replaced.given, given) || sameData(value, given))) replaced.given = given;
+		else if (value !== undefined && early.weight >= 0 && (edits.length > 0 || !sameData(value, given))) {
+			// A load that is in flight has not put its events into the rows yet.
+			replaced = { given, value, hasMore: core.hasMore, cursor: core.cursor, later: [], waiting: 0, weight: 0, undo: core.undo?.current(), running: core.edits?.running() ?? new Map() };
+			for (const { change, handle } of edits) remember(change, handle);
+			for (const event of early.frames) remember(event);
+		}
+	}
+
 	return {
-		same: sameData,
-		untrack: _untrack,
 		remember,
 		forget() { replaced = null; },
 		/** The page has the events that waited, so a later local change comes after them. */
@@ -60,25 +80,44 @@ export function createHydration(core) {
 		/** @param {any} entry a mutate() in flight */
 		wasHidden: (entry) => replaced?.running.get(entry),
 
-		/**
-		 * Page data takes the place of the rows.
-		 * @param {any} given @param {any} value the rows so far
-		 * @param {{ change: any, handle: any }[]} edits local ones that `value` lacks
-		 * @param {boolean} reload whether the stream asks the server again
-		 */
-		replace(given, value, edits, reload) {
-			if (!reload && replaced === null) return;
-			// Live events write into the array on the page.
-			if (Array.isArray(given)) given = given.slice();
-			// The rows before still count when nothing took their place, or only what
-			// the page was given, with its changes or as page data once more.
-			if (replaced && (value === undefined || sameData(replaced.given, given) || sameData(value, given))) replaced.given = given;
-			else if (value !== undefined && early.weight >= 0 && (edits.length > 0 || !sameData(value, given))) {
-				// A load that is in flight has not put its events into the rows yet.
-				replaced = { given, value, hasMore: core.hasMore, cursor: core.cursor, later: [], waiting: 0, weight: 0, undo: core.undo?.current(), running: core.edits?.running() ?? new Map() };
-				for (const { change, handle } of edits) remember(change, handle);
-				for (const event of early.frames) remember(event);
+		/** @param {any} initialData what the page was given */
+		show(initialData) {
+			// Dev-only shape check: keyed and array-shaped merge strategies
+			// (crud, latest, presence, cursor) hand later code an array; if a
+			// load() callsite returns the wrong shape (a forgotten `.data`
+			// unwrap, an object instead of an array, etc.), the failure surfaces
+			// downstream as a confusing TypeError. Warn early with the stream
+			// path and merge name so the fix is obvious. Stripped in production.
+			if (_IS_DEV) {
+				if (initialData != null && core.shape.merge !== 'set' && !Array.isArray(initialData)) {
+					console.warn(
+						`[svelte-realtime] hydrate('${core.path}') merge='${core.shape.merge}' expects an array, got ` +
+						(typeof initialData === 'object' ? initialData.constructor?.name || 'object' : typeof initialData) +
+						'.\n  See: https://svti.me/merge'
+					);
+				}
 			}
+			// A $derived can hydrate a store that $store already subscribes to.
+			// Both draining earlier frames and replacing the rows notify Svelte.
+			_untrack(() => {
+				core.drainReceivedFrames();
+				const { edits, view } = core;
+				// An optimistic delete can hide a row the server has already sent.
+				const before = edits?.rollbacks ? edits.rollbacks.base.value
+					: edits?.queued ? edits.serverValue : view.value;
+				const byHand = edits?.rollbacks?.pending() ?? [];
+				core.replaceSnapshot();
+				// Edits and events change the array on the page. The app keeps its own.
+				const rows = core.prepareRows(Array.isArray(initialData) ? initialData.slice() : initialData);
+				const reload = core.outdated(() => !sameData(before, rows));
+				replace(rows, before, byHand, reload);
+				if (reload) core.reload();
+				// The queue drain promotes the server state. Preserve the hydrated
+				// rows under the optimistic changes until then.
+				view.value = core.queued ? core.edits.hydrate(rows) : rows;
+				core.rebuildIndex();
+				core.store.set(view.value);
+			});
 		},
 
 		/** Put the rows back if hydrate() was given this fallback. @param {any} fallback */

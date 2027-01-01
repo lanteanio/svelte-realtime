@@ -22,7 +22,6 @@ export class CrudIndex {
 		this.minRank = 0;
 		this.maxRank = -1;
 		this.hasDuplicates = false;
-		this.hasMissing = false;
 	}
 
 	get size() {
@@ -54,14 +53,18 @@ export class CrudIndex {
 		return undefined;
 	}
 
+	/** Keep the first `len` ranks. @param {number} len */
+	truncate(len) {
+		this.len = len;
+		this.minRank = len === 0 ? 0 : this.ranks[0];
+		this.maxRank = len === 0 ? -1 : this.ranks[len - 1];
+	}
+
 	clear() {
 		this.map.clear();
 		if (this.ranks.length > 256) this.ranks = new Float64Array(16);
-		this.len = 0;
-		this.minRank = 0;
-		this.maxRank = -1;
+		this.truncate(0);
 		this.hasDuplicates = false;
-		this.hasMissing = false;
 	}
 
 	_grow() {
@@ -74,7 +77,7 @@ export class CrudIndex {
 	rebuild(rows, keyField) {
 		this.map.clear();
 		this.hasDuplicates = false;
-		this.hasMissing = false;
+		let missing = 0;
 		const n = Array.isArray(rows) ? rows.length : 0;
 		if (this.ranks.length < n) {
 			let cap = 16;
@@ -90,13 +93,11 @@ export class CrudIndex {
 				if (this.map.has(k)) this.hasDuplicates = true;
 				this.map.set(k, i);
 			} else {
-				this.hasMissing = true;
+				missing = 1;
 			}
 		}
-		this.len = n;
-		this.minRank = 0;
-		this.maxRank = n - 1;
-		return (this.hasMissing ? 1 : 0) + (this.hasDuplicates ? 2 : 0);
+		this.truncate(n);
+		return missing + (this.hasDuplicates ? 2 : 0);
 	}
 
 	/** @param {any} k @param {any[]} rows @param {string} keyField */
@@ -133,41 +134,14 @@ export class CrudIndex {
 		this.map.delete(k);
 		const last = this.len - 1;
 		if (idx < last) this.ranks.copyWithin(idx, idx + 1, this.len);
-		this.len = last;
-		if (last === 0) {
-			this.minRank = 0;
-			this.maxRank = -1;
-		} else {
-			this.minRank = this.ranks[0];
-			this.maxRank = this.ranks[last - 1];
-		}
+		this.truncate(last);
 	}
 
 	/** @param {number} count */
 	dropFront(count) {
-		const rem = this.len - count;
-		if (rem > 0) {
-			this.ranks.copyWithin(0, count, this.len);
-			this.len = rem;
-			this.minRank = this.ranks[0];
-			this.maxRank = this.ranks[rem - 1];
-		} else {
-			this.len = 0;
-			this.minRank = 0;
-			this.maxRank = -1;
-		}
-	}
-
-	/** @param {number} maxLen */
-	truncate(maxLen) {
-		this.len = maxLen;
-		if (maxLen === 0) {
-			this.minRank = 0;
-			this.maxRank = -1;
-		} else {
-			this.minRank = this.ranks[0];
-			this.maxRank = this.ranks[maxLen - 1];
-		}
+		const rem = Math.max(0, this.len - count);
+		this.ranks.copyWithin(0, count, this.len);
+		this.truncate(rem);
 	}
 
 	/** @param {any[]} value @param {number} first @param {number} count */
@@ -176,16 +150,8 @@ export class CrudIndex {
 		const n = value.length;
 		if (count === 1) {
 			value.splice(first, 1);
-			const last = n - 1;
-			if (first < last) ranks.copyWithin(first, first + 1, n);
-			this.len = last;
-			if (last === 0) {
-				this.minRank = 0;
-				this.maxRank = -1;
-			} else {
-				this.minRank = ranks[0];
-				this.maxRank = ranks[last - 1];
-			}
+			ranks.copyWithin(first, first + 1, n);
+			this.truncate(n - 1);
 			return;
 		}
 		let w = first;
@@ -196,13 +162,6 @@ export class CrudIndex {
 			ranks[w++] = ranks[i];
 		}
 		value.length = w;
-		this.len = w;
-		if (w === 0) {
-			this.minRank = 0;
-			this.maxRank = -1;
-		} else {
-			this.minRank = ranks[0];
-			this.maxRank = ranks[w - 1];
-		}
+		this.truncate(w);
 	}
 }

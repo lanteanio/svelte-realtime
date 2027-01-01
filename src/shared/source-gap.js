@@ -10,33 +10,13 @@ export function isPlainObject(value) {
 }
 
 /**
- * Validate whether a received topic envelope is a canonical external-source
- * gap notice.
- *
- * The adapter marks complete notices before projecting the wire frame.
- * Check the mark and the retained envelope fields.
- *
+ * Whether an event is a notice that a source outside the server lost some. The
+ * adapter marks complete notices itself and copies no such mark from the wire.
  * @param {any} envelope
- * @param {string | null | undefined} expectedTopic
  * @returns {boolean}
  */
-export function isValidSourceGapNotice(envelope, expectedTopic) {
-	if (!isPlainObject(envelope)) return false;
-	if (!Object.hasOwn(envelope, 'sourceGap') || envelope.sourceGap !== true) return false;
-	if (!Object.hasOwn(envelope, 'event') || envelope.event !== SOURCE_GAP_EVENT) return false;
-	if (
-		Object.hasOwn(envelope, 'type') ||
-		Object.hasOwn(envelope, 'seq') ||
-		Object.hasOwn(envelope, 'id') ||
-		Object.hasOwn(envelope, 'epoch')
-	) return false;
-	if (Object.hasOwn(envelope, 'j')) {
-		const j = envelope.j;
-		if (j !== undefined && (typeof j !== 'number' || !Number.isFinite(j) || j < 0 || j > 60000)) return false;
-	}
-	if (!Object.hasOwn(envelope, 'topic') || envelope.topic !== expectedTopic) return false;
-	if (!Object.hasOwn(envelope, 'data')) return false;
-	return isValidSourceGapPayload(expectedTopic, envelope.data);
+export function isSourceGapNotice(envelope) {
+	return envelope?.sourceGap === true && Object.hasOwn(envelope, 'sourceGap');
 }
 
 /** @param {string | null | undefined} topic @param {any} data */

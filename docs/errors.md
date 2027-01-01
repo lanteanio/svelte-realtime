@@ -2873,7 +2873,7 @@ Some development logs include the original error from an application hook, store
 ### <code>console-987e6b8d217e347e</code>
 
 - Message pattern: <code>[svelte-realtime] hydrate('&lt;path&gt;') merge='&lt;merge&gt;' expects an array, got &lt;value&gt;.\n  See: https://svti.me/merge</code>
-- [src/client/stream.js](../src/client/stream.js) (`console.warn`)
+- [src/client/stream-hydrate.js](../src/client/stream-hydrate.js) (`console.warn`)
 
 <a id="diagnostic-console-9963afe2f52c5585"></a>
 ### <code>console-9963afe2f52c5585</code>
@@ -2947,6 +2947,12 @@ Some development logs include the original error from an application hook, store
 
 - Message pattern: <code>[svelte-realtime] Malformed upload cancel control frame (expected 6 bytes); dropping\n  See: https://svti.me/uploads</code>
 - [src/server/upload.js](../src/server/upload.js) (`console.warn`)
+
+<a id="diagnostic-console-b696693505ce3638"></a>
+### <code>console-b696693505ce3638</code>
+
+- Message pattern: <code>[svelte-realtime] WebSocket opened then closed in &lt;openDuration&gt;ms, repeatedly. A proxy such as Cloudflare-Tunnel can drop the cookies of the upgrade ("Set-Cookie on 101").\n  Fix: add `configure({ auth: true })` on the client and an `authenticate` hook in `hooks.ws.js`.\n  See: https://svti.me/cf-cookies</code>
+- [src/client/connection.js](../src/client/connection.js) (`console.warn`)
 
 <a id="diagnostic-console-b7e93d81973681e9"></a>
 ### <code>console-b7e93d81973681e9</code>
@@ -3163,12 +3169,6 @@ Some development logs include the original error from an application hook, store
 
 - Message pattern: <code>[svelte-realtime] the stored offline upload checkpoint could not be read, so it is not updated for this page; the queue itself is stored as usual.</code>
 - [src/client/offline.js](../src/client/offline.js) (`console.warn`)
-
-<a id="diagnostic-console-f6cc2bd5c98d9d8d"></a>
-### <code>console-f6cc2bd5c98d9d8d</code>
-
-- Message pattern: <code>[svelte-realtime] WebSocket opened then closed in &lt;openDuration&gt;ms with no traffic, repeatedly. This is the classic Cloudflare-Tunnel "Set-Cookie on 101" symptom: the proxy silently drops cookies on WebSocket upgrade responses.\n  Fix: add `configure({ auth: true })` on the client and an `authenticate` hook in `hooks.ws.js` (svelte-adapter-uws &gt;= 0.4.12).\n  See: https://svti.me/cf-cookies</code>
-- [src/client/connection.js](../src/client/connection.js) (`console.warn`)
 
 <a id="diagnostic-console-f80ca298a546b653"></a>
 ### <code>console-f80ca298a546b653</code>

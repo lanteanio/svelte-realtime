@@ -85,23 +85,11 @@ const _following = {
 		fn(null);
 		return () => {};
 	}) },
-	denials: { subscribe: _followBinding((connection, fn) => connection.denials.subscribe(fn)) },
-	_onLeaseDegraded: _followBinding((connection, fn) => {
-		fn(false);
-		let stop = () => {};
-		const start = () => {
-			if (typeof connection._onLeaseDegraded !== 'function') return false;
-			_awaitingTopics.delete(start);
-			stop = connection._onLeaseDegraded(fn);
-			return true;
-		};
-		if (!start()) _awaitingTopics.add(start);
-		return () => { _awaitingTopics.delete(start); stop(); };
-	})
+	denials: { subscribe: _followBinding((connection, fn) => connection.denials.subscribe(fn)) }
 };
 
 /** What a connection without topics cannot do yet. @type {Set<() => boolean>} */
-const _awaitingTopics = new Set();
+export const _awaitingTopics = new Set();
 
 /** The connection has topics now, see adapter-topics.js. */
 export function _topicsAdded() {
@@ -424,12 +412,9 @@ export function ensureDisconnectListener() {
 					if (fastCloseCount >= 2 && !cfTunnelWarned && !clientState.config.auth) {
 						cfTunnelWarned = true;
 						console.warn(
-							'[svelte-realtime] WebSocket opened then closed in ' + openDuration + 'ms ' +
-							'with no traffic, repeatedly. This is the classic Cloudflare-Tunnel ' +
-							'"Set-Cookie on 101" symptom: the proxy silently drops cookies on ' +
-							'WebSocket upgrade responses.\n' +
-							'  Fix: add `configure({ auth: true })` on the client and an ' +
-							'`authenticate` hook in `hooks.ws.js` (svelte-adapter-uws >= 0.4.12).\n' +
+							'[svelte-realtime] WebSocket opened then closed in ' + openDuration + 'ms, repeatedly. ' +
+							'A proxy such as Cloudflare-Tunnel can drop the cookies of the upgrade ("Set-Cookie on 101").\n' +
+							'  Fix: add `configure({ auth: true })` on the client and an `authenticate` hook in `hooks.ws.js`.\n' +
 							'  See: https://svti.me/cf-cookies'
 						);
 					}

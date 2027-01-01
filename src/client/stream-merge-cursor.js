@@ -1,6 +1,7 @@
 // @ts-check
 // Merge kind `cursor`: the newest sample of each pointer.
 import { sanitizeRowData } from '../shared/safe-assign.js';
+import { createArrivals } from './stream-arrivals.js';
 import { _ORDER_MARKS_MAX, _isOrdered } from './stream-order.js';
 
 /**
@@ -18,6 +19,7 @@ function _sameCursorPublisher(prev, next) {
 /** @param {any} core What a stream shows its parts, see `rows` in stream.js. */
 export function __mergeCursor(core) {
 	const { shape } = core;
+	core.arrivals(createArrivals);
 	/**
 	 * Per-key marks for a cursor key's OTHER publishers. The held entry is its
 	 * own publisher's newest sample, so a key needs marks here only once a

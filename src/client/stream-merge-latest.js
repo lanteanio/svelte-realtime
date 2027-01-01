@@ -1,9 +1,11 @@
 // @ts-check
 // Merge kind `latest`: the newest events, as many as `max`.
+import { createArrivals } from './stream-arrivals.js';
 
 /** @param {any} core What a stream shows its parts, see `rows` in stream.js. */
 export function __mergeLatest(core) {
 	const { shape } = core;
+	core.arrivals(createArrivals);
 	/** Oldest entry of the pending browser display once it is a ring. */
 	let head = 0;
 
