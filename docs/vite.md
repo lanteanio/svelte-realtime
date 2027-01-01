@@ -76,6 +76,18 @@ A bundler shares code between pages by whole files, so a page starts with more w
 | Shows rows and changes them with `mutate()` | 12.5 KB | 45.5 KB | 36.0 KB |
 | Shows a `live.smooth()` view | - | 50.2 KB | 49.4 KB |
 
+### Open the connection while the page loads
+
+The first stream or call of a page opens the connection, after all code of the page has arrived. In an app whose pages all show live data, `src/hooks.client.js` can open it earlier:
+
+```js
+import { configure } from 'svelte-realtime/client';
+
+configure({});
+```
+
+Put the options of the app there if it has some. SvelteKit runs this file as soon as it has arrived and does not wait for the code of the page. On a slow phone (150 ms to the server, 1.6 Mbit/s, TLS, a processor six times slower than a desktop) a list had its rows after 2.00 instead of 2.17 seconds. Every page then opens a connection, also one without live data and one that a visitor sees before signing in.
+
 ### Load a list after the start
 
 To show the page before the client is there, put the list into a component of its own and import that in `onMount()`: `({ default: List } = await import('./List.svelte'))`, with `let List = $state.raw()`. In an app with only that page it then starts with 1.2 KB, but the rows arrive one download later and are not in the HTML from the server. If the import fails, for example without a network, it rejects: catch that, show a button, and import again when it is pressed, which loads the list in Chromium.
