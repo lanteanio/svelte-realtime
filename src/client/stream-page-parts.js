@@ -7,6 +7,7 @@
 /**
  * @typedef {{
  *   edits: typeof import('./stream-edits.js').createEdits | null,
+ *   optimistic: typeof import('./stream-optimistic.js').createByHand | null,
  *   paging: typeof import('./stream-paging.js').createPaging | null,
  *   undo: typeof import('./stream-undo.js').createUndo | null,
  *   hydrate: typeof import('./stream-hydrate.js').createHydration | null,
@@ -22,4 +23,4 @@
  */
 
 /** @type {StreamParts} */
-export const pageParts = { edits: null, paging: null, undo: null, hydrate: null, when: null };
+export const pageParts = { edits: null, optimistic: null, paging: null, undo: null, hydrate: null, when: null };

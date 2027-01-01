@@ -9,7 +9,7 @@ import { _declaredStreams, _namedStreamParts, _streamPartsHelper } from '../src/
 describe('names that bring a part of the stream client into a page', () => {
 	it.each([
 		['todos.mutate(call, change)', ['edits']],
-		['todos?.optimistic("created", row)', ['edits']],
+		['todos?.optimistic("created", row)', ['optimistic']],
 		['const { mutate } = todos;', ['edits']],
 		['todos["mutate"](call, change)', ['edits']],
 		['send.createOptimistic(todos, [1], change)', ['edits']],
@@ -256,7 +256,7 @@ describe('a stream without its parts', () => {
 	afterEach(() => vi.resetModules());
 
 	it.each([
-		['mutate', '__addEdits'], ['optimistic', '__addEdits'], ['createOptimistic', '__addEdits'], ['loadMore', '__addPaging'],
+		['mutate', '__addEdits'], ['optimistic', '__addOptimistic'], ['createOptimistic', '__addEdits'], ['loadMore', '__addPaging'],
 		['enableHistory', '__addUndo'], ['undo', '__addUndo'], ['redo', '__addUndo'], ['pauseHistory', '__addUndo'], ['resumeHistory', '__addUndo'], ['hydrate', '__addHydrate'], ['when', '__addWhen']
 	])('says why %s() cannot work, and has it once the part is there', async (method, add) => {
 		const client = await import('../src/client.js');

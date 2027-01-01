@@ -4,13 +4,14 @@
 import { _createStream, _stream } from './stream.js';
 import { __allMerges } from './stream-merges.js';
 import { createEdits } from './stream-edits.js';
+import { createByHand } from './stream-optimistic.js';
 import { createPaging } from './stream-paging.js';
 import { createUndo } from './stream-undo.js';
 import { createHydration } from './stream-hydrate.js';
 import { createWhen } from './stream-when.js';
 
 /** @type {import('./stream-page-parts.js').StreamParts} */
-const allParts = { edits: createEdits, paging: createPaging, undo: createUndo, hydrate: createHydration, when: createWhen };
+const allParts = { edits: createEdits, optimistic: createByHand, paging: createPaging, undo: createUndo, hydrate: createHydration, when: createWhen };
 
 /**
  * Create a reactive stream store for a given path.

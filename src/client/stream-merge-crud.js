@@ -51,7 +51,7 @@ export function __mergeCrud(core) {
 	 * Apply one CRUD row event (`created`, `updated`, `deleted`) in place.
 	 * Preserves row order across deletions and caps without O(N) Map reindexing.
 	 * @param {any[]} value
-	 * @param {any} index
+	 * @param {CrudIndex} index
 	 * @param {string} event
 	 * @param {any} data
 	 * @param {boolean} local
@@ -79,87 +79,50 @@ export function __mergeCrud(core) {
 			} else if (prepend) {
 				if (gaps?.count) _compactCrud(value, index, gaps);
 				value.unshift(data);
-				if (index instanceof CrudIndex) {
-					index.unshiftKey(k, value, key);
-					if (max && value.length > max) {
-						const rebuild = _releaseEvicted(value, index, max, value.length);
-						value.length = max;
-						index.truncate(max);
-						if (rebuild) index.rebuild(value, key);
-					}
-				} else {
-					for (const [ek, i] of index) index.set(ek, i + 1);
-					index.set(k, 0);
-					if (max && value.length > max) {
-						const hadDuplicates = index.size < value.length;
-						const removed = value.splice(max);
-						for (const item of removed) index.delete(item[key]);
-						if (hadDuplicates) core.rebuildIndexFn(value, index);
-					}
+				index.unshiftKey(k, value, key);
+				if (max && value.length > max) {
+					const rebuild = _releaseEvicted(value, index, max, value.length);
+					value.length = max;
+					index.truncate(max);
+					if (rebuild) index.rebuild(value, key);
 				}
 			} else {
 				value.push(data);
-				if (index instanceof CrudIndex) {
-					index.pushKey(k, value, key);
-					if (max && value.length - (gaps?.count || 0) > max) {
-						if (gaps?.count) _compactCrud(value, index, gaps);
-						const drop = value.length - max;
-						if (drop > 0) {
-							const rebuild = _releaseEvicted(value, index, 0, drop);
-							value.splice(0, drop);
-							index.dropFront(drop);
-							if (rebuild) index.rebuild(value, key);
-						}
-					}
-				} else {
-					index.set(k, value.length - 1);
-					if (max && value.length > max) {
-						const removed = value.splice(0, value.length - max);
-						for (const item of removed) index.delete(item[key]);
-						core.rebuildIndexFn(value, index);
+				index.pushKey(k, value, key);
+				if (max && value.length - (gaps?.count || 0) > max) {
+					if (gaps?.count) _compactCrud(value, index, gaps);
+					const drop = value.length - max;
+					if (drop > 0) {
+						const rebuild = _releaseEvicted(value, index, 0, drop);
+						value.splice(0, drop);
+						index.dropFront(drop);
+						if (rebuild) index.rebuild(value, key);
 					}
 				}
 			}
-		} else if (event === 'updated') {
-			if (idx !== undefined) value[idx] = data;
-		} else if (event === 'deleted') {
-			if (idx !== undefined) {
-				if (index instanceof CrudIndex) {
-					if (idx === value.length - 1) {
-						value.pop();
-						index.removeAt(idx, k);
-					} else if (gaps) {
-						// A keyed row is never null. Release it now and keep
-						// every other index valid until the frame is published.
-						index.map.delete(k);
-						value[idx] = null;
-						if (!gaps.count || idx < gaps.first) gaps.first = idx;
-						if (++gaps.count === _GAPS_MAX) _compactCrud(value, index, gaps);
-					} else {
-						value.splice(idx, 1);
-						index.removeAt(idx, k);
-					}
-					if (index.hasDuplicates) {
-						for (let j = value.length - 1; j >= 0; j--) {
-							const row = value[j];
-							if (row != null && row[key] === k) {
-								index.map.set(k, index.ranks[j]);
-								break;
-							}
-						}
-					}
+		} else if (idx !== undefined) {
+			if (event === 'updated') value[idx] = data;
+			else if (event === 'deleted') {
+				if (idx === value.length - 1) {
+					value.pop();
+					index.removeAt(idx, k);
+				} else if (gaps) {
+					// A keyed row is never null. Release it now and keep
+					// every other index valid until the frame is published.
+					index.map.delete(k);
+					value[idx] = null;
+					if (!gaps.count || idx < gaps.first) gaps.first = idx;
+					if (++gaps.count === _GAPS_MAX) _compactCrud(value, index, gaps);
 				} else {
-					const hadDuplicates = index.size < value.length;
-					index.delete(k);
 					value.splice(idx, 1);
-					for (let i = idx; i < value.length; i++) index.set(value[i][key], i);
-					if (hadDuplicates && !index.has(k)) {
-						for (let j = idx - 1; j >= 0; j--) {
-							const row = value[j];
-							if (row != null && row[key] === k) {
-								index.set(k, j);
-								break;
-							}
+					index.removeAt(idx, k);
+				}
+				if (index.hasDuplicates) {
+					for (let j = value.length - 1; j >= 0; j--) {
+						const row = value[j];
+						if (row != null && row[key] === k) {
+							index.map.set(k, index.ranks[j]);
+							break;
 						}
 					}
 				}

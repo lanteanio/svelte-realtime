@@ -40,7 +40,8 @@ A production build gives each page the parts of the stream client it uses. Nothi
 |---|---|
 | Merge kind (`crud`, `set`, `latest`, `presence`, `cursor`) | Pages with a stream, for each kind declared in the live file it comes from |
 | Numbered events | The same, when a stream of the live file has `replay` or `delta`, or the file has a flag or a room with an owner |
-| [Optimistic edits](optimistic-updates.md) | Pages whose code names `mutate`, `optimistic` or `createOptimistic` |
+| [Optimistic edits](optimistic-updates.md) | Pages whose code names `mutate` or `createOptimistic` |
+| [Edits without a call](optimistic-updates.md) | Pages whose code names `optimistic` |
 | [Further pages](pagination.md) | Pages whose code names `loadMore` |
 | [Undo](undo-redo.md) | Pages whose code names `enableHistory`, `undo`, `redo`, `pauseHistory` or `resumeHistory` |
 | [Page data](ssr-hydration.md) | Pages whose code names `hydrate` |

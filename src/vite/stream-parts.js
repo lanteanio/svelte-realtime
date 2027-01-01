@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url';
 
 /** Names that need a part, as an app writes them on a stream. */
 const PARTS = {
-	edits: ['mutate', 'optimistic', 'createOptimistic'],
+	edits: ['mutate', 'createOptimistic'],
+	optimistic: ['optimistic'],
 	paging: ['loadMore'],
 	undo: ['enableHistory', 'undo', 'redo', 'pauseHistory', 'resumeHistory'],
 	hydrate: ['hydrate'],

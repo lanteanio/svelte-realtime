@@ -2908,7 +2908,8 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		 * @returns {() => void} Rollback function
 		 */
 		optimistic(event, data) {
-			return (_edits ??= _part(parts.edits, 'optimistic')(core())).optimistic(event, data);
+			const byHand = _part(parts.optimistic, 'optimistic');
+			return (_edits ??= _part(parts.edits, 'optimistic')(core())).byHand(byHand).optimistic(event, data);
 		},
 
 		/**

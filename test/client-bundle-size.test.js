@@ -178,11 +178,11 @@ export const view = live.smooth({ topic: 'view', apply, initial: { x: 0 } });`;
 		// Bytes after Brotli, up to two percent above what each page needs today.
 		it.each([
 			['only calls a function', "import { create } from '$live/orders'; create();", 5_060, []],
-			['shows rows', "import { orders } from '$live/orders'; orders.subscribe(show);", 17_290, ['merge-crud']],
-			['shows one value', "import { total } from '$live/orders'; total.subscribe(show);", 15_980, ['merge-set']],
-			['shows numbered rows', "import { history } from '$live/orders'; history.subscribe(show);", 19_210, ['merge-crud', 'replay']],
-			['edits rows', "import { create, orders } from '$live/orders'; orders.mutate(() => create(), change);", 25_100, ['edits', 'merge-crud']],
-			['uses everything', "import { configure, onSignal } from 'svelte-realtime/client'; import { create, history, orders, people, total } from '$live/orders'; configure({}); onSignal('a', show); for (const s of [history, orders, total, people.data(1), people.presence(1), people.cursors(1)]) { s.mutate(create, change); s.loadMore(); s.undo(); s.when(true); }", 30_440, ['edits', 'merge-crud', 'merge-cursor', 'merge-presence', 'merge-set', 'paging', 'replay', 'undo', 'when']],
+			['shows rows', "import { orders } from '$live/orders'; orders.subscribe(show);", 17_210, ['merge-crud']],
+			['shows one value', "import { total } from '$live/orders'; total.subscribe(show);", 16_070, ['merge-set']],
+			['shows numbered rows', "import { history } from '$live/orders'; history.subscribe(show);", 19_100, ['merge-crud', 'replay']],
+			['edits rows', "import { create, orders } from '$live/orders'; orders.mutate(() => create(), change);", 21_510, ['edits', 'merge-crud']],
+			['uses everything', "import { configure, onSignal } from 'svelte-realtime/client'; import { create, history, orders, people, total } from '$live/orders'; configure({}); onSignal('a', show); for (const s of [history, orders, total, people.data(1), people.presence(1), people.cursors(1)]) { s.mutate(create, change); s.loadMore(); s.undo(); s.when(true); }", 26_880, ['edits', 'merge-crud', 'merge-cursor', 'merge-presence', 'merge-set', 'paging', 'replay', 'undo', 'when']],
 			['shows a smooth view', "import { view } from '$live/orders'; view.smooth({}).current;", 9_530, []]
 		])('that %s', async (_what, code, limit, wanted) => {
 			const result = await page(code);

@@ -22,6 +22,7 @@ export { __mergePresence } from './client/stream-merge-presence.js';
 export { __mergeSet } from './client/stream-merge-set.js';
 export { __replay } from './client/stream-replay.js';
 export { __addEdits } from './client/stream-edits.js';
+export { __addOptimistic } from './client/stream-optimistic.js';
 export { __addPaging } from './client/stream-paging.js';
 export { __addUndo } from './client/stream-undo.js';
 export { __addHydrate } from './client/stream-hydrate.js';
