@@ -53,6 +53,8 @@ import { RPC_ROUTE, _RPC_DISCONNECTED, rpcTick, _rpcRoute, _tryImmediateRpc, _ad
 import { _roughSize } from './early-events.js';
 import { _lazyGeneration } from './lazy.js';
 import { _checkOptionNames, _limitOption } from './option-names.js';
+import { _retryMark } from './idempotency.js';
+import { RETRY_MARK_PATH } from '../shared/retry-mark.js';
 
 const textDecoder = new TextDecoder();
 
@@ -1277,6 +1279,7 @@ async function _executePlainRpc(ws, msg, platform, options, fn, user, route, con
 			ctx = _buildCtx(user, ws, platform, _getCtxHelpers(platform), msg.cursor !== undefined ? msg.cursor : null, msg.idempotencyKey, requestId);
 			ctx[CALL_PATH] = path;
 			ctx[CALL_HANDLER] = fn;
+			if (msg.retry) ctx._retry = msg.retry;
 		} catch (err) {
 			ctx = null;
 			_recordRpcMetrics(path, 'INTERNAL_ERROR', metricsStart, ws);
@@ -2706,6 +2709,10 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 	const args = rawArgs || [];
 	let fn = registry.get(path);
 	if (fn === undefined || /** @type {any} */ (fn).__lazy) {
+		// The offline queue asks this before it sends calls. No application code runs.
+		if (path === RETRY_MARK_PATH && accepts === undefined) {
+			return { id, ok: true, data: _retryMark(_buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), null, undefined, requestId)) };
+		}
 		const resolved = fn === undefined ? await _resolveForCall(path, requestId) : await _resolveWhenLoaded(ws, fn, path, requestId, frame);
 		if (resolved.reason !== undefined) return { id, ..._overloaded(path, resolved, _metricsStart, ws) };
 		if (resolved.failure) {
@@ -2760,6 +2767,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		ctx = _buildCtx(user, ws, platform, _getCtxHelpers(platform), clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, requestId);
 		ctx[CALL_PATH] = path;
 		ctx[CALL_HANDLER] = fn;
+		if (msg.retry) ctx._retry = msg.retry;
 	} catch (err) {
 		_releaseRpc(route, conn, null);
 		_recordRpcMetrics(path, 'INTERNAL_ERROR', _metricsStart, ws);

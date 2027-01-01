@@ -308,6 +308,47 @@ for (const [what, parameters, tabs] of [['the next page', {}, 1], ['one of two t
 	});
 }
 
+test('a call whose answer was lost before the page closed is not run again once the server forgot it', async ({ browser }) => {
+	const room = randomUUID(), actors = [];
+	const sent = page => page.evaluate(() => window.__gapWire.sent().filter(f => f.rpc === 'gaps/queued'));
+	try {
+		const reader = await openActor(browser, 'reader', room, 'queue'); actors.push(reader);
+		const authority = await openActor(browser, 'authority-observer', room); actors.push(authority);
+		const { page } = reader;
+		await page.evaluate(async () => {
+			const q = window.__gapTest;
+			await q.pause(); q.queue('sent'); await q.waitPersisted('sent');
+			window.__gapWire.arm({ topic: '__rpc', rpc: 'gaps/queued', mode: 'drop', key: 'sent' });
+			q.resume(); await window.__gapWire.waitFor('dropped', 1);
+			await q.pause();
+		});
+		const [stored] = await page.evaluate(() => window.__gapTest.stored());
+		expect(stored.value.sentAt).toBeGreaterThanOrEqual(stored.value.queuedAt);
+		const [time, ...rest] = stored.value.since.split('.');
+		const since = [(parseInt(time, 36) - 3 * DAY).toString(36), ...rest].join('.');
+		// Another key stands for a result the server no longer has.
+		await age(page, { queuedAt: 3 * DAY, since, idempotencyKey: 'forgotten' });
+		await page.goto(process.env.REALTIME_GAP_BASE_URL + '/queue?' + new URLSearchParams({ room, offline: '1' }));
+		await expect(page.getByTestId('pending')).toHaveText('1');
+		await page.evaluate(() => window.__gapTest.resume());
+		await drain(page);
+		await expect.poll(() => page.evaluate(() => window.__gapTest.failures())).toMatchObject([{ code: 'IDEMPOTENCY_KEY_EXPIRED' }]);
+		expect((await sent(page))[0].retry).toMatchObject({ since });
+		expect((await authority.page.evaluate(() => window.__gapTest.inspect())).effects).toBe(1);
+
+		// One of the same age that never left the page runs.
+		await page.evaluate(async () => { const q = window.__gapTest; await q.pause(); q.queue('unsent'); await q.waitPersisted('unsent'); });
+		await age(page, { queuedAt: 3 * DAY, idempotencyKey: 'new' });
+		await page.goto(process.env.REALTIME_GAP_BASE_URL + '/queue?' + new URLSearchParams({ room, offline: '1' }));
+		await expect(page.getByTestId('pending')).toHaveText('1');
+		await page.evaluate(() => window.__gapTest.resume());
+		await drain(page);
+		expect((await sent(page))[0].retry).not.toHaveProperty('since');
+		expect((await authority.page.evaluate(() => window.__gapTest.inspect())).effects).toBe(2);
+		expect(await page.evaluate(() => window.__gapTest.failures())).toEqual([]);
+	} finally { await releaseActors(actors); }
+});
+
 test('two tabs show the same gap, and the same end of it', async ({ browser }) => {
 	const room = randomUUID(), owner = await openActor(browser, 'reader', room, 'queue'), { page } = owner;
 	const url = process.env.REALTIME_GAP_BASE_URL + '/queue?' + new URLSearchParams({ room });

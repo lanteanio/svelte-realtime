@@ -43,17 +43,19 @@ A call made while disconnected returns a promise. It resolves when the call is r
 | `beforeReplay` throws or returns a promise | It rejects with `STALE` and development builds warn once per replay. The filter must answer synchronously. A thrown error is the rejection's `cause`. |
 | The server refuses it with `UNAUTHENTICATED` and the queue has a `persistKey` | It [waits for the sign-in](#when-the-session-has-ended). `onReplayError` is called. |
 | The server answers `RATE_LIMITED` or `UNAVAILABLE` with `retryAfter` | The queue [waits and retries](#retrying-a-busy-server). |
+| Its answer was lost before, and the server [may have forgotten](#recover-interrupted-replays) whether it ran | It rejects with `IDEMPOTENCY_KEY_EXPIRED` and `onReplayError` is called. |
+| Its stored copy [can be neither updated nor deleted](#storage-failures) | It waits with `OFFLINE_STORE_FAILED`. `onReplayError` is called. |
 | The server refuses it for another reason | It rejects with that error and `onReplayError` is called. [A busy server](#retrying-a-busy-server) is the exception. |
 | The connection [closed for good](error-handling.md#connection-closed-for-good) | The promise rejects. `onReplayError` is not called. |
 
-A call restored after a reload has no promise, so `onReplayError` is its only report. If that callback makes a call while the queue is full, it can push out one more entry. Realtime keeps the callback from emptying the queue this way.
+A call restored after a reload has no promise, so `onReplayError` is its only report. Without that hook the console says once per page that an edit was given up. If that callback makes a call while the queue is full, it can push out one more entry. Realtime keeps the callback from emptying the queue this way.
 
 ## Choose a replay order
 
 | `replay` setting | Behavior |
 | --- | --- |
 | `'sequential'` (default) | One call at a time, oldest first. |
-| `'concurrent'` or `'batch'` | Ten calls at a time. |
+| `'concurrent'` or `'batch'` | Up to ten calls at a time. |
 | Function | Receive copies oldest first and synchronously return an array in the order to send. |
 
 A function may return original entries, copies retaining `resolve`, or JSON copies matched by `seq` and `idempotencyKey`. For example, `JSON.parse(JSON.stringify(queue))` works. Changing a copy only takes effect when you return it. Edit `path` or `args` to migrate a queued call to a renamed RPC. The original key stays.
@@ -74,7 +76,20 @@ If the connection drops again while the queue is replaying, the replay stops the
 
 They replay in order once the connection is back (at once if it never went down, as after a device sleep), going through `maxAge` and `beforeReplay` again.
 
-A call cut off this way may already have reached the server. Every queued call carries an idempotency key, so a handler wrapped in `live.idempotent` can answer a repeat of a call it has finished with that call's result instead of applying it twice; [Idempotency keys](idempotency.md) says when a repeat finds that result.
+A call cut off this way may already have run on the server. Every queued call carries an idempotency key, so a handler wrapped in [`live.idempotent`](idempotency.md) answers the repeat with the first result instead of applying it twice. The repeat also says that the call was sent before. If the server [no longer knows](idempotency.md#how-long-a-key-is-remembered) whether it ran, it refuses the call with `IDEMPOTENCY_KEY_EXPIRED`, and `onReplayError` gets the edit so that the app can check.
+
+**Without `live.idempotent` nothing stops a second run**, however short the interruption was. Wrap every handler that must not run twice. For the others, the hooks tell you: `call.sentAt` is the time the call was first sent, and it is only there if no answer came back.
+
+<!-- doc-code: ambient names="configure" -->
+```js
+configure({
+  offline: {
+    queue: true,
+    // Never repeat an edit that may have gone through.
+    beforeReplay: (call) => call.sentAt === undefined
+  }
+});
+```
 
 A queued call keeps a copy of its arguments in the form the wire carries them (JSON), taken when the call is made. That copy is what replays, what is stored, and what `beforeReplay`, `onReplayError`, `onConflict` and a `replay` function see (a `Date` as its ISO string, a class instance as a plain object), so `save(form)` with a `$state` form replays the values it was called with even if the form changes before the reconnect.
 
@@ -124,7 +139,7 @@ A tab that replays another tab's entry sends the result or public error details 
 
 ## Retrying a busy server
 
-Each persisted call carries an idempotency key. The queue creates one if needed. Wrap server handlers in [`live.idempotent`](idempotency.md) so a replay can receive the previous result. With [several workers](clustering.md#what-each-worker-keeps-for-itself) or servers they need a [shared store](idempotency.md#several-workers-or-servers). Choose the slot and TTL with the [storage limits](capacity.md) in mind.
+Each persisted call carries an idempotency key. The queue creates one if needed. Wrap server handlers in [`live.idempotent`](idempotency.md) so a replay can receive the previous result. Right before a stored call is sent for the first time, its stored copy is marked, so a page that closes or crashes before the answer arrives leaves that information to the next one. Calls that still wait for their turn carry no mark and run later. The queue waits for that write, so a slow custom store slows the upload down. With [several workers](clustering.md#what-each-worker-keeps-for-itself) or servers they need a [shared store](idempotency.md#several-workers-or-servers). Choose the slot and TTL with the [storage limits](capacity.md) in mind.
 
 `IDEMPOTENCY_IN_PROGRESS`, `IDEMPOTENCY_CAPACITY` and an `OVERLOADED` from [RPC admission](rpc-admission.md) keep the stored row, key and pending caller. An `OVERLOADED` that a handler throws itself fails the call.
 
@@ -191,6 +206,8 @@ After a page reload, restored mutations have no waiting promises. Their outcomes
 ### Storage failures
 
 If IndexedDB is blocked or unavailable, for example in a private window or under storage pressure, the queue falls back to memory. Development builds warn. A failed write can still replay on reconnect, but a reload loses it and a [connection closed for good](error-handling.md#connection-closed-for-good) rejects it.
+
+Before a stored call is sent for the first time, its copy has to say so. Otherwise a later page would take it for new and could run it twice. If the store refuses that change twice, the queue deletes the copy and sends the call from memory, like one whose write failed. If the copy cannot be deleted either, the call is not sent. It waits and is tried again, and after about 15 seconds `onReplayError` reports it with `OFFLINE_STORE_FAILED`. `offlinePersistence()` shows `degraded` in both cases.
 
 A failed initial scan pauses persistence. The browser retries on `pageshow` or a later write after backoff. Reconfiguring persistence retries as a new scope and rejects old callers with `OFFLINE_SCOPE_CHANGED`. If a later scan fails during replay, this page sends its own calls with their idempotency keys. Restored copies wait for a later successful scan.
 

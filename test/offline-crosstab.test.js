@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { answersMark, MARK } from './helpers/retry-mark.js';
 
 function createSharedIndexedDb(opts = {}) {
 	const map = new Map();
@@ -251,15 +252,14 @@ async function spawnTab(serverSent) {
 	const failureStore = { subscribe(fn) { fn(null); return () => {}; } };
 	const denialsStore = { subscribe: () => () => {} };
 	const onRequest = () => () => {};
+	const reply = (id, data) => { for (const cb of topicCallbacks.get('__rpc') ?? []) cb({ event: id, data }); };
 	const sendFn = (msg) => {
 		if (currentStatus !== 'open') return false;
+		if (answersMark(msg, reply)) return true;
 		wire.push(msg);
 		serverSent.push({
 			msg,
-			reply: (data) => {
-				const fns = topicCallbacks.get('__rpc');
-				if (fns) for (const cb of fns) cb({ event: msg.id, data });
-			}
+			reply: (data) => reply(msg.id, data)
 		});
 		return true;
 	};
@@ -861,6 +861,44 @@ describe('cross-tab IndexedDB offline queue isolation and coordination', () => {
 		expect(tabB.mod.offlineCheckpoint()).toEqual({ lastUploadedSeq: 3, gapDetected: false });
 		expect(tabA.mod.offlineCheckpoint()).toEqual({ lastUploadedSeq: 3, gapDetected: false });
 		expect([...idb.map].find(([key]) => key === 'c:default')[1]).toMatchObject({ lastUploadedSeq: 3, gapDetected: false });
+	});
+
+	it.each([['', false], [', although the checkpoint does not say that an upload was cut off', true]])('says that another tab sent a call and lost the answer%s', async (_when, checkpointLost) => {
+		const idb = createSharedIndexedDb();
+		const lockHub = createSharedLocks();
+		vi.stubGlobal('indexedDB', idb);
+		vi.stubGlobal('navigator', { locks: lockHub.locks });
+		vi.stubGlobal('BroadcastChannel', createBroadcastBus().MockBroadcastChannel);
+		const sent = [];
+		const tabA = await spawnTab(sent);
+		tabA.mod.configure({ offline: { queue: true, persist: true } });
+		await until(() => tabA.mod.offlinePersistence().status === 'ready');
+		tabA.setStatus('disconnected');
+		const calls = [1, 2].map((n) => tabA.mod.__rpc('orders/create')({ n }));
+		await until(() => [...idb.map.keys()].filter((key) => key.startsWith('q:')).length === 2);
+
+		const tabB = await spawnTab(sent);
+		tabB.mod.configure({ offline: { queue: true, persist: true } });
+		tabB.setStatus('disconnected');
+		await until(() => tabB.mod.offlinePersistence().status === 'ready');
+		tabB.setStatus('open');
+		await until(() => sent.length === 1);
+		expect(sent[0].msg.retry).toEqual({ keep: expect.any(Number) });
+		tabB.setStatus('disconnected');
+		if (checkpointLost) {
+			await flush(60);
+			idb.map.delete('c:default');
+		}
+
+		tabA.setStatus('open');
+		await until(() => sent.length === 2);
+		expect(sent[1].msg.idempotencyKey).toBe(sent[0].msg.idempotencyKey);
+		expect(sent[1].msg.retry).toEqual({ keep: sent[0].msg.retry.keep, since: MARK });
+		sent[1].reply({ ok: true, data: 'first' });
+		await until(() => sent.length === 3);
+		expect(sent[2].msg.retry).not.toHaveProperty('since');
+		sent[2].reply({ ok: true, data: 'second' });
+		expect(await Promise.all(calls)).toEqual(['first', 'second']);
 	});
 
 	it('preserves tab-unique keys, cross-tab locks, and health when createIndexedDbStore is decorated with object spread', async () => {

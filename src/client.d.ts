@@ -727,6 +727,8 @@ export interface OfflineEntry {
 	readonly seq?: number;
 	/** The idempotency key the call replays under. */
 	readonly idempotencyKey?: string;
+	/** When the call was first sent, if its answer never came back. It may have run. */
+	readonly sentAt?: number;
 }
 
 /**
@@ -864,10 +866,10 @@ export function configure(config: {
 		retentionMs?: number;
 		/** Replay strategy on reconnect: 'sequential' (default), 'concurrent' (10-at-a-time), or a synchronous function that gets copies of the queued calls (oldest first; changing one changes no queued call) and returns the ones to replay, in order: the entries it got, or copies of them (one that keeps the entry's `resolve`, or a JSON copy, matched by `seq` and `idempotencyKey`), whose `path` and `args` (taken as JSON when it returns; a copy whose args cannot be taken as JSON drops its call, STALE with the error as the cause, unless the answer also holds a sendable copy of it) are replayed under the queued call's idempotency key. A call it leaves out, or answers with `null` for, rejects with STALE (`onReplayError` is called); an `undefined` item reads as a forgotten `return` and is warned about, its call left out like any other. A function that throws, returns a promise, returns no array, or returns items other than `null` none of which is a queued call decides nothing, and the queue replays as it is. A queued call whose stored args cannot be serialized (a custom store's, or one an earlier version stored with a BigInt or a cycle) is dropped as STALE before the function sees the rest. To refuse calls, use `beforeReplay`. 'batch' is accepted as an alias for 'concurrent'. Like the other offline hooks, a function sees each call's arguments as the JSON copy taken when it was queued. */
 		replay?: 'sequential' | 'concurrent' | 'batch' | ((queue: OfflineEntry[]) => Array<OfflineEntry | null>);
-		/** Filter function called before replaying each queued call. Return a falsy value to drop it (a filter that returns nothing drops every call). A filter that throws drops the call too (STALE, with its error as the cause), and so does one that returns a promise: it must answer synchronously. Both warn in development. `call.args` is the JSON copy taken when the call was queued (a `Date` arrives as its ISO string), here and in `onReplayError` and `onConflict`. */
-		beforeReplay?(call: { path: string; args: any[]; queuedAt: number }): boolean;
-		/** Called for a queued call the queue gives up on: a replay that failed (also one a CONFLICT resolution drops), or a call dropped as STALE or QUEUE_FULL, also one that expired while the page was closed. Also called, without giving up, each time a temporary refusal (`IDEMPOTENCY_IN_PROGRESS`, `IDEMPOTENCY_CAPACITY`, `OVERLOADED` from admission, or `RATE_LIMITED` or `UNAVAILABLE` with `retryAfter`) sets a call aside because its wait (the refusal's `retryAfter`, or a backoff doubling from one second up to five minutes) would hold the queue past 30 seconds in all: it stays queued and replays once that wait has passed. The same goes for an `UNAUTHENTICATED` refusal when the queue has a `persistKey`: the call waits until the page loads again, or until `resumeOnline()` after `simulateOffline()`, so ask for the sign-in here. A later success of that call raises no event here; its pending caller, if any, resolves, and `offlineCheckpoint()` shows it. Not called for a call a lost connection cut off (it stays queued), or one rejected because the connection closed for good (its promise reports that). While this hook reports a QUEUE_FULL drop, each call it makes can push out another queued call: a restored one is reported in turn (one report per restored call at most), and one whose caller holds its promise is only rejected, so the hook cannot keep the queue evicting. An observer: an error it throws is ignored. */
-		onReplayError?(call: { path: string; args: any[]; queuedAt: number }, error: any): void;
+		/** Filter function called before replaying each queued call. Return a falsy value to drop it (a filter that returns nothing drops every call). A filter that throws drops the call too (STALE, with its error as the cause), and so does one that returns a promise: it must answer synchronously. Both warn in development. `call.args` is the JSON copy taken when the call was queued (a `Date` arrives as its ISO string), here and in `onReplayError` and `onConflict`. `call.sentAt` is there only if the call was sent before and no answer came back, so that it may have run. */
+		beforeReplay?(call: { path: string; args: any[]; queuedAt: number; sentAt?: number }): boolean;
+		/** Called for a queued call the queue gives up on: a replay that failed (also one a CONFLICT resolution drops), or a call dropped as STALE or QUEUE_FULL, also one that expired while the page was closed. Also called, without giving up, each time a temporary refusal (`IDEMPOTENCY_IN_PROGRESS`, `IDEMPOTENCY_CAPACITY`, `OVERLOADED` from admission, or `RATE_LIMITED` or `UNAVAILABLE` with `retryAfter`) sets a call aside because its wait (the refusal's `retryAfter`, or a backoff doubling from one second up to five minutes) would hold the queue past 30 seconds in all: it stays queued and replays once that wait has passed. The same goes for a call whose stored copy can be neither updated nor deleted (`OFFLINE_STORE_FAILED`), and for an `UNAUTHENTICATED` refusal when the queue has a `persistKey`: the call waits until the page loads again, or until `resumeOnline()` after `simulateOffline()`, so ask for the sign-in here. A later success of that call raises no event here; its pending caller, if any, resolves, and `offlineCheckpoint()` shows it. Not called for a call a lost connection cut off (it stays queued), or one rejected because the connection closed for good (its promise reports that). While this hook reports a QUEUE_FULL drop, each call it makes can push out another queued call: a restored one is reported in turn (one report per restored call at most), and one whose caller holds its promise is only rejected, so the hook cannot keep the queue evicting. An observer: an error it throws is ignored. */
+		onReplayError?(call: { path: string; args: any[]; queuedAt: number; sentAt?: number }, error: any): void;
 		/**
 		 * Durable persistence: queued mutations survive a page reload. `true`
 		 * uses IndexedDB in a browser (an in-memory fallback under SSR/node);
@@ -875,13 +877,15 @@ export function configure(config: {
 		 * mutation is guaranteed an idempotency key (synthesized when the call
 		 * supplied none), so a handler wrapped in `live.idempotent` can answer
 		 * a replay after reload with its original result instead of applying
-		 * the mutation twice (see `live.idempotent` for when a replay finds
-		 * that result). Tabs sharing a durable queue use Web Locks when
+		 * the mutation twice. If it no longer knows whether the mutation ran,
+		 * it refuses the replay with IDEMPOTENCY_KEY_EXPIRED. Tabs sharing a durable queue use Web Locks when
 		 * available. A peer can return its result via BroadcastChannel. If a
 		 * stored call disappears without a known outcome, its caller rejects
 		 * with OFFLINE_OUTCOME_UNKNOWN. Persistence failures
-		 * degrade to in-memory, with a warning in development: the queue never
-		 * breaks because storage did.
+		 * degrade to in-memory, with a warning in development. Only a call whose
+		 * stored copy can be neither updated nor deleted waits, and `onReplayError`
+		 * reports it with OFFLINE_STORE_FAILED: sent now, the next page would send
+		 * it again.
 		 * @default false
 		 */
 		persist?: boolean | OfflineStore;
@@ -910,7 +914,7 @@ export function configure(config: {
 		 * `'server-win'`: a pure notification (return value ignored).
 		 * Required when `conflictResolution` is `'custom'`.
 		 */
-		onConflict?(call: { path: string; args: any[]; queuedAt: number }, error: any): any;
+		onConflict?(call: { path: string; args: any[]; queuedAt: number; sentAt?: number }, error: any): any;
 	};
 }): void;
 

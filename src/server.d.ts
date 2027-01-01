@@ -3137,6 +3137,10 @@ export namespace live {
 	 * fill; with a tenant resolver each tenant's alarms may hold 100 of theirs.
 	 * Pending durable slots are polled for up to five seconds, then return
 	 * retryable `IDEMPOTENCY_IN_PROGRESS`; retry the same key and payload.
+	 *
+	 * A client that repeats a call whose answer was lost says when it sent it
+	 * first. If the server may have forgotten the result since, the call
+	 * gets `LiveError('IDEMPOTENCY_KEY_EXPIRED')` and the handler does not run.
 	 * Waiting never cancels the original owner.
 	 * The default store belongs to one worker thread. For several workers or
 	 * servers, pass `store: createIdempotencyStore(redis)` from
@@ -3203,7 +3207,7 @@ export namespace live {
 			name?: string;
 			/** Idempotency store. Defaults to a bounded map in each worker, which is refused with several workers. */
 			store?: IdempotencyStore;
-			/** Cache TTL in non-negative integer seconds. Defaults to 172800 (48 hours). Use 0 to skip cache writes. */
+			/** Cache TTL in non-negative integer seconds. Defaults to 172800 (48 hours), and with a `store` to as long as the offline queue that sent the call can repeat it, up to 7 days. Use 0 to skip cache writes. */
 			ttlSeconds?: number;
 			/** Alias in seconds. If both are set, this must equal `ttlSeconds`. */
 			ttl?: number;
@@ -3222,7 +3226,7 @@ export namespace live {
 			name?: string;
 			/** Idempotency store. Defaults to a bounded map in each worker, which is refused with several workers. */
 			store?: IdempotencyStore;
-			/** Cache TTL in non-negative integer seconds. Defaults to 172800 (48 hours). Use 0 to skip cache writes. */
+			/** Cache TTL in non-negative integer seconds. Defaults to 172800 (48 hours), and with a `store` to as long as the offline queue that sent the call can repeat it, up to 7 days. Use 0 to skip cache writes. */
 			ttlSeconds?: number;
 			/** Alias in seconds. If both are set, this must equal `ttlSeconds`. */
 			ttl?: number;

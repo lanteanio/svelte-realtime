@@ -5,7 +5,7 @@ import { __devtools, _devtoolsStart, _devtoolsEnd, _devtoolsVolatileSent } from 
 import { _conn, ensureListener, ensureDisconnectListener, _getTimeout, _connectionClosedError } from './connection.js';
 import { formatTimeout } from './rpc-error.js';
 import { clientState, RpcError, _connectionLost, PendingEntry, pending, DEFAULT_MAX_PENDING_CALLS, _clientOverloaded, _nextId, _dedupMap, _dedupCoalesceWarned, _IS_DEV, _textEncoder, _offlineQueue, _publishRateHintWarned, _publishRateWindows, _PUBLISH_RATE_HINT_THRESHOLD, _PUBLISH_RATE_HINT_WINDOW_MS, _PUBLISH_RATE_HINT_DEDUP_MAX } from './internal-state.js';
-import { _enqueuePersist, _trimQueue, _queueLimit, _settleDropped, _storeAgain } from './offline.js';
+import { _enqueuePersist, _trimQueue, _queueLimit, _settleDropped, _storeAgain, _lostBefore, _noteIfLost, _noteFound, _sentBefore } from './offline.js';
 
 // A local flag lets bundlers drop recording hooks before minification.
 const devtools = import.meta.env?.DEV === true && __devtools;
@@ -174,17 +174,17 @@ function _serializeArgs(args, path) {
 				return existing;
 			}
 
-			const promise = _sendRpc(path, args, undefined, defaults?.timeout, false, true, serialized, textPrefix);
+			const promise = _sendRpc(path, args, undefined, defaults?.timeout, undefined, true, serialized, textPrefix);
 			_dedupMap.set(dedupKey, promise);
 			microtask(() => _dedupMap.delete(dedupKey));
 			return promise;
 		}
-		return _sendRpc(path, args, undefined, defaults?.timeout, false, true, serialized, textPrefix);
+		return _sendRpc(path, args, undefined, defaults?.timeout, undefined, true, serialized, textPrefix);
 	}
 
 	/** Bypass deduplication - always send a fresh request. */
 	rpcCall.fresh = function freshCall(...args) {
-		return _sendRpc(path, args, undefined, defaults?.timeout, false, false, undefined, textPrefix);
+		return _sendRpc(path, args, undefined, defaults?.timeout, undefined, false, undefined, textPrefix);
 	};
 
 	/**
@@ -320,12 +320,12 @@ function _serializeArgs(args, path) {
 					return _shareCall(path, existing, timeout || _getTimeout());
 				}
 				_started = null;
-				const promise = _sendRpc(path, args, idempotencyKey, timeout, false, true, serialized, textPrefix);
+				const promise = _sendRpc(path, args, idempotencyKey, timeout, undefined, true, serialized, textPrefix);
 				_dedupMap.set(dedupKey, { promise, started: _started, timeout: timeout || _getTimeout() });
 				microtask(() => _dedupMap.delete(dedupKey));
 				return promise;
 			}
-			return _sendRpc(path, args, idempotencyKey, timeout, false, true, serialized, textPrefix);
+			return _sendRpc(path, args, idempotencyKey, timeout, undefined, true, serialized, textPrefix);
 		};
 	};
 
@@ -666,10 +666,12 @@ function _refuseAtCap(path, args) {
  *   `live.idempotent` wrapper uses it to dedup against its store.
  * @param {number} [timeout] Per-RPC timeout override in ms. Falls back to
  *   `configure({ timeout })` then to the 30s default.
- * @param {boolean} [replay] A replay from the offline drain, sent only while
- *   the socket is open: the drain keeps a call the connection cuts off, and a
- *   frame left in the adapter's send queue would go out again after the
- *   reconnect, next to the drain's own resend.
+ * @param {{ keep?: number, since?: string, age?: number | null }} [replay] A
+ *   replay from the offline drain, sent only while the socket is open: the
+ *   drain keeps a call the connection cuts off, and a frame left in the
+ *   adapter's send queue would go out again after the reconnect, next to the
+ *   drain's own resend. It tells the server for how many milliseconds the drain
+ *   can repeat the call (`keep`) and, if it was sent before, when that was.
  * @param {boolean} [prepared] Arguments already captured as JSON by the callable.
  * @param {string} [serialized] Captured argument JSON, reused by text-capable adapters.
  * @param {string} [textPrefix] Encoded static path from the callable.
@@ -698,6 +700,8 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 			const dropped = _trimQueue(maxQueue - 1);
 			/** @type {any} */
 			const entry = _started = { path, args, queuedAt: now(), resolve, reject, idempotencyKey, timeout };
+			// Made again after the answer to a call with this key was lost.
+			if (idempotencyKey) Object.assign(entry, _lostBefore(path, idempotencyKey));
 			_offlineQueue.push(entry);
 			// Durability write-through: stamps the monotone seq, synthesizes an
 			// idempotency key when absent (a live.idempotent handler keyed by it
@@ -712,6 +716,10 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 	if (!replay && _atPendingCap()) return _refuseAtCap(path, args);
 
 	const id = _started = _nextId();
+	/** @type {any} */
+	let retry = replay;
+	const lost = _OFFLINE_BUILD && idempotencyKey && !replay ? _lostBefore(path, idempotencyKey) : undefined;
+	if (lost) retry = _sentBefore(lost, path);
 
 	// If inside a batch() call, collect instead of sending. The batch-level
 	// timer governs all collected calls; per-call `timeout` is intentionally
@@ -719,15 +727,20 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 	const collector = clientState.batchCollector;
 	if (collector) {
 		if (serialized !== undefined) args = JSON.parse(serialized);
-		collector.calls.push(idempotencyKey ? { rpc: path, id, args, idempotencyKey } : { rpc: path, id, args });
+		/** @type {any} */
+		const envelope = idempotencyKey ? { rpc: path, id, args, idempotencyKey } : { rpc: path, id, args };
+		if (_OFFLINE_BUILD && lost) envelope.retry = retry;
+		collector.calls.push(envelope);
 		collector.remaining++;
 		// This branch returns before the normal DevTools hooks. Track each
 		// call separately so the panel shows its duration and outcome.
 		if (devtools) _devtoolsStart(path, id, args);
 		const promise = new Promise((resolve, reject) => {
+			const answer = _OFFLINE_BUILD && lost ? _noteFound(path, idempotencyKey, resolve) : resolve;
+			const refuse = _OFFLINE_BUILD && idempotencyKey ? _noteIfLost(path, idempotencyKey, reject) : reject;
 			pending.set(id, new PendingEntry(
-				(v) => { _endBatchCall(collector, id, true, v); resolve(v); },
-				(e) => { promise.catch(() => {}); _endBatchCall(collector, id, false, e); reject(e); },
+				(v) => { _endBatchCall(collector, id, true, v); answer(v); },
+				(e) => { promise.catch(() => {}); _endBatchCall(collector, id, false, e); refuse(e); },
 				null,
 				true,
 				false,
@@ -748,21 +761,23 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 	if (serialized !== undefined) {
 		if (typeof conn.sendSerialized === 'function') {
 			text = (textPrefix ?? ('{"rpc":' + JSON.stringify(path) + ',"id":')) + JSON.stringify(id) + ',"args":' + serialized
-				+ (idempotencyKey ? ',"idempotencyKey":' + JSON.stringify(idempotencyKey) : '') + '}';
+				+ (idempotencyKey ? ',"idempotencyKey":' + JSON.stringify(idempotencyKey) + (_OFFLINE_BUILD && retry ? ',"retry":' + JSON.stringify(retry) : '') : '') + '}';
 		} else args = JSON.parse(serialized);
 	}
 	if (devtools) _devtoolsStart(path, id, args);
 
 	return new Promise((resolve, reject) => {
-		const timer = _armTimeout(path, id, timeout || _getTimeout(), reject);
+		const answer = _OFFLINE_BUILD && lost ? _noteFound(path, idempotencyKey, resolve) : resolve;
+		const refuse = _OFFLINE_BUILD && idempotencyKey && !replay ? _noteIfLost(path, idempotencyKey, reject) : reject;
+		const timer = _armTimeout(path, id, timeout || _getTimeout(), refuse);
 
 		pending.set(id, new PendingEntry(
-			devtools ? (v) => { _devtoolsEnd(id, true, v); resolve(v); } : resolve,
-			devtools ? (e) => { _devtoolsEnd(id, false, e); reject(e); } : reject,
+			devtools ? (v) => { _devtoolsEnd(id, true, v); answer(v); } : answer,
+			devtools ? (e) => { _devtoolsEnd(id, false, e); refuse(e); } : refuse,
 			timer,
 			// An offline replay is bounded by the offline queue, not rpc.maxPending.
-			replay !== true,
-			replay === true,
+			!replay,
+			!!replay,
 			false,
 			null,
 			null
@@ -771,7 +786,9 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 			if (text !== undefined) {
 				if (!(replay || clientState.socketUp) || !conn.sendSerialized(text)) _parkPendingFrame(conn, {}, id, text);
 			} else {
+				/** @type {any} */
 				const envelope = idempotencyKey ? { rpc: path, id, args, idempotencyKey } : { rpc: path, id, args };
+				if (_OFFLINE_BUILD && idempotencyKey && retry) envelope.retry = retry;
 				if (replay || clientState.socketUp) conn.send(envelope);
 				else _parkPendingFrame(conn, envelope, id);
 			}

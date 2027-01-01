@@ -1627,6 +1627,9 @@ export class LiveCallContext {
 		this[CALL_ONE_WAY] = false;
 		this[CALL_BORN] = _wrapperCount();
 		this._idempotencyKey = idempotencyKey;
+		// What the client says about repeats of this call, see live.idempotent.
+		/** @type {{ keep?: unknown, since?: unknown, age?: unknown } | undefined} */
+		this._retry = undefined;
 		// Multi-tenancy. `tenantId` is the connection's server-trusted tenant (or
 		// null). `_publishWire` is the raw, non-prefixing publish for framework
 		// code that already holds a wire topic (presence/cursor/room-action), so it

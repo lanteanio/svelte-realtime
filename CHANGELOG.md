@@ -11,8 +11,20 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ## [Unreleased]
 
+### Added
+
+- `beforeReplay`, `onReplayError`, `onConflict` and the entries of a `replay` function get `sentAt` if the call was sent before and its answer never came. Without `live.idempotent` nothing else tells you that such an edit may have run. See [Recover interrupted replays](docs/offline-queue.md#recover-interrupted-replays).
+
+### Changed
+
+- `live.idempotent` with a `store` and without `ttlSeconds` remembers calls from a browser's offline queue for as long as the queue can repeat them, up to seven days. Calls made online keep the 48 hours. To keep 48 hours for all calls, set `ttlSeconds: 172800`.
+- Before an upload the offline queue asks the server for a mark, with a call to `__offline/mark` that runs no code of the app. This takes one more round trip. Each edit is then stored as sent right before it leaves, and the upload waits for that write. A test with a mocked connection has to answer it, or the upload starts five seconds later.
+- If a stored edit is given up after a reload and there is no `onReplayError`, the console says so once per page.
+
 ### Fixed
 
+- A stored offline edit whose answer was lost no longer runs a second time when it comes back after the server has forgotten its key, for example after three days or after a restart with the in-process store. `live.idempotent` refuses it with `IDEMPOTENCY_KEY_EXPIRED`, and `onReplayError` gets the edit: look up whether it went through, and make the call again if not. An edit that was never sent still runs, also if the page died during the upload. Both ends need this version.
+- The offline queue no longer sends a stored edit whose copy it cannot mark as sent, for example on a full disk. It deletes the copy and sends the edit from memory, or reports `OFFLINE_STORE_FAILED` and tries again later.
 - Calls with the same idempotency key in one turn share a request, but each now waits for its own `timeout`, also in the offline queue. The later ones used to get that of the first.
 - An edit that expired while the page was closed is reported to `onReplayError` with `STALE` by the next page. It used to disappear without a word.
 - `offlineCheckpoint().gapDetected` is also set when a later edit succeeds after one that expired while the page was closed, that a final close rejected or that another tab reported as failed. Tabs whose calls go up together show the same checkpoint.

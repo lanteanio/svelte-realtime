@@ -10,7 +10,7 @@ Microtask deduplication alone covers only calls made in the same tick.
 import { live } from 'svelte-realtime/server';
 
 export const createOrder = live.idempotent(
-  { keyFrom: (ctx, input) => `order:${ctx.user.id}:${input.clientOrderId}`, ttlSeconds: 48 * 3600 },
+  { keyFrom: (ctx, input) => `order:${ctx.user.id}:${input.clientOrderId}` },
   live.validated(OrderSchema, async (ctx, input) => {
     return db.orders.insert({ ...input, userId: ctx.user.id });
   })
@@ -37,7 +37,7 @@ If the arguments carry no ID of their own, leave out `keyFrom` and send the key 
 import { live } from 'svelte-realtime/server';
 
 export const charge = live.idempotent(
-  { ttlSeconds: 48 * 3600 },
+  {},
   live.validated(PaymentSchema, async (ctx, input) => stripe.charge(input))
 );
 ```
@@ -62,11 +62,21 @@ Realtime uses `keyFrom(ctx, ...args)` when defined, then the client envelope's `
 | A `live.breaker` around the handler answers with its `fallback` | The caller gets the fallback and the slot is released. See [circuit breaker](circuit-breaker.md#combine-with-idempotency). |
 | `IDEMPOTENCY_COMMIT_UNKNOWN` | The handler already ran. A lost acknowledgement can hide a durable commit. The claim is not released. With a durable store it expires `acquireTtl` (60 seconds by default) after acquisition or the last successful renewal. A later retry runs the handler again unless the commit landed. Reconcile the effect before retrying. |
 | `IDEMPOTENCY_RESULT_NOT_KEPT` | The handler ran once, but the store could not keep its answer: it was larger than the store's `maxResultBytes` or has no JSON form. Only the first call was given it. The handler is not run again. Read the result from your own data. |
+| `IDEMPOTENCY_KEY_EXPIRED` | The call was sent before and its answer was lost, and the server cannot know any more whether it ran. The handler is not run again. Look the effect up in your own data, then start a new operation with a fresh key if it is missing. See [how long a key is remembered](#how-long-a-key-is-remembered). |
 | `IDEMPOTENCY_KEY_REUSED` | The request payload changed. Send the original arguments or start a new operation with a fresh key. Fingerprints ignore object key order. |
 
 ## How long a key is remembered
 
-A result is kept for 48 hours, or for `ttlSeconds`. A `store` is given this time with every call, so its own default does not apply. The in-process store also loses its results when the server restarts. If a second run would do harm, pass a Redis or PostgreSQL store.
+A result is kept for 48 hours, or for `ttlSeconds`. A `store` is given this time with every call, so its own default does not apply. The in-process store also loses its results when the server restarts, and it knows nothing of another process, such as the old server that still runs for a moment during a deploy. If a second run would do harm, pass a Redis or PostgreSQL store.
+
+A browser can repeat a call later than that. Its [offline queue](offline-queue.md#recover-interrupted-replays) keeps stored edits for seven days. So with a Redis or PostgreSQL store, a call from the queue is remembered for as long as the queue can repeat it, up to seven days. Calls made online keep the 48 hours, and a `ttlSeconds` of your own applies to every call.
+
+When the client sends a call again because the answer was lost, it says so. If the server has no result and may have lost one, it refuses the call with `IDEMPOTENCY_KEY_EXPIRED` instead of running the handler a second time. An edit that waited offline and was never sent runs however old it is.
+
+- **How the server knows.** Before the offline queue sends calls, it asks the server for a mark and stores it with each call. The mark holds the time of the server, a random name of its process and a short check value of the signed-in user. A repeat brings it back, so the clock of the device does not matter. The server counts the last hour of the time above (or the last tenth, if that is shorter) as past it, in case the clocks of two servers differ.
+- **The in-process store** refuses a repeat of a call that was first sent to another process, before its result was replaced by newer ones of the same caller, or before any `live.forget`.
+- **Another user.** Results are kept apart by user, so a call that went up as one user is not repeated as another. If the session has ended meanwhile, the answer is `UNAUTHENTICATED`, and a queue with a `persistKey` [waits for the sign-in](offline-queue.md#when-the-session-has-ended).
+- **Keys of your own.** The client knows a repeat by its key: that of the queue, or the one you pass to `.with({ idempotencyKey })` in the same page and in a build with the offline queue. If you store the key yourself and send it again after a reload, or if the key only exists in `keyFrom`, a repeat after the time above runs again. Where that must not happen, such as with a payment, put a unique index on the key as well.
 
 ## Storage and capacity
 
@@ -151,7 +161,7 @@ A wrapper that is created anew for each call is not refused. It keeps separate r
 | `keyFrom` | - | `(ctx, ...args) => string \| null \| undefined`. A `null`/`undefined` result runs the handler without the cache; the envelope key is used only when `keyFrom` is not set |
 | `store` | in-process | Any object exposing `acquire(key, ttlSec)` matching the extensions store contract |
 | `name` | the RPC path | Name to keep results under. Wrappers with the same name share them. 1 to 128 printable ASCII characters without spaces |
-| `ttlSeconds` | `172800` (48h) | Non-negative integer TTL in seconds. `0` skips the cache write. With the in-process store, duplicates that arrive while the first call runs share its result; later calls run the handler again |
+| `ttlSeconds` | `172800` (48h), [longer for the offline queue](#how-long-a-key-is-remembered) | Non-negative integer TTL in seconds. `0` skips the cache write. With the in-process store, duplicates that arrive while the first call runs share its result; later calls run the handler again |
 | `ttl` | - | Alias for `ttlSeconds` (in seconds). Setting both to different values throws at registration |
 
 `__rpc().with({ ... })` composes options on the same surface:

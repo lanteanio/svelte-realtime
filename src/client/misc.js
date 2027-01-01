@@ -3,11 +3,13 @@ import { _withCurrent, _peekCurrent, _canPeek, _currentVersion, _sampleCurrent }
 import { connectWith } from './adapter-link.js';
 import { _onTopic } from './adapter-topics.js';
 import { now, setTimer, clearTimer } from '../client-runtime.js';
+import { RETRY_MARK_PATH } from '../shared/retry-mark.js';
 import { clientState, RpcError, _offlineQueue, _IS_DEV, _isConnectionLoss } from './internal-state.js';
+import { DEFAULT_RETENTION_MS } from './offline-store.js';
 import { _sendRpc, _startCallerLimits } from './rpc.js';
 import { _conn, _closedForGoodNow, _connectionClosedError } from './connection.js';
 import { _ensureProtocolNotices } from './protocol-notices.js';
-import { _configureOfflinePersistence, _offlineReady, _offlineScope, _startOfflineDrain, _finishOfflineDrain, _ownOfflineReplay, _keepIfStored, _isHeldAfterClose, _settlePersist, _bumpPending, _setUploading, _clearGapIfClean, _trimQueue, _batchState, _beginBatch, _noteBatchFailure, _carryBatch, _endBatch, _queueLimit, _notifyReplayError, _settleDropped, _endReplies, _setRetryAt, _onOfflineReset, _onOfflineRecover, _withOfflineFlushLock, _reconcileOfflineBeforeDrain, _flushOfflineWrites } from './offline.js';
+import { _configureOfflinePersistence, _offlineReady, _offlineScope, _startOfflineDrain, _finishOfflineDrain, _ownOfflineReplay, _keepIfStored, _isHeldAfterClose, _settlePersist, _bumpPending, _setUploading, _clearGapIfClean, _trimQueue, _batchState, _beginBatch, _noteBatchFailure, _carryBatch, _endBatch, _queueLimit, _notifyReplayError, _settleDropped, _endReplies, _setRetryAt, _storeAgain, _markSent, _unmarkSent, _dropUnmarkedCopy, _sentBefore, _callOf, _onOfflineReset, _onOfflineRecover, _withOfflineFlushLock, _reconcileOfflineBeforeDrain, _flushOfflineWrites } from './offline.js';
 
 // The plugin inlines this guard before bundling so dependency prebundles
 // and production builds agree. Direct imports keep the default queue.
@@ -15,7 +17,7 @@ import { _configureOfflinePersistence, _offlineReady, _offlineScope, _startOffli
 const _OFFLINE_BUILD = typeof __SVELTE_REALTIME_OFFLINE__ === 'undefined' || __SVELTE_REALTIME_OFFLINE__ !== false;
 
 /**
- * @typedef {{ path: string, args: any[], queuedAt: number, resolve: Function, reject: Function, idempotencyKey?: string, timeout?: number, seq?: number, expiresAt?: number, retryAt?: number, idempotencyBackoff?: number, idempotencyHeld?: number, idempotencyLastTry?: boolean, refusedOn?: number, restored?: boolean }} OfflineEntry
+ * @typedef {{ path: string, args: any[], queuedAt: number, resolve: Function, reject: Function, idempotencyKey?: string, timeout?: number, seq?: number, expiresAt?: number, retryAt?: number, persisted?: boolean, sentAt?: number, sentTick?: number, since?: string, keep?: number, sentAs?: string, idempotencyBackoff?: number, idempotencyHeld?: number, idempotencyLastTry?: boolean, refusedOn?: number, restored?: boolean }} OfflineEntry
  */
 
 const _CONFLICT_RESOLUTIONS = new Set(['lww', 'server-win', 'custom']);
@@ -26,6 +28,8 @@ const _CONFLICT_RESOLUTIONS = new Set(['lww', 'server-win', 'custom']);
 const _IDEMPOTENCY_REPLAY_HOLD_MS = 30000;
 // A refusal that names no wait backs off from one second, doubling up to this.
 const _IDEMPOTENCY_BACKOFF_MAX_MS = 300000;
+// How long an upload waits for the server's mark before it starts without one.
+const _MARK_TIMEOUT_MS = 5000;
 
 // A wait cut short by the retention retries up to this long before it ends
 // (half the time left, if that is less), so a timer that fires a few seconds
@@ -186,7 +190,7 @@ let _replayingScope = null;
  * `reason: 'concurrency_limit'`, `scope: 'client'`. Stream subscribes and
  * the offline queue do not count. Set 0 to disable the cap.
  *
- * @param {{ url?: string, auth?: boolean | string, onConnect?: () => void, onDisconnect?: () => void, timeout?: number, rpc?: { maxPending?: number }, resumeGraceMs?: number, resumeMaxCursorAgeMs?: number, volatileBackpressureBytes?: number, publishRateHint?: boolean, protocolVersion?: number, offline?: { queue?: boolean, maxQueue?: number, maxAge?: number, retentionMs?: number, replay?: 'sequential' | 'concurrent' | 'batch' | ((queue: OfflineEntry[]) => Array<OfflineEntry | null>), beforeReplay?: (call: { path: string, args: any[], queuedAt: number }) => boolean, onReplayError?: (call: { path: string, args: any[], queuedAt: number }, error: any) => void, persist?: boolean | import('./offline-store.js').OfflineStore, persistKey?: string, conflictResolution?: 'lww' | 'server-win' | 'custom', onConflict?: (call: { path: string, args: any[], queuedAt: number }, error: any) => any } }} config
+ * @param {{ url?: string, auth?: boolean | string, onConnect?: () => void, onDisconnect?: () => void, timeout?: number, rpc?: { maxPending?: number }, resumeGraceMs?: number, resumeMaxCursorAgeMs?: number, volatileBackpressureBytes?: number, publishRateHint?: boolean, protocolVersion?: number, offline?: { queue?: boolean, maxQueue?: number, maxAge?: number, retentionMs?: number, replay?: 'sequential' | 'concurrent' | 'batch' | ((queue: OfflineEntry[]) => Array<OfflineEntry | null>), beforeReplay?: (call: { path: string, args: any[], queuedAt: number, sentAt?: number }) => boolean, onReplayError?: (call: { path: string, args: any[], queuedAt: number, sentAt?: number }, error: any) => void, persist?: boolean | import('./offline-store.js').OfflineStore, persistKey?: string, conflictResolution?: 'lww' | 'server-win' | 'custom', onConflict?: (call: { path: string, args: any[], queuedAt: number, sentAt?: number }, error: any) => any } }} config
  */
 export function configure(config) {
 	if (config.rpc !== undefined) {
@@ -358,7 +362,16 @@ async function _drainOfflineQueue() {
 		const lockOutcome = await _withOfflineFlushLock(scope, async (lock) => {
 		if (scope !== _offlineScope()) return;
 		if (lock.isReleased() || closed() || clientState.isOffline || clientState.terminated || !clientState.socketUp) return;
+		// Before the first send of a call its stored copy gets a mark of the
+		// server, and the server judges a repeat by that: the clock of the device
+		// can be corrected at any time. A server that does not know the question
+		// gives no mark, and then nothing but this page can tell how long ago it was.
+		const ask = () => _sendRpc(RETRY_MARK_PATH, [], undefined, _MARK_TIMEOUT_MS, {});
+		/** @type {ReturnType<typeof ask> | undefined} */
+		let asked;
 		if (lock.shared) {
+			// The answer comes while the store is read.
+			if (_offlineQueue.some(entry => entry.sentAt === undefined && !_waiting(entry, now()))) (asked = ask()).catch(() => {});
 			verified = await _reconcileOfflineBeforeDrain(scope);
 			if (scope !== _offlineScope() || lock.isReleased() || closed() || clientState.isOffline || clientState.terminated || !clientState.socketUp) return;
 		}
@@ -372,6 +385,22 @@ async function _drainOfflineQueue() {
 		if (!_offlineQueue.some(entry => ready(entry, readyAt))) return;
 		_setUploading(true);
 		if (scope !== _offlineScope()) return;
+
+		/** @type {string | undefined} */
+		let since;
+		if (_offlineQueue.some(entry => entry.sentAt === undefined)) {
+			try {
+				const mark = await (reconnects === _reconnects && asked || ask());
+				if (typeof mark === 'string') since = mark;
+			} catch (err) {
+				// Gone again. After a device sleep nothing else may say so.
+				if (_isConnectionLoss(err)) {
+					again = !closed() && !clientState.isOffline && !clientState.terminated;
+					return;
+				}
+			}
+			if (scope !== _offlineScope() || lock.isReleased() || closed() || clientState.isOffline || clientState.terminated || !clientState.socketUp) return;
+		}
 
 		const offlineOpts = clientState.config.offline;
 		const beforeReplay = offlineOpts?.beforeReplay;
@@ -404,6 +433,22 @@ async function _drainOfflineQueue() {
 		 * @type {Map<OfflineEntry, { path: string, args: any[] }>}
 		 */
 		const overrides = new Map();
+		/**
+		 * Calls whose stored copy says that they were sent, with the write to wait
+		 * for before they are. A call is marked when its turn has come and not
+		 * earlier: if the page dies before that, nobody could tell the next one
+		 * that it never left, and it would be given up once its key is forgotten.
+		 * @type {Map<OfflineEntry, Promise<boolean> | undefined>}
+		 */
+		const marked = new Map();
+		// The store refused a mark in this drain, so it is not asked again.
+		let storeFails = false;
+		/** @param {OfflineEntry} entry */
+		const keepOf = (entry) => entry.keep ?? Math.min(_lastLegalAt(entry, maxAge) - now(), DEFAULT_RETENTION_MS);
+		/** @param {OfflineEntry} entry */
+		const mark = (entry) => {
+			if (!storeFails && !marked.has(entry) && entry.sentAt === undefined) marked.set(entry, _markSent(entry, (overrides.get(entry) ?? entry).path, keepOf(entry), since));
+		};
 		/** Functions that refused a call again after the app resumed the page. */
 		const signedOut = new Set();
 
@@ -436,7 +481,7 @@ async function _drainOfflineQueue() {
 			setAside(entry);
 			if (retryAt !== undefined) _setRetryAt(entry, retryAt);
 			const over = overrides.get(entry);
-			_notifyReplayError({ path: over ? over.path : entry.path, args: over ? over.args : entry.args, queuedAt: entry.queuedAt }, err);
+			_notifyReplayError(_callOf(entry, over), err);
 		}
 
 		/** @param {OfflineEntry} entry @param {any} err */
@@ -449,7 +494,7 @@ async function _drainOfflineQueue() {
 			_settlePersist(entry, false, false, err);
 			if (scope !== _offlineScope()) return;
 			const over = overrides.get(entry);
-			_notifyReplayError({ path: over ? over.path : entry.path, args: over ? over.args : entry.args, queuedAt: entry.queuedAt }, err);
+			_notifyReplayError(_callOf(entry, over), err, undefined, entry.restored);
 			entry.reject(err);
 		}
 
@@ -466,15 +511,16 @@ async function _drainOfflineQueue() {
 			const path = over ? over.path : entry.path;
 			let args = over ? over.args : entry.args;
 			let retried = false;
+			// Nothing is sent once the drain was cut, nor while the connection
+			// is down: `_sendRpc` would queue the call again as a new entry, and
+			// this drain would wait on that. Nor while the socket is being
+			// replaced (app code run by the last settle can start that): a
+			// replay is sent only on an open socket, and on the closing one it
+			// would go nowhere and wait for its timeout.
+			const gone = () => scope !== _offlineScope() || closed() || lock.isReleased() || cut || clientState.isOffline || clientState.terminated || !clientState.socketUp;
 			for (;;) {
 				if (entry.settled) return;
-				// Nothing is sent once the drain was cut, nor while the connection
-				// is down: `_sendRpc` would queue the call again as a new entry, and
-				// this drain would wait on that. Nor while the socket is being
-				// replaced (app code run by the last settle can start that): a
-				// replay is sent only on an open socket, and on the closing one it
-				// would go nowhere and wait for its timeout.
-				if (scope !== _offlineScope() || closed() || lock.isReleased() || cut || clientState.isOffline || clientState.terminated || !clientState.socketUp) {
+				if (gone()) {
 					cut = true;
 					return;
 				}
@@ -484,10 +530,29 @@ async function _drainOfflineQueue() {
 					setAside(entry);
 					return;
 				}
+				mark(entry);
+				const first = marked.has(entry) || entry.sentAt === undefined;
+				const stored = marked.get(entry);
+				// The stored copy must not go on saying that the call was never sent.
+				let unstorable = storeFails && first && entry.persisted === true;
+				if (!unstorable && stored && !await stored && !await _dropUnmarkedCopy(entry)) unstorable = storeFails = true;
+				// Its copy was lost to a store that failed. Maybe it works again.
+				if (!first && !entry.persisted) void _storeAgain(entry);
+				if (entry.settled) return;
+				if (gone()) {
+					cut = true;
+					// Marked for nothing. Without the lock the stored copy can belong to
+					// another tab by now, so it keeps the mark.
+					if (marked.delete(entry)) _unmarkSent(entry, scope === _offlineScope() && !lock.isReleased());
+					return;
+				}
+				marked.delete(entry);
 				/** @type {(() => void) | undefined} */
 				let endLimits;
 				try {
-					const sent = _sendRpc(path, args, entry.idempotencyKey, entry.timeout, true);
+					if (unstorable) throw new RpcError('OFFLINE_STORE_FAILED', 'The stored copy of this call could be neither updated nor deleted, so the call was not sent');
+					if (stored) scope.storeGivenUp = false;
+					const sent = _sendRpc(path, args, entry.idempotencyKey, entry.timeout, { keep: keepOf(entry), ...(first ? null : _sentBefore(entry, path)) });
 					endLimits = _startCallerLimits(entry);
 					const result = await sent;
 					settleOk(entry, result);
@@ -506,16 +571,22 @@ async function _drainOfflineQueue() {
 					// the edit. Only a key says whose edit it is: without one it could
 					// go out as the next user.
 					const { code, retryAfter } = err ?? {};
+					// The server refused the only send there was, or there was none, so
+					// the call did not run. Running out of time is no answer, and neither
+					// is that the call still runs.
+					const unsent = first && code !== 'TIMEOUT' && code !== 'IDEMPOTENCY_IN_PROGRESS';
+					if (unsent) _unmarkSent(entry, false);
 					if (code === 'UNAUTHENTICATED' && offlineOpts?.persistKey !== undefined) {
 						if (entry.refusedOn !== undefined) signedOut.add(path);
 						entry.refusedOn = resumed;
+						if (unsent) _unmarkSent(entry, true);
 						defer(entry, err);
 						return;
 					}
 					// Admission marks its own refusals with a scope. A rate limit
 					// or service outage needs an explicit invitation to retry.
 					const hinted = typeof retryAfter === 'number';
-					if (code === 'IDEMPOTENCY_IN_PROGRESS' || code === 'IDEMPOTENCY_CAPACITY' ||
+					if (unstorable || code === 'IDEMPOTENCY_IN_PROGRESS' || code === 'IDEMPOTENCY_CAPACITY' ||
 						(code === 'OVERLOADED' && err.scope) || (hinted && (code === 'RATE_LIMITED' || code === 'UNAVAILABLE'))) {
 						// The server's hint says when the call can be admitted; without
 						// one the call backs off. Holding the queue longer than the hold
@@ -543,13 +614,17 @@ async function _drainOfflineQueue() {
 						}
 						// A call sent ahead of the held head is set aside again: a
 						// hold would keep it until the head's backoff ends.
-						if (early || wait > _IDEMPOTENCY_REPLAY_HOLD_MS || (entry.idempotencyHeld || 0) + wait > _IDEMPOTENCY_REPLAY_HOLD_MS) {
+						if (early || wait > _IDEMPOTENCY_REPLAY_HOLD_MS || (entry.idempotencyHeld || 0) + wait > _IDEMPOTENCY_REPLAY_HOLD_MS || (unstorable && scope.storeGivenUp)) {
 							entry.idempotencyHeld = 0;
+							// What fails is the store and not this call: no other one holds
+							// the queue for it until it works again.
+							if (unstorable) scope.storeGivenUp = true;
 							defer(entry, err, refusedAt + wait);
 							return;
 						}
 						// The queue waits for the last of the waits of the calls it
 						// holds, and for the rest of the drain.
+						if (unsent) _unmarkSent(entry, true);
 						held.set(entry, { refusedAt, until: refusedAt + wait, notBefore: hinted ? refusedAt + retryAfter : refusedAt, err });
 						heldUntil = Math.max(heldUntil, refusedAt + wait);
 						cut = true;
@@ -557,7 +632,7 @@ async function _drainOfflineQueue() {
 						return;
 					}
 					if (code === 'CONFLICT' && !retried) {
-						const call = { path, args, queuedAt: entry.queuedAt };
+						const call = _callOf(entry, { path, args });
 						if (conflictResolution === 'lww') {
 							retried = true;
 							continue;
@@ -614,7 +689,7 @@ async function _drainOfflineQueue() {
 				/** @type {any} */
 				let refused = null;
 				try {
-					keep = beforeReplay({ path: entry.path, args: entry.args, queuedAt: entry.queuedAt });
+					keep = beforeReplay(_callOf(entry));
 					// A promise is truthy, but it is no answer yet.
 					if (keep !== null && typeof keep === 'object' && typeof keep.then === 'function') {
 						Promise.resolve(keep).catch(() => {});
@@ -729,12 +804,14 @@ async function _drainOfflineQueue() {
 		// Replay using the configured strategy
 		const strategy = offlineOpts?.replay;
 		if ((strategy === 'concurrent' || strategy === 'batch') && queue.length > 0) {
-			// Concurrent strategy: send queued calls with concurrency limit to avoid flooding
-			const concurrency = 10;
-			for (let i = 0; i < queue.length; i += concurrency) {
-				const chunk = queue.slice(i, i + concurrency);
-				await Promise.all(chunk.map((entry) => replayOne(entry)));
-			}
+			// Concurrent strategy: up to ten calls are under way, so as not to flood
+			// the server. They go in fives, which are stored as sent in one write,
+			// and while one five waits for that write the other is on its way.
+			let at = 0;
+			const fives = async () => {
+				while (at < queue.length) await Promise.all(queue.slice(at, at += 5).map(replayOne));
+			};
+			await Promise.all([fives(), fives()]);
 		} else {
 			// Sequential strategy (default)
 			for (const entry of queue) {
@@ -799,6 +876,8 @@ async function _drainOfflineQueue() {
 			// failed here still leaves a hole when it goes up then.
 			if (!scope.peerSettled) _carryBatch(lowestFailedSeq);
 			if (scope !== _offlineScope()) return;
+			// A copy that the store refused or lost can work now.
+			for (const entry of back) if (!entry.persisted) void _storeAgain(entry);
 			_offlineQueue.unshift(...back);
 			// After the close for good the queue is kept as it is for a later page
 			// load: trimming it would delete stored copies the close keeps.

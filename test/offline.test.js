@@ -13,6 +13,7 @@ import { resolve } from 'path';
 import { pathToFileURL } from 'url';
 import { compileModule } from 'svelte/compiler';
 import { writable } from 'svelte/store';
+import { answersMark, MARK } from './helpers/retry-mark.js';
 
 let realStatusStore;
 
@@ -104,7 +105,7 @@ async function loadClient(realStatus = false) {
 	// factory, stores and request hook.
 	const adapterMock = {
 		connect: vi.fn(() => ({
-			send: sendFn,
+			send: (frame) => { if (!socketOpen || !answersMark(frame, simulateRpcResponse)) sendFn(frame); },
 			sendQueued: sendQueuedFn,
 			bufferedAmount: 0,
 			on: adapterMock.on,
@@ -384,21 +385,24 @@ describe('offline queue - durability', () => {
 		expect(mod.offlineCheckpoint().lastUploadedSeq).toBe(1);
 	});
 
-	it('settling waits for a delayed enqueue write before deleting the stored mutation', async () => {
+	it('a call waits for its first write before it is sent, and is deleted after it', async () => {
 		const store = fakeStore();
 		const put = store.put;
 		let finishWrite;
-		store.put = (key, value) => key.startsWith('q:')
-			? new Promise((resolve) => { finishWrite = () => resolve(put(key, value)); })
-			: put(key, value);
+		const slow = new Promise((resolve) => { finishWrite = resolve; });
+		store.put = (key, value) => key.startsWith('q:') ? slow.then(() => put(key, value)) : put(key, value);
 		const [pending] = await goOfflineAndQueue({ persist: store }, [['todos/add', ['queued']]]);
 		simulateStatus('open');
 		await flush();
-		await respondAll(() => ({ ok: true, data: 'saved' }));
-		await expect(pending).resolves.toBe('saved');
-		expect(store.ops.filter(([op]) => op === 'delete')).toEqual([]);
+		// A page that closed now would leave a copy behind that says it was never sent.
+		expect(sentCalls()).toEqual([]);
 		finishWrite();
 		await flush();
+		expect(store.map.get(storedKeys(store)[0])).toMatchObject({ since: MARK });
+		await respondAll(() => ({ ok: true, data: 'saved' }));
+		await expect(pending).resolves.toBe('saved');
+		await flush();
+
 		expect(storedKeys(store)).toEqual([]);
 		mod = await loadClient();
 		mod.configure({ offline: { queue: true, persist: store } });
@@ -1874,7 +1878,10 @@ describe('offline queue - a drop during the drain', () => {
 		expect(w2.settled).toBe(false);
 		expect(onReplayError).not.toHaveBeenCalled();
 		expect(storedKeys(store)).toEqual(['q:default:000000000001', 'q:default:000000000002']);
-		expect(queuedPuts(store)).toBe(2);
+		// Two when they were queued, and one before the first was sent.
+		expect(queuedPuts(store)).toBe(3);
+		expect(store.map.get('q:default:000000000001').sentAt).toBeTypeOf('number');
+		expect(store.map.get('q:default:000000000002').sentAt).toBeUndefined();
 		expect(pendingSeen).toBe(2);
 		expect(uploadingNow).toBe(false);
 		expect(sentCalls()).toHaveLength(1);
@@ -1948,7 +1955,7 @@ describe('offline queue - a drop during the drain', () => {
 		expect(w1.settled).toBe(false);
 		expect(w3.settled).toBe(false);
 		expect(storedKeys(store)).toEqual(['q:default:000000000001', 'q:default:000000000003']);
-		expect(queuedPuts(store)).toBe(3);
+		expect(queuedPuts(store)).toBe(6);
 
 		simulateStatus('open');
 		await flush();
@@ -2410,7 +2417,7 @@ describe('offline queue - a drop during the drain', () => {
 		expect(w2.settled).toBe(false);
 		expect(sentCalls()).toHaveLength(1);
 		expect(storedKeys(store)).toEqual(['q:default:000000000002']);
-		expect(queuedPuts(store)).toBe(2);
+		expect(store.map.get('q:default:000000000002').sentAt).toBeUndefined();
 
 		simulateStatus('open');
 		await flush();
@@ -3366,8 +3373,10 @@ describe('offline persistence health and isolated value reads', () => {
 		simulateStatus('disconnected');
 		await until(() => mod.offlinePersistence().status !== 'restoring');
 		simulateStatus('open');
-		await until(() => wire.some(frame => frame.rpc));
-		await respondAll(() => ({ ok: true, data: true }));
+		for (const sent of [1, 2]) {
+			await until(() => wire.filter(frame => frame.rpc).length === sent);
+			await respondAll(() => ({ ok: true, data: true }));
+		}
 		await until(() => [...idb.map.keys()].filter(key => key.startsWith('q:')).length === 1);
 		expect(wire.filter(frame => frame.rpc).map(frame => frame.args)).toEqual([['readable'], ['new']]);
 		expect([...idb.map.keys()].filter(key => key.startsWith('q:'))).toEqual([brokenKey]);
@@ -3593,10 +3602,11 @@ describe('a call that expired while the page was closed', () => {
 
 	it('is deleted and reported, and the calls after it show the gap', async () => {
 		const expired = old(seedEntry('ann', 1, 'notes/save', ['first'], 'k1'));
+		expired[1].sentAt = expired[1].queuedAt + 5;
 		for (const row of [expired, seedEntry('ann', 2, 'notes/save', ['second'], 'k2')]) idb.map.set(...row);
 		await open();
 		expect(onReplayError.mock.calls).toEqual([[
-			{ path: 'notes/save', args: ['first'], queuedAt: expired[1].queuedAt },
+			{ path: 'notes/save', args: ['first'], queuedAt: expired[1].queuedAt, sentAt: expired[1].sentAt },
 			expect.objectContaining({ code: 'STALE' })
 		]]);
 		expect(idb.map.has(expired[0])).toBe(false);
@@ -3706,6 +3716,16 @@ describe('a call that expired while the page was closed', () => {
 		expect(idb.opens).toBeGreaterThan(opens);
 		expect(reported()).toEqual(['STALE first']);
 		expect(sentCalls()).toEqual([]);
+	});
+
+	it('is named in the console once when the app has no hook', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		onTestFinished(() => vi.restoreAllMocks());
+		await open({ persist: expiredStore('first', 'second'), onReplayError: undefined });
+		const given = warn.mock.calls.filter(([text]) => text.includes('given up'));
+		expect(given).toHaveLength(1);
+		expect(given[0][0]).toContain('STALE, notes/save');
+		expect(given[0][0]).not.toMatch(/first|second/);
 	});
 
 	it('is not reported after clearOffline()', async () => {

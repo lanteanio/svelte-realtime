@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { answersMark } from './helpers/retry-mark.js';
 
 let client, statuses, topics, wire, rows;
 function status(value) { for (const callback of [...statuses]) callback(value); }
@@ -9,7 +10,7 @@ beforeEach(async () => {
 	vi.resetModules(); vi.useFakeTimers();
 	statuses = new Set(); topics = new Map(); wire = []; rows = new Map();
 	const connection = {
-		send: frame => wire.push(frame), sendQueued: frame => wire.push(frame), bufferedAmount: 0,
+		send: frame => answersMark(frame, (id, payload) => answer({ id }, payload)) || wire.push(frame), sendQueued: frame => wire.push(frame), bufferedAmount: 0,
 		status: { subscribe(callback) { statuses.add(callback); callback('open'); return () => statuses.delete(callback); } },
 		failure: { subscribe(callback) { callback(null); return () => {}; } },
 		denials: { subscribe(callback) { callback(null); return () => {}; } },
@@ -775,5 +776,68 @@ describe('offline backoff around the hold and retention', () => {
 		expect(sent('o')).toBe(0);
 		await vi.advanceTimersByTimeAsync(4999); expect(sent('o')).toBe(0);
 		await vi.advanceTimersByTimeAsync(1); expect(sent('o')).toBe(1);
+	});
+});
+
+describe('offline replay with a store that can no longer be changed', () => {
+	const HOUR = 60 * 60 * 1000;
+	let broken;
+	/** Two stored calls, and a store that takes no mark and deletes nothing while `broken`. */
+	async function setUp(options) {
+		const { onReplayError, persist } = configure();
+		const { put, delete: remove } = persist;
+		broken = false;
+		persist.put = async (key, value) => { if (broken && key.startsWith('q:')) throw new Error('disk full'); return put(key, value); };
+		persist.delete = async key => { if (broken) throw new Error('disk full'); return remove(key); };
+		client.configure({ offline: { queue: true, persist, onReplayError, ...options } });
+		await turn(); status('disconnected');
+		const outcomes = [];
+		const save = n => { client.__rpc('work/run')(n).then(value => { outcomes[n] = value; }, error => { outcomes[n] = error; }); };
+		save(1); save(2);
+		await turn();
+		broken = true;
+		return { onReplayError, outcomes, save };
+	}
+	const sent = () => wire.filter(frame => frame.rpc).map(frame => frame.args[0]);
+	const codes = hook => hook.mock.calls.map(([call, error]) => error.code + ' ' + call.args[0]);
+
+	it('sends no stored call that it cannot mark, says so, and sends it once the store works', async () => {
+		const { onReplayError, outcomes, save } = await setUp();
+		// Made while the store fails: it lives in this page only, so nothing could repeat it.
+		save(3);
+		await turn(); status('open');
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(sent()).toEqual([]);
+		expect(onReplayError).not.toHaveBeenCalled();
+		expect(client.offlinePersistence().status).toBe('degraded');
+
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(codes(onReplayError).slice(0, 2)).toEqual(['OFFLINE_STORE_FAILED 1', 'OFFLINE_STORE_FAILED 2']);
+		expect(onReplayError.mock.calls[0][0]).not.toHaveProperty('sentAt');
+		expect(sent()).toEqual([3]);
+		answer(wire.find(frame => frame.args?.[0] === 3), { ok: true, data: 'third' });
+		await turn();
+		expect(outcomes[3]).toBe('third');
+		expect(stored()).toHaveLength(2);
+
+		broken = false;
+		// Each is due after a wait of its own.
+		for (const [n, value] of [[1, 'first'], [2, 'second']]) {
+			for (let i = 0; i < 300 && !sent().includes(n); i++) await vi.advanceTimersByTimeAsync(1000);
+			answer(wire.find(frame => frame.args?.[0] === n), { ok: true, data: value });
+			await turn();
+		}
+		expect(sent()).toEqual([3, 1, 2]);
+		expect(outcomes.slice(1)).toEqual(['first', 'second', 'third']);
+		expect(stored()).toEqual([]);
+	});
+
+	it('gives the calls up when their time ends', async () => {
+		const { onReplayError, outcomes } = await setUp({ retentionMs: HOUR });
+		status('open');
+		await vi.advanceTimersByTimeAsync(HOUR + 60_000);
+		expect(sent()).toEqual([]);
+		expect(codes(onReplayError).slice(-2).sort()).toEqual(['STALE 1', 'STALE 2']);
+		expect(outcomes.slice(1).map(error => [error.code, error.cause.code])).toEqual(Array(2).fill(['STALE', 'OFFLINE_STORE_FAILED']));
 	});
 });
