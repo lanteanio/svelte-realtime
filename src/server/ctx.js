@@ -1069,9 +1069,15 @@ function _helpersOf(platform) {
 				return;
 			}
 			const wire = (topic, event, data, options, logical) => publishScoped(topic, event, data, options, logical, sender);
-			ctx.publish = (topic, event, data, options) => scoped(topic, event, data, options, sender);
-			ctx._publishWire = (topic, event, data, options) => helpers.publishWire(topic, event, data, options, sender);
-			ctx.tenant = id => _makeTenantScope(wire, id);
+			// V8 allocates a function in the old generation when it is written directly
+			// behind `ctx.publish =`. What it refers to, the whole call, would then
+			// outlive every young collection.
+			const publish = (topic, event, data, options) => scoped(topic, event, data, options, sender);
+			const publishWire = (topic, event, data, options) => helpers.publishWire(topic, event, data, options, sender);
+			const tenant = id => _makeTenantScope(wire, id);
+			ctx.publish = publish;
+			ctx._publishWire = publishWire;
+			ctx.tenant = tenant;
 			ctx.shared = Object.freeze({
 				publish: (topic, event, data, options) => _publishShared(wire, topic, event, data, options, 'ctx.shared.publish'),
 				batch: shared.batch,
@@ -1079,7 +1085,7 @@ function _helpersOf(platform) {
 				publishThrottled: shared.publishThrottled,
 				publishDebounced: shared.publishDebounced
 			});
-			if (group) group.bound = { scoped, publish: ctx.publish, publishWire: ctx._publishWire, tenant: ctx.tenant, shared: ctx.shared };
+			if (group) group.bound = { scoped, publish, publishWire, tenant, shared: ctx.shared };
 		};
 		helpers = {
 			bindSender: _hasBatched ? bindSender : null,

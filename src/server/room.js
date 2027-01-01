@@ -1144,35 +1144,42 @@ export const _roomRegister = function room(config) {
 				// A test context can expose its wire publisher through a getter.
 				const originalPublish = ctx.publish;
 				const publishWire = /** @type {any} */ (ctx)._publishWire;
+				// The helpers of an action are set in two steps, as in bindSender().
+				/** @type {(event: any, data: any) => any} */
+				let publish;
 				if (!isShared) {
-					ctx.publish = (event, data) => originalPublish(roomTopic, event, data, UNSEQUENCED);
+					publish = (event, data) => originalPublish(roomTopic, event, data, UNSEQUENCED);
 				} else if (publishWire) {
-					ctx.publish = (event, data) => publishWire.call(ctx, wireRoomTopic, event, data, UNSEQUENCED);
+					publish = (event, data) => publishWire.call(ctx, wireRoomTopic, event, data, UNSEQUENCED);
 				} else if (typeof ctx.shared?.publish === 'function') {
 					const publishShared = ctx.shared.publish.bind(ctx.shared, roomTopic);
-					ctx.publish = (event, data) => publishShared(event, data, UNSEQUENCED);
+					publish = (event, data) => publishShared(event, data, UNSEQUENCED);
 				} else if (typeof ctx.platform?.publish === 'function') {
-					ctx.publish = (event, data) => _platformPublish(ctx.platform, wireRoomTopic, event, data, UNSEQUENCED);
+					publish = (event, data) => _platformPublish(ctx.platform, wireRoomTopic, event, data, UNSEQUENCED);
 				} else {
-					ctx.publish = (event, data) => originalPublish(wireRoomTopic, event, data, UNSEQUENCED);
+					publish = (event, data) => originalPublish(wireRoomTopic, event, data, UNSEQUENCED);
 				}
+				ctx.publish = publish;
 				const originalOwner = ctx.owner;
 				const originalIsOwner = ctx.isOwner;
 				const originalTransferOwner = ctx.transferOwner;
 				if (ownerEnabled) {
 					// Room-scoped ownership helpers, shadowed like ctx.publish so an
 					// action reads and hands off ownership without knowing the topic.
-					ctx.owner = () => _ownerGet(ctx.platform, wireRoomTopic, onOwnerChange);
-					ctx.isOwner = async () => {
+					const owner = () => _ownerGet(ctx.platform, wireRoomTopic, onOwnerChange);
+					const isOwner = async () => {
 						const o = await _ownerGet(ctx.platform, wireRoomTopic, onOwnerChange);
 						return o !== null && o === _getSurfaceIdentityKey(ctx, isShared);
 					};
-					ctx.transferOwner = async (to) => {
+					const transferOwner = async (to) => {
 						if (typeof to !== 'string' || to.length === 0) return false;
 						const change = await _ownerTransfer(ctx.platform, wireRoomTopic, _getSurfaceIdentityKey(ctx, isShared), to, onOwnerChange);
 						if (change) _publishOwnerChange(ctx, wireRoomTopic, change, publishWire);
 						return change !== null;
 					};
+					ctx.owner = owner;
+					ctx.isOwner = isOwner;
+					ctx.transferOwner = transferOwner;
 				}
 				const restoreOwnerHelpers = () => {
 					if (ownerEnabled) {
@@ -1190,8 +1197,9 @@ export const _roomRegister = function room(config) {
 					}
 				}
 				const originalCompensate = ctx.compensate;
-				ctx.compensate = (commandTime, evalFn, options) =>
+				const compensate = (commandTime, evalFn, options) =>
 					_runCompensate(wireRoomTopic, ctx, roomArgs, commandTime, evalFn, options);
+				ctx.compensate = compensate;
 				try {
 					const result = await fn(ctx, ...args);
 					// Record AFTER the action succeeds: the post-action state is

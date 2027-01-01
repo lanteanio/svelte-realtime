@@ -2050,7 +2050,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		if (/** @type {any} */ (fn).__derivedDynamic) {
 			const scopeKey = /** @type {any} */ (fn).__derivedScopeKey;
 			const admittedScope = _derivedScope(ctx, streamArgs, scopeKey, isShared);
-			subscribedRef.validate = () => {
+			const validate = () => {
 				try {
 					if (subscribedRef.isActive && !subscribedRef.isActive()) throw new Error('Subscription revoked');
 					const user = ws.getUserData();
@@ -2060,6 +2060,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 				} catch {}
 				throw new LiveError('FORBIDDEN', 'Derived scope changed; resubscribe to receive the current view');
 			};
+			subscribedRef.validate = validate;
 		}
 		// First-joiner owner and presence delivery: open the per-(socket, topic)
 		// claim barriers now that authorization and topic resolution succeeded, then
