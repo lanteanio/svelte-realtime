@@ -26,7 +26,21 @@ const [board, column] = await batch(() => [
 ], { sequential: true });
 ```
 
-Each sent call resolves or rejects when its own answer arrives, so you can use the result of a fast call while a slow one runs. The promise of `batch()` settles after the last of them, with the results in your order or with the first error. Both the client and the server enforce a limit of 50 calls per batch.
+Each sent call resolves or rejects when its own answer arrives, so you can use the result of a fast call while a slow one runs. The promise of `batch()` settles after the last of them, with the results in your order or with the first error.
+
+**A rejected batch is not undone.** The other calls may have run. Keep their promises to see which did:
+
+<!-- doc-code: ambient names="batch,createBoard,addColumn" -->
+```js
+let calls;
+await batch(() => calls = [createBoard('My Board'), addColumn('To Do')]).catch(() => {});
+const [board, column] = await Promise.allSettled(calls);
+if (column.status === 'rejected') console.warn(column.reason.code);
+```
+
+For writes that belong together, use one function that makes them in a database transaction.
+
+Both the client and the server enforce a limit of 50 calls per batch.
 
 Promise-returning RPCs reject with `RpcError` code `INVALID_REQUEST` if the arguments cannot be serialized as JSON. Common causes include a nested `BigInt`, a cycle or a throwing `toJSON`.
 

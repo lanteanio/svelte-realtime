@@ -30,3 +30,15 @@ it('answers each payload for itself and refuses the second one under the same ke
 	expect(other).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_KEY_REUSED' } });
 	expect(charged).toEqual([10]);
 });
+
+it('runs the handler once when the same fields come in another order', async () => {
+	let runs = 0;
+	__register('keyed/fields', live.idempotent({}, async (_ctx, order) => { runs++; return order; }));
+	const save = __rpc('keyed/fields').with({ idempotencyKey: 'order-1' });
+	const first = save({ a: 1, b: { c: 2, d: 3 } });
+	const second = save({ b: { d: 3, c: 2 }, a: 1 });
+	expect(second).not.toBe(first);
+	expect(await first).toEqual({ a: 1, b: { c: 2, d: 3 } });
+	expect(await second).toEqual(await first);
+	expect(runs).toBe(1);
+});

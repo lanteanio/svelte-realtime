@@ -10,7 +10,9 @@ const [a, b] = await Promise.all([
 ]);
 ```
 
-Calls made with [`.with({ idempotencyKey })`](idempotency.md) are merged only if the key and the arguments are the same. With other arguments each call is sent, and `live.idempotent` refuses the later one with `IDEMPOTENCY_KEY_REUSED`.
+This also merges two actions that only happen to look alike: `addPoint(); addPoint();` adds one point. If each call counts, use `.fresh(...)` or put something into the arguments that differs, such as an ID. Calls in a `batch()` are never merged, and neither are two clicks, because each click is a task of its own.
+
+Calls made with [`.with({ idempotencyKey })`](idempotency.md) are merged only if the key and the arguments are the same. With other arguments each call is sent, and `live.idempotent` refuses the later one with `IDEMPOTENCY_KEY_REUSED`. The same fields in another order count as other arguments in the browser, so both calls are sent, but as equal on the server: the handler runs once and both get its answer.
 
 To bypass deduplication and force a fresh request:
 

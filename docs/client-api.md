@@ -13,6 +13,15 @@ Import from `svelte-realtime/client`.
 | `onDerived` | Last raw event of a topic computed from a store (the adapter's, on the bound connection). It receives only topics the server has already subscribed this connection to, for example through an open stream. Any other topic is denied with `FORBIDDEN`. For a changing room use a [dynamic stream](dynamic-topics.md). |
 | `simulateOffline()` / `resumeOnline()` | Pause the connection as a dropped network would, and reconnect it ([Simulating offline](offline-queue.md#simulating-offline)) |
 
+**Function calls** (on `$live/` function imports):
+
+| Call | Description |
+|---|---|
+| `save(...args)` | Call the function. Identical calls in one turn [share a request](request-deduplication.md) |
+| `save.fresh(...args)` | Always send a request of its own |
+| `save.with({ idempotencyKey, timeout })(...args)` | Call with a [key](idempotency.md) or a [time limit](client-timing.md) |
+| `save.fireAndForget(...args)` | Send without an answer, dropped while offline ([volatile calls](volatile-rpc.md)) |
+
 **Stream store methods** (on `$live/` stream imports):
 
 | Method/Property | Description |
