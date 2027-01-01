@@ -53,6 +53,8 @@ jobs:
         env:
           REALTIME_UNIT_COVERAGE: ${{ strategy.job-index == 0 && '1' || '0' }}
           RELEASE_LEDGER_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+      - run: npm run check:page-sizes
+        if: strategy.job-index == 0
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always() && strategy.job-index == 0
         with:
