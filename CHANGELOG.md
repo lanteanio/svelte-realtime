@@ -14,6 +14,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Changed
 
 - A page that follows a stream takes 1.9 kB less memory on the server, and 0.4 kB less for each room it joins.
+- The server starts with less work. Node's HTTP client and the replay plugin of the adapter load with their first use.
 
 ## [0.6.0] - 2026-12-31
 

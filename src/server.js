@@ -18,11 +18,8 @@ import {
 	microtask,
 	effectiveTimeZone
 } from './shared/runtime.js';
-import { createHmac, createHash } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { request as httpRequest } from 'node:http';
-import { request as httpsRequest } from 'node:https';
-import { lookup as nodeDnsLookup } from 'node:dns';
 import { taggedContextField, topicInput } from './server/topic-input.js';
 import { LiveError } from './server/live-error.js';
 import { _assertCheck, _assertPlainOption, _isPromised, _passed, _plainValue } from './server/plain-value.js';
@@ -35,7 +32,7 @@ import { _outsideLocks } from './server/lock-signal.js';
 import { releaseSubscription } from 'svelte-adapter-uws/subscriptions';
 import { _runtimeRandom, _localHlc } from './server/runtime-fallbacks.js';
 import { _validPathRe, _validSegmentRe, _validUserIdReason, _MAX_USER_ID_LENGTH, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './server/validate.js';
-import { resolvePlatformContract } from './server/platform-contract.js';
+import { adapterPackage, resolvePlatformContract } from './server/platform-contract.js';
 import { createPiiRedactor } from './server/pii-redact.js';
 import {
 	state,
@@ -204,7 +201,17 @@ export { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceList, _se
 // so app/game code can draw the same reproducible randomness outside `apply` (world
 // generation, spawns, deterministic tests) without importing the adapter subpath.
 export { createSharedRandom } from 'svelte-adapter-uws/plugins/smooth/random';
-export { authorizeReplay } from 'svelte-adapter-uws/plugins/replay';
+
+/**
+ * Serve the history of a topic from a store of your own. `authorizeReplay` of
+ * the adapter, whose replay plugin loads with the first call.
+ * @param {any} ws @param {string} topic @param {any} platform @param {any} reqIdOrCallback @param {any} [maybeCallback]
+ * @returns {Promise<any>}
+ */
+export async function authorizeReplay(ws, topic, platform, reqIdOrCallback, maybeCallback) {
+	const replay = await import(/* @vite-ignore */ adapterPackage + '/plugins/replay');
+	return replay.authorizeReplay(ws, topic, platform, reqIdOrCallback, maybeCallback);
+}
 
 /** One-time dev warning when shortCodes() runs without a configured secret. */
 let _shortCodesSecretWarned = false;

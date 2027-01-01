@@ -24,6 +24,16 @@ The merge examples use `Map<key, index>` lookups and array copies. CRUD and pres
 
 Before timing starts, the benchmark checks each rejection fixture against the real dispatcher. An invalid RPC outcome fails the run and never counts toward successful throughput.
 
+## Work of a start
+
+Every start of a server loads `svelte-realtime/server` with everything it imports, and so does every worker thread. Name other checkouts or installed copies of the package to compare them with this one. The version of the adapter that each of them finds is part of the result.
+
+```bash
+node bench/start.mjs ../svelte-realtime-0.6.0
+```
+
+On Linux with `perf` it counts instructions, elsewhere it reports CPU time. It ends with an error if this checkout needs more than 3 percent above the first folder.
+
 ## Memory of a connected page
 
 On a real test server, 750 pages connect, follow a shared list and join a room of 50. The result is what each of these steps adds to the heap of the server for one page, including the part of the adapter. Name other checkouts or installed copies of the package to compare them with this one.
