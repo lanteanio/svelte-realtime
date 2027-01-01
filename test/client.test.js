@@ -11001,6 +11001,93 @@ describe('__rpc().with({ timeout })', () => {
 		}
 	});
 
+	describe('calls with one key and different timeouts in one turn', () => {
+		let call;
+		beforeEach(() => { vi.useFakeTimers(); vi.spyOn(console, 'warn').mockImplementation(() => {}); call = __rpc('t/shared'); });
+		afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+		/** Starts one call per timeout and returns their outcomes as they come in. */
+		function start(...timeouts) {
+			const outcomes = timeouts.map(() => 'waiting');
+			timeouts.forEach((timeout, i) => call.with({ idempotencyKey: 'k', timeout })('x').then((v) => { outcomes[i] = v; }, (e) => { outcomes[i] = e.code + ': ' + e.message; }));
+			return outcomes;
+		}
+		const late = (ms) => "TIMEOUT: RPC 't/shared' timed out after " + ms + 'ms';
+
+		it.each([[10, 120], [120, 10]])('send one request and wait %i and %i ms for it', async (first, second) => {
+			const outcomes = start(first, second);
+			expect(sendQueuedFn).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(10);
+			expect(outcomes).toEqual([first, second].map((ms) => ms === 10 ? late(10) : 'waiting'));
+			await vi.advanceTimersByTimeAsync(25);
+			simulateRpcResponse(sendQueuedFn.mock.calls[0][0].id, { ok: true, data: 'answer' });
+			await vi.advanceTimersByTimeAsync(200);
+			expect(outcomes).toEqual([first, second].map((ms) => ms === 10 ? late(10) : 'answer'));
+			expect(vi.getTimerCount()).toBe(0);
+		});
+
+		it('give the request up with the last of them', async () => {
+			configure({ rpc: { maxPending: 1 } });
+			const outcomes = start(30, 10, 20, 30);
+			await vi.advanceTimersByTimeAsync(20);
+			expect(outcomes).toEqual(['waiting', late(10), late(20), 'waiting']);
+			await expect(call.fresh('y')).rejects.toMatchObject({ code: 'OVERLOADED' });
+			await vi.advanceTimersByTimeAsync(10);
+			expect(outcomes).toEqual([late(30), late(10), late(20), late(30)]);
+			call.fresh('y').catch(() => {});
+			expect(sendQueuedFn).toHaveBeenCalledTimes(2);
+			simulateRpcResponse(sendQueuedFn.mock.calls[0][0].id, { ok: true, data: 'too late' });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(outcomes[0]).toBe(late(30));
+		});
+
+		it('all end with a refusal or a lost connection', async () => {
+			const refused = start(10, 120);
+			simulateRpcResponse(sendQueuedFn.mock.calls[0][0].id, { ok: false, code: 'CONFLICT', error: 'moved' });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(refused).toEqual(['CONFLICT: moved', 'CONFLICT: moved']);
+			const lost = start(10, 120);
+			simulateStatus('disconnected');
+			await vi.advanceTimersByTimeAsync(0);
+			expect(lost).toEqual(Array(2).fill('DISCONNECTED: WebSocket connection lost'));
+			expect(vi.getTimerCount()).toBe(0);
+		});
+
+		it('all get the answer, however many they are', async () => {
+			configure({ rpc: { maxPending: 1 } });
+			const calls = Array.from({ length: 12_000 }, (_, i) => call.with({ idempotencyKey: 'k', timeout: 5_000 + i })('x'));
+			expect(sendQueuedFn).toHaveBeenCalledTimes(1);
+			simulateRpcResponse(sendQueuedFn.mock.calls[0][0].id, { ok: true, data: 'answer' });
+			expect(new Set(await Promise.all(calls))).toEqual(new Set(['answer']));
+			expect(vi.getTimerCount()).toBe(0);
+			const refused = Array.from({ length: 12_000 }, (_, i) => call.with({ idempotencyKey: 'r', timeout: 5_000 + i })('x').catch((e) => e.code));
+			simulateRpcResponse(sendQueuedFn.mock.calls[1][0].id, { ok: false, code: 'CONFLICT', error: 'moved' });
+			expect(new Set(await Promise.all(refused))).toEqual(new Set(['CONFLICT']));
+		});
+
+		it('share one promise and one timer for each timeout', () => {
+			const calls = Array.from({ length: 300 }, (_, i) => call.with({ idempotencyKey: 'k', timeout: 1_000 + i % 3 })('x'));
+			calls.forEach((promise) => promise.catch(() => {}));
+			expect(new Set(calls).size).toBe(3);
+			expect(vi.getTimerCount()).toBe(3);
+		});
+
+		it('tell a device that slept from a late answer, each by its own timeout', async () => {
+			const outcomes = start(1000, 60_000);
+			vi.setSystemTime(Date.now() + 100_000);
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(outcomes).toEqual(['DISCONNECTED: Connection interrupted (device sleep)', "TIMEOUT: RPC 't/shared' timed out after 60s"]);
+		});
+
+		it('share one promise when the timeouts are the same', () => {
+			const bound = call.with({ idempotencyKey: 'k', timeout: 50 });
+			const defaults = call.with({ idempotencyKey: 'j' });
+			expect(bound('x')).toBe(call.with({ idempotencyKey: 'k', timeout: 50 })('x'));
+			expect(defaults('x')).toBe(call.with({ idempotencyKey: 'j', timeout: 30_000 })('x'));
+			expect(sendQueuedFn).toHaveBeenCalledTimes(2);
+			for (const [frame] of sendQueuedFn.mock.calls) simulateRpcResponse(frame.id, { ok: true, data: 'ok' });
+		});
+	});
+
 	it('per-call timeout is ignored inside batch() (batch-level timer governs)', async () => {
 		const a = __rpc('t/b1');
 		const b = __rpc('t/b2');

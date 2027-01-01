@@ -149,7 +149,7 @@ export interface RpcClientHelpers<
 	 * - `timeout` overrides the global RPC timeout (default 30s) for this
 	 *   call only. Use for known-slow queries; the call waits up to
 	 *   `timeout` ms before rejecting with `RpcError('TIMEOUT', ...)`.
-	 *   Per-call `timeout` is ignored inside `batch(fn)` - the
+	 *   Callers that share a request each wait for their own time. Per-call `timeout` is ignored inside `batch(fn)` - the
 	 *   batch-level timer governs all collected calls there. The server
 	 *   keeps its own budget: declare a slow function with
 	 *   `live(fn, { timeout })`, which sets both ends.

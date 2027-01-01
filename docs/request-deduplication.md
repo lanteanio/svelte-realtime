@@ -14,6 +14,8 @@ This also merges two actions that only happen to look alike: `addPoint(); addPoi
 
 Calls made with [`.with({ idempotencyKey })`](idempotency.md) are merged only if the key and the arguments are the same. With other arguments each call is sent, and `live.idempotent` refuses the later one with `IDEMPOTENCY_KEY_REUSED`. The same fields in another order count as other arguments in the browser, so both calls are sent, but as equal on the server: the handler runs once and both get its answer.
 
+Merged calls with different `timeout` options share the request, and each waits for its own time. The request goes on until the last one gives up. In the [offline queue](offline-queue.md) the time of each caller begins when the call is sent.
+
 To bypass deduplication and force a fresh request:
 
 ```js

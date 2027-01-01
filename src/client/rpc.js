@@ -5,7 +5,7 @@ import { __devtools, _devtoolsStart, _devtoolsEnd, _devtoolsVolatileSent } from 
 import { _conn, ensureListener, ensureDisconnectListener, _getTimeout, _connectionClosedError } from './connection.js';
 import { formatTimeout } from './rpc-error.js';
 import { clientState, RpcError, _connectionLost, PendingEntry, pending, DEFAULT_MAX_PENDING_CALLS, _clientOverloaded, _nextId, _dedupMap, _dedupCoalesceWarned, _IS_DEV, _textEncoder, _offlineQueue, _publishRateHintWarned, _publishRateWindows, _PUBLISH_RATE_HINT_THRESHOLD, _PUBLISH_RATE_HINT_WINDOW_MS, _PUBLISH_RATE_HINT_DEDUP_MAX } from './internal-state.js';
-import { _enqueuePersist, _trimQueue, _queueLimit, _settleDropped } from './offline.js';
+import { _enqueuePersist, _trimQueue, _queueLimit, _settleDropped, _storeAgain } from './offline.js';
 
 // A local flag lets bundlers drop recording hooks before minification.
 const devtools = import.meta.env?.DEV === true && __devtools;
@@ -295,7 +295,8 @@ function _serializeArgs(args, path) {
 	 *   microtask. Other arguments go to the server, which refuses them.
 	 * - `timeout` - per-RPC override of the global timeout (default 30s).
 	 *   Use for known-slow queries; the call waits up to `timeout` ms
-	 *   before rejecting with `TIMEOUT`. Per-call `timeout` is ignored
+	 *   before rejecting with `TIMEOUT`. Callers that share a request each
+	 *   keep their own. Per-call `timeout` is ignored
 	 *   inside `batch(fn)` (the batch-level timer governs all collected
 	 *   calls there).
 	 *
@@ -310,18 +311,17 @@ function _serializeArgs(args, path) {
 			try { serialized = _serializeArgs(args, path); }
 			catch (cause) { return _invalidArgs(path, args, cause); }
 			// Dedup only when an idempotency key is bound, and only the same
-			// arguments: another payload has its own answer. Timeout-only calls
-			// bypass dedup - the longer-waiting caller would otherwise be
-			// rejected at the shorter call's timeout.
+			// arguments: another payload has its own answer.
 			if (!clientState.batchCollector && idempotencyKey) {
 				const dedupKey = _buildDedupKey(path + '\0K' + idempotencyKey, args, serialized);
 				const existing = _dedupMap.get(dedupKey);
 				if (existing) {
 					_warnCoalesceOnce(path);
-					return existing;
+					return _shareCall(path, existing, timeout || _getTimeout());
 				}
+				_started = null;
 				const promise = _sendRpc(path, args, idempotencyKey, timeout, false, true, serialized, textPrefix);
-				_dedupMap.set(dedupKey, promise);
+				_dedupMap.set(dedupKey, { promise, started: _started, timeout: timeout || _getTimeout() });
 				microtask(() => _dedupMap.delete(dedupKey));
 				return promise;
 			}
@@ -511,6 +511,125 @@ function _rejectSend(id, cause) {
 	entry.reject(_serializationError(cause));
 }
 
+/** What `_sendRpc` started last for a call with a key: the id of a request, or a queued call. @type {any} */
+let _started = null;
+
+/**
+ * The time limits of a queued call, if its callers differ in them, with what
+ * ends the wait of each.
+ * @type {WeakMap<object, Map<number, (e: any) => void>>}
+ */
+const _queuedLimits = /* @__PURE__ */ new WeakMap();
+
+/**
+ * The promise for one more caller of a call made in this turn. Callers with the
+ * same time limit share one. The others are in one flat list, so that the answer
+ * reaches the last caller as directly as the first.
+ * @param {string} path
+ * @param {{ promise: Promise<any>, started: any, timeout: number, callers?: Map<number, any> }} shared
+ * @param {number} timeout
+ */
+function _shareCall(path, shared, timeout) {
+	const { promise, started } = shared;
+	const entry = _OFFLINE_BUILD && started?.queuedAt ? started : pending.get(started);
+	if (!entry || entry.settled || timeout === shared.timeout) return promise;
+	let { callers } = shared;
+	if (!callers) {
+		const list = callers = shared.callers = new Map();
+		if (_OFFLINE_BUILD && entry === started) {
+			_queuedLimits.set(entry, new Map([[shared.timeout, entry.reject]]));
+			entry.timeout = shared.timeout;
+		}
+		for (const end of ['resolve', 'reject']) {
+			const first = entry[end];
+			entry[end] = (/** @type {any} */ value) => {
+				first(value);
+				for (const caller of list.values()) {
+					clearTimer(caller.timer);
+					caller[end](value);
+				}
+			};
+		}
+	}
+	let caller = callers.get(timeout);
+	if (!caller) {
+		/** @type {any} */
+		const added = caller = {};
+		callers.set(timeout, added);
+		added.promise = new Promise((resolve, reject) => {
+			added.resolve = resolve;
+			added.reject = reject;
+		});
+		if (_OFFLINE_BUILD && entry === started) {
+			_queuedLimits.get(entry)?.set(timeout, added.reject);
+			if (timeout > entry.timeout) {
+				// The request waits for the longest of them. Stored once for the turn.
+				if (entry.timeout === shared.timeout) microtask(() => { void _storeAgain(entry); });
+				entry.timeout = timeout;
+			}
+		} else {
+			entry.others++;
+			added.timer = _armTimeout(path, started, timeout, added.reject);
+		}
+	}
+	return caller.promise;
+}
+
+/**
+ * @internal A queued call was just sent. A caller whose time limit is shorter than
+ * that of the request stops waiting at its own; the call itself goes on.
+ * @param {any} entry
+ * @returns {(() => void) | undefined} what to call once the request has ended
+ */
+export function _startCallerLimits(entry) {
+	const limits = _queuedLimits.get(entry);
+	if (!limits) return undefined;
+	const since = now();
+	/** @type {any[]} */
+	const timers = [];
+	for (const [timeout, reject] of limits) {
+		if (timeout < entry.timeout) timers.push(setTimer(() => {
+			// After a device sleep the call goes up again, and its time starts over.
+			if (!_slept(since, timeout)) reject(_timedOut(entry.path, timeout));
+		}, timeout));
+	}
+	return () => timers.forEach(clearTimer);
+}
+
+/** @param {string} path @param {number} timeout */
+function _timedOut(path, timeout) {
+	return new RpcError('TIMEOUT', `RPC '${path}' timed out after ${formatTimeout(timeout)}`);
+}
+
+/**
+ * Whether a timer of `timeout` ms that fires now was held up by a sleeping
+ * device. The threshold scales with the timeout so longer timeouts don't
+ * misfire. Floor at 90s preserves the original heuristic for the 30s default.
+ * @param {number} since @param {number} timeout
+ */
+function _slept(since, timeout) {
+	return now() - since > Math.max(timeout * 3, 90000);
+}
+
+/**
+ * End the wait of one caller after `timeout` ms. The request itself ends with
+ * the last of its callers.
+ * @param {string} path @param {string} id @param {number} timeout @param {(e: any) => void} reject
+ */
+function _armTimeout(path, id, timeout, reject) {
+	const since = now();
+	return setTimer(() => {
+		const slept = _slept(since, timeout);
+		const entry = pending.get(id);
+		if (entry?.others) entry.others--;
+		else {
+			pending.delete(id);
+			if (devtools) _devtoolsEnd(id, false, slept ? 'SLEEP_TIMEOUT' : 'TIMEOUT');
+		}
+		reject(slept ? _connectionLost('DISCONNECTED', 'Connection interrupted (device sleep)') : _timedOut(path, timeout));
+	}, timeout);
+}
+
 /**
  * Whether `rpc.maxPending` calls already await a response. The cap rejects
  * at once rather than queueing: a call past it has nowhere to wait that the
@@ -577,7 +696,8 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 		return new Promise((resolve, reject) => {
 			// Room for this one: the oldest go, settled once it is queued.
 			const dropped = _trimQueue(maxQueue - 1);
-			const entry = { path, args, queuedAt: now(), resolve, reject, idempotencyKey, timeout };
+			/** @type {any} */
+			const entry = _started = { path, args, queuedAt: now(), resolve, reject, idempotencyKey, timeout };
 			_offlineQueue.push(entry);
 			// Durability write-through: stamps the monotone seq, synthesizes an
 			// idempotency key when absent (a live.idempotent handler keyed by it
@@ -591,7 +711,7 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 	// A replay from the offline drain is bounded by the offline queue instead.
 	if (!replay && _atPendingCap()) return _refuseAtCap(path, args);
 
-	const id = _nextId();
+	const id = _started = _nextId();
 
 	// If inside a batch() call, collect instead of sending. The batch-level
 	// timer governs all collected calls; per-call `timeout` is intentionally
@@ -632,27 +752,9 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 		} else args = JSON.parse(serialized);
 	}
 	if (devtools) _devtoolsStart(path, id, args);
-	const effectiveTimeout = timeout || _getTimeout();
-	// Sleep-detect threshold scales with the effective timeout so longer
-	// timeouts don't misfire as SLEEP_TIMEOUT. Floor at 90s preserves the
-	// original heuristic for the 30s default case.
-	const sleepThreshold = Math.max(effectiveTimeout * 3, 90000);
 
 	return new Promise((resolve, reject) => {
-		const _startTime = now();
-		const timer = setTimer(() => {
-			if (now() - _startTime > sleepThreshold) {
-				// Device was sleeping. Clean up the pending entry so it doesn't hang
-				// forever - the disconnect listener or reconnect will handle the actual error.
-				pending.delete(id);
-				if (devtools) _devtoolsEnd(id, false, 'SLEEP_TIMEOUT');
-				reject(_connectionLost('DISCONNECTED', 'Connection interrupted (device sleep)'));
-				return;
-			}
-			pending.delete(id);
-			if (devtools) _devtoolsEnd(id, false, 'TIMEOUT');
-			reject(new RpcError('TIMEOUT', `RPC '${path}' timed out after ${formatTimeout(effectiveTimeout)}`));
-		}, effectiveTimeout);
+		const timer = _armTimeout(path, id, timeout || _getTimeout(), reject);
 
 		pending.set(id, new PendingEntry(
 			devtools ? (v) => { _devtoolsEnd(id, true, v); resolve(v); } : resolve,

@@ -6,7 +6,7 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 const { createTestServer } = await import('svelte-adapter-uws/testing');
 const { connect } = await import('svelte-adapter-uws/client');
 const { live, realtime, __register, _prepareHmr, _resetLifecycle } = await import('../src/server.js');
-const { __rpc } = await import('../src/client.js');
+const { __rpc, configure, simulateOffline, resumeOnline } = await import('../src/client.js');
 
 let server, conn;
 beforeAll(async () => {
@@ -29,6 +29,40 @@ it('answers each payload for itself and refuses the second one under the same ke
 	expect(repeated).toEqual(first);
 	expect(other).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_KEY_REUSED' } });
 	expect(charged).toEqual([10]);
+});
+
+it('lets each caller wait for its own time while the handler runs once', async () => {
+	let runs = 0, finish;
+	__register('keyed/slow', live(async () => { runs++; await new Promise((resolve) => { finish = resolve; }); return 'done'; }));
+	const slow = __rpc('keyed/slow');
+	for (const timeouts of [[20, 10_000], [10_000, 20]]) {
+		runs = 0;
+		const calls = timeouts.map((timeout) => slow.with({ idempotencyKey: 'job-' + timeouts[0], timeout })(1));
+		const short = timeouts.indexOf(20);
+		await expect(calls[short]).rejects.toMatchObject({ code: 'TIMEOUT' });
+		finish();
+		await expect(calls[1 - short]).resolves.toBe('done');
+		expect(runs).toBe(1);
+	}
+});
+
+it('lets each caller of a queued call wait for its own time', async () => {
+	let runs = 0, finish;
+	__register('keyed/queued', live(async () => { runs++; await new Promise((resolve) => { finish = resolve; }); return 'done'; }));
+	configure({ offline: { queue: true } });
+	const slow = __rpc('keyed/queued');
+	for (const timeouts of [[40, 10_000], [10_000, 40]]) {
+		runs = 0;
+		simulateOffline();
+		const calls = timeouts.map((timeout) => slow.with({ idempotencyKey: 'queued-' + timeouts[0], timeout })(1));
+		const short = timeouts.indexOf(40);
+		resumeOnline();
+		await expect(calls[short]).rejects.toMatchObject({ code: 'TIMEOUT' });
+		expect(runs).toBe(1);
+		finish();
+		await expect(calls[1 - short]).resolves.toBe('done');
+		expect(runs).toBe(1);
+	}
 });
 
 it('runs the handler once when the same fields come in another order', async () => {

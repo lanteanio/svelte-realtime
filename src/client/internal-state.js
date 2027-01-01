@@ -139,7 +139,7 @@ function _nextId() {
 	return _idPrefix + (idCounter++).toString(36);
 }
 
-/** @type {Map<string, Promise<any>>} */
+/** The calls of this turn: a promise, or for one with a key what `_shareCall` needs. @type {Map<string, any>} */
 const _dedupMap = /* @__PURE__ */ new Map();
 
 /**
@@ -214,6 +214,8 @@ class PendingEntry {
 		this.attach = attach;
 		this.rpcWaiting = false;
 		this.wake = wake;
+		/** Callers beside the first one that wait with a time limit of their own. */
+		this.others = 0;
 	}
 }
 

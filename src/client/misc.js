@@ -4,7 +4,7 @@ import { connectWith } from './adapter-link.js';
 import { _onTopic } from './adapter-topics.js';
 import { now, setTimer, clearTimer } from '../client-runtime.js';
 import { clientState, RpcError, _offlineQueue, _IS_DEV, _isConnectionLoss } from './internal-state.js';
-import { _sendRpc } from './rpc.js';
+import { _sendRpc, _startCallerLimits } from './rpc.js';
 import { _conn, _closedForGoodNow, _connectionClosedError } from './connection.js';
 import { _ensureProtocolNotices } from './protocol-notices.js';
 import { _configureOfflinePersistence, _offlineReady, _offlineScope, _startOfflineDrain, _finishOfflineDrain, _ownOfflineReplay, _keepIfStored, _isHeldAfterClose, _settlePersist, _bumpPending, _setUploading, _clearGapIfClean, _trimQueue, _batchState, _beginBatch, _noteBatchFailure, _carryBatch, _endBatch, _queueLimit, _notifyReplayError, _settleDropped, _setRetryAt, _onOfflineReset, _onOfflineRecover, _withOfflineFlushLock, _reconcileOfflineBeforeDrain, _flushOfflineWrites } from './offline.js';
@@ -484,8 +484,12 @@ async function _drainOfflineQueue() {
 					setAside(entry);
 					return;
 				}
+				/** @type {(() => void) | undefined} */
+				let endLimits;
 				try {
-					const result = await _sendRpc(path, args, entry.idempotencyKey, entry.timeout, true);
+					const sent = _sendRpc(path, args, entry.idempotencyKey, entry.timeout, true);
+					endLimits = _startCallerLimits(entry);
+					const result = await sent;
 					settleOk(entry, result);
 					return;
 				} catch (err) {
@@ -584,7 +588,7 @@ async function _drainOfflineQueue() {
 					}
 					settleFail(entry, err);
 					return;
-				}
+				} finally { endLimits?.(); }
 			}
 		}
 

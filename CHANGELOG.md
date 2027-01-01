@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Published artifact identities are recorded in the [release manifest](docs/release-manifest.md).
 
+## [Unreleased]
+
+### Fixed
+
+- Calls with the same idempotency key in one turn share a request, but each now waits for its own `timeout`, also in the offline queue. The later ones used to get that of the first.
+
 ## [0.6.0] - 2026-12-31
 
 <!-- consumer-release-summary:start -->
