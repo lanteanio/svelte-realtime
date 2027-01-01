@@ -7,7 +7,8 @@
 // Usage:
 //   node bench/calls.mjs                        this checkout twice (the second is noise)
 //   node bench/calls.mjs <folder> [<folder>]    other checkouts or installed versions against this one
-// Environment: ROUNDS (5), CALLS (60000), ONLY (pattern of the rows)
+// Environment: ROUNDS (5), CALLS (60000), ONLY (pattern of the rows), V8 (flags:
+// "--no-opt --no-maglev" shows the cost of code that runs too rarely to be compiled)
 //
 // With `perf` (Linux) the unit is instructions of the main thread, which repeat
 // on a busy machine. Without it the unit is nanoseconds of CPU time. Ends with an
@@ -73,34 +74,39 @@ async function run() {
 	});
 	for (const name of ['publish', 'batch', 'publishBatched', 'publishWire', 'publishWireBatch', 'sendCoalesced', 'relayCoalesced', 'sendWire',
 		'sendWireBatch', 'registerWireCodec', 'forEachSubscriber', 'request', 'requestTopic', 'subscribe', 'unsubscribe', 'authorizeDelivery', 'diagnostic', 'introspect']) base[name] = done;
-	const sockets = Array.from({ length: row.sockets ?? SOCKETS }, (_, i) => {
+	const sockets = Array.from({ length: SOCKETS }, (_, i) => {
 		const platform = Object.create(base);
 		platform.requestId = 'socket-' + i;
 		Object.defineProperty(platform, 'connectionTraceContext', { value: null });
 		const user = { id: 'user-' + i };
 		return { ws: { getUserData: () => user, subscribe: done, unsubscribe: done, isSubscribed: () => false, getBufferedAmount: () => 0, send: () => 1, cork: (/** @type {() => void} */ fn) => fn() }, platform };
 	});
-	const send = async (/** @type {number} */ from, /** @type {number} */ to) => {
+	const send = async (/** @type {{ sockets?: number, frame: (i: number) => any }} */ kind, /** @type {number} */ from, /** @type {number} */ to) => {
 		for (let i = from; i < to; i++) {
-			const { ws, platform } = sockets[i % sockets.length];
+			const { ws, platform } = sockets[i % (kind.sockets ?? SOCKETS)];
 			const before = answers;
 			const answered = new Promise((resolve) => { wake = () => { if (answers > before) resolve(undefined); }; });
-			message(ws, { data: text(row.frame(i)), isBinary: false, platform });
+			message(ws, { data: text(kind.frame(i)), isBinary: false, platform });
 			await answered;
 		}
 	};
-	// Long enough for the compiler to be done with every function of the path.
-	const count = Number(process.argv[3]), warm = 60_000 / (row.calls ?? 1);
-	await send(0, warm);
+	// A server sees all kinds of calls, and the compiler makes other code then
+	// than for one kind alone. After this it is done with every function.
+	const count = Number(process.argv[3]);
+	let sent = 0;
+	for (let round = 0; round < 20; round++) {
+		for (const kind of Object.values(ROWS)) { await send(kind, sent, sent + 500); sent += 500; }
+	}
+	answers = 0;
 	const fifos = process.env.CALLS_PERF;
 	if (fifos) {
 		writeSync(openSync(fifos + '/control', 'w'), 'enable\n');
 		readSync(openSync(fifos + '/answer', 'r'), Buffer.alloc(8));
 	}
 	const before = process.cpuUsage();
-	await send(warm, warm + count);
+	await send(row, sent, sent + count);
 	const { user, system } = process.cpuUsage(before);
-	if (answers !== warm + count) throw new Error(`${answers} answers for ${warm + count} frames`);
+	if (answers !== count) throw new Error(`${answers} answers for ${count} frames`);
 	console.log('RESULT ' + (user + system) * 1000);
 	process.exit(0);
 }
@@ -115,7 +121,7 @@ function compare() {
 	const only = process.env.ONLY ? new RegExp(process.env.ONLY) : null;
 	const median = (/** @type {number[]} */ values) => values.slice().sort((a, b) => a - b)[values.length >> 1];
 	const start = (/** @type {string} */ folder, /** @type {string} */ name, /** @type {number} */ frames) => {
-		const command = [process.execPath, self, folder, String(frames)];
+		const command = [process.execPath, ...(process.env.V8?.split(' ') ?? []), self, folder, String(frames)];
 		// Counts nothing until the child has warmed up, and no thread but its main one.
 		if (perf) command.unshift('perf', 'stat', '-x', ',', '-e', 'instructions:u', '-i', '-D', '-1', '--control', `fifo:${fifos}/control,${fifos}/answer`);
 		const child = spawnSync(command[0], command.slice(1), { env: { ...process.env, NODE_ENV: 'production', CALLS_ROW: name, CALLS_PERF: perf ? fifos : '' }, encoding: 'utf8' });

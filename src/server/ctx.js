@@ -1056,9 +1056,18 @@ function _helpersOf(platform) {
 		};
 		// Name the sender on the entry points that queue. A detached method must
 		// still name it, including after an await or inside a batch.
-		const bindSender = (ctx, sender) => {
+		const bindSender = (ctx, sender, group) => {
 			const scoped = ctx.publish;
 			const shared = ctx.shared;
+			const bound = group?.bound;
+			// The publisher of the tenant is the same object for the same tenant.
+			if (bound && bound.scoped === scoped) {
+				ctx.publish = bound.publish;
+				ctx._publishWire = bound.publishWire;
+				ctx.tenant = bound.tenant;
+				ctx.shared = bound.shared;
+				return;
+			}
 			const wire = (topic, event, data, options, logical) => publishScoped(topic, event, data, options, logical, sender);
 			ctx.publish = (topic, event, data, options) => scoped(topic, event, data, options, sender);
 			ctx._publishWire = (topic, event, data, options) => helpers.publishWire(topic, event, data, options, sender);
@@ -1070,6 +1079,7 @@ function _helpersOf(platform) {
 				publishThrottled: shared.publishThrottled,
 				publishDebounced: shared.publishDebounced
 			});
+			if (group) group.bound = { scoped, publish: ctx.publish, publishWire: ctx._publishWire, tenant: ctx.tenant, shared: ctx.shared };
 		};
 		helpers = {
 			bindSender: _hasBatched ? bindSender : null,
@@ -1692,18 +1702,32 @@ export function _buildCtx(user, ws, platform, helpers, cursor, idempotencyKey, o
 }
 
 /**
+ * What the contexts of calls share that start in the same moment on one
+ * connection, such as those of a frame. Filled by the first of them.
+ * @typedef {{ helpers: any, bound: any, settled: (index: number, result: any) => void }} CallGroup
+ */
+
+/**
  * The context of a call that came in on a connection. Looks at the platform
  * once, where `_getCtxHelpers` and `_buildCtx` do it twice.
  * @param {any} user @param {any} ws @param {any} platform @param {any} cursor
  * @param {string | null} [idempotencyKey] @param {string} [operationRequestId]
+ * @param {CallGroup} [group]
  */
-export function _callCtx(user, ws, platform, cursor, idempotencyKey, operationRequestId) {
-	const base = _resolveBasePlatform(platform);
-	return _contextOn(base, user, ws, platform, _helpersOf(base), cursor, idempotencyKey, operationRequestId, undefined);
+export function _callCtx(user, ws, platform, cursor, idempotencyKey, operationRequestId, group) {
+	let helpers = group?.helpers;
+	if (!helpers) {
+		helpers = _helpersOf(_resolveBasePlatform(platform));
+		if (group) group.helpers = helpers;
+	}
+	return _contextOn(helpers.base, user, ws, platform, helpers, cursor, idempotencyKey, operationRequestId, undefined, group);
 }
 
-/** @param {any} base What `_resolveBasePlatform` says about the platform of a connection */
-function _contextOn(base, user, ws, platform, helpers, cursor, idempotencyKey, operationRequestId, persistedTenantId) {
+/**
+ * @param {any} base What `_resolveBasePlatform` says about the platform of a connection
+ * @param {CallGroup} [group]
+ */
+function _contextOn(base, user, ws, platform, helpers, cursor, idempotencyKey, operationRequestId, persistedTenantId, group) {
 	const tenancyEnabled = _isTenancyEnabled();
 	let tenancy = tenancyEnabled;
 	let tenantId;
@@ -1760,7 +1784,7 @@ function _contextOn(base, user, ws, platform, helpers, cursor, idempotencyKey, o
 	// collector shadows THIS invocation's ctx.publish - per-call by
 	// construction, so concurrent handlers never interfere); a value swap on
 	// an existing slot, so the hidden class is unchanged.
-	if (helpers.bindSender) helpers.bindSender(ctx, ws ?? ctx);
+	if (helpers.bindSender) helpers.bindSender(ctx, ws ?? ctx, group);
 	ctx.batch = _makeBatch(ctx, ctx.batch);
 	return ctx;
 }
