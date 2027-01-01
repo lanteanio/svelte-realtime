@@ -12,7 +12,7 @@ import { _workOrigin } from './ctx.js';
 import { _callTracked, _canFallBack, _onlyFallback, _passOn, _passOnShared } from './breaker.js';
 import { _currentLock, _runLocked } from './lock-signal.js';
 import { _assertPlainOption, _plainValue } from './plain-value.js';
-import { createHash } from 'node:crypto';
+import * as crypto from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { reportDeploymentFault } from './deployment-error.js';
@@ -32,6 +32,76 @@ const _DONE = 2;
 
 const _FINGERPRINT_MAX_NODES = 100000;
 const _FINGERPRINT_MAX_BYTES = 16 * 1024 * 1024;
+const _PLAIN_MAX_NODES = 1000;
+const _PLAIN_MAX_DEPTH = 32;
+
+/**
+ * SHA-256 as hexadecimal. In one step where the runtime has it, which takes a
+ * third of the time of a hash object for a short text.
+ * @type {(data: string | Uint8Array) => string}
+ */
+const _sha256 = typeof crypto.hash === 'function'
+	? (data) => crypto.hash('sha256', data, 'hex')
+	: (data) => crypto.createHash('sha256').update(data).digest('hex');
+
+/** `JSON.stringify` of a string, without the call for a short one that needs no escaping. @param {string} s */
+function _quoted(s) {
+	if (s.length > 40) return JSON.stringify(s);
+	for (let i = 0; i < s.length; i++) {
+		const c = s.charCodeAt(i);
+		if (c < 0x20 || c > 0x7e || c === 0x22 || c === 0x5c) return JSON.stringify(s);
+	}
+	return '"' + s + '"';
+}
+
+/** The order of `Array.prototype.sort`, which costs more than the rest for the few keys of most objects. @param {string[]} keys */
+function _sortKeys(keys) {
+	if (keys.length > 16) return keys.sort();
+	for (let i = 1; i < keys.length; i++) {
+		const key = keys[i];
+		let at = i;
+		while (at > 0 && keys[at - 1] > key) { keys[at] = keys[at - 1]; at--; }
+		keys[at] = key;
+	}
+	return keys;
+}
+
+let _plainNodes = 0;
+
+/**
+ * The text `_hashStable` hashes, for what most calls send: plain objects, lists
+ * and values, not many and not deep. Undefined for everything else, also for a
+ * circular reference: `_hashStable` decides about those.
+ * @param {any} v @param {number} depth
+ * @returns {string | undefined}
+ */
+function _plainText(v, depth) {
+	if (--_plainNodes < 0) return undefined;
+	if (typeof v === 'string') return _quoted(v);
+	if (v === null || typeof v !== 'object') {
+		return typeof v === 'symbol' || typeof v === 'function' ? undefined : JSON.stringify(v) ?? 'null';
+	}
+	if (depth === 0) return undefined;
+	if (Array.isArray(v)) {
+		let text = '[';
+		for (let i = 0; i < v.length; i++) {
+			const part = _plainText(v[i], depth - 1);
+			if (part === undefined) return undefined;
+			text += i === 0 ? part : ',' + part;
+		}
+		return text + ']';
+	}
+	const proto = Object.getPrototypeOf(v);
+	if (proto !== Object.prototype && proto !== null) return undefined;
+	const keys = _sortKeys(Object.keys(v));
+	let text = '{';
+	for (let i = 0; i < keys.length; i++) {
+		const part = _plainText(v[keys[i]], depth - 1);
+		if (part === undefined) return undefined;
+		text += (i === 0 ? '' : ',') + _quoted(keys[i]) + ':' + part;
+	}
+	return text + '}';
+}
 
 // Forget-tombstone grace window (ms). A commit is dropped when its slot was
 // acquired at-or-before the user's last purge PLUS this window - not merely
@@ -55,9 +125,12 @@ const _SHARED_LIMIT = 2;
  * @returns {string}
  */
 function _hashStable(root) {
+	_plainNodes = _PLAIN_MAX_NODES;
+	const plain = _plainText(root, _PLAIN_MAX_DEPTH);
+	if (plain !== undefined && plain.length <= _FINGERPRINT_MAX_BYTES) return _sha256(plain).slice(0, 32);
 	let nodes = 0;
 	let bytes = 0;
-	const hash = createHash('sha256');
+	const hash = crypto.createHash('sha256');
 	/** @type {Set<object>} */
 	const active = new Set();
 	/** @type {Array<{ kind: 0, obj: any[], index: number } | { kind: 1, obj: Record<string, any>, keys: string[], index: number }>} */
@@ -226,7 +299,22 @@ function _fingerprintArgs(args) {
  * @returns {string}
  */
 function _fingerprintIdentity(id) {
-	return createHash('sha256').update(String(id), 'utf16le').digest('hex').slice(0, 32);
+	return _sha256(Buffer.from(String(id), 'utf16le')).slice(0, 32);
+}
+
+/**
+ * The fingerprint of each connected user who sent a key, and the id it was made
+ * from. It goes with the user data of the connection.
+ * @type {WeakMap<object, { id: string, print: string }>}
+ */
+const _identityPrints = new WeakMap();
+
+/** @param {string} id @param {any} holder The user data the id comes from */
+function _identityPrint(id, holder) {
+	if (holder === null || typeof holder !== 'object') return _fingerprintIdentity(id);
+	let known = _identityPrints.get(holder);
+	if (known === undefined || known.id !== id) _identityPrints.set(holder, known = { id, print: _fingerprintIdentity(id) });
+	return known.print;
 }
 
 // Keep ordinary components readable. The reserved marker distinguishes an
@@ -247,16 +335,18 @@ function keyPart(value) {
  * @param {string | null} user
  * @param {boolean} application
  * @param {string} key
+ * @param {any} [holder] The user data `user` comes from
  */
-export function _rpcIdempotencyKey(tenant, path, user, application, key) {
-	const owner = application ? 'k' : user === null ? 'a' : 'u' + _fingerprintIdentity(user);
+export function _rpcIdempotencyKey(tenant, path, user, application, key, holder) {
+	const owner = application ? 'k' : user === null ? 'a' : 'u' + _identityPrint(user, holder);
 	const prefix = 'rpc2:' + (tenant ?? '') + ':';
 	const suffix = ':' + owner + ':' + keyPart(key);
 	const encoded = prefix + keyPart(path || '') + suffix;
 	// Bound long route names for both store limits (1024 characters and the
 	// PostgreSQL index byte limit). A leading '~~' cannot occur in keyPart.
-	if (encoded.length > 1024 || Buffer.byteLength(encoded) > 2692) {
-		return prefix + '~~' + createHash('sha256').update(path || '', 'utf16le').digest('hex') + suffix;
+	// A character has at most three bytes, so a short key needs no counting.
+	if (encoded.length > 1024 || (encoded.length > 897 && Buffer.byteLength(encoded) > 2692)) {
+		return prefix + '~~' + _sha256(Buffer.from(path || '', 'utf16le')) + suffix;
 	}
 	return encoded;
 }
@@ -296,10 +386,11 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 	const pools = { cron: { limit: Math.max(1, reserve), count: 0 }, alarm: { limit: Math.max(1, reserve), count: 0 } };
 	const tenantCounts = new Map();
 	/**
-	 * @typedef {{ pkey: string, tenant: string | null, pool: { limit: number, count: number } | null, count: number, cachedCount: number, byTtl: Map<number, Set<string>>, running: Map<number, number>, runningOwn: number, results: Set<string> }} Principal
+	 * @typedef {{ pkey: string, tenant: string | null, pool: { limit: number, count: number } | null, count: number, cachedCount: number, byTtl: Map<number, Set<string>>, running: Map<number, number>, runningOwn: number, results: Set<string>, oldest: Iterator<string> | null }} Principal
 	 * byTtl: its committed keys by TTL, each set in commit (so expiry) order;
 	 * running: how many of its calls on keys it cannot give up still run, by
-	 * TTL; runningOwn: how many on keys it can; results: the keys it may give up.
+	 * TTL; runningOwn: how many on keys it can; results: the keys it may give up;
+	 * oldest: stands in front of the first of them once it gave one up.
 	 */
 	/** @type {Map<string, Principal>} */
 	const principals = new Map();
@@ -307,8 +398,15 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 	const keyOwners = new Map();
 	/** @type {Map<string, { value: any, expiresAt: number }>} */
 	const results = new Map();
-	/** @type {Map<string, Promise<any>>} */
+	/**
+	 * A running call and who waits for it. The promise is made for the first
+	 * caller that waits: most keys are used once.
+	 * @typedef {{ promise: Promise<{ value: any, fallback: boolean }> | null, resolve: ((settled: { value: any, fallback: boolean }) => void) | null, reject: ((error: Error) => void) | null }} Running
+	 */
+	/** @type {Map<string, Running>} */
 	const inflight = new Map();
+	/** @param {Running} running */
+	const settlementOf = (running) => running.promise ??= new Promise((resolve, reject) => { running.resolve = resolve; running.reject = reject; });
 	// Right-to-erasure reverse index. Idempotency cache keys are opaque
 	// (RPC path + tenant + a sha256 identity fingerprint), so `live.forget`
 	// cannot find a user's keys by substring without risking a collision miss
@@ -363,13 +461,12 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 
 	// Admission pressure: 0 admits, _OWN_SHARE means the principal holds its whole
 	// share, _SHARED_LIMIT means a store, tenant or reserve limit applies.
-	function _pressure(tenant, pkey, pool, principal) {
+	function _pressure(tenant, held, pool, principal) {
 		// Without a tenant resolver there is no tenant boundary to divide the
 		// store by, so an app that never configures one keeps all of it. With a
 		// resolver, callers it leaves unscoped stay one capped bucket so they
 		// cannot crowd out resolved tenants.
 		const whole = tenant === null && !_isTenancyEnabled();
-		const held = principals.get(pkey)?.count || 0;
 		// Cron is bounded by its pool only. The alarm pool is divided between
 		// tenants like the store: a tenth each, and its last tenth kept for
 		// tenants holding below a hundredth.
@@ -393,6 +490,14 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 		// The same reserve one level down: principals inside the tenant's share.
 		if (count >= share - Math.floor(share / 10) && (principal[0] === 'c' || held >= Math.max(1, Math.floor(share / 100)))) return _SHARED_LIMIT;
 		return 0;
+	}
+
+	// A set keeps a gap for each key it lost, and a new iterator walks over all of
+	// them to the first key. This one stays where the last key was given up.
+	function _takeOldest(owner) {
+		let step = (owner.oldest ??= owner.results.values()).next();
+		if (step.done) step = (owner.oldest = owner.results.values()).next();
+		return step.value;
 	}
 
 	function _recordCapacity(outcome) {
@@ -462,25 +567,26 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 		if (results.has(key)) { results.delete(key); _indexDrop(key); _releaseCapacity(key); }
 		// A validated tenant id has no NUL, so the first NUL ends it.
 		const pkey = (tenant ?? '') + '\0' + principal;
-		if (_pressure(tenant, pkey, pool, principal)) {
+		let owner = principals.get(pkey);
+		if (_pressure(tenant, owner === undefined ? 0 : owner.count, pool, principal)) {
 			const now = runtimeNow();
 			// Reclaim expired results on pressure, even before the periodic sweep.
 			// A full cache of live results rejects between expiries without walking
 			// it: a refusal reads at most one key per distinct TTL of the caller.
 			if (now >= nextExpiry) _sweepResults(now);
-			const pressure = _pressure(tenant, pkey, pool, principal);
+			const pressure = _pressure(tenant, owner === undefined ? 0 : owner.count, pool, principal);
 			if (pressure) {
 				// A caller at its own share swaps its own oldest result for the new
 				// key, which leaves every level exactly as full as before. Any other
 				// limit is pressure from other callers, and giving up a result there
 				// would let their traffic re-run this caller's effect on retry.
-				const own = pressure === _OWN_SHARE ? principals.get(pkey) : undefined;
-				const oldest = own && own.results.size > 0 ? own.results.values().next().value : undefined;
+				const own = pressure === _OWN_SHARE ? owner : undefined;
+				const oldest = own && own.results.size > 0 ? _takeOldest(own) : undefined;
 				if (oldest === undefined) {
 					_releaseUser(idemUser, activeUser);
 					_recordCapacity('rejected');
 					if (pressure === _OWN_SHARE) {
-						const retryAfter = _retryAfter(principals.get(pkey), now);
+						const retryAfter = _retryAfter(owner, now);
 						if (retryAfter === undefined) throw new LiveError('IDEMPOTENCY_CAPACITY', 'This caller holds its whole share of the idempotency store; the handler has not run. Retry shortly: a call of its own that is still running can be replaced once it finishes.');
 						throw new LiveError('IDEMPOTENCY_CAPACITY', 'This caller holds its whole share of the idempotency store and none of it can be replaced; the handler has not run. Retry after retryAfter milliseconds, when the first of its results can expire.', { retryAfter });
 					}
@@ -491,17 +597,13 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 				_releaseCapacity(oldest);
 				_recordCapacity('replaced');
 			}
+			// Giving up its last key takes a principal off the list.
+			owner = principals.get(pkey);
 		}
-		let resolveInflight;
-		let rejectInflight;
-		const promise = new Promise((res, rej) => { resolveInflight = res; rejectInflight = rej; });
-		// Suppress unhandled-rejection logs when there are no waiters at the
-		// moment a handler aborts. Real awaiters attach their own handlers
-		// via `await inflight.get(key)`.
-		promise.catch(() => {});
-		inflight.set(key, promise);
-		let owner = principals.get(pkey);
-		if (!owner) { owner = { pkey, tenant, pool, count: 0, cachedCount: 0, byTtl: new Map(), running: new Map(), runningOwn: 0, results: new Set() }; principals.set(pkey, owner); }
+		/** @type {Running} */
+		const waiting = { promise: null, resolve: null, reject: null };
+		inflight.set(key, waiting);
+		if (!owner) { owner = { pkey, tenant, pool, count: 0, cachedCount: 0, byTtl: new Map(), running: new Map(), runningOwn: 0, results: new Set(), oldest: null }; principals.set(pkey, owner); }
 		owner.count++;
 		keyOwners.set(key, owner);
 		if (pool) pool.count++;
@@ -555,7 +657,7 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 				inflight.delete(key);
 				if (!results.has(key)) _releaseCapacity(key);
 				_releaseUser(idemUser, activeUser);
-				if (resolveInflight) resolveInflight({ value, fallback });
+				waiting.resolve?.({ value, fallback });
 			},
 			async abort() {
 				if (settled) return;
@@ -565,7 +667,7 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 				_releaseCapacity(key);
 				_releaseUser(idemUser, activeUser);
 				_indexDrop(key);
-				if (rejectInflight) rejectInflight(new Error('ABORTED'));
+				waiting.reject?.(new Error('ABORTED'));
 			}
 		};
 	}
@@ -611,9 +713,9 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 			// in-memory index folds them into one key matching live.forget.
 			const idemUser = meta && typeof meta.user === 'string' ? _tenantKey(meta.tenant, meta.user) : null;
 			const activeUser = _retainUser(idemUser);
-			while (inflight.has(key)) {
+			for (let running = inflight.get(key); running !== undefined; running = inflight.get(key)) {
 				let settled;
-				try { settled = await inflight.get(key); } catch { settled = undefined; }
+				try { settled = await settlementOf(running); } catch { settled = undefined; }
 				if (settled !== undefined) {
 					_releaseUser(idemUser, activeUser);
 					return { result: settled.value, fallback: settled.fallback };
@@ -1135,14 +1237,14 @@ const _liveIdempotent = function idempotent(config, fn) {
 		if (refused) throw _idempotencyFault();
 		const uid = _getAuthenticatedId(ctx);
 		const path = name !== undefined ? name + '//' : _resultPath(ctx, idempotentWrapper, /** @type {any} */ (idempotentWrapper).__idempotencyPath, own);
-		let key = _rpcIdempotencyKey(ctx.tenantId, path, uid, !!keyFrom, userKey);
+		let key = _rpcIdempotencyKey(ctx.tenantId, path, uid, !!keyFrom, userKey, ctx.user);
 		// Fingerprint the request payload so a replayed key carrying a DIFFERENT
 		// body is rejected, not silently answered with the first call's result.
 		const fp = _fingerprintArgs(args);
 		const store = customStore || _getDefaultIdempotencyStore();
 		const around = _nesting ? _heldAround() : undefined;
 		for (let nth = 2; around && _isHeldAround(around, idempotentWrapper, target, store, key); nth++) {
-			key = _rpcIdempotencyKey(ctx.tenantId, _nthName(path, nth), uid, !!keyFrom, userKey);
+			key = _rpcIdempotencyKey(ctx.tenantId, _nthName(path, nth), uid, !!keyFrom, userKey, ctx.user);
 		}
 		_checkResultOwner(ctx, key, own, store);
 		// Pass the raw (user, tenant) so the store can record this entry under the
@@ -1151,10 +1253,9 @@ const _liveIdempotent = function idempotent(config, fn) {
 		// denormalizes them into columns. The default store also needs anonymous tenant scope for admission.
 		// It also charges the anonymous caller's connection, keeps cron and alarms
 		// apart, and gives up only results whose key the caller owns.
-		let acquireMeta = uid !== null ? { user: uid, tenant: ctx.tenantId } : undefined;
-		if (store === _defaultIdempotencyStore) {
-			acquireMeta = { ...(acquireMeta || { tenant: ctx.tenantId ?? null }), connection: _connectionId(ctx.ws), origin: _workOrigin(ctx), shared: !!keyFrom };
-		}
+		const acquireMeta = store === _defaultIdempotencyStore
+			? { user: uid ?? undefined, tenant: ctx.tenantId ?? null, connection: _connectionId(ctx.ws), origin: _workOrigin(ctx), shared: !!keyFrom }
+			: uid !== null ? { user: uid, tenant: ctx.tenantId } : undefined;
 		const started = customStore ? monotonicNow() : 0;
 		let slot = await store.acquire(key, ttlSec, acquireMeta);
 		for (;;) {

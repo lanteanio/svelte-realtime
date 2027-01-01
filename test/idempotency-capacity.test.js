@@ -426,6 +426,22 @@ describe('idempotency capacity preserves accepted effects', () => {
 		await expect(run({ user: { id: 'small' }, tenantId: 'small9' }, '99')).resolves.toBe(1);
 	});
 
+	it('gives up the oldest result first, however many it gave up before', async () => {
+		const runs = [];
+		const call = enveloped(live.idempotent({ ttlSeconds: 3600 }, live(async (_ctx, key) => { runs.push(key); return key; })));
+		const ctx = { user: { id: 'ada' }, tenantId: null };
+		for (let i = 0; i < 3500; i++) await call(ctx, 'k' + i);
+		runs.length = 0;
+		for (let i = 2500; i < 3500; i++) expect(await call(ctx, 'k' + i)).toBe('k' + i);
+		expect(runs).toEqual([]);
+		// The newest that was given up runs again, and takes the place of the oldest.
+		await call(ctx, 'k2499');
+		await call(ctx, 'k2501');
+		expect(runs).toEqual(['k2499']);
+		await call(ctx, 'k2500');
+		expect(runs).toEqual(['k2499', 'k2500']);
+	});
+
 	it('gives calls without a tenant the whole store', async () => {
 		const { run } = counted();
 		await fill(run, GLOBAL);
