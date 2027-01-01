@@ -3,7 +3,7 @@
 import { derived } from 'svelte/store';
 import * as _adapterClient from 'svelte-adapter-uws/client';
 import { openConnection } from './adapter-link.js';
-import { _withCurrent } from './current.js';
+import { _withCurrent } from './snapshots.js';
 import { _conn, _followBinding, _topicsAdded } from './connection.js';
 
 /**

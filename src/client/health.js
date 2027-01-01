@@ -1,6 +1,6 @@
 // @ts-check
 import { writable } from 'svelte/store';
-import { _withCurrent, _localValue } from './current.js';
+import { _withCurrent, _localValue } from './snapshots.js';
 import { _ensureProtocolNotices, _observeSystemHealth, _readSystemHealth, _resetProtocolNotices } from './protocol-notices.js';
 
 const _healthStore = /* @__PURE__ */ writable(/** @type {'healthy' | 'degraded' | 'outdated' | 'incompatible'} */ ('healthy'));

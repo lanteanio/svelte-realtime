@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import vm from 'node:vm';
 import { writable } from 'svelte/store';
@@ -101,6 +102,54 @@ describe('a page of a live file whose live has other defaults', () => {
 			build: { write: false, rollupOptions: { input: join(root, 'entry.js') } }
 		}));
 		expect(output.flatMap((/** @type {any} */ chunk) => Object.keys(chunk.modules ?? {})).some((/** @type {string} */ id) => id.endsWith('stream-whole.js'))).toBe(true);
+	}, 30000);
+});
+
+describe('an effect that reads .current in a built page', () => {
+	const ADAPTER = `import { writable } from 'svelte/store';
+export const status = writable('open'), failure = writable(null), revoked = writable(null);
+const topics = new Map();
+const topic = (name) => { if (!topics.has(name)) topics.set(name, writable(null)); return topics.get(name); };
+const send = (frame) => { queueMicrotask(() => topic('__rpc').set({ topic: '__rpc', event: frame.id, data: { ok: true, data: [{ id: 1 }], topic: 'rows', merge: 'crud', key: 'id' } })); return true; };
+const connection = { status, failure, revoked, denials: writable(null), events: writable(null), send, sendQueued: send, onRequest: () => () => {}, bufferedAmount: 0, on: topic };
+export const connect = () => connection, on = topic, setTopicManaged = () => {};
+export const publish = (data) => topic('rows').set({ topic: 'rows', event: 'created', data });`;
+	const page = (/** @type {string} */ read) => `import { rows } from '$live/orders';
+import { publish } from 'svelte-adapter-uws/client';
+const seen = [], errors = [], turn = () => new Promise((resolve) => setTimeout(resolve, 20));
+console.error = (message) => errors.push(message);
+const stopRows = rows.subscribe(() => {});
+await turn();
+const stop = $effect.root(() => { $effect.pre(() => { seen.push(${read}?.length); }); });
+await turn();
+publish({ id: 2 });
+await turn();
+stop();
+stopRows();
+console.log(JSON.stringify({ seen, errors: errors.length, text: errors[0], value: ${read}.length }));
+process.exit();`;
+	/** @param {string} read how the page reads the rows */
+	async function run(read) {
+		const root = project({ 'src/live/orders.js': "// realtime-allow-public\nimport { live } from 'svelte-realtime/server';\nexport const rows = live.stream('rows', async () => [], { key: 'id' });", 'adapter.js': ADAPTER, 'core.js': 'export {};', 'entry.svelte.js': page(read) });
+		const { svelte } = await import('@sveltejs/vite-plugin-svelte');
+		await build({
+			root, configFile: false, logLevel: 'silent', plugins: [svelte({ configFile: false }), realtimePlugin({ typedImports: false, devtools: false })],
+			resolve: { alias: [{ find: /^svelte-adapter-uws\/client$/, replacement: join(root, 'adapter.js') }, { find: /^svelte-adapter-uws\/client\/core$/, replacement: join(root, 'core.js') }] },
+			build: { target: 'esnext', outDir: 'out', rollupOptions: { input: join(root, 'entry.svelte.js'), output: { entryFileNames: 'page.mjs' } } }
+		});
+		const { status, stdout, stderr } = spawnSync(process.execPath, [join(root, 'out/page.mjs')], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+		expect(status, stdout + stderr).toBe(0);
+		return JSON.parse(stdout.trim().split('\n').at(-1));
+	}
+
+	it('runs again with every event of the store', async () => {
+		expect(await run('rows.current')).toEqual({ seen: [1, 2], errors: 0, value: 2 });
+	}, 30000);
+
+	it('says once why it does not, when no code names it', async () => {
+		const { seen, errors, text, value } = await run("rows[['cur', 'rent'].join('')]");
+		expect({ seen, errors, value }).toEqual({ seen: [1], errors: 1, value: 2 });
+		expect(text).toContain('.current does not update this page, because no module of this bundle names it');
 	}, 30000);
 });
 

@@ -8,11 +8,16 @@ const _SVELTE5_CLIENT = {
 	render_effect: __srt.render_effect, mutable_source: __srt.mutable_source,
 	untrack: __srt.untrack, derived: __srt.derived, effect_root: __srt.effect_root
 };`;
-const SVELTE_MARKER = 'const _SVELTE = Svelte;';
-const CURRENT_FILE_FILTER = /[\\/]client[\\/]current\.js(?:\?|$)/;
+const SUPPLIED_MARKER = 'const _SUPPLIED = false;';
+const SVELTE_MARKER = "import * as Svelte from 'svelte';";
+const SVELTE_IMPORT = "import { untrack } from 'svelte/internal/client';\nconst Svelte = { untrack };";
+const TRACKING_MARKER = 'const _EFFECT_TRACKING = null;';
+const TRACKING_IMPORT = "import { effect_tracking as _EFFECT_TRACKING } from 'svelte/internal/client';";
+const CURRENT_FILE_FILTER = /[\\/]client[\\/](?:current|snapshots|untrack)\.js(?:\?|$)/;
 
 /**
- * Check whether a Vite module id refers to `src/client/current.js`.
+ * Check whether a Vite module id refers to one of the files of `src/client/`
+ * that read Svelte's client runtime.
  * @param {string} id
  * @returns {boolean}
  */
@@ -21,16 +26,18 @@ export function _isCurrentModule(id) {
 }
 
 /**
- * Inject the static Svelte 5 client runtime import into `src/client/current.js`
+ * Inject the static Svelte 5 client runtime import into these files
  * so Svelte 5 Vite builds and dev servers resolve it synchronously at module
  * evaluation while Svelte 4 environments never reference the subpath.
  * @param {string} code
  * @returns {string | null}
  */
 export function _writeSvelte5Client(code) {
-	if (!code.includes(RUNTIME_MARKER)) return null;
-	return code.replace(RUNTIME_MARKER, RUNTIME_IMPORT)
-		.replace(SVELTE_MARKER, 'const _SVELTE = _SVELTE5_CLIENT;');
+	const replaced = code.replace(RUNTIME_MARKER, RUNTIME_IMPORT)
+		.replace(SUPPLIED_MARKER, 'const _SUPPLIED = true;')
+		.replace(TRACKING_MARKER, TRACKING_IMPORT)
+		.replace(SVELTE_MARKER, SVELTE_IMPORT);
+	return replaced === code ? null : replaced;
 }
 
 /**

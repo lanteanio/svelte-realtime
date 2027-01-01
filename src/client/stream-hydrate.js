@@ -6,6 +6,7 @@ import { isPage } from '../shared/merge.js';
 import { envelopeWeight, WAITING_WEIGHT_MAX } from './payload-weight.js';
 import { sameData } from './same-data.js';
 import { pageParts } from './stream-page-parts.js';
+import { _untrack } from './untrack.js';
 
 /** Changes kept for the rows that may come back, as many as wait for an answer. */
 const _LATER_MAX = 1024;
@@ -51,6 +52,7 @@ export function createHydration(core) {
 
 	return {
 		same: sameData,
+		untrack: _untrack,
 		remember,
 		forget() { replaced = null; },
 		/** The page has the events that waited, so a later local change comes after them. */

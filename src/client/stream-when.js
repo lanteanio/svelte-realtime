@@ -1,7 +1,8 @@
 // @ts-check
 // `when()` of a stream: a store that holds the subscription only while a
 // condition is true.
-import { _withCurrent, _peekCurrent, _currentVersion, _sampleCurrent } from './current.js';
+import { _withCurrent, _peekCurrent, _currentVersion } from './snapshots.js';
+import { _sampleCurrent } from './sample.js';
 import { pageParts } from './stream-page-parts.js';
 
 /**

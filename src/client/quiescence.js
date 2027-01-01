@@ -1,6 +1,6 @@
 // @ts-check
 import { writable } from 'svelte/store';
-import { _withCurrent } from './current.js';
+import { _withCurrent } from './snapshots.js';
 
 /**
  * Quiescence tracking: count of streams currently in `'loading'` or

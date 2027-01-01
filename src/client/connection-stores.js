@@ -1,7 +1,7 @@
 // @ts-check
 // The stores of the connection an app can read. A module of their own: a bundler
 // shares whole modules between pages, and a page of calls reads none of them.
-import { _withCurrent, _notifyCurrent } from './current.js';
+import { _withCurrent, _notifyCurrent } from './snapshots.js';
 import { _conn, _boundValue, _onStatusRead } from './connection.js';
 
 const notifyStatus = () => _notifyCurrent(status);

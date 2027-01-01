@@ -3,7 +3,7 @@ import * as _adapterClient from 'svelte-adapter-uws/client';
 import { MAX_RPC_BATCH_CALLS, STREAM_BATCH_BYTES } from '../shared/rpc-limits.js';
 import { isValidSourceGapNotice } from '../shared/source-gap.js';
 import { derived, writable } from 'svelte/store';
-import { _withCurrent, _peekCurrent, _hasCurrent, _currentVersion, _fromStore, _notifyCurrent, _untrack } from './current.js';
+import { _withCurrent, _peekCurrent, _currentVersion, _notifyCurrent } from './snapshots.js';
 import { mergeKeyField, rebuildIndex, dedupeRows, isPage, limitRows, prepareRows } from '../shared/merge.js';
 import { sanitizeRowData, hasReservedKey } from '../shared/safe-assign.js';
 import { now, monotonicNow, randomFloat, setTimer, clearTimer, microtask } from '../client-runtime.js';
@@ -22,44 +22,6 @@ import { _maybeHintPublishRate } from './rpc.js';
 
 // A local flag lets bundlers drop recording hooks before minification.
 const devtools = import.meta.env?.DEV === true && __devtools;
-
-/**
- * First-class reactive-stream primitive for Svelte 5 fine-grained reactivity:
- * wrap any store-shaped source (an object with `subscribe`, or a bare
- * subscribe function) into a `{ readonly current }` handle backed by Svelte's
- * `createSubscriber` protocol - only the `$derived` / template expressions
- * that actually READ `.current` re-evaluate when the source updates, and the
- * upstream subscription starts on first read and stops when the last reader's
- * effect tears down.
- *
- * Implemented over `svelte/store`'s `fromStore`, which drives
- * `createSubscriber` internally on Svelte 5.7+ - routing through the store
- * module (a namespace import whose missing exports become `undefined`, not
- * module-load errors) is what keeps this file loadable under the `^4 || ^5`
- * peer range while `svelte/reactivity` itself only exists on 5. Under Svelte
- * 4 this throws with guidance; the `{ subscribe }` store contract is the
- * version-portable baseline.
- *
- * Realtime stores already have `.current` and are returned unchanged.
- * Foreign stores follow fromStore semantics, including a temporary
- * subscription when read outside a reaction.
- *
- * @param {{ subscribe: (fn: (value: any) => void) => (() => void) } | ((fn: (value: any) => void) => (() => void))} source
- * @returns {{ readonly current: any }}
- */
-export function createReactiveStream(source) {
-	if (_hasCurrent(source)) return source;
-	if (typeof _fromStore !== 'function') {
-		throw new Error(
-			'[svelte-realtime] createReactiveStream requires Svelte 5 for foreign stores (svelte/store does not export fromStore)'
-		);
-	}
-	const store = typeof source === 'function' ? { subscribe: source } : source;
-	if (!store || typeof store.subscribe !== 'function') {
-		throw new Error('[svelte-realtime] createReactiveStream requires a store ({ subscribe }) or a subscribe function');
-	}
-	return _fromStore(/** @type {any} */ (store));
-}
 
 /**
  * Microtask-batched stream subscribe RPCs.
@@ -403,9 +365,10 @@ export function _stream(path, options, isDynamic, parts, kinds) {
  * @template T, U
  * @param {{ subscribe: (fn: (v: any) => void) => () => void }} source
  * @param {(item: T) => U} fn
+ * @param {import('./stream-page-parts.js').StreamParts} parts
  * @returns {{ subscribe: (fn: (v: U[]) => void) => () => void, rune: () => { readonly current: U[] }, map: <V>(g: (item: U) => V) => any }}
  */
-function _createMappedStore(source, fn) {
+function _createMappedStore(source, fn, parts) {
 	let initialized = false;
 	let sourceVersion;
 	let current;
@@ -437,13 +400,13 @@ function _createMappedStore(source, fn) {
 	return _withCurrent({
 		subscribe: out.subscribe,
 		rune() {
-			return createReactiveStream(this);
+			return _part(parts.rune, 'rune')(this);
 		},
 		map(g) {
 			if (typeof g !== 'function') {
 				throw new Error('[svelte-realtime] .map(fn): fn must be a function');
 			}
-			return _createMappedStore(this, g);
+			return _createMappedStore(this, g, parts);
 		}
 	}, () => snapshot(_peekCurrent(source)), () => _currentVersion(source));
 }
@@ -2992,7 +2955,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 			}
 			// A $derived can hydrate a store that $store already subscribes to.
 			// Both draining earlier frames and replacing the rows notify Svelte.
-			_untrack(() => {
+			hydration.untrack(() => {
 				_drainReceivedFrames();
 				// An optimistic delete can hide a row the server has already sent.
 				const baseline = _edits?.rollbacks ? _edits.rollbacks.base.value
@@ -3097,7 +3060,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 
 		/** Compatible alias of this store; `.current` is available directly. */
 		rune() {
-			return createReactiveStream(this);
+			return _part(parts.rune, 'rune')(this);
 		},
 
 		/**
@@ -3135,7 +3098,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 			if (typeof fn !== 'function') {
 				throw new Error('[svelte-realtime] .map(fn): fn must be a function');
 			}
-			return _createMappedStore(this, fn);
+			return _createMappedStore(this, fn, parts);
 		},
 
 		/**

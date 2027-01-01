@@ -9,9 +9,10 @@ import { createPaging } from './stream-paging.js';
 import { createUndo } from './stream-undo.js';
 import { createHydration } from './stream-hydrate.js';
 import { createWhen } from './stream-when.js';
+import { createReactiveStream } from './stream-rune.js';
 
 /** @type {import('./stream-page-parts.js').StreamParts} */
-const allParts = { edits: createEdits, optimistic: createByHand, paging: createPaging, undo: createUndo, hydrate: createHydration, when: createWhen };
+const allParts = { edits: createEdits, optimistic: createByHand, paging: createPaging, undo: createUndo, hydrate: createHydration, when: createWhen, rune: createReactiveStream };
 
 /**
  * Create a reactive stream store for a given path.

@@ -11,7 +11,8 @@
  *   paging: typeof import('./stream-paging.js').createPaging | null,
  *   undo: typeof import('./stream-undo.js').createUndo | null,
  *   hydrate: typeof import('./stream-hydrate.js').createHydration | null,
- *   when: typeof import('./stream-when.js').createWhen | null
+ *   when: typeof import('./stream-when.js').createWhen | null,
+ *   rune: typeof import('./stream-rune.js').createReactiveStream | null
  * }} StreamParts
  */
 
@@ -23,4 +24,4 @@
  */
 
 /** @type {StreamParts} */
-export const pageParts = { edits: null, optimistic: null, paging: null, undo: null, hydrate: null, when: null };
+export const pageParts = { edits: null, optimistic: null, paging: null, undo: null, hydrate: null, when: null, rune: null };

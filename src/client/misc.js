@@ -1,5 +1,6 @@
 // @ts-check
-import { _withCurrent, _peekCurrent, _canPeek, _currentVersion, _sampleCurrent } from './current.js';
+import { _withCurrent, _peekCurrent, _canPeek, _currentVersion } from './snapshots.js';
+import { _sampleCurrent } from './sample.js';
 import { connectWith } from './adapter-link.js';
 import { _onTopic } from './adapter-topics.js';
 import { now, setTimer, clearTimer } from '../client-runtime.js';

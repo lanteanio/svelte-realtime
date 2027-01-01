@@ -1,53 +1,10 @@
 // @ts-check
-import * as Svelte from 'svelte';
+// Makes a read of `.current` follow its store inside an effect, a `$derived`
+// or a template. See snapshots.js for what the stores have without it.
 import * as stores from 'svelte/store';
 import { microtask } from '../client-runtime.js';
-
-/** Realtime sources expose cached snapshots to projections without a wire subscription. */
-const snapshots = /* @__PURE__ */ new WeakMap();
-const ssrSnapshot = /* @__PURE__ */ Symbol.for('svelte-realtime.ssr-snapshot');
-
-/** @param {any} store */
-export function _hasCurrent(store) { return snapshots.has(store); }
-
-/** SSR stores expose snapshots without a browser subscription bridge. */
-export function _canPeek(store) { return snapshots.has(store) || store?.[ssrSnapshot] === true; }
-
-/** @param {any} store */
-export function _peekCurrent(store) {
-	const snapshot = snapshots.get(store);
-	if (!snapshot) return store.current;
-	// A map or combination can be read twice in the same tick, before its
-	// own subscription starts. Track source writes without acquiring a reader.
-	if (runtime?.effect_tracking()) {
-		snapshot.writes ??= runtime.mutable_source(0, true, false);
-		runtime.get(snapshot.writes);
-	}
-	return snapshot.read();
-}
-
-/** A stream's token changes even when its data is updated in place. */
-export function _currentVersion(store) { return snapshots.has(store) ? snapshots.get(store).version() : store.current; }
-
-/** Read a private, in-memory store, never a transport-backed public store. */
-export function _localValue(store) {
-	let value;
-	store.subscribe(v => { value = v; })();
-	return value;
-}
-
-// A foreign derived store can itself read a Realtime stream. During the
-// synchronous get/stop pair give it a snapshot, even through nested stores.
-let sampling = false;
-
-/** @param {any} store */
-export function _sampleCurrent(store) {
-	if (_canPeek(store)) return _peekCurrent(store);
-	const previous = sampling;
-	sampling = true;
-	try { return stores.get(store); }
-	finally { sampling = previous; }
-}
+import { deferred, listen } from './deferred.js';
+import { hooks } from './snapshot-state.js';
 
 // Both exports are absent in Svelte 4. Reflect keeps the optional lookup
 // from becoming an unresolved named import in production builds.
@@ -61,23 +18,20 @@ const toStore = /* @__PURE__ */ optionalStore('toStore');
 // The Vite plugin supplies the client primitives synchronously for Svelte 5.
 // Svelte 4 and SSR must never resolve the client runtime.
 const _SVELTE5_CLIENT = null;
-// A direct ESM import can hydrate inside $derived before the lifecycle
-// probe loads. Keep this a namespace lookup since Svelte 4 lacks untrack.
-// The plugin replaces it too, or a build would keep every Svelte export.
-const _SVELTE = Svelte;
-export const _untrack = _SVELTE.untrack ?? (fn => fn());
-/** @type {any} */
-let runtime;
+/** Whether the plugin did, so that nothing has to wait for them. */
+const _SUPPLIED = false;
 let fallback = false;
 
 /**
  * Check the lifecycle behavior once. A detached derived records dependencies
  * without adding reactions. Connecting it resumes its suspended effects.
  * @param {any} rt
+ * @returns {any} the runtime, if stores can use it
  */
 function setup(rt) {
+	let supported = false;
 	try {
-		const supported = rt.untrack(() => {
+		supported = rt.untrack(() => {
 			const signal = rt.mutable_source(0, true, false);
 			let runs = 0;
 			const detached = rt.derived(() => {
@@ -91,14 +45,14 @@ function setup(rt) {
 			stop();
 			return connected && signal.reactions === null;
 		});
-		if (supported) runtime = rt;
 	} catch { /* Older Svelte versions may not expose these primitives. */ }
 	stopProbe?.();
 	stopProbe = undefined;
-	if (!runtime) {
+	if (!supported) {
 		fallback = true;
 		if (import.meta.env?.DEV) console.warn('[svelte-realtime] This Svelte runtime cannot distinguish detached .current reads. A detached $derived may keep a subscription active. Use an owned effect or update Svelte.');
 	}
+	return supported ? rt : undefined;
 }
 
 // Direct ESM consumers have no Vite transform. Until the dynamic import
@@ -124,16 +78,19 @@ function readOnlyContext() {
 	catch { return true; }
 }
 
-// A build without store readers has no need for the Svelte lifecycle probe.
+// A build without store readers has no need for either. Each call returns what
+// those readers use, so a bundler keeps the call exactly when it keeps them.
+/** @type {any} */
+let runtime = /* @__PURE__ */ suppliedRuntime();
 /** @type {Promise<void> | null} */
 let pending = /* @__PURE__ */ startRuntime();
 
+function suppliedRuntime() {
+	return _SUPPLIED ? setup(_SVELTE5_CLIENT) : undefined;
+}
+
 function startRuntime() {
-	if (_SVELTE5_CLIENT) {
-		setup(_SVELTE5_CLIENT);
-		return null;
-	}
-	if (!_fromStore || !toStore) return null;
+	if (_SUPPLIED || !_fromStore || !toStore) return null;
 	// On the server toStore only takes a snapshot. The client also runs
 	// the getter in an effect when the first subscriber arrives.
 	let runs = 0;
@@ -143,18 +100,11 @@ function startRuntime() {
 		/** @param {any} rt */
 		const ready = (rt) => {
 			pending = null;
-			setup(rt);
+			runtime = setup(rt);
 		};
 		return import(/* @vite-ignore */ spec).then(ready, () => ready(null));
 	}
 	return null;
-}
-
-/** Notify detached reads, which have no subscription to relay the write. */
-export function _notifyCurrent(store) {
-	const snapshot = snapshots.get(store);
-	snapshot?.notify?.();
-	if (snapshot?.writes) runtime.untrack(() => runtime.set(snapshot.writes, ++sequence));
 }
 
 let waiting;
@@ -172,7 +122,7 @@ function waitForRuntime() {
 /** Unowned multiplayer views must join synchronously when rendered. */
 export function _readView(track) {
 	if (!runtime) {
-		if (pending && readOnlyContext()) return waitForRuntime();
+		if (!_SUPPLIED && pending && readOnlyContext()) return waitForRuntime();
 		return track();
 	}
 	if (!runtime.effect_tracking()) return;
@@ -187,31 +137,6 @@ export function _readView(track) {
 		initial = false;
 		return () => {};
 	});
-}
-
-/** The first subscriber delivery may already be the cached snapshot. */
-function listen(store, run, value, token, version) {
-	let first = true;
-	return store.subscribe(next => {
-		const duplicate = first && Object.is(value, next) && Object.is(token, version(true));
-		first = false;
-		if (!duplicate) run(next);
-	});
-}
-
-/** A synchronous snapshot followed by a live subscription only if retained. */
-function deferred(store, run, version) {
-	let active = true;
-	let stop;
-	const value = _peekCurrent(store);
-	const token = version(true);
-	run(value);
-	microtask(() => {
-		if (!active) return;
-		stop = listen(store, run, value, token, version);
-		if (!active) stop();
-	});
-	return () => { active = false; stop?.(); };
 }
 
 /**
@@ -259,40 +184,30 @@ function tracker(store, snapshot) {
 	};
 }
 
-/**
- * @template {{ subscribe: Function }} T
- * @param {T} store
- * @param {() => any} read
- * @param {(fresh?: boolean) => any} [version] A fresh read can reuse a projection's token.
- * @returns {T & { readonly current: any }}
- */
-export function _withCurrent(store, read, version = read) {
-	const snapshot = { read, version };
-	snapshots.set(store, snapshot);
-	const subscribe = store.subscribe;
-	store.subscribe = function (run) {
-		if (sampling) return deferred(store, run, version);
-		return subscribe.apply(this, arguments);
-	};
+/** @param {any} store @param {any} snapshot @param {any} value What the read returns. */
+function track(store, snapshot, value) {
+	if (runtime) {
+		if (runtime.effect_tracking()) (snapshot.track ??= tracker(store, snapshot))(value);
+	} else if (!_SUPPLIED && pending && readOnlyContext()) {
+		waitForRuntime();
+	} else if (fallback || (!_SUPPLIED && pending)) {
+		snapshot.bridge ??= _fromStore({ subscribe: run => deferred(store, run, snapshot.version) });
+		void snapshot.bridge.current;
+	}
+}
 
-	let track, bridge;
-	Object.defineProperty(store, 'current', {
-		enumerable: true,
-		get() {
-			const value = read();
-			if (runtime) {
-				if (runtime.effect_tracking()) {
-					track ??= tracker(store, snapshot);
-					track(value);
-				}
-			} else if (pending && readOnlyContext()) {
-				waitForRuntime();
-			} else if (fallback || pending) {
-				bridge ??= _fromStore({ subscribe: run => deferred(store, run, version) });
-				void bridge.current;
-			}
-			return value;
-		}
-	});
-	return /** @type {T & { readonly current: any }} */ (store);
+/** Bring this to the stores of a page. @internal */
+export function __addCurrent() {
+	hooks.track = track;
+	// A map or combination can be read twice in the same tick, before its
+	// own subscription starts. Track source writes without acquiring a reader.
+	hooks.peek = (snapshot) => {
+		if (!runtime?.effect_tracking()) return;
+		snapshot.writes ??= runtime.mutable_source(0, true, false);
+		runtime.get(snapshot.writes);
+	};
+	hooks.notify = (snapshot) => {
+		snapshot?.notify?.();
+		if (snapshot?.writes) runtime.untrack(() => runtime.set(snapshot.writes, ++sequence));
+	};
 }

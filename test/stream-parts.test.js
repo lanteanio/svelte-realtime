@@ -16,6 +16,12 @@ describe('names that bring a part of the stream client into a page', () => {
 		['const methods = "loadMore,undo".split(",");', ['paging', 'undo']],
 		['todos\n\t.when(visible)', ['when']],
 		['const { /* only while shown */ when } = todos;', ['when']],
+		['const list = todos.rune();', ['rune']],
+		['show(todos.current)', ['current']],
+		['show(todos?.status.current)', ['current']],
+		['const { current: rows } = todos;', ['current']],
+		['const view = { current };', ['current']],
+		['show(todos["current"], todos.canUndo)', ['current']],
 		['this will not parse ((( mutate', ['edits']]
 	])('finds the method in %j', (code, parts) => {
 		expect(_namedStreamParts(code)).toEqual(parts);
@@ -25,6 +31,8 @@ describe('names that bring a part of the stream client into a page', () => {
 		'// mutate() is not used here\nshow();',
 		'/* undo, redo */ show();',
 		'show("Tell me when you are ready");',
+		'let current = 1; current += step(current);',
+		'show("Move the cursor to the current row");',
 		'todos.mutated();',
 		'import * as $ from "svelte/internal/client";\n$.mutate(items, $.get(items).length = 0);'
 	])('finds none in %j', (code) => {
@@ -49,7 +57,7 @@ describe('the helper in a browser build', () => {
 		const { plugin } = started();
 		const named = 'export const add = (todos) => todos.mutate(call, change); // last line';
 		expect(await plugin.transform.call(browser, named, '/app/src/add.js')).toEqual({ code: named + '\nimport "virtual:svelte-realtime/stream-edits";', map: null });
-		expect(await plugin.transform.call(browser, 'export const add = (todos) => todos.current;', '/app/src/read.js')).toBeNull();
+		expect(await plugin.transform.call(browser, 'export const add = (todos) => todos.length;', '/app/src/read.js')).toBeNull();
 		expect(await plugin.transform.call(browser, named, '/app/node_modules/helper/index.js')).not.toBeNull();
 	});
 
@@ -78,6 +86,12 @@ describe('the helper in a browser build', () => {
 			expect(await plugin.transform.call(browser, code, id)).toBeNull();
 		}
 		expect(await plugin.transform.call(server, code, '/app/src/a.js')).toBeNull();
+	});
+
+	it('does not take the names in the generated module of a live file for calls', async () => {
+		const code = "export const undo = __rpc('board/undo'); export const cursors = __pageStream('board/cursors', { merge: 'cursor' }, true, { cursor: __mergeCursor });";
+		expect(await started().plugin.transform.call(browser, code, '\0live:board')).toBeNull();
+		expect(await started().plugin.transform.call(browser, code, '/app/src/lib/board.js')).not.toBeNull();
 	});
 
 	it('does not take the parser of page data for code that calls hydrate()', async () => {
@@ -257,7 +271,7 @@ describe('a stream without its parts', () => {
 
 	it.each([
 		['mutate', '__addEdits'], ['optimistic', '__addOptimistic'], ['createOptimistic', '__addEdits'], ['loadMore', '__addPaging'],
-		['enableHistory', '__addUndo'], ['undo', '__addUndo'], ['redo', '__addUndo'], ['pauseHistory', '__addUndo'], ['resumeHistory', '__addUndo'], ['hydrate', '__addHydrate'], ['when', '__addWhen']
+		['enableHistory', '__addUndo'], ['undo', '__addUndo'], ['redo', '__addUndo'], ['pauseHistory', '__addUndo'], ['resumeHistory', '__addUndo'], ['hydrate', '__addHydrate'], ['when', '__addWhen'], ['rune', '__addRune']
 	])('says why %s() cannot work, and has it once the part is there', async (method, add) => {
 		const client = await import('../src/client.js');
 		const rows = client.__pageStream('a/rows', { merge: 'crud', key: 'id' }, false, { crud: client.__mergeCrud });
