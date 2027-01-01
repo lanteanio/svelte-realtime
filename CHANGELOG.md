@@ -13,7 +13,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
-- A call costs the server about 10 percent less than in 0.6.0, each of several calls in one frame about 20 percent less, and a call with an idempotency key about a third less.
+- A call costs the server about 10 percent less than in 0.6.0, each of several calls in one frame about 20 percent less, and a call with an idempotency key about 40 percent less.
 
 ## [0.6.0] - 2026-12-31
 

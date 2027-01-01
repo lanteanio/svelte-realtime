@@ -26,7 +26,7 @@ Before timing starts, the benchmark checks each rejection fixture against the re
 
 ## What a call costs, against another version
 
-Calls arrive at the message hook on 64 connections, each with a platform object of its own as the adapter makes it: alone, ten in one frame, with an idempotency key, behind a guard, with a rate limit, and with a publish. Name one or two other checkouts or installed copies of the package to compare them with this one.
+Calls arrive at the message hook on 64 connections, each with a platform object of its own as the adapter makes it: alone, ten in one frame, with an idempotency key, behind a guard, with a validated argument, in a lock, with a rate limit, and with a publish. Name one or two other checkouts or installed copies of the package to compare them with this one.
 
 ```bash
 node bench/calls.mjs ../svelte-realtime-0.6.0

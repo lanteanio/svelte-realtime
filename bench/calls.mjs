@@ -33,6 +33,8 @@ const ROWS = {
 	// So few callers that each replaces its own oldest key and none is refused.
 	'call, with a key': { sockets: 8, frame: (i) => call('bench/once', i, { idempotencyKey: 'key-' + i }) },
 	'call, with a guard': { frame: (i) => call('guarded/echo', i) },
+	'call, validated': { frame: (i) => call('bench/validated', i) },
+	'call, locked': { frame: (i) => call('bench/locked', i) },
 	'call, rate limited': { frame: (i) => call('bench/limited', i) },
 	'publish from a call': { frame: (i) => call('bench/publish', i) }
 };
@@ -51,6 +53,9 @@ async function run() {
 	let once;
 	try { once = live.idempotent({ ttlSeconds: 60 }, live(echo)); } catch { once = live.idempotent({ ttl: 60 }, live(echo)); }
 	__register('bench/once', once);
+	__register('bench/validated', live.validated({ '~standard': { version: 1, vendor: 'bench', validate: (/** @type {any} */ value) =>
+		typeof value?.text === 'string' ? { value } : { issues: [{ message: 'text' }] } } }, echo));
+	__register('bench/locked', live.lock((/** @type {any} */ ctx) => 'lock:' + ctx.user.id, live(echo)));
 	__register('bench/limited', live.rateLimit({ points: 1e9, window: 60_000 }, live(echo)));
 	__register('bench/publish', live(async (/** @type {any} */ ctx, /** @type {any} */ value) => { ctx.publish('room', 'set', value); return true; }));
 	__register('guarded/echo', live(echo));
