@@ -45,10 +45,14 @@ const _isOwn = (id) => {
 // What a build puts in the place of a file of src/client/, if the client of the
 // installed adapter has the exports that the other code uses.
 const CORE = ['connectCore', 'getCoreConnection', 'onReservedEvent'];
+const SLIM = ['getSendConnection', 'withManagedTopics'];
 /** @type {Record<string, { code: string, needs?: string[] }>} */
 const IN_A_BUILD = {
 	'current-default.js': { code: 'export const addByDefault = null;' },
-	'adapter-link.js': { code: "export * from './adapter-link-core.js';", needs: CORE }
+	'adapter-link.js': { code: "export * from './adapter-link-core.js';", needs: CORE },
+	'adapter-open.js': { code: "export { getSendConnection as openShared } from 'svelte-adapter-uws/client/core';", needs: SLIM },
+	'topic-plane.js': { code: "export * from './managed-topics.js';", needs: [...CORE, ...SLIM] },
+	'requests.js': { code: "export { getCoreConnection as withRequests } from 'svelte-adapter-uws/client/core';", needs: [...CORE, ...SLIM] }
 };
 
 /**

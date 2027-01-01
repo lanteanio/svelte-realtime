@@ -4,12 +4,13 @@
 // adapter-topics.js.
 import { writable } from 'svelte/store';
 // @ts-ignore an older adapter does not have the last three, and no build uses this file with it
-import { connectCore, getCoreConnection, onReservedEvent, sessionGeneration } from 'svelte-adapter-uws/client/core';
+import { connectCore, onReservedEvent, sessionGeneration } from 'svelte-adapter-uws/client/core';
+import { openShared } from './adapter-open.js';
 
 export { status as adapterStatus, failure as adapterFailure, revoked as adapterRevoked } from 'svelte-adapter-uws/client';
 
 /** @returns {any} */
-export const openConnection = () => getCoreConnection();
+export const openConnection = () => openShared();
 
 /** @returns {number} */
 export const closedSessions = () => sessionGeneration();

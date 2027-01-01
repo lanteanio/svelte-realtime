@@ -177,13 +177,13 @@ export const view = live.smooth({ topic: 'view', apply, initial: { x: 0 } });`;
 		const parts = (/** @type {{ modules: string[] }} */ { modules }) => modules.filter((id) => /client\/stream-(?!page-parts|order)/.test(id)).map((id) => id.slice('src/client/stream-'.length, -3));
 		// Bytes after Brotli, up to two percent above what each page needs today.
 		it.each([
-			['only calls a function', "import { create } from '$live/orders'; create();", 5_060, []],
-			['shows rows', "import { orders } from '$live/orders'; orders.subscribe(show);", 16_480, ['merge-crud']],
-			['shows one value', "import { total } from '$live/orders'; total.subscribe(show);", 15_370, ['merge-set']],
-			['shows numbered rows', "import { history } from '$live/orders'; history.subscribe(show);", 18_340, ['merge-crud', 'replay']],
-			['edits rows', "import { create, orders } from '$live/orders'; orders.mutate(() => create(), change);", 20_820, ['edits', 'merge-crud']],
-			['uses everything', "import { configure, onSignal } from 'svelte-realtime/client'; import { create, history, orders, people, total } from '$live/orders'; configure({}); onSignal('a', show); for (const s of [history, orders, total, people.data(1), people.presence(1), people.cursors(1)]) { s.mutate(create, change); s.loadMore(); s.undo(); s.when(true); }", 26_250, ['edits', 'merge-crud', 'merge-cursor', 'merge-presence', 'merge-set', 'paging', 'replay', 'undo', 'when']],
-			['shows a smooth view', "import { view } from '$live/orders'; view.smooth({}).current;", 9_520, []]
+			['only calls a function', "import { create } from '$live/orders'; create();", 5_050, []],
+			['shows rows', "import { orders } from '$live/orders'; orders.subscribe(show);", 16_470, ['merge-crud']],
+			['shows one value', "import { total } from '$live/orders'; total.subscribe(show);", 15_290, ['merge-set']],
+			['shows numbered rows', "import { history } from '$live/orders'; history.subscribe(show);", 18_370, ['merge-crud', 'replay']],
+			['edits rows', "import { create, orders } from '$live/orders'; orders.mutate(() => create(), change);", 20_880, ['edits', 'merge-crud']],
+			['uses everything', "import { configure, onSignal } from 'svelte-realtime/client'; import { create, history, orders, people, total } from '$live/orders'; configure({}); onSignal('a', show); for (const s of [history, orders, total, people.data(1), people.presence(1), people.cursors(1)]) { s.mutate(create, change); s.loadMore(); s.undo(); s.when(true); }", 26_270, ['edits', 'merge-crud', 'merge-cursor', 'merge-presence', 'merge-set', 'paging', 'replay', 'undo', 'when']],
+			['shows a smooth view', "import { view } from '$live/orders'; view.smooth({}).current;", 9_510, []]
 		])('that %s', async (_what, code, limit, wanted) => {
 			const result = await page(code);
 			expect(parts(result)).toEqual(wanted);

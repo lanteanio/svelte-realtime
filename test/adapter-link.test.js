@@ -16,7 +16,7 @@ function adapter() {
 	const topic = (name) => topics.get(name) ?? topics.set(name, writable(null)).get(name);
 	let lease;
 	return {
-		connection, sent, topic,
+		connection, sent, topic, topics,
 		opened: vi.fn(),
 		connect: vi.fn(() => connection),
 		answer(name, event) { for (const listener of listeners.get(name) ?? []) listener({ topic: name, ...event }); },
@@ -117,5 +117,63 @@ describe('a connection opened without topics', () => {
 		link.degrade();
 		expect(health).toEqual(['healthy', 'degraded']);
 		stop();
+	});
+});
+
+describe('an adapter that has the topics of the server on their own', () => {
+	/** @type {ReturnType<typeof adapter>} */
+	let link;
+	const swapped = { 'adapter-link': 'adapter-link-core', 'topic-plane': 'managed-topics' };
+
+	beforeEach(() => {
+		vi.resetModules();
+		link = adapter();
+		const { connection, topic } = link;
+		delete connection.onRequest;
+		/** @type {any} */ let handler = null;
+		link.request = (event, data) => handler(event, data);
+		link.full = vi.fn();
+		vi.doMock('svelte-adapter-uws/client', () => ({ connect: link.connect, on: link.full, setTopicManaged: link.full, status: connection.status, failure: connection.failure, revoked: connection.revoked }));
+		vi.doMock('svelte-adapter-uws/client/core', () => ({
+			connectCore: (options) => { link.opened(options); return connection; },
+			getCoreConnection: () => { connection.onRequest = (fn) => { handler = fn; return () => { handler = null; }; }; return connection; },
+			getSendConnection: () => { link.opened(); return connection; },
+			onReservedEvent: link.listen,
+			sessionGeneration: () => 0,
+			withManagedTopics: () => { link.addTopics(); connection.onManaged = connection.on; delete connection.on; return connection; }
+		}));
+		for (const [name, other] of Object.entries(swapped)) vi.doMock('../src/client/' + name + '.js', () => import('../src/client/' + other + '.js'));
+		vi.doMock('../src/client/adapter-open.js', async () => ({ openShared: (await import('svelte-adapter-uws/client/core')).getSendConnection }));
+		vi.doMock('../src/client/requests.js', async () => ({ withRequests: (await import('svelte-adapter-uws/client/core')).getCoreConnection }));
+	});
+	afterEach(() => {
+		for (const id of ['svelte-adapter-uws/client', 'svelte-adapter-uws/client/core', ...[...Object.keys(swapped), 'adapter-open', 'requests'].map((name) => '../src/client/' + name + '.js')]) vi.doUnmock(id);
+		vi.resetModules();
+	});
+
+	it('shows a stream without the topics that a page subscribes', async () => {
+		const { __stream } = await import('../src/client/stream-whole.js');
+		const seen = [];
+		const stop = __stream('a/rows', { merge: 'crud', key: 'id' }).subscribe((rows) => seen.push(rows));
+		await vi.waitFor(() => expect(link.sent).toHaveLength(1));
+		link.answer('__rpc', { event: link.sent[0].id, data: { ok: true, data: [{ id: 1 }], topic: 'rows' } });
+		link.topic('rows').set({ topic: 'rows', event: 'created', data: { id: 2 } });
+		await vi.waitFor(() => expect(seen.at(-1)).toEqual([{ id: 1 }, { id: 2 }]));
+		stop();
+		expect(link.full).not.toHaveBeenCalled();
+		expect(link.connect).not.toHaveBeenCalled();
+	});
+
+	it('reads signals, and answers the server on a page with onPush()', async () => {
+		const { onPush, onSignal } = await import('../src/client/misc.js');
+		const signals = [];
+		onSignal('ann', (event, data) => signals.push([event, data]));
+		expect(link.connection.onRequest).toBeUndefined();
+		const [name] = link.topics.keys();
+		link.topic(name).set({ topic: name, event: 'ring', data: 1 });
+		expect(signals).toEqual([['ring', 1]]);
+		onPush('confirm', (data) => data + 1);
+		await expect(link.request('confirm', 1)).resolves.toBe(2);
+		expect(link.full).not.toHaveBeenCalled();
 	});
 });

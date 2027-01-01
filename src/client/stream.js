@@ -1,5 +1,4 @@
 // @ts-check
-import * as _adapterClient from 'svelte-adapter-uws/client';
 import { MAX_RPC_BATCH_CALLS, STREAM_BATCH_BYTES } from '../shared/rpc-limits.js';
 import { isValidSourceGapNotice } from '../shared/source-gap.js';
 import { derived, writable } from 'svelte/store';
@@ -9,6 +8,7 @@ import { sanitizeRowData, hasReservedKey } from '../shared/safe-assign.js';
 import { now, monotonicNow, randomFloat, setTimer, clearTimer, microtask } from '../client-runtime.js';
 import { createJitterDispatch } from './jitter-dispatch.js';
 import { pageParts } from './stream-page-parts.js';
+import { setManaged } from './topic-plane.js';
 import { _managedRefAcquire, _listenToTopic, _sendManagedRelease, _subscribeSent, _subscribeNamed, _subscribeDone, _orphanSubscribe } from './subscribe-release.js';
 import { envelopeWeight, WAITING_WEIGHT_MAX } from './payload-weight.js';
 import { __devtools, _devtoolsStream, _devtoolsStreamEvent, _devtoolsStreamError } from './devtools-instrument.js';
@@ -1637,7 +1637,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		// resubscribe-batch skips it. Under wire-subscribe authorization that
 		// is what keeps a legitimate reconnect from racing the server's
 		// re-subscribe. Must precede _subscribeLive().
-		_adapterClient.setTopicManaged(topic);
+		setManaged(topic);
 		// Hold an adapter ref across listener replacement and pending requests.
 		// A topic switch transfers that ownership to the new wire topic.
 		if (_managedHeldTopic !== topic) {

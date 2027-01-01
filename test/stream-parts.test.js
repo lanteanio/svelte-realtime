@@ -144,6 +144,28 @@ describe('the helper in a browser build', () => {
 		}
 	});
 
+	it('takes the topics without subscribe frames with an adapter that has them', async () => {
+		const folder = mkdtempSync(join(tmpdir(), 'realtime-adapter-topics-'));
+		try {
+			const file = join(folder, 'client-core.js');
+			const built = async (/** @type {string} */ name, /** @type {string} */ adapter) => {
+				writeFileSync(file, adapter);
+				const out = await started().plugin.transform.call({ ...browser, resolve: async () => ({ id: file }) }, 'export const before = 1;', '/app/node_modules/svelte-realtime/src/client/' + name);
+				return out && [...out.code.matchAll(/from '([^']+)'/g)].map(([, from]) => from).join();
+			};
+			const core = 'export function connectCore() {}\nexport function getCoreConnection() {}\nexport function onReservedEvent() {}';
+			const parts = core + "\nexport function getSendConnection() {}\nexport function withManagedTopics() {}";
+			const files = { 'adapter-link.js': './adapter-link-core.js', 'adapter-open.js': 'svelte-adapter-uws/client/core', 'topic-plane.js': './managed-topics.js', 'requests.js': 'svelte-adapter-uws/client/core' };
+			for (const [name, from] of Object.entries(files)) expect(await built(name, parts), name).toBe(from);
+			// One from before keeps the files as they are, except for the connection.
+			for (const name of Object.keys(files)) expect(await built(name, core), name).toBe(name === 'adapter-link.js' ? './adapter-link-core.js' : null);
+			// Reads of .current come with the pages that name it, with every adapter.
+			expect(await built('current-default.js', '')).toBe('');
+		} finally {
+			rmSync(folder, { recursive: true, force: true });
+		}
+	});
+
 	it('counts as present only in the build it was started in', () => {
 		const helper = _streamPartsHelper();
 		expect(helper.active(browser)).toBe(false);

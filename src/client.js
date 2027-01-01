@@ -52,7 +52,8 @@ export { __addWhen } from './client/stream-when.js';
  * its `status` view so a collaborative surface can react to connectivity
  * without a separate adapter import.
  */
-export { onDerived, __events } from './client/adapter-topics.js';
+export { __events } from './client/adapter-topics.js';
+export { onDerived } from './client/on-derived.js';
 export { failure, revoked, status } from './client/connection-stores.js';
 export { simulateOffline, resumeOnline } from './client/connection.js';
 

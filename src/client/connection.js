@@ -86,7 +86,6 @@ const _following = {
 		return () => {};
 	}) },
 	denials: { subscribe: _followBinding((connection, fn) => connection.denials.subscribe(fn)) },
-	onRequest: (handler) => _followBinding((connection) => connection.onRequest(handler))(() => {}),
 	_onLeaseDegraded: _followBinding((connection, fn) => {
 		fn(false);
 		let stop = () => {};
@@ -358,7 +357,7 @@ export function ensureDisconnectListener() {
 	_bound = initialStatus === 'failed' ? {
 		status: readable('failed'), failure: _adapterFailure, denials: readable(null), events: readable(null),
 		get revoked() { return _adapterRevoked; },
-		on: () => readable(null), onRequest: () => () => {},
+		on: () => readable(null), onManaged: () => readable(null), onRequest: () => () => {},
 		send: () => false, sendQueued: () => false
 	} : openConnection();
 	disconnectListenerAttached = true;
