@@ -105,6 +105,30 @@ describe('a page of a live file whose live has other defaults', () => {
 	}, 30000);
 });
 
+describe('a page with rows of a live file that declares other views', () => {
+	it('loads neither the code of the smooth view nor that of the multiplayer room', async () => {
+		const files = {
+			'src/live/orders.js': `// realtime-allow-public
+import { live } from 'svelte-realtime/server';
+export const rows = live.stream('rows', async () => [], { key: 'id' });
+export const view = live.smooth({ topic: 'view', apply: (state) => state, initial: { x: 0 } });
+export const game = live.multiplayer({ topic: (ctx, id) => 'game:' + id, init: async () => [], presence: () => ({}), cursors: true });`
+		};
+		const { svelte } = await import('@sveltejs/vite-plugin-svelte');
+		const modules = async (/** @type {string} */ name) => {
+			const root = project({ ...files, 'entry.js': `import { ${name} } from '$live/orders';\nconsole.log(${name});` });
+			const { output } = /** @type {any} */ (await build({
+				root, configFile: false, logLevel: 'silent', plugins: [svelte({ configFile: false }), realtimePlugin({ typedImports: false, devtools: false })],
+				build: { write: false, rollupOptions: { input: join(root, 'entry.js') } }
+			}));
+			return output.flatMap((/** @type {any} */ chunk) => Object.keys(chunk.modules ?? {})).filter((/** @type {string} */ id) => /plugins[\\/]smooth|client-(?:smooth|multiplayer)\.svelte/.test(id)).length;
+		};
+		expect(await modules('rows')).toBe(0);
+		expect(await modules('view')).toBeGreaterThan(0);
+		expect(await modules('game')).toBeGreaterThan(0);
+	}, 60000);
+});
+
 describe('a built page', () => {
 	const LIVE = `// realtime-allow-public
 import { live } from 'svelte-realtime/server';

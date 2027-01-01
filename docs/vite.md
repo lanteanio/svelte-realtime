@@ -44,6 +44,7 @@ A production build gives each page the parts of the stream client it uses. Nothi
 | [Edits without a call](optimistic-updates.md) | Pages whose code names `optimistic` |
 | [Options of one call](idempotency.md) | Pages whose code names `with` or `createOptimistic` of anything |
 | A stream for each argument | Pages with a stream whose topic is a function, or with a room |
+| `live.smooth`, `live.multiplayer` and `live.doc` | Pages that use such an export, not other pages of the same live file |
 | [Further pages](pagination.md) | Pages whose code names `loadMore` |
 | [Undo](undo-redo.md) | Pages whose code names `enableHistory`, `undo`, `redo`, `pauseHistory` or `resumeHistory` |
 | [Page data](ssr-hydration.md) | Pages whose code names `hydrate` |

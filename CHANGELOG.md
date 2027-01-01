@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   them, see [what a page loads](docs/vite.md#what-a-page-loads). About 2 KB of it
   need the adapter that comes after 0.6.0.
 - The console warning about a proxy that drops the cookies of the WebSocket upgrade is shorter.
+- A page that shows rows no longer loads the code of a `live.smooth` view (7 KB) or a `live.multiplayer` room (9 KB) that the same live file declares.
 
 ### Fixed
 
