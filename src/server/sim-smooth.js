@@ -529,7 +529,7 @@ export async function runSmoothSimSwarm(config = {}) {
 			determinismFailures,
 			determinismFailingSeeds,
 			gitCommit,
-			ok: failingSeeds.length === 0 && determinismFailures === 0
+			ok: seeds.length > 0 && failingSeeds.length === 0 && determinismFailures === 0
 		},
 		runs
 	};

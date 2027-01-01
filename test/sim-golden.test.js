@@ -34,6 +34,44 @@ describe('checkSimGoldens', () => {
 		expect(report.counts).toEqual({ changed: 0, missing: 0, added: 0, matched: 3 });
 	});
 
+	it('passes a clean new seed and fails on one with a violation, a fatal, an uncaught error or another replay', () => {
+		const golden = mkGolden([{ seed: '1', weight: 1, fingerprint: 'aaaaaaaa', digest: digest({ violations: 1, violationCategories: ['known'] }) }]);
+		const known = mkRun('1', 'aaaaaaaa', { ok: false, violations: 1, violationCategories: ['known'] });
+		expect(checkSimGoldens(golden, mkSwarm([known, mkRun('2', 'b')]))).toMatchObject({ ok: true, newFailures: [], counts: { added: 1 } });
+		for (const failure of [{ violations: 1, violationCategories: ['new'] }, { fatals: 1 }, { uncaught: 1 }, { reproduced: false }]) {
+			const report = checkSimGoldens(golden, mkSwarm([known, mkRun('2', 'b', { ok: false, ...failure })]));
+			expect(report).toMatchObject({ ok: false, driftWeight: 0, drifts: [], counts: { matched: 1, added: 1 } });
+			expect(report.newFailures).toEqual([{ seed: '2', violations: 0, fatals: 0, uncaught: 0, violationCategories: [], reproduced: null, ...failure }]);
+		}
+	});
+
+	it('counts a known seed whose replay gave another outcome as drift', () => {
+		const runs = (over) => mkSwarm([mkRun('1', 'aaaaaaaa', over), mkRun('2', 'bbbbbbbb'), mkRun('10', 'cccccccc')]);
+		const report = checkSimGoldens(mkGolden(baseEntries), runs({ ok: false, reproduced: false }));
+		expect(report).toMatchObject({ ok: false, driftWeight: 1, counts: { changed: 1, matched: 2 } });
+		expect(report.drifts).toMatchObject([{ seed: '1', kind: 'unreproduced', actual: { fingerprint: 'aaaaaaaa' } }]);
+		expect(checkSimGoldens(mkGolden(baseEntries), runs({ reproduced: true })).ok).toBe(true);
+	});
+
+	it('looks at every run of a seed', () => {
+		const golden = mkGolden([{ seed: '1', weight: 1, fingerprint: 'aaaaaaaa', digest: digest() }]);
+		expect(checkSimGoldens(golden, mkSwarm([mkRun('1', 'DIFFERENT'), mkRun('1', 'aaaaaaaa')]))).toMatchObject({ ok: false, counts: { changed: 1 } });
+		expect(checkSimGoldens(golden, mkSwarm([mkRun('1', 'aaaaaaaa'), mkRun('1', 'aaaaaaaa')])).ok).toBe(true);
+	});
+
+	it('does not pass when there is nothing to compare', () => {
+		for (const runs of [[], [mkRun('1', 'aaaaaaaa')]]) {
+			const report = checkSimGoldens(mkGolden([]), mkSwarm(runs));
+			expect(report.ok).toBe(false);
+			expect(report.configMismatch).toContain('no seeds');
+		}
+	});
+
+	it('does not let a negative weight pay for another drift', () => {
+		const golden = mkGolden([{ seed: '1', weight: -1, fingerprint: 'a', digest: digest() }, { seed: '2', weight: 1, fingerprint: 'b', digest: digest() }]);
+		expect(checkSimGoldens(golden, mkSwarm([mkRun('1', 'x'), mkRun('2', 'y')]))).toMatchObject({ ok: false, driftWeight: 1 });
+	});
+
 	it('fails when a weight-1 seed drifts, carrying both fingerprints for triage', () => {
 		const report = checkSimGoldens(mkGolden(baseEntries), mkSwarm([mkRun('1', 'aaaaaaaa'), mkRun('2', 'DIFFERENT'), mkRun('10', 'cccccccc')]));
 		expect(report.ok).toBe(false);

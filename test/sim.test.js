@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { runLiveSim, replayLiveSim, runLiveSimSwarm } from '../src/sim.js';
+import { runLiveSim, replayLiveSim, runLiveSimSwarm, runSmoothSimSwarm, buildSimGoldens, checkSimGoldens } from '../src/sim.js';
 
 describe('runLiveSim', () => {
 	it('runs the default scenario clean: RPC echo + stream fan-out converge', async () => {
@@ -144,6 +144,118 @@ describe('runLiveSim', () => {
 			category: 'live.stream-divergence',
 			context: { topic: 'feed', subscriber: 1 }
 		});
+	});
+
+	it('reports an expected state that no subscriber was compared with', async () => {
+		const r = await runLiveSim({ seed: 'unobserved', scenario: async (api) => {
+			api.connect({ userId: 'u0' }).subscribe('sim/feed');
+			await api.flush();
+			api.authoritative('feeds', [{ id: 1 }]);
+		} });
+		expect(r.metrics.authoritativeChecks).toBe(0);
+		expect(r.invariantViolations).toEqual([{ category: 'live.stream-unobserved', context: { topic: 'feeds' } }]);
+	});
+
+	it('takes rows and results with the same fields in another order as equal', async () => {
+		const scenario = async (api) => {
+			const c = api.connect({ userId: 'u0' });
+			api.expect(await c.call('sim/echo', { a: 1, b: { c: 2, d: 3 } }), { b: { d: 3, c: 2 }, a: 1 }, 'echo');
+			c.subscribe('sim/feed');
+			await api.flush();
+			api.publish('feed', 'created', { n: 1, id: 1, at: { x: 1, y: 2 } });
+			api.authoritative('feed', [{ id: 1, at: { y: 2, x: 1 }, n: 1 }]);
+		};
+		const r = await runLiveSim({ seed: 'field-order', scenario });
+		expect(r.metrics.completeSubscribers).toBe(1);
+		expect(r.invariantViolations).toEqual([]);
+		const other = await runLiveSim({ seed: 'array-order', scenario: async (api) => api.expect([1, 2], [2, 1], 'arrays') });
+		expect(other.invariantViolations).toHaveLength(1);
+	});
+
+	it('counts the rows a subscriber got from the loader', async () => {
+		const { live } = await import('../src/server.js');
+		const module = () => ({ rows: live.stream('rows', async () => [{ id: 0 }], { merge: 'crud', key: 'id' }) });
+		const expecting = (state) => runLiveSim({ seed: 'loaded-rows', module, scenario: async (api) => {
+			api.connect({ userId: 'u0' }).subscribe('sim/rows');
+			await api.flush();
+			api.publish('rows', 'created', { id: 1 });
+			await api.flush();
+			api.authoritative('rows', state);
+		} });
+		expect((await expecting([{ id: 0 }, { id: 1 }])).invariantViolations).toEqual([]);
+		for (const wrong of [[{ id: 1 }], [{ id: 0 }], [], [{ id: 1 }, { id: 0 }], [{ id: 0 }, { id: 1 }, { id: 2 }]]) {
+			const r = await expecting(wrong);
+			expect(r.invariantViolations).toEqual([{ category: 'live.stream-incomplete', context: { topic: 'rows', subscriber: 0, expectedItems: wrong.length, actualItems: 2 } }]);
+		}
+	});
+
+	it('does not take two values as equal because JSON hides what differs', async () => {
+		const pairs = [
+			[new Map([['a', 1]]), new Map([['a', 2]])], [new Set([1]), new Set([2])], [new Error('a'), new Error('b')],
+			[Object.assign(new Error('a'), { code: 1 }), Object.assign(new Error('b'), { code: 1 })], [new Map(), {}],
+			[Promise.resolve(1), Promise.resolve(2)], [Promise.resolve(1), {}], [new ArrayBuffer(1), new ArrayBuffer(2)]
+		];
+		const r = await runLiveSim({ seed: 'hidden', scenario: async (api) => pairs.forEach(([a, b], i) => api.expect(a, b, 'pair-' + i)) });
+		expect(r.invariantViolations.map((v) => v.context.label)).toEqual(pairs.map((_pair, i) => 'pair-' + i));
+		const same = await runLiveSim({ seed: 'shown', scenario: async (api) => {
+			api.expect(new Map([['a', { x: 1, y: 2 }]]), new Map([['a', { y: 2, x: 1 }]]), 'map');
+			api.expect(new Error('a'), new Error('a'), 'error');
+			api.expect(pairs[5][0], pairs[5][0], 'the same promise');
+			api.expect({ a: undefined, d: new Date(0) }, { d: new Date(0) }, 'as JSON writes it');
+		} });
+		expect(same.invariantViolations).toEqual([]);
+	});
+
+	it('refuses a check that comes after the run has ended', async () => {
+		let late;
+		const r = await runLiveSim({ seed: 'late', scenario: async (api) => { late = api; } });
+		expect(r).toMatchObject({ checks: 0, invariantViolations: [] });
+		expect(() => late.expect(1, 2, 'late')).toThrow(/after the run had ended/);
+		expect(() => late.authoritative('feed', [])).toThrow(/after the run had ended/);
+		expect(r.invariantViolations).toEqual([]);
+	});
+
+	it('counts the subscriptions that were not answered', async () => {
+		const { live } = await import('../src/server.js');
+		const module = () => ({
+			rows: live.stream('rows', async (ctx) => { if (ctx.user.userId === 'u1') throw new Error('no'); return []; }, { merge: 'crud', key: 'id' })
+		});
+		const r = await runLiveSim({ seed: 'refused', module, scenario: async (api) => {
+			for (const userId of ['u0', 'u1']) api.connect({ userId }).subscribe('sim/rows');
+			await api.flush();
+			api.authoritative('rows', []);
+		} });
+		expect(r.unansweredStreams).toBe(1);
+		expect((await runLiveSim({ seed: 'answered' })).unansweredStreams).toBe(0);
+	});
+
+	it('does not pass a swarm without a seed', async () => {
+		expect((await runLiveSimSwarm({ seeds: [] })).summary).toMatchObject({ total: 0, ok: false });
+		expect((await runSmoothSimSwarm({ count: 0 })).summary).toMatchObject({ total: 0, ok: false });
+	});
+
+	it('does not pass a new seed whose replay differs', async () => {
+		let calls = 0;
+		const scenario = async (api) => api.expect(1, ++calls === 4 ? 2 : 1, 'fourth');
+		const baseline = buildSimGoldens(await runLiveSimSwarm({ seeds: ['a'], base: { scenario: async (api) => api.expect(1, 1, 'fourth') } }));
+		const fresh = await runLiveSimSwarm({ seeds: ['a', 'b'], checkRatio: 1, base: { scenario } });
+		expect(fresh.summary.determinismFailingSeeds).toEqual(['b']);
+		expect(checkSimGoldens(baseline, fresh)).toMatchObject({ ok: false, counts: { added: 1 }, newFailures: [{ seed: 'b', reproduced: false }] });
+	});
+
+	it('says how much a run compared, without changing its fingerprint fields', async () => {
+		const r = await runLiveSim({ seed: 'checks', clients: 3, events: 2 });
+		// Three echoes, two pairs of subscribers and three of them with the expected rows.
+		expect(r.checks).toBe(8);
+		expect(r.metrics).not.toHaveProperty('checks');
+		const { summary, runs } = await runLiveSimSwarm({ seeds: ['a', 'b'], base: { scenario: async (api) => {
+			api.connect({ userId: 'u0' }).subscribe('sim/feed');
+			await api.flush();
+			api.publish('feed', 'created', { id: 1 });
+		} } });
+		expect(runs.map((run) => run.checks)).toEqual([0, 0]);
+		expect(summary).toMatchObject({ ok: true, passed: 2, uncheckedSeeds: ['a', 'b'] });
+		expect((await runLiveSimSwarm({ count: 2 })).summary.uncheckedSeeds).toEqual([]);
 	});
 
 	it('deduplicates identical invariant violations and exposes deterministic seam clock and rng', async () => {

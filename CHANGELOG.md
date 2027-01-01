@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Published artifact identities are recorded in the [release manifest](docs/release-manifest.md).
 
+## [Unreleased]
+
+### Added
+
+- `runLiveSim` returns `checks`, the number of values it compared, and `unansweredStreams`, the subscriptions it could not compare. A live swarm names the seeds that compared nothing in `summary.uncheckedSeeds`. `checkSimGoldens` lists failing seeds that the baseline does not know in `newFailures`.
+
+### Changed
+
+- `checkSimGoldens` is not `ok` if a seed that is missing from the baseline fails, if the replay of a seed gave another outcome, or if the baseline is empty. A swarm that ran no seed is not `ok` either.
+- `runLiveSim` reports `live.stream-unobserved` for a topic with an expected state that nobody subscribed to. It compares the expected state with everything a subscriber shows, so name the rows of the loader too. `api.expect` throws after the run has ended.
+
+### Fixed
+
+- `runLiveSim` no longer reports a difference if only the order of fields differs, or if a subscriber got its rows from the loader. Two different maps, sets, errors or promises no longer count as equal.
+
 ## [0.6.0] - 2026-12-31
 
 <!-- consumer-release-summary:start -->

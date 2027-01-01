@@ -19,7 +19,9 @@ assert.equal((await replaySmoothSim(smooth)).reproduced, true);
 const options = { seeds: ['a', 'b'], faultMode: 'off' };
 for (const run of [runLiveSimSwarm, runSmoothSimSwarm]) {
   const baseline = buildSimGoldens(await run(options));
-  const report = checkSimGoldens(baseline, await run(options));
+  const fresh = await run(options);
+  assert.equal(fresh.summary.ok, true, 'failing seeds: ' + fresh.summary.failingSeeds);
+  const report = checkSimGoldens(baseline, fresh);
   assert.equal(report.ok, true, report.configMismatch ?? JSON.stringify(report.drifts));
 }
 ```
@@ -34,20 +36,44 @@ for (const run of [runLiveSimSwarm, runSmoothSimSwarm]) {
   `replaySmoothSim(result)` to check the outcome again.
 - Both replay helpers return a fresh result with a `reproduced` flag. A repeated
   failure can reproduce perfectly. Inspect `invariantViolations` separately.
+- `checks` counts what `runLiveSim` compared. Assert that it is above zero in a
+  scenario of your own: a run that compares nothing has no violations either.
+- `unansweredStreams` counts the subscriptions that were refused or got no answer.
+  Nothing is compared with them, so assert the number you expect.
 - Await one run before starting the next; an overlapping `runLiveSim` or
   `runSmoothSim` throws.
 - Omitting `seed` selects `DEFAULT_LIVE_SEED` or `DEFAULT_SMOOTH_SEED`.
   `FIXED_EPOCH` is the simulation clock's reference time in milliseconds.
 
+## What a live run checks
+
+- `api.expect(actual, expected, label)` compares an RPC result.
+- `api.authoritative(topic, state)` names the rows that every subscriber of the
+  topic has to show at the end, including those that came from the loader. Without
+  it, rows that all subscribers miss alike go unnoticed. A topic that nobody
+  subscribed to is a `live.stream-unobserved` violation.
+- Two subscribers of a topic must receive the same events in the same order. This
+  is more than the same rows at the end, because a publish reaches all of them or,
+  with `chaos`, none. So subscribe all clients of a topic before the first publish
+  and keep them until the end. Otherwise the run reports `live.stream-divergence`.
+
+The order of fields in an object does not matter. The order of rows does. Await
+every call you check: `api.expect` throws once the run has ended.
+
 ## Compare several seeds
 
 `runLiveSimSwarm(options)` and `runSmoothSimSwarm(options)` return a `summary`
 and individual `runs`. Give them an explicit `seeds` list or a `startSeed` and
-`count`. Put shared simulation settings under `base`.
+`count`. Put shared simulation settings under `base`. `summary.ok` is false if a seed
+failed or did not reproduce, or if no seed ran. `summary.uncheckedSeeds` of a live
+swarm names the seeds that compared nothing.
 
 Use `buildSimGoldens(swarm)` to capture a baseline for a known scenario.
 Call `checkSimGoldens(baseline, freshSwarm)` with a fresh run of the same kind.
 Check `configMismatch` first. The `drifts` list identifies which seeds changed,
-and `counts` distinguishes changes from missing or added runs. The optional
-`weights` on the builder and `maxDriftWeight` on the checker control how much
-drift you accept.
+and `counts` distinguishes changes from missing or added runs. `newFailures` lists
+seeds that are not in the baseline and failed. With a `checkRatio`, a seed whose
+replay gave another outcome counts as drift, or as a new failure. The report compares
+with the baseline only: a failure that the baseline contains passes, so check
+`summary.ok` as well. The optional `weights` on the builder and `maxDriftWeight` on
+the checker control how much drift you accept.
