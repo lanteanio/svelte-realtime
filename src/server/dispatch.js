@@ -29,7 +29,7 @@ import { _getBus } from './bus.js';
 import { _ensureWrap, _relayUnwrapped, _armWireSubscribe, _prepareDynamicDerivedSources } from './reactive.js';
 import { followPageTopic, reserveDerivedSources } from './watcher-sources.js';
 import { _endStreamAdmissions } from './stream-admission.js';
-import { _contextFailure, _getCtxHelpers, _buildCtx, _startCall, _endCall } from './ctx.js';
+import { _contextFailure, _getCtxHelpers, _buildCtx, _callCtx, _startCall, _endCall } from './ctx.js';
 import { _rateLimitConfig, _checkRegistryRateLimit } from './rate-limit.js';
 import { _recordRpcMetrics, _recordRpcDelivery, _recordRejectedRpc, _recordRpcOverload, _registeredPathLabel, _rpcClosedSockets } from './metrics.js';
 import { _shouldShed } from './admission.js';
@@ -1274,7 +1274,7 @@ async function _executePlainRpc(ws, msg, platform, options, fn, user, route, con
 	let result = null;
 	try {
 		try {
-			ctx = _buildCtx(user, ws, platform, _getCtxHelpers(platform), msg.cursor !== undefined ? msg.cursor : null, msg.idempotencyKey, requestId);
+			ctx = _callCtx(user, ws, platform, msg.cursor !== undefined ? msg.cursor : null, msg.idempotencyKey, requestId);
 			ctx[CALL_PATH] = path;
 			ctx[CALL_HANDLER] = fn;
 		} catch (err) {
@@ -1544,7 +1544,7 @@ function _trySmoothCommand(binding, platform, path, args, options, accepts, data
 	let ctx;
 	try {
 		if (handler.contextual) {
-			ctx = _buildCtx(user, ws, platform, _getCtxHelpers(platform), null, undefined, _nextCallId());
+			ctx = _callCtx(user, ws, platform, null, undefined, _nextCallId());
 			_startCall(ctx, permit, route.ticks === 0 ? -1 : rpcTick + route.ticks);
 		}
 		_assertRegistrationRevision(revision);
@@ -2033,7 +2033,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 				try {
 					if (subscribedRef.isActive && !subscribedRef.isActive()) throw new Error('Subscription revoked');
 					const user = ws.getUserData();
-					const current = _buildCtx(user, ws, platform, _getCtxHelpers(platform), ctx.cursor);
+					const current = _callCtx(user, ws, platform, ctx.cursor);
 					const scope = _derivedScope(current, streamArgs, scopeKey, isShared);
 					if (_resolveTenant(user) === ctx.tenantId && scope[0] === admittedScope[0] && scope[1] === admittedScope[1]) return;
 				} catch {}
@@ -2710,7 +2710,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		if (resolved.reason !== undefined) return { id, ..._overloaded(path, resolved, _metricsStart, ws) };
 		if (resolved.failure) {
 			if (options?.onError) {
-				try { _report(options, 'onError', path, resolved.error, _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, requestId)); } catch {}
+				try { _report(options, 'onError', path, resolved.error, _callCtx(ws.getUserData(), ws, platform, clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, requestId)); } catch {}
 			}
 			_recordRpcMetrics(path, 'INTERNAL_ERROR', _metricsStart);
 			return { id, ...resolved.failure };
@@ -2757,7 +2757,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 
 	let ctx;
 	try {
-		ctx = _buildCtx(user, ws, platform, _getCtxHelpers(platform), clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, requestId);
+		ctx = _callCtx(user, ws, platform, clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, requestId);
 		ctx[CALL_PATH] = path;
 		ctx[CALL_HANDLER] = fn;
 	} catch (err) {
@@ -3023,7 +3023,7 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 		}
 		if (resolved.failure) {
 			if (options?.onError) {
-				try { _report(options, 'onError', path, resolved.error, _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), null, null, requestId)); } catch {}
+				try { _report(options, 'onError', path, resolved.error, _callCtx(ws.getUserData(), ws, platform, null, null, requestId)); } catch {}
 			}
 			_recordRpcMetrics(path, 'INTERNAL_ERROR', _metricsStart);
 			_respond(ws, platform, id, resolved.failure, requestId, path);
@@ -3057,7 +3057,7 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 
 	let ctx;
 	try {
-		ctx = _buildCtx(user, ws, platform, _getCtxHelpers(platform), null, null, requestId);
+		ctx = _callCtx(user, ws, platform, null, null, requestId);
 		ctx[CALL_PATH] = path;
 		ctx[CALL_HANDLER] = fn;
 	} catch (err) {

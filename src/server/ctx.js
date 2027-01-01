@@ -229,13 +229,16 @@ function _resolveBasePlatform(platform) {
 	try { proto = Object.getPrototypeOf(platform); } catch { return platform; }
 	if (!proto || proto === Object.prototype || typeof proto.publish !== 'function') return platform;
 	if (proto.constructor && proto.constructor.prototype === proto) return platform;
+	// The dearest step of a call, and a connection's platform can change between
+	// two calls. So it runs once for each call, and its answer is not kept.
 	const keys = Reflect.ownKeys(platform);
 	if (keys.length > 3) return platform;
 	for (let i = 0; i < keys.length; i++) {
 		const k = keys[i];
-		if (k !== 'requestId' && k !== 'connectionId' && k !== 'connectionTraceContext') return platform;
-		const desc = Object.getOwnPropertyDescriptor(platform, k);
-		if (desc && (desc.get || desc.set)) return platform;
+		if (k === 'connectionTraceContext') {
+			const desc = Object.getOwnPropertyDescriptor(platform, k);
+			if (desc && (desc.get || desc.set)) return platform;
+		} else if (k !== 'requestId' && k !== 'connectionId') return platform;
 	}
 	return proto;
 }
@@ -273,7 +276,6 @@ function _getOperationPlatformCtor(base) {
 }
 
 const _scopedHelperCache = new WeakMap();
-const _unscopedHelperCache = new WeakMap();
 const _sharedHelperCache = new WeakMap();
 const _sharedHelpers = new WeakSet();
 /** Sentinel passed to `_dispatchBatch` for `ctx.shared.batch` / `ctx.shared.publishBatched`. */
@@ -310,10 +312,7 @@ function _getSharedHelpers(helpers) {
 }
 
 function _getScopedHelpers(helpers, tenantId) {
-	if (tenantId === null) {
-		const cached = _unscopedHelperCache.get(helpers);
-		if (cached) return cached;
-	}
+	if (tenantId === null && helpers.unscoped) return helpers.unscoped;
 	let byTenant = _scopedHelperCache.get(helpers);
 	if (!byTenant) { byTenant = new Map(); _scopedHelperCache.set(helpers, byTenant); }
 	const key = tenantId === null ? '\0none' : tenantId;
@@ -339,7 +338,7 @@ function _getScopedHelpers(helpers, tenantId) {
 		};
 		if (byTenant.size >= _MAX_CACHED_TENANTS) byTenant.clear();
 		byTenant.set(key, wrapped);
-		if (tenantId === null) _unscopedHelperCache.set(helpers, wrapped);
+		if (tenantId === null) helpers.unscoped = wrapped;
 	}
 	return wrapped;
 }
@@ -535,10 +534,13 @@ let _debounceDeprecatedWarned = false;
  * @returns {{ shared: any, publishWire: Function, publish: Function, publishScoped: Function, publishThrottled: Function, publishDebounced: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, publishBatched: Function, _batchScoped: Function, _publishBatchedScoped: Function, shed: Function, skip: Function }}
  */
 export function _getCtxHelpers(platform) {
-	const target = _resolveBasePlatform(platform);
-	let helpers = _ctxHelpersCache.get(target);
+	return _helpersOf(_resolveBasePlatform(platform));
+}
+
+/** @param {any} platform The platform itself, never the one of a connection. */
+function _helpersOf(platform) {
+	let helpers = _ctxHelpersCache.get(platform);
 	if (!helpers) {
-		platform = target;
 		if (_IS_DEV) _activatePublishRateWarning(platform);
 		// Publishes that wait for their microtask, in call order across every
 		// socket that shares this platform.
@@ -1139,10 +1141,14 @@ export function _getCtxHelpers(platform) {
 			_publishBatchedShared: (messages, options, surface) => _dispatchBatch(messages, _SHARED_BATCH, surface, true, options),
 			shed: (className) => _shouldShed(platform, className),
 			skip: (key, ms) => _skipGate(key, ms),
-			tenant: (id) => _makeTenantScope(publishScoped || publish, id)
+			tenant: (id) => _makeTenantScope(publishScoped || publish, id),
+			// Made once for each platform, and every call needs them.
+			unscoped: null,
+			base: platform,
+			view: _getOperationPlatformCtor(platform)
 		};
 		helpers.shared = _getSharedHelpers(helpers);
-		_ctxHelpersCache.set(target, helpers);
+		_ctxHelpersCache.set(platform, helpers);
 	}
 	return helpers;
 }
@@ -1682,6 +1688,22 @@ export function _buildPersistedCtx(platform, helpers, tenantId) {
 }
 
 export function _buildCtx(user, ws, platform, helpers, cursor, idempotencyKey, operationRequestId, persistedTenantId) {
+	return _contextOn(ws ? _resolveBasePlatform(platform) : platform, user, ws, platform, helpers, cursor, idempotencyKey, operationRequestId, persistedTenantId);
+}
+
+/**
+ * The context of a call that came in on a connection. Looks at the platform
+ * once, where `_getCtxHelpers` and `_buildCtx` do it twice.
+ * @param {any} user @param {any} ws @param {any} platform @param {any} cursor
+ * @param {string | null} [idempotencyKey] @param {string} [operationRequestId]
+ */
+export function _callCtx(user, ws, platform, cursor, idempotencyKey, operationRequestId) {
+	const base = _resolveBasePlatform(platform);
+	return _contextOn(base, user, ws, platform, _helpersOf(base), cursor, idempotencyKey, operationRequestId, undefined);
+}
+
+/** @param {any} base What `_resolveBasePlatform` says about the platform of a connection */
+function _contextOn(base, user, ws, platform, helpers, cursor, idempotencyKey, operationRequestId, persistedTenantId) {
 	const tenancyEnabled = _isTenancyEnabled();
 	let tenancy = tenancyEnabled;
 	let tenantId;
@@ -1697,10 +1719,9 @@ export function _buildCtx(user, ws, platform, helpers, cursor, idempotencyKey, o
 	// Inheritance preserves the full platform API without copying mutable state.
 	let contextPlatform = platform;
 	if (ws && platform) {
-		const base = _resolveBasePlatform(platform);
-		const Ctor = _getOperationPlatformCtor(base);
+		const Ctor = helpers.base === base ? helpers.view : _getOperationPlatformCtor(base);
 		contextPlatform = new Ctor(requestId, connectionId);
-		if (base !== platform && Object.prototype.hasOwnProperty.call(platform, 'connectionTraceContext')) {
+		if (base !== platform) {
 			const traceCtx = platform.connectionTraceContext ?? null;
 			// Untraced sockets carry null. Defining it again would double the cost of a call.
 			if (traceCtx !== (base.connectionTraceContext ?? null)) {
