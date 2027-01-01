@@ -64,6 +64,10 @@ Realtime uses `keyFrom(ctx, ...args)` when defined, then the client envelope's `
 | `IDEMPOTENCY_RESULT_NOT_KEPT` | The handler ran once, but the store could not keep its answer: it was larger than the store's `maxResultBytes` or has no JSON form. Only the first call was given it. The handler is not run again. Read the result from your own data. |
 | `IDEMPOTENCY_KEY_REUSED` | The request payload changed. Send the original arguments or start a new operation with a fresh key. Fingerprints ignore object key order. |
 
+## How long a key is remembered
+
+A result is kept for 48 hours, or for `ttlSeconds`. A `store` is given this time with every call, so its own default does not apply. The in-process store also loses its results when the server restarts. If a second run would do harm, pass a Redis or PostgreSQL store.
+
 ## Storage and capacity
 
 The in-process store shares 10,000 slots between running calls and cached results, divided by tenant and identity. At its own limit a caller can replace its oldest cached envelope result. A `keyFrom` result can be shared and is never replaced.
