@@ -32,7 +32,7 @@ import { _outsideLocks } from './server/lock-signal.js';
 import { releaseSubscription } from 'svelte-adapter-uws/subscriptions';
 import { _runtimeRandom, _localHlc } from './server/runtime-fallbacks.js';
 import { _validPathRe, _validSegmentRe, _validUserIdReason, _MAX_USER_ID_LENGTH, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './server/validate.js';
-import { adapterPackage, resolvePlatformContract } from './server/platform-contract.js';
+import { resolvePlatformContract } from './server/platform-contract.js';
 import { createPiiRedactor } from './server/pii-redact.js';
 import {
 	state,
@@ -209,7 +209,9 @@ export { createSharedRandom } from 'svelte-adapter-uws/plugins/smooth/random';
  * @returns {Promise<any>}
  */
 export async function authorizeReplay(ws, topic, platform, reqIdOrCallback, maybeCallback) {
-	const replay = await import(/* @vite-ignore */ adapterPackage + '/plugins/replay');
+	// The name is written out, so that a build that bundles the adapter takes the
+	// plugin along. An alias leads to another adapter.
+	const replay = await import('svelte-adapter-uws/plugins/replay');
 	return replay.authorizeReplay(ws, topic, platform, reqIdOrCallback, maybeCallback);
 }
 
