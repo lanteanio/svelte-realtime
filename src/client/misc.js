@@ -1,7 +1,7 @@
 // @ts-check
 import { _withCurrent, _peekCurrent, _canPeek, _currentVersion } from './snapshots.js';
 import { _sampleCurrent } from './sample.js';
-import { connectWith } from './adapter-link.js';
+import { connectWith, openConnection } from './adapter-link.js';
 import { _onTopic } from './adapter-topics.js';
 import { now, setTimer, clearTimer } from '../client-runtime.js';
 import { RETRY_MARK_PATH } from '../shared/retry-mark.js';
@@ -304,6 +304,10 @@ export function configure(config) {
 				_callConnectionHook('onDisconnect');
 			}
 		});
+	} else if (typeof window === 'undefined') {
+		// A server renders many pages with one client. Each page that configures
+		// it opens the connection in the browser, and the adapter learns it here.
+		openConnection();
 	}
 	if (_OFFLINE_BUILD && previousScope !== _offlineScope() && (_replayingScope || previousScope.configuredStore)) void _drainOfflineQueue();
 }

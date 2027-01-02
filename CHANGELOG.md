@@ -17,6 +17,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Added
 
 - `beforeReplay`, `onReplayError`, `onConflict` and the entries of a `replay` function get `sentAt` if the call was sent before and its answer never came. Without `live.idempotent` nothing else tells you that such an edit may have run. See [Recover interrupted replays](docs/offline-queue.md#recover-interrupted-replays).
+- `runLiveSim` returns `checks`, the number of values it compared, and `unansweredStreams`, the subscriptions it could not compare. A live swarm names the seeds that compared nothing in `summary.uncheckedSeeds`. `checkSimGoldens` lists failing seeds that the baseline does not know in `newFailures`.
+- A page that reads a stream while the server renders it opens the connection while the browser reads the HTML. See [Open the connection while the page loads](docs/vite.md#open-the-connection-while-the-page-loads).
 
 ### Changed
 

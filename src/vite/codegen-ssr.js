@@ -210,15 +210,19 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live', from =
 	const lines = [
 		`import { readable as svelteReadable } from 'svelte/store';`,
 		`const ssrSnapshot = Symbol.for('svelte-realtime.ssr-snapshot');`,
-		`const snapshot = (value) => Object.defineProperties(svelteReadable(value), { current: { enumerable: true, get: () => value }, [ssrSnapshot]: { value: true } });`,
+		`const snapshot = (value) => Object.defineProperties(svelteReadable(value), { current: { enumerable: true, configurable: true, get: () => value }, [ssrSnapshot]: { value: true } });`,
 		// Every client method a component script can reach exists and does
 		// nothing. Optimistic calls never run their operation on the server.
 		`const history = { enableHistory() {}, pauseHistory() {}, resumeHistory() {}, undo() {}, redo() {}, canUndo: false, canRedo: false };`,
 		`const controls = { attach: async () => {}, detach() {}, optimistic: () => () => {}, mutate: async () => {}, createOptimistic: async () => {}, loadMore: async () => false, hasMore: false, cursor: null };`,
-		`const readable = (value) => Object.assign(snapshot(value), history, controls, { error: snapshot(null), status: snapshot('loading'), phase: snapshot('initialized'), rune() { return this; }, map(fn) { return readable(Array.isArray(value) ? value.map(fn) : []); }, when(condition) { return readable(condition === true ? value : undefined); } });`,
+		// Reading a stream opens the connection in the browser. The adapter asks to
+		// be told while the page renders, so that its HTML can open it already.
+		`const opens = () => globalThis[Symbol.for('svelte-adapter-uws.early')]?.();`,
+		`const live = (store, value) => { const { subscribe } = store; store.subscribe = (...args) => { opens(); return subscribe(...args); }; return Object.defineProperty(store, 'current', { enumerable: true, get: () => { opens(); return value; } }); };`,
+		`const readable = (value, open = false) => { const store = Object.assign(snapshot(value), history, controls, { error: snapshot(null), status: snapshot('loading'), phase: snapshot('initialized'), rune() { return this; }, map(fn) { return readable(Array.isArray(value) ? value.map(fn) : [], open); }, when(condition) { return readable(condition === true ? value : undefined, open && condition === true); } }); return open ? live(store, value) : store; };`,
 		// Only generated streams carry a path. Derived views and status
 		// readables cannot be passed to subscribeAt.
-		`const stream = (path, value) => Object.assign(readable(value), { __streamPath: path, pending: readable(false), hydrate: data => stream(path, data) });`,
+		`const stream = (path, value) => Object.assign(readable(value, true), { __streamPath: path, pending: readable(false), hydrate: data => stream(path, data) });`,
 		`const factory = path => Object.assign(() => stream(path), { __streamPath: path, [ssrSnapshot]: true });`,
 		`import { __directCall } from 'svelte-realtime/server';`
 	];

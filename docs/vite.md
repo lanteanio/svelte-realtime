@@ -78,15 +78,19 @@ A bundler shares code between pages by whole files, so a page starts with more w
 
 ### Open the connection while the page loads
 
-The first stream or call of a page opens the connection, after all code of the page has arrived. In an app whose pages all show live data, `src/hooks.client.js` can open it earlier:
+A page whose components read a stream while the server renders them opens the connection while the browser reads the HTML. That takes no code, see [the guide of the adapter](https://github.com/lanteanio/svelte-adapter-uws/blob/main/docs/client.md#the-connection-opens-while-the-page-loads) for the pages it leaves out and for `websocket.earlyConnection`. Rooms, smooth views and documents open the connection when their code has loaded, unless the page reads a stream as well. On a slow phone (150 ms to the server, 1.6 Mbit/s, TLS, a processor six times slower than a desktop) a list had its rows after 1.67 seconds. It took 2.20 with `0.6.0` and 2.04 with `0.5.17`.
 
-```js
-import { configure } from 'svelte-realtime/client';
+A page that only calls functions opens the connection with its first call, because the server cannot see whether a visitor will make one. If each visitor does, call `configure({})` in the script of the page. The server sees that, and the HTML opens the connection:
 
-configure({});
+```svelte
+<script>
+  import { configure } from 'svelte-realtime/client';
+
+  configure({});
+</script>
 ```
 
-Put the options of the app there if it has some. SvelteKit runs this file as soon as it has arrived and does not wait for the code of the page. On a slow phone (150 ms to the server, 1.6 Mbit/s, TLS, a processor six times slower than a desktop) a list had its rows after 2.00 instead of 2.17 seconds. Every page then opens a connection, also one without live data and one that a visitor sees before signing in.
+Put the options of the app there if it has some. With `auth` or `url` in them the client opens the connection itself, as before. The same call in `src/hooks.client.js` runs before the code of the page has arrived, but the server does not see it there.
 
 ### Load a list after the start
 
