@@ -1,0 +1,11 @@
+{
+  "type": "module",
+  "sideEffects": [
+    "./cli.js",
+    "./devtools.js",
+    "./server.js",
+    "./server/*.js",
+    "./shared/runtime.js",
+    "./client/misc.js"
+  ]
+}
