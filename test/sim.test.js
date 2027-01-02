@@ -206,6 +206,91 @@ describe('runLiveSim', () => {
 		expect(same.invariantViolations).toEqual([]);
 	});
 
+	it('reports a result of another kind that reads like the expected one', async () => {
+		const { live } = await import('../src/server.js');
+		const module = () => ({ echo: live((_ctx, value) => value) });
+		const pairs = [
+			[['[object Set]', 1, 2], new Set([1, 2])], [['[object Map]', ['x', 1]], new Map([['x', 1]])], [['[object Error]', 'Error', 'failed'], new Error('failed')],
+			[[['x', 1]], new Map([['x', 1]])], [[], new Set()], [{}, new Map()], [{ name: 'Error', message: 'failed' }, new Error('failed')],
+			[{ 0: 1 }, [1]], [{ 0: 1 }, new Uint8Array([1])], ['/a/', /a/], ['1n', 1n], ['1', 1], [null, NaN], [null, new Date(NaN)], [{}, Promise.resolve(1)]
+		];
+		const base = { module, scenario: async (api) => {
+			const c = api.connect({ userId: 'ann' });
+			for (const [i, [sent, other]] of pairs.entries()) {
+				const actual = await c.call('sim/echo', sent);
+				api.expect(actual, sent, 'the same');
+				api.expect(actual, other, 'pair-' + i);
+				api.expect({ rows: [actual] }, { rows: [other] }, 'inside-' + i);
+			}
+		} };
+		const r = await runLiveSim({ seed: 'kinds', ...base });
+		expect(r.checks).toBe(3 * pairs.length);
+		expect(r.invariantViolations.map((v) => v.context.label)).toEqual(pairs.flatMap((_pair, i) => ['pair-' + i, 'inside-' + i]));
+		const { summary } = await runLiveSimSwarm({ seeds: ['old', 'new'], checkRatio: 1, base });
+		expect(summary).toMatchObject({ ok: false, failingSeeds: ['old', 'new'], determinismFailures: 0 });
+	});
+
+	it('compares what is inside a map, a set, an error and binary data, in any order of entries', async () => {
+		class Money { #amount; constructor(amount) { this.#amount = amount; } get amount() { return this.#amount; } }
+		class Row { constructor(id) { this.id = id; } }
+		const loop = (id) => { const row = { id }; row.self = row; return row; };
+		const bytes = (...values) => new Uint8Array(values);
+		const different = [
+			[new Map([[1, 'a']]), new Map([['1', 'a']])], [new Map([[{ id: 1 }, 1], [{ id: 2 }, 2]]), new Map([[{ id: 1 }, 2], [{ id: 2 }, 1]])],
+			[new Map([['a', undefined]]), new Map([['a', null]])], [new Set([{ id: 1 }]), new Set([{ id: 2 }])],
+			[new Error('a'), new TypeError('a')], [new Error('a', { cause: 1 }), new Error('a', { cause: 2 })], [new AggregateError([1], 'a'), new AggregateError([2], 'a')],
+			[Object.assign(new Error('a'), { code: 1 }), Object.assign(new Error('a'), { code: 2 })],
+			[bytes(1), bytes(2)], [bytes(1), new Int8Array([1])], [bytes(1).buffer, bytes(2).buffer], [new DataView(bytes(1).buffer), new DataView(bytes(2).buffer)],
+			[/a/g, /a/i], [loop(1), loop(2)], [new Money(1), new Money(2)], [new URLSearchParams('a=1'), new URLSearchParams('a=2')],
+			[{ [Symbol.toStringTag]: 'Map' }, new Map()], [JSON.parse('{"__proto__":1}'), {}], [[undefined], [null]], [[1], [1, undefined]]
+		];
+		const r = await runLiveSim({ seed: 'inside', scenario: async (api) => different.forEach(([a, b], i) => { api.expect(a, b, 'pair-' + i); api.expect(b, a, 'back-' + i); }) });
+		expect(r.invariantViolations.map((v) => v.context.label)).toEqual(different.flatMap((_pair, i) => ['pair-' + i, 'back-' + i]));
+		const alike = [
+			[new Map([[1, 1], [2, 2]]), new Map([[2, 2], [1, 1]])], [new Set([{ id: 1 }, { id: 2 }]), new Set([{ id: 2 }, { id: 1 }])],
+			[new Error('a', { cause: 1 }), new Error('a', { cause: 1 })], [bytes(1).buffer, bytes(1).buffer], [/a/g, /a/g], [loop(1), loop(1)], [NaN, NaN], [1n, 1n], [0, -0],
+			[new Row(1), { id: 1 }], [{ at: new Date(0) }, { at: '1970-01-01T00:00:00.000Z' }], [new URL('http://a/'), 'http://a/']
+		];
+		const same = await runLiveSim({ seed: 'alike', scenario: async (api) => alike.forEach(([a, b], i) => { api.expect(a, b, 'pair-' + i); api.expect(b, a, 'back-' + i); }) });
+		expect(same.invariantViolations).toEqual([]);
+	});
+
+	it('keeps the kinds of an expected state, as it was when it was named', async () => {
+		const rows = () => [{ id: 1, tags: new Map([['a', 1]]), load: NaN, at: new Date(0) }];
+		const expecting = (change) => runLiveSim({ seed: 'state-kinds', scenario: async (api) => {
+			api.connect({ userId: 'u0' }).subscribe('sim/feed');
+			await api.flush();
+			api.publish('feed', 'refreshed', rows());
+			const state = change(rows());
+			api.authoritative('feed', state);
+			state[0].tags.clear?.();
+			state.length = 0;
+		} });
+		expect(await expecting((state) => state)).toMatchObject({ invariantViolations: [], metrics: { completeSubscribers: 1 } });
+		for (const wrong of [{ tags: new Map([['a', 2]]) }, { tags: [['a', 1]] }, { load: null }, { at: null }]) {
+			expect((await expecting((state) => [{ ...state[0], ...wrong }])).invariantViolations).toMatchObject([{ category: 'live.stream-incomplete' }]);
+		}
+		await expect(expecting(() => undefined)).rejects.toThrow(/the state for "feed" is undefined/);
+	});
+
+	it('reports two values that JSON cannot write', async () => {
+		const loop = { id: 1n };
+		loop.self = loop;
+		const scenario = async (api) => { api.expect(loop, { id: 2n }, 'loop'); api.expect(1n, 2n, 'number'); };
+		const r = await runLiveSim({ seed: 'unwritable', scenario });
+		expect(r.invariantViolations.map((v) => v.context)).toMatchObject([{ label: 'loop', expected: '{ id: 2n }' }, { label: 'number', expected: '2n', actual: '1n' }]);
+		expect((await replayLiveSim(r)).reproduced).toBe(true);
+	});
+
+	it('does not reproduce a run whose maps differ, and reproduces one with a promise', async () => {
+		let runs = 0;
+		const counted = await runLiveSim({ seed: 'maps', scenario: async (api) => api.expect(new Map([['run', ++runs]]), null, 'map') });
+		expect((await replayLiveSim(counted)).reproduced).toBe(false);
+		const pending = await runLiveSim({ seed: 'pending', scenario: async (api) => api.expect(Promise.resolve(1), 1, 'no await') });
+		expect(pending.invariantViolations).toHaveLength(1);
+		expect((await replayLiveSim(pending)).reproduced).toBe(true);
+	});
+
 	it('refuses a check that comes after the run has ended', async () => {
 		let late;
 		const r = await runLiveSim({ seed: 'late', scenario: async (api) => { late = api; } });

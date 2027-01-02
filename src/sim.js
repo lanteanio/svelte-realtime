@@ -20,6 +20,7 @@
 import { setRuntimeEnv, resetRuntimeEnv } from './shared/runtime.js';
 import { createTestEnv } from './testing.js';
 import { live } from './server.js';
+import { printable, sameData, sameOutcome, snapshot } from './server/sim-compare.js';
 
 // The lag-compensation ("deterministic netcode") sim drives the smooth shot-resolution
 // path rather than the RPC / stream path, so it lives in its own module; re-exported
@@ -79,34 +80,6 @@ function installSeam(rng) {
 // primitive, so it stays inside the determinism seam.
 async function flush() {
 	for (let k = 0; k < 16; k++) await Promise.resolve();
-}
-
-/** A number for every object whose content JSON cannot show. */
-const _opaque = new WeakMap();
-let _opaqueCount = 0;
-
-/**
- * JSON with the fields of every object in one order. JSON writes a Map, an
- * Error or a promise as `{}`, so two different ones would read the same: a Map
- * and a Set are written with their entries, an error with its name, code and
- * message, and anything else of that kind equals only itself.
- */
-function orderedJson(value) {
-	return JSON.stringify(value, (_key, v) => {
-		if (v === null || typeof v !== 'object' || Array.isArray(v)) return v;
-		const kind = Object.prototype.toString.call(v);
-		const keys = Object.keys(v).sort();
-		if (v instanceof Error) return [kind, v.name, v.message, ...keys.map((key) => [key, v[key]])];
-		if (kind === '[object Object]' || keys.length > 0) return Object.fromEntries(keys.map((key) => [key, v[key]]));
-		if (v instanceof Map || v instanceof Set) return [kind, ...v];
-		if (!_opaque.has(v)) _opaque.set(v, ++_opaqueCount);
-		return [kind, _opaque.get(v)];
-	});
-}
-
-/** Whether two values carry the same data. The order of fields is no part of it. */
-function sameData(a, b) {
-	return orderedJson(a) === orderedJson(b);
 }
 
 function stateSize(state) {
@@ -202,8 +175,9 @@ export async function runLiveSim(config = {}) {
 		const violations = [];
 		const seen = new Set();
 		function recordViolation(category, context) {
-			const key = category + ':' + JSON.stringify(context);
-			if (!seen.has(key)) { seen.add(key); violations.push({ category, context }); }
+			const shown = printable(context);
+			const key = category + ':' + JSON.stringify(shown);
+			if (!seen.has(key)) { seen.add(key); violations.push({ category, context: shown }); }
 		}
 
 		/** @type {Array<{ topic: string | null, events: any[], value: any }>} */
@@ -233,7 +207,8 @@ export async function runLiveSim(config = {}) {
 			/** Register the state every subscriber must expose after faults clear. */
 			authoritative(topic, state) {
 				stillRuns('authoritative');
-				authoritativeStates.set(topic, JSON.parse(JSON.stringify(state)));
+				if (state === undefined) throw new TypeError('api.authoritative(topic, state): the state for ' + JSON.stringify(topic) + ' is undefined');
+				authoritativeStates.set(topic, snapshot(state));
 			},
 			/** Clear the deterministic publish fault before attempting recovery. */
 			clearFaults: () => env.chaos.disable(),
@@ -261,12 +236,12 @@ export async function runLiveSim(config = {}) {
 		// on the identical event sequence. publish is all-or-nothing (a chaos drop
 		// is missed by every subscriber equally), so a divergence between two
 		// subscribers of one topic is a real fan-out bug, not expected loss.
-		/** @type {Map<string, string[]>} topic -> per-subscriber JSON event seq */
+		/** @type {Map<string, any[][]>} topic -> per-subscriber event seq */
 		const byTopic = new Map();
 		for (const s of recordedStreams) {
 			const t = s.topic;
 			if (!t) continue;
-			const seq = JSON.stringify(s.events.map((e) => ({ event: e.event, data: e.data })));
+			const seq = s.events.map((e) => ({ event: e.event, data: e.data }));
 			if (!byTopic.has(t)) byTopic.set(t, []);
 			byTopic.get(t).push(seq);
 		}
@@ -274,7 +249,7 @@ export async function runLiveSim(config = {}) {
 		for (const [topic, seqs] of byTopic) {
 			historyChecks += seqs.length - 1;
 			for (let i = 1; i < seqs.length; i++) {
-				if (seqs[i] !== seqs[0]) { recordViolation('live.stream-divergence', { topic, subscriber: i }); break; }
+				if (!sameOutcome(seqs[i], seqs[0])) { recordViolation('live.stream-divergence', { topic, subscriber: i }); break; }
 			}
 		}
 
@@ -321,7 +296,7 @@ export async function runLiveSim(config = {}) {
 			perTopic: topics.map((t) => ({
 				topic: t,
 				subscribers: byTopic.get(t).length,
-				events: JSON.parse(byTopic.get(t)[0]).length,
+				events: byTopic.get(t)[0].length,
 				authoritativeItems: completeness.get(t)?.authoritativeItems ?? null,
 				completeSubscribers: completeness.get(t)?.completeSubscribers ?? null
 			})),
@@ -376,11 +351,7 @@ export async function replayLiveSim(reproducer) {
 		gitCommit: reproducer.gitCommit
 	};
 	const result = await runLiveSim(cfg);
-	result.reproduced =
-		JSON.stringify(result.invariantViolations) === JSON.stringify(reproducer.invariantViolations) &&
-		JSON.stringify(result.finalState) === JSON.stringify(reproducer.finalState) &&
-		JSON.stringify(result.clientFrames) === JSON.stringify(reproducer.clientFrames) &&
-		JSON.stringify(result.metrics) === JSON.stringify(reproducer.metrics);
+	result.reproduced = ['invariantViolations', 'finalState', 'clientFrames', 'metrics'].every((part) => sameOutcome(result[part], reproducer[part]));
 	return result;
 }
 

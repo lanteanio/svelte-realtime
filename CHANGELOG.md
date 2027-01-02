@@ -22,7 +22,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
-- `runLiveSim` no longer reports a difference if only the order of fields differs, or if a subscriber got its rows from the loader. Two different maps, sets, errors or promises no longer count as equal.
+- `runLiveSim` no longer reports a difference if only the order of fields differs, or if a subscriber got its rows from the loader. Two different maps, sets, errors or promises no longer count as equal, and neither do `NaN` and `null`.
+- `api.expect` and `api.authoritative` of `runLiveSim` compare what kind of value each one is before its content, so an array or object never equals a map, a set, an error or binary data. A date still equals its ISO string, which is what the browser receives.
 
 ## [0.6.0] - 2026-12-31
 

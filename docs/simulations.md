@@ -57,8 +57,20 @@ for (const run of [runLiveSimSwarm, runSmoothSimSwarm]) {
   with `chaos`, none. So subscribe all clients of a topic before the first publish
   and keep them until the end. Otherwise the run reports `live.stream-divergence`.
 
-The order of fields in an object does not matter. The order of rows does. Await
-every call you check: `api.expect` throws once the run has ended.
+Two values are equal if they are of the same kind and have the same content:
+
+- The order of fields in an object does not matter, and neither does its class or
+  a field that is `undefined` or a function. The order of rows does.
+- A date, or anything else with a `toJSON`, counts as what it returns. So a date
+  equals its ISO string, as the browser receives it.
+- A map, a set, an error, a regular expression and binary data equal only a value
+  of their own kind. Entries of a map or set can be in any order. An error is
+  compared by name, message, cause and fields such as `code`. To check only its
+  code, pass `error.code`.
+- A promise, or an instance of a class without readable fields, equals only itself.
+  A forgotten `await` is therefore reported.
+
+Await every call you check: `api.expect` throws once the run has ended.
 
 ## Compare several seeds
 
