@@ -31,7 +31,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `runLiveSim` reports `live.stream-unobserved` for a topic with an expected state that nobody subscribed to. It compares the expected state with everything a subscriber shows, so name the rows of the loader too. `api.expect` throws after the run has ended.
 - Pages load less of the client. In an app with one kind of page, one that shows rows
   and changes them with `mutate()` goes from 36.1 to 27.0 KB, one that only shows
-  rows from 30.1 to 24.3 KB, and one that only calls functions from 12.1 to 11.3 KB.
+  rows from 30.1 to 24.4 KB, and one that only calls functions from 12.1 to 11.4 KB.
   `optimistic()`, `rune()`, the updates of `.current` and `with()` of a function come
   with the pages that name them, see [what a page loads](docs/vite.md#what-a-page-loads).
   Up to 3.2 KB of it need svelte-adapter-uws 0.6.1.
