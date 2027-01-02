@@ -20,7 +20,7 @@
 import { setRuntimeEnv, resetRuntimeEnv } from './shared/runtime.js';
 import { createTestEnv } from './testing.js';
 import { live } from './server.js';
-import { isStaleRow } from './shared/merge.js';
+import { printable, sameData, sameOutcome, snapshot } from './server/sim-compare.js';
 
 // The lag-compensation ("deterministic netcode") sim drives the smooth shot-resolution
 // path rather than the RPC / stream path, so it lives in its own module; re-exported
@@ -80,33 +80,6 @@ function installSeam(rng) {
 // primitive, so it stays inside the determinism seam.
 async function flush() {
 	for (let k = 0; k < 16; k++) await Promise.resolve();
-}
-
-// Fold the recorded wire frames into the authoritative CRUD state a real
-// client is expected to expose. In particular, refreshed is a full snapshot:
-// it is the recovery boundary that makes loss before the boundary irrelevant.
-// With the stream's rowVersion field, a row not newer than the one held is
-// dropped, as the client drops it.
-function replayCrudState(frames, key, rowVersion) {
-	let state = [];
-	for (const { event, data } of frames) {
-		if (event === 'refreshed' || event === 'set') {
-			state = Array.isArray(data) ? data.map((item) => item) : data;
-			continue;
-		}
-		if (!Array.isArray(state) || !data || typeof data !== 'object') continue;
-		const index = state.findIndex((item) => item && item[key] === data[key]);
-		if (index >= 0 && isStaleRow(rowVersion, data, state[index], event === 'deleted')) continue;
-		if (event === 'created') {
-			if (index >= 0) state[index] = data;
-			else state.push(data);
-		} else if (event === 'updated') {
-			if (index >= 0) state[index] = data;
-		} else if (event === 'deleted' && index >= 0) {
-			state.splice(index, 1);
-		}
-	}
-	return state;
 }
 
 function stateSize(state) {
@@ -202,16 +175,22 @@ export async function runLiveSim(config = {}) {
 		const violations = [];
 		const seen = new Set();
 		function recordViolation(category, context) {
-			const key = category + ':' + JSON.stringify(context);
-			if (!seen.has(key)) { seen.add(key); violations.push({ category, context }); }
+			const shown = printable(context);
+			const key = category + ':' + JSON.stringify(shown);
+			if (!seen.has(key)) { seen.add(key); violations.push({ category, context: shown }); }
 		}
 
-		/** @type {Array<{ topic: string | null, events: any[] }>} */
+		/** @type {Array<{ topic: string | null, events: any[], value: any }>} */
 		const recordedStreams = [];
-		/** @type {Map<string, { expected: any, encoded: string, key: string, rowVersion: string | undefined }>} */
+		/** @type {Map<string, any>} */
 		const authoritativeStates = new Map();
 		let rpcChecks = 0;
 		let recoveryPublishes = 0;
+		// A check that comes after the verdict would pass whatever it finds.
+		let over = false;
+		const stillRuns = (what) => {
+			if (over) throw new Error('api.' + what + ' was called after the run had ended: await the calls that the scenario makes');
+		};
 
 		const api = {
 			now: () => FIXED_EPOCH,
@@ -226,14 +205,10 @@ export async function runLiveSim(config = {}) {
 			},
 			publish: (topic, event, data) => env.platform.publish(topic, event, data),
 			/** Register the state every subscriber must expose after faults clear. */
-			authoritative(topic, state, options = {}) {
-				const expected = JSON.parse(JSON.stringify(state));
-				authoritativeStates.set(topic, {
-					expected,
-					encoded: JSON.stringify(expected),
-					key: options.key || 'id',
-					rowVersion: options.rowVersion
-				});
+			authoritative(topic, state) {
+				stillRuns('authoritative');
+				if (state === undefined) throw new TypeError('api.authoritative(topic, state): the state for ' + JSON.stringify(topic) + ' is undefined');
+				authoritativeStates.set(topic, snapshot(state));
 			},
 			/** Clear the deterministic publish fault before attempting recovery. */
 			clearFaults: () => env.chaos.disable(),
@@ -245,8 +220,9 @@ export async function runLiveSim(config = {}) {
 			flush,
 			/** Assert an RPC result; a mismatch is an invariant violation. */
 			expect(actual, expected, label) {
+				stillRuns('expect');
 				rpcChecks++;
-				if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+				if (!sameData(actual, expected)) {
 					recordViolation('live.rpc-mismatch', { label, expected, actual });
 				}
 			}
@@ -254,53 +230,61 @@ export async function runLiveSim(config = {}) {
 
 		await scenario(api, { clients, events, chaos, recoverAfterFault });
 		await flush();
+		over = true;
 
 		// Invariant: every set of streams subscribed to the SAME topic converged
 		// on the identical event sequence. publish is all-or-nothing (a chaos drop
 		// is missed by every subscriber equally), so a divergence between two
 		// subscribers of one topic is a real fan-out bug, not expected loss.
-		/** @type {Map<string, string[]>} topic -> per-subscriber JSON event seq */
+		/** @type {Map<string, any[][]>} topic -> per-subscriber event seq */
 		const byTopic = new Map();
 		for (const s of recordedStreams) {
 			const t = s.topic;
 			if (!t) continue;
-			const seq = JSON.stringify(s.events.map((e) => ({ event: e.event, data: e.data })));
+			const seq = s.events.map((e) => ({ event: e.event, data: e.data }));
 			if (!byTopic.has(t)) byTopic.set(t, []);
 			byTopic.get(t).push(seq);
 		}
+		let historyChecks = 0;
 		for (const [topic, seqs] of byTopic) {
+			historyChecks += seqs.length - 1;
 			for (let i = 1; i < seqs.length; i++) {
-				if (seqs[i] !== seqs[0]) { recordViolation('live.stream-divergence', { topic, subscriber: i }); break; }
+				if (!sameOutcome(seqs[i], seqs[0])) { recordViolation('live.stream-divergence', { topic, subscriber: i }); break; }
 			}
 		}
 
 		// Convergence alone is insufficient: every subscriber can be identically
 		// stale after an all-or-nothing drop. Scenarios register authoritative
-		// post-fault state, and this oracle independently replays each subscriber's
-		// frames to prove recovery and completeness.
+		// post-fault state, and it is compared with what each subscriber shows: the
+		// rows of its loader with every frame since merged in, by the key, rowVersion
+		// and merge kind of the stream itself. The frames alone would not show a row
+		// that the loader left behind. A state that no subscriber can be compared with
+		// is a mistake in the scenario (another topic, or a refused subscribe), and
+		// must not read as a passed check.
 		let authoritativeChecks = 0;
 		let completeSubscribers = 0;
 		const completeness = new Map();
-		for (const [topic, oracle] of authoritativeStates) {
+		for (const [topic, expected] of authoritativeStates) {
 			const streams = recordedStreams.filter((stream) => stream.topic === topic);
+			if (streams.length === 0) recordViolation('live.stream-unobserved', { topic });
 			let complete = 0;
 			for (let i = 0; i < streams.length; i++) {
 				authoritativeChecks++;
-				const actual = replayCrudState(streams[i].events, oracle.key, oracle.rowVersion);
-				if (JSON.stringify(actual) === oracle.encoded) {
+				const actual = streams[i].value;
+				if (sameData(actual, expected)) {
 					complete++;
 					completeSubscribers++;
 				} else {
 					recordViolation('live.stream-incomplete', {
 						topic,
 						subscriber: i,
-						expectedItems: stateSize(oracle.expected),
+						expectedItems: stateSize(expected),
 						actualItems: stateSize(actual)
 					});
 				}
 			}
 			completeness.set(topic, {
-				authoritativeItems: stateSize(oracle.expected),
+				authoritativeItems: stateSize(expected),
 				completeSubscribers: complete
 			});
 		}
@@ -312,7 +296,7 @@ export async function runLiveSim(config = {}) {
 			perTopic: topics.map((t) => ({
 				topic: t,
 				subscribers: byTopic.get(t).length,
-				events: JSON.parse(byTopic.get(t)[0]).length,
+				events: byTopic.get(t)[0].length,
 				authoritativeItems: completeness.get(t)?.authoritativeItems ?? null,
 				completeSubscribers: completeness.get(t)?.completeSubscribers ?? null
 			})),
@@ -335,6 +319,9 @@ export async function runLiveSim(config = {}) {
 			},
 			clientFrames: recordedStreams.map((s) => s.events.map((e) => ({ event: e.event, data: e.data }))),
 			finalState,
+			// Beside the metrics, which are part of the recorded fingerprints.
+			checks: rpcChecks + historyChecks + authoritativeChecks,
+			unansweredStreams: recordedStreams.filter((s) => !s.topic || s.error).length,
 			_module: config.module,
 			_scenario: config.scenario,
 			_seedConfig: config
@@ -364,11 +351,7 @@ export async function replayLiveSim(reproducer) {
 		gitCommit: reproducer.gitCommit
 	};
 	const result = await runLiveSim(cfg);
-	result.reproduced =
-		JSON.stringify(result.invariantViolations) === JSON.stringify(reproducer.invariantViolations) &&
-		JSON.stringify(result.finalState) === JSON.stringify(reproducer.finalState) &&
-		JSON.stringify(result.clientFrames) === JSON.stringify(reproducer.clientFrames) &&
-		JSON.stringify(result.metrics) === JSON.stringify(reproducer.metrics);
+	result.reproduced = ['invariantViolations', 'finalState', 'clientFrames', 'metrics'].every((part) => sameOutcome(result[part], reproducer[part]));
 	return result;
 }
 
@@ -401,7 +384,8 @@ function liveFingerprint(result) {
  * `faultMode` knob (off/on/random) that enables a chaos drop (`faultProfile.dropRate`,
  * default 0.2) on the publish path, and `checkRatio` for a determinism re-check.
  * Chaos drop is all-or-nothing, so convergence still holds under it - a violation
- * is a real bug. Returns `{ summary, runs }`.
+ * is a real bug. A run that compared nothing counts as passed and is named in
+ * `summary.uncheckedSeeds`. Returns `{ summary, runs }`.
  *
  * @param {{
  *   seeds?: Array<string | number>, count?: number, startSeed?: number,
@@ -461,7 +445,8 @@ export async function runLiveSimSwarm(config = {}) {
 			fatals: 0,
 			uncaught: 0,
 			violationCategories: [...new Set(result.invariantViolations.map((v) => v.category))].sort(),
-			reproduced
+			reproduced,
+			checks: result.checks
 		};
 		runs.push(run);
 		if (failed) failingSeeds.push(seed);
@@ -481,8 +466,9 @@ export async function runLiveSimSwarm(config = {}) {
 			determinismChecks,
 			determinismFailures,
 			determinismFailingSeeds,
+			uncheckedSeeds: runs.filter((r) => r.checks === 0).map((r) => r.seed),
 			gitCommit,
-			ok: failingSeeds.length === 0 && determinismFailures === 0
+			ok: seeds.length > 0 && failingSeeds.length === 0 && determinismFailures === 0
 		},
 		runs
 	};
@@ -561,12 +547,15 @@ export function buildSimGoldens(swarmResult, opts = {}) {
  * Compare a golden corpus against a fresh swarm result, weighting each drifted
  * seed by its recorded weight. Pure. The runner runs exactly the corpus seeds
  * under the corpus config, so an entry is matched (fingerprint identical),
- * changed (fingerprint differs - deterministic behavior moved), or missing
- * (seed absent from the run); a seed present in the run but absent from the
- * corpus is counted as 'added' but never gates. driftWeight is the summed
- * weight over {changed, missing}; the gate passes when there is no config
- * mismatch and driftWeight is within maxDriftWeight (default 0 - any drift on
- * a weighted seed fails). An intentional behavior change is blessed by
+ * changed (fingerprint differs - deterministic behavior moved - or a replay of
+ * the seed gave another outcome), or missing (seed absent from the run).
+ * driftWeight is the summed weight over {changed, missing}; the gate passes when
+ * there is no config mismatch and driftWeight is within maxDriftWeight (default
+ * 0 - any drift on a weighted seed fails). A corpus without seeds compares
+ * nothing and never passes. A seed present in the run but absent from the corpus
+ * is counted as 'added' and has nothing to drift from, but if it failed, or did
+ * not reproduce, it is listed in `newFailures` and the report is not ok: no
+ * corpus says that it may. An intentional behavior change is blessed by
  * regenerating the corpus, whose diff is the reviewable record of what moved.
  *
  * @param {any} golden a corpus from {@link buildSimGoldens}
@@ -575,8 +564,14 @@ export function buildSimGoldens(swarmResult, opts = {}) {
  */
 export function checkSimGoldens(golden, swarmResult, opts = {}) {
 	const maxDriftWeight = opts.maxDriftWeight ?? 0;
+	// Every run of a seed: with only the last one kept, two runs of one seed that
+	// differ would pass.
 	const actual = new Map();
-	for (const r of swarmResult.runs) actual.set(String(r.seed), r);
+	for (const r of swarmResult.runs) {
+		const seed = String(r.seed);
+		if (actual.has(seed)) actual.get(seed).push(r);
+		else actual.set(seed, [r]);
+	}
 
 	// The corpus fingerprints are comparable only to a run produced under the
 	// same swarm config - the fault mode above all, since it decides which
@@ -590,6 +585,8 @@ export function checkSimGoldens(golden, swarmResult, opts = {}) {
 			"' - fingerprints are not comparable; regenerate the corpus or fix the runner config";
 	}
 
+	if (golden.entries.length === 0) configMismatch ??= 'the corpus has no seeds, so nothing was compared';
+
 	const drifts = [];
 	let changed = 0;
 	let missing = 0;
@@ -597,16 +594,17 @@ export function checkSimGoldens(golden, swarmResult, opts = {}) {
 	let totalWeight = 0;
 	let driftWeight = 0;
 	for (const entry of golden.entries) {
-		const w = entry.weight ?? 1;
+		const w = Math.max(0, entry.weight ?? 1);
 		totalWeight += w;
-		const a = actual.get(String(entry.seed));
-		if (!a) {
+		const runs = actual.get(String(entry.seed));
+		if (!runs) {
 			missing++;
 			driftWeight += w;
 			drifts.push({ seed: entry.seed, weight: w, kind: 'missing', golden: { fingerprint: entry.fingerprint, digest: entry.digest }, actual: null });
 			continue;
 		}
-		if (a.fingerprint === entry.fingerprint) {
+		const a = runs.find((r) => r.fingerprint !== entry.fingerprint) ?? runs.find((r) => r.reproduced === false);
+		if (!a) {
 			matched++;
 		} else {
 			changed++;
@@ -614,7 +612,7 @@ export function checkSimGoldens(golden, swarmResult, opts = {}) {
 			drifts.push({
 				seed: entry.seed,
 				weight: w,
-				kind: 'changed',
+				kind: a.fingerprint === entry.fingerprint ? 'unreproduced' : 'changed',
 				golden: { fingerprint: entry.fingerprint, digest: entry.digest },
 				actual: {
 					fingerprint: a.fingerprint,
@@ -625,10 +623,17 @@ export function checkSimGoldens(golden, swarmResult, opts = {}) {
 	}
 
 	let added = 0;
+	const newFailures = [];
 	const goldenSeeds = new Set(golden.entries.map((e) => String(e.seed)));
-	for (const r of swarmResult.runs) if (!goldenSeeds.has(String(r.seed))) added++;
+	for (const r of swarmResult.runs) {
+		if (goldenSeeds.has(String(r.seed))) continue;
+		added++;
+		if (r.ok === false || r.reproduced === false || r.violations || r.fatals || r.uncaught) {
+			newFailures.push({ seed: String(r.seed), violations: r.violations, fatals: r.fatals, uncaught: r.uncaught, violationCategories: r.violationCategories, reproduced: r.reproduced ?? null });
+		}
+	}
 
 	drifts.sort((x, y) => (y.weight - x.weight) || compareSeeds(x.seed, y.seed));
-	const ok = configMismatch === null && driftWeight <= maxDriftWeight;
-	return { ok, totalWeight, driftWeight, maxDriftWeight, drifts, configMismatch, counts: { changed, missing, added, matched } };
+	const ok = configMismatch === null && driftWeight <= maxDriftWeight && newFailures.length === 0;
+	return { ok, totalWeight, driftWeight, maxDriftWeight, drifts, newFailures, configMismatch, counts: { changed, missing, added, matched } };
 }

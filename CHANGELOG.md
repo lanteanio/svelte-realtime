@@ -17,6 +17,19 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Fixed
 
 - Calls with the same idempotency key in one turn share a request, but each now waits for its own `timeout`, also in the offline queue. The later ones used to get that of the first.
+### Added
+
+- `runLiveSim` returns `checks`, the number of values it compared, and `unansweredStreams`, the subscriptions it could not compare. A live swarm names the seeds that compared nothing in `summary.uncheckedSeeds`. `checkSimGoldens` lists failing seeds that the baseline does not know in `newFailures`.
+
+### Changed
+
+- `checkSimGoldens` is not `ok` if a seed that is missing from the baseline fails, if the replay of a seed gave another outcome, or if the baseline is empty. A swarm that ran no seed is not `ok` either.
+- `runLiveSim` reports `live.stream-unobserved` for a topic with an expected state that nobody subscribed to. It compares the expected state with everything a subscriber shows, so name the rows of the loader too. `api.expect` throws after the run has ended.
+
+### Fixed
+
+- `runLiveSim` no longer reports a difference if only the order of fields differs, or if a subscriber got its rows from the loader. Two different maps, sets, errors or promises no longer count as equal, and neither do `NaN` and `null`.
+- `api.expect` and `api.authoritative` of `runLiveSim` compare what kind of value each one is before its content, so an array or object never equals a map, a set, an error or binary data. A date still equals its ISO string, which is what the browser receives.
 
 ## [0.6.0] - 2026-12-31
 

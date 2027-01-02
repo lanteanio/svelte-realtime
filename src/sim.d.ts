@@ -72,8 +72,12 @@ export interface LiveSimApi {
 	publish(topic: string, event: string, data?: any): boolean;
 	/**
 	 * Register the authoritative state that every subscriber must expose at the
-	 * end. Pass the stream's `rowVersion` field so a stale row its subscribers
-	 * dropped is not counted as missing.
+	 * end, with the fields of a row in any order. It is compared with what the
+	 * subscriber shows: what its loader returned with every event since merged in,
+	 * by the key, `rowVersion` and merge kind of the stream. A topic without a
+	 * subscriber is a `live.stream-unobserved` violation.
+	 *
+	 * `options` is no longer needed and is ignored.
 	 */
 	authoritative(topic: string, state: any, options?: { key?: string; rowVersion?: string }): void;
 	/** Disable deterministic publish loss before exercising recovery. */
@@ -126,6 +130,17 @@ export interface LiveSimResult {
 		authoritativeChecks: number;
 		completeSubscribers: number;
 	};
+	/**
+	 * How many comparisons the run made: RPC results, subscribers of one topic with
+	 * each other, and subscribers with an authoritative state. 0 means that the
+	 * scenario checked nothing, so a run without violations proves nothing.
+	 */
+	checks: number;
+	/**
+	 * Subscriptions that the server refused or had not answered when the run ended.
+	 * They are not compared with anything.
+	 */
+	unansweredStreams: number;
 	/** Per-subscriber received event sequences (for inspection + the replay gate). */
 	clientFrames: any[][];
 	finalState: {
@@ -158,6 +173,8 @@ export interface LiveSimSwarmRun {
 	uncaught: number;
 	violationCategories: string[];
 	reproduced: boolean | null;
+	/** See `LiveSimResult.checks`. */
+	checks: number;
 }
 
 export interface LiveSimSwarmSummary {
@@ -171,7 +188,10 @@ export interface LiveSimSwarmSummary {
 	determinismChecks: number;
 	determinismFailures: number;
 	determinismFailingSeeds: string[];
+	/** Seeds whose run compared nothing. They count as passed. */
+	uncheckedSeeds: string[];
 	gitCommit: string | null;
+	/** False if a seed failed or did not reproduce, or if no seed ran at all. */
 	ok: boolean;
 }
 
@@ -356,7 +376,8 @@ export interface SimGoldenCorpus {
 export interface SimGoldenDrift {
 	seed: string;
 	weight: number;
-	kind: 'changed' | 'missing';
+	/** `unreproduced`: the recorded fingerprint, but a replay of the seed gave another outcome. */
+	kind: 'changed' | 'missing' | 'unreproduced';
 	golden: { fingerprint: string; digest: SimGoldenEntry['digest'] };
 	/** null when the seed was missing from the run. */
 	actual: { fingerprint: string; digest: SimGoldenEntry['digest'] } | null;
@@ -364,14 +385,16 @@ export interface SimGoldenDrift {
 
 /** The result of checking a corpus against a fresh swarm. */
 export interface SimGoldenReport {
-	/** True iff there is no config mismatch and driftWeight <= maxDriftWeight. */
+	/** True iff something was compared under the same config, driftWeight <= maxDriftWeight and no new seed failed. */
 	ok: boolean;
 	totalWeight: number;
 	driftWeight: number;
 	maxDriftWeight: number;
 	/** Drifted seeds, sorted weight-desc then seed. */
 	drifts: SimGoldenDrift[];
-	/** Non-null when the run's swarm config is incomparable to the corpus. */
+	/** Seeds that failed or did not reproduce in the run and are not in the corpus. */
+	newFailures: Array<{ seed: string; violations: number; fatals: number; uncaught: number; violationCategories: string[]; reproduced: boolean | null }>;
+	/** Non-null when the run's swarm config is incomparable to the corpus, or the corpus is empty. */
 	configMismatch: string | null;
 	counts: { changed: number; missing: number; added: number; matched: number };
 }
