@@ -33,7 +33,7 @@ const VALID_TEMPLATES = ['minimal', 'example', 'demo'];
 // lower bound, so keep the tested adapter and native archive explicit.
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const extensions = pkg.devDependencies?.['svelte-adapter-uws-extensions'];
-export const SCAFFOLD_ADAPTER_SPEC = 'svelte-adapter-uws@0.6.0';
+export const SCAFFOLD_ADAPTER_SPEC = 'svelte-adapter-uws@0.6.1';
 export const SCAFFOLD_REALTIME_SPEC = 'svelte-realtime@' + pkg.version;
 export const SCAFFOLD_EXTENSIONS_SPEC = extensions && 'svelte-adapter-uws-extensions@' + extensions.replace(/^\^/, '');
 export const SCAFFOLD_UWS_SPEC =

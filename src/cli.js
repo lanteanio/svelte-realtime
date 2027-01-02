@@ -39,7 +39,7 @@ const IS_WIN = process.platform === 'win32';
 
 const DEMO_REPO = 'https://github.com/lanteanio/svelte-realtime-demo.git';
 const DEMO_COMMIT = '0c9d308390a2fbd2e3d5fd8b62f78b2a238bf621';
-const DEMO_EXTENSIONS_SPEC = 'svelte-adapter-uws-extensions@0.6.0';
+const DEMO_EXTENSIONS_SPEC = 'svelte-adapter-uws-extensions@0.6.1';
 const DEFAULT_PROJECT_NAME = 'my-app';
 
 // The scaffolded upgrade() hook is intentionally permissive so the first

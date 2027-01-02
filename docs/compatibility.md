@@ -21,13 +21,13 @@ Even after a successful install, compare `npm ls --all` with the table. The star
 **Without extensions**
 
 ```bash
-npm install --save-exact svelte-adapter-uws@0.6.0 svelte-realtime@0.6.0
+npm install --save-exact svelte-adapter-uws@0.6.1 svelte-realtime@0.6.1
 ```
 
 **With extensions**
 
 ```bash
-npm install --save-exact svelte-adapter-uws@0.6.0 svelte-adapter-uws-extensions@0.6.0 svelte-realtime@0.6.0
+npm install --save-exact svelte-adapter-uws@0.6.1 svelte-adapter-uws-extensions@0.6.1 svelte-realtime@0.6.1
 ```
 
 The adapter brings its native addon. If you installed uWebSockets.js directly for 0.5, run `npm uninstall uWebSockets.js` after the upgrade. Install `ws` for development, then check the dependency tree.

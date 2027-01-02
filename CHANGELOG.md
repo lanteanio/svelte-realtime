@@ -11,9 +11,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ## [Unreleased]
 
-### Changed
+## [0.6.1] - 2027-01-02
 
-- A call costs the server about 10 percent less than in 0.6.0, each of several calls in one frame about 20 percent less, and a call with an idempotency key about 40 percent less. A call no longer leaves objects behind that only a full garbage collection can free, which happened to the first tens of thousands of calls after a start.
 ### Added
 
 - `beforeReplay`, `onReplayError`, `onConflict` and the entries of a `replay` function get `sentAt` if the call was sent before and its answer never came. Without `live.idempotent` nothing else tells you that such an edit may have run. See [Recover interrupted replays](docs/offline-queue.md#recover-interrupted-replays).
@@ -22,6 +21,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- A call costs the server about 10 percent less than in 0.6.0, each of several calls in one frame about 20 percent less, and a call with an idempotency key about 40 percent less. A call no longer leaves objects behind that only a full garbage collection can free, which happened to the first tens of thousands of calls after a start.
 - `live.idempotent` with a `store` and without `ttlSeconds` remembers calls from a browser's offline queue for as long as the queue can repeat them, up to seven days. Calls made online keep the 48 hours. To keep 48 hours for all calls, set `ttlSeconds: 172800`.
 - Before an upload the offline queue asks the server for a mark, with a call to `__offline/mark` that runs no code of the app. This takes one more round trip. Each edit is then stored as sent right before it leaves, and the upload waits for that write. A test with a mocked connection has to answer it, or the upload starts five seconds later.
 - `createIndexedDbStore()` puts writes that come together into one transaction. If that fails, each of them is tried again on its own.
@@ -43,17 +43,6 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - A stored offline edit whose answer was lost no longer runs a second time when it comes back after the server has forgotten its key, for example after three days or after a restart with the in-process store. `live.idempotent` refuses it with `IDEMPOTENCY_KEY_EXPIRED`, and `onReplayError` gets the edit: look up whether it went through, and make the call again if not. An edit that was never sent still runs, also if the page died during the upload. Both ends need this version.
 - The offline queue no longer sends a stored edit whose copy it cannot mark as sent, for example on a full disk. It deletes the copy and sends the edit from memory, or reports `OFFLINE_STORE_FAILED` and tries again later.
 - Calls with the same idempotency key in one turn share a request, but each now waits for its own `timeout`, also in the offline queue. The later ones used to get that of the first.
-### Added
-
-- `runLiveSim` returns `checks`, the number of values it compared, and `unansweredStreams`, the subscriptions it could not compare. A live swarm names the seeds that compared nothing in `summary.uncheckedSeeds`. `checkSimGoldens` lists failing seeds that the baseline does not know in `newFailures`.
-
-### Changed
-
-- `checkSimGoldens` is not `ok` if a seed that is missing from the baseline fails, if the replay of a seed gave another outcome, or if the baseline is empty. A swarm that ran no seed is not `ok` either.
-- `runLiveSim` reports `live.stream-unobserved` for a topic with an expected state that nobody subscribed to. It compares the expected state with everything a subscriber shows, so name the rows of the loader too. `api.expect` throws after the run has ended.
-
-### Fixed
-
 - `runLiveSim` no longer reports a difference if only the order of fields differs, or if a subscriber got its rows from the loader. Two different maps, sets, errors or promises no longer count as equal, and neither do `NaN` and `null`.
 - `api.expect` and `api.authoritative` of `runLiveSim` compare what kind of value each one is before its content, so an array or object never equals a map, a set, an error or binary data. A date still equals its ISO string, which is what the browser receives.
 - A page that follows a stream takes 1.9 kB less memory on the server, and 0.4 kB less for each room it joins.
