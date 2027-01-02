@@ -33,7 +33,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   rows from 30.1 to 23.8 KB, and one that only calls functions from 12.1 to 10.8 KB.
   `optimistic()`, `rune()`, the updates of `.current` and `with()` of a function come
   with the pages that name them, see [what a page loads](docs/vite.md#what-a-page-loads).
-  Up to 3.7 KB of it need the adapter that comes after 0.6.0.
+  Up to 3.7 KB of it need svelte-adapter-uws 0.6.1.
 - The console warning about a proxy that drops the cookies of the WebSocket upgrade is shorter.
 - A page that shows rows no longer loads the code of a `live.smooth` view (7 KB) or a `live.multiplayer` room (9 KB) that the same live file declares.
 
