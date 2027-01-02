@@ -5260,12 +5260,13 @@ function _smoothApply(apply, stampEntity) {
 		if (ctx && typeof ctx.emitEvent === 'function' && wrappedCtx !== ctx) {
 			wrappedCtx = ctx;
 			const rawEmit = ctx.emitEvent;
-			ctx.emitEvent = (type, data, opts) => {
+			const emitEvent = (type, data, opts) => {
 				const stamped = opts !== null && typeof opts === 'object'
 					? { ...opts, [_SMOOTH_EVENT_ENTITY]: ctx.key }
 					: { [_SMOOTH_EVENT_ENTITY]: ctx.key };
 				return rawEmit(type, data, stamped);
 			};
+			ctx.emitEvent = emitEvent;
 		}
 		return _plainValue(apply(state, command, ctx), 'live.smooth: apply');
 	};

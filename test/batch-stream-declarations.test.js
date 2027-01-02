@@ -5,7 +5,9 @@ import {
 	realtime,
 	handleRpc,
 	close,
+	guard,
 	__register,
+	__registerGuard,
 	_resetReplayRouting,
 	_resetInvalidationWatch,
 	_resetStaleWatch,
@@ -1112,6 +1114,75 @@ describe('reply order on the first and later calls of a socket', () => {
 			'publish:queued', 'send:{"count":1}',
 			'publish:queued', 'send:{"count":1}'
 		]);
+	});
+
+	// An error hook sends every call of a frame through the general dispatcher.
+	it.each([1, 2, 3, 4, 5, 6])('orders the calls of a frame the same with and without an error hook, work queued %i turns deep', async (depth) => {
+		const base = 'batch/frame-' + ++seq + '/';
+		const open = 'batch/open-' + seq + '/';
+		const names = [];
+		for (const [name, handler] of Object.entries(shapes)) {
+			for (const at of [base, open]) { __register(at + name, live((ctx) => handler(ctx, depth))); names.push(at + name); }
+		}
+		__registerGuard(base.slice(0, -1), guard(async (ctx) => {
+			await null;
+			ctx.publish('t', 'guard', 1);
+			if (ctx.user.denied) throw new LiveError('FORBIDDEN', 'no');
+		}));
+		for (const denied of [false, true]) {
+			const { platform, wire } = batchingPlatform();
+			const send = platform.send;
+			platform.send = (target, topic, id, data) => {
+				wire.push(JSON.stringify((data.batch ?? [data]).map(({ id, ok, data, code }) => [id, ok, data, code])));
+				return send(target, topic, id, data);
+			};
+			const ws = mockWs({ id: 'u' + seq, denied });
+			const run = async (options) => {
+				wire.length = 0;
+				handleRpc(ws, toArrayBuffer({ batch: names.map((rpc, i) => ({ rpc, id: 'c' + i, args: [] })) }), platform, options);
+				handleRpc(ws, toArrayBuffer({ rpc: base + 'value', id: 'after', args: [] }), platform, options);
+				await new Promise(r => setTimeout(r, 5));
+				return wire.slice();
+			};
+			await run();
+			const general = await run({ onError() {} });
+			expect(general.filter((entry) => entry.startsWith('[')).join()).toContain('after');
+			expect(await run()).toEqual(general);
+		}
+	});
+
+	it('looks at the platform of a connection once for the calls of a frame', async () => {
+		const path = 'batch/look-' + ++seq + '/call';
+		__register(path, live(() => 1));
+		const platform = mockPlatform();
+		const conn = Object.create(platform);
+		conn.requestId = 'conn';
+		const frame = () => handleRpc(mockWs({ id: 'u' }), toArrayBuffer({ batch: Array.from({ length: 10 }, (_, i) => ({ rpc: path, id: 'c' + i, args: [] })) }), conn);
+		const look = vi.spyOn(Reflect, 'ownKeys');
+		try {
+			frame();
+			// The first call of a socket opens its admission record on the general path.
+			expect(look.mock.calls.filter(([object]) => object === conn)).toHaveLength(2);
+		} finally {
+			look.mockRestore();
+		}
+		await vi.waitFor(() => expect(platform.sent).toHaveLength(1));
+	});
+
+	it('publishes for the tenant of each call of a frame', async () => {
+		const path = 'batch/tenants-' + ++seq + '/call';
+		__register(path, live((ctx) => { ctx.publish('t', 'e', 1); ctx.shared.publish('s', 'e', 1); return ctx.tenantId; }));
+		const { platform } = batchingPlatform();
+		const ws = mockWs({ id: 'u' });
+		const tenants = ['warm', 'blue', 'blue', 'red', null, 'blue'];
+		_setTenantResolver(() => tenants.shift());
+		handleRpc(ws, toArrayBuffer({ rpc: path, id: 'warm', args: [] }), platform);
+		await vi.waitFor(() => expect(platform.sent).toHaveLength(1));
+		platform.published.length = 0;
+		handleRpc(ws, toArrayBuffer({ batch: [1, 2, 3, 4, 5].map((i) => ({ rpc: path, id: 'c' + i, args: [] })) }), platform);
+		await vi.waitFor(() => expect(platform.sent).toHaveLength(2));
+		expect(platform.published.map(({ topic }) => topic).filter((topic) => !topic.startsWith('@s/')))
+			.toEqual(['@t/blue/t', '@t/blue/t', '@t/red/t', 't', '@t/blue/t']);
 	});
 
 	it('orders replies, publishes and error hooks of a burst the same on the first and later calls', async () => {

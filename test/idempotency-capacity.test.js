@@ -426,6 +426,45 @@ describe('idempotency capacity preserves accepted effects', () => {
 		await expect(run({ user: { id: 'small' }, tenantId: 'small9' }, '99')).resolves.toBe(1);
 	});
 
+	it('gives up the oldest result first, however many it gave up before', async () => {
+		const runs = [];
+		const call = enveloped(live.idempotent({ ttlSeconds: 3600 }, live(async (_ctx, key) => { runs.push(key); return key; })));
+		const ctx = { user: { id: 'ada' }, tenantId: null };
+		for (let i = 0; i < 3500; i++) await call(ctx, 'k' + i);
+		runs.length = 0;
+		for (let i = 2500; i < 3500; i++) expect(await call(ctx, 'k' + i)).toBe('k' + i);
+		expect(runs).toEqual([]);
+		// The newest that was given up runs again, and takes the place of the oldest.
+		await call(ctx, 'k2499');
+		await call(ctx, 'k2501');
+		expect(runs).toEqual(['k2499']);
+		await call(ctx, 'k2500');
+		expect(runs).toEqual(['k2499', 'k2500']);
+	});
+
+	it('keeps the order of the results around one that expired', async () => {
+		const runs = [];
+		const handler = live(async (_ctx, key) => { runs.push(key); return key; });
+		const long = enveloped(live.idempotent({ ttlSeconds: 3600 }, handler));
+		const short = enveloped(live.idempotent({ ttlSeconds: 1 }, handler));
+		const ctx = { user: { id: 'ada' }, tenantId: null };
+		await long(ctx, 'first');
+		await short(ctx, 'short');
+		for (let i = 0; i < 998; i++) await long(ctx, 'k' + i);
+		clock += 1001;
+		await short(ctx, 'short');
+		// Two new keys take the places of the two oldest.
+		await long(ctx, 'new 1');
+		await long(ctx, 'new 2');
+		runs.length = 0;
+		await short(ctx, 'short');
+		for (let i = 1; i < 998; i++) await long(ctx, 'k' + i);
+		expect(runs).toEqual([]);
+		await long(ctx, 'first');
+		await long(ctx, 'k0');
+		expect(runs).toEqual(['first', 'k0']);
+	});
+
 	it('gives calls without a tenant the whole store', async () => {
 		const { run } = counted();
 		await fill(run, GLOBAL);
@@ -455,6 +494,18 @@ describe('idempotency capacity preserves accepted effects', () => {
 		await expect(run({ user: { id: 'newcomer' } }, 'first')).rejects.toMatchObject(capacityError);
 		for (let i = 0; i < 99; i++) await expect(run(small, String(i))).resolves.toBe(1);
 		await expect(run({ user: { id: 'member' }, tenantId: 'fresh' }, 'new')).resolves.toBe(1);
+	});
+
+	it('opens the reserve to calls without a tenant when the last tenant has given up its slots', async () => {
+		const { run } = counted();
+		const brief = enveloped(live.idempotent({ ttlSeconds: 1 }, live(async () => 'kept')));
+		const tenant = { user: { id: 'member' }, tenantId: 'small' };
+		await brief(tenant, 'first');
+		await fill(run, GLOBAL - TENANT - 1);
+		await expect(run({ user: { id: 'newcomer' } }, 'first')).rejects.toMatchObject(capacityError);
+		clock += 1001;
+		await fill(run, GLOBAL - TENANT + 50);
+		await expect(run({ user: { id: 'newcomer' } }, 'first')).resolves.toBe(1);
 	});
 
 	for (const ttl of [0, 60]) {

@@ -300,13 +300,17 @@ export function _bindAlarmCtx(ctx, binding) {
 		if (path !== undefined) meta.path = path;
 		meta.tenantId = tenantId ?? null;
 	}
-	ctx.setAlarm = (at) => {
+	const setAlarm = (at) => {
 		const traceContext = _captureAlarmTraceContext(ctx);
 		const nextMeta = traceContext ? { ...(meta || {}), traceContext } : meta;
 		return _setAlarm(wireTopic, at, onAlarm, nextMeta, misfireMs);
 	};
-	ctx.getAlarm = () => _getAlarm(wireTopic);
-	ctx.deleteAlarm = () => _deleteAlarm(wireTopic);
+	const getAlarm = () => _getAlarm(wireTopic);
+	const deleteAlarm = () => _deleteAlarm(wireTopic);
+	// In two steps, as in bindSender().
+	ctx.setAlarm = setAlarm;
+	ctx.getAlarm = getAlarm;
+	ctx.deleteAlarm = deleteAlarm;
 }
 
 function _reserveTopic(wireTopic) {
@@ -645,7 +649,8 @@ async function _invokeAlarm(wireTopic, onAlarm, meta, fire = null) {
 		// data)` - the same room-action ergonomic. Route through `_publishWire` (the
 		// raw, non-prefixing publish for a topic that is ALREADY a wire topic) so a
 		// pathological tenant resolver cannot double-prefix the already-scoped topic.
-		ctx.publish = (event, data) => ctx._publishWire(wireTopic, event, data, { seq: false });
+		const publish = (event, data) => ctx._publishWire(wireTopic, event, data, { seq: false });
+		ctx.publish = publish;
 		// Re-bind the alarm helpers so onAlarm can re-arm (TTL refresh from inside the
 		// handler) or cancel its own room's alarm - carrying the same resolver meta so
 		// a re-armed alarm stays recoverable across a restart, and the same misfire

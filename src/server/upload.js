@@ -7,7 +7,7 @@ import { CALL_HANDLER, CALL_PATH, _assertRegistrationRevision } from './registra
 import { _IS_DEV } from './env.js';
 import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './validate.js';
 import { registry, modulePathFor, state } from './state.js';
-import { _contextFailure, _getCtxHelpers, _buildCtx } from './ctx.js';
+import { _contextFailure, _callCtx } from './ctx.js';
 import { _recordRpcMetrics, _recordRejectedRpc, _registeredPathLabel } from './metrics.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
@@ -1113,7 +1113,7 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 
 		const requestId = _streamIdHex(streamId);
 		try {
-			ctx = _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), null, null, requestId);
+			ctx = _callCtx(ws.getUserData(), ws, platform, null, null, requestId);
 			ctx[CALL_PATH] = path;
 			ctx[CALL_HANDLER] = fn;
 		} catch (err) {

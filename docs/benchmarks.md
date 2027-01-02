@@ -24,6 +24,16 @@ The merge examples use `Map<key, index>` lookups and array copies. CRUD and pres
 
 Before timing starts, the benchmark checks each rejection fixture against the real dispatcher. An invalid RPC outcome fails the run and never counts toward successful throughput.
 
+## What a call costs, against another version
+
+Calls arrive at the message hook on 64 connections, each with a platform object of its own as the adapter makes it: alone, ten in one frame, with an idempotency key, behind a guard, with a validated argument, in a lock, with a rate limit, and with a publish. Name one or two other checkouts or installed copies of the package to compare them with this one.
+
+```bash
+node bench/calls.mjs ../svelte-realtime-0.6.0
+```
+
+On Linux with `perf` it counts the instructions of the main thread, which differ by less than one percent between runs, also on a busy machine. Elsewhere it reports CPU time. Without a folder it runs this checkout twice, to show the noise. It ends with an error if this checkout needs more than 5 percent above the first folder.
+
 ## Updates to a 1,000-row list
 
 Run the production client against a local WebSocket server. For an A/B comparison, put the other checkout's `src/` under a directory that resolves the same installed adapter and pass that directory to `--baseline`.

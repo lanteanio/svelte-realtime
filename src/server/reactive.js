@@ -12,7 +12,7 @@ import { _loadForEvents } from './lazy.js';
 import { _getBus, _registerBusRelaySync, COALESCED_RELAY_AVAILABLE } from './bus.js';
 import { releaseWatcherSource, refreshWatcherSources } from './watcher-sources.js';
 import { _isReloading, _noteReloadEvent, _receiveList } from './reload-events.js';
-import { _getCtxHelpers, _buildCtx } from './ctx.js';
+import { _callCtx } from './ctx.js';
 import { _carriesLock, _outsideLocks } from './lock-signal.js';
 import { _canDeferOptions, _publishRefusal, _reportDeferredPublish, _takeQueued } from './publish-guard.js';
 import { CALL_PATH } from './registration.js';
@@ -1936,7 +1936,7 @@ function _currentDerivedContext(entry, platform, select = true, cursor = null) {
 						subscriber.scopeTenancy !== _isTenancyEnabled() ||
 						ctx.requestId !== platform?.requestId ||
 						ctx.connectionId !== (ws ? platform?.connectionId ?? platform?.requestId : undefined)) {
-						ctx = subscriber.scopeCtx = _buildCtx(user || null, ws, platform, _getCtxHelpers(platform), null);
+						ctx = subscriber.scopeCtx = _callCtx(user || null, ws, platform, null);
 						subscriber.scopePlatform = platform;
 						subscriber.scopeTenancy = _isTenancyEnabled();
 					}
@@ -1954,7 +1954,7 @@ function _currentDerivedContext(entry, platform, select = true, cursor = null) {
 			if (select) {
 				// A derived output can serve several sockets. Preserve the historic
 				// detached compute context while selecting current user data.
-				const selected = _buildCtx(user || null, null, platform, _getCtxHelpers(platform), null);
+				const selected = _callCtx(user || null, null, platform, null);
 				selected[CALL_PATH] = entry.fn.__routePath;
 				return selected;
 			}

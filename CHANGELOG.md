@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Published artifact identities are recorded in the [release manifest](docs/release-manifest.md).
 
+## [Unreleased]
+
+### Changed
+
+- A call costs the server about 10 percent less than in 0.6.0, each of several calls in one frame about 20 percent less, and a call with an idempotency key about 40 percent less. A call no longer leaves objects behind that only a full garbage collection can free, which happened to the first tens of thousands of calls after a start.
+
 ## [0.6.0] - 2026-12-31
 
 <!-- consumer-release-summary:start -->

@@ -498,7 +498,8 @@ function _waitDecision(record) {
 		if (!watch) {
 			watch = { records: new Set(), abort: null };
 			const watched = watch;
-			watch.abort = () => { for (const pending of watched.records) _deny(pending); };
+			const abort = () => { for (const pending of watched.records) _deny(pending); };
+			watch.abort = abort;
 			_parentWatches.set(record.parent, watch);
 			record.parent.addEventListener('abort', watch.abort, { once: true });
 		}

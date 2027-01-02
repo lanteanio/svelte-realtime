@@ -570,9 +570,14 @@ const _projectingTopic = (scope) => _withEntry((/** @type {string} */ name) => {
 		return _handOver([{ topic: name, event, data: wire }], () => pass(wire));
 	};
 	for (const event of ['created', 'updated', 'deleted', 'set', 'increment', 'decrement']) {
-		if (typeof target[event] === 'function') scoped[event] = (/** @type {any} */ data, /** @type {any} */ options) => send(event, data, wire => target[event](wire, options));
+		if (typeof target[event] !== 'function') continue;
+		const publish = (/** @type {any} */ data, /** @type {any} */ options) => send(event, data, wire => target[event](wire, options));
+		scoped[event] = publish;
 	}
-	if (typeof target.publish === 'function') scoped.publish = (/** @type {string} */ event, /** @type {any} */ data, /** @type {any} */ options) => send(event, data, wire => target.publish(event, wire, options));
+	if (typeof target.publish === 'function') {
+		const publish = (/** @type {string} */ event, /** @type {any} */ data, /** @type {any} */ options) => send(event, data, wire => target.publish(event, wire, options));
+		scoped.publish = publish;
+	}
 	return scoped;
 }, scope);
 

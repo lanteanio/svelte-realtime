@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	close,
 	configureRpc,
+	handleRpc,
 	live,
+	__register,
+	_prepareHmr,
 	_resetRateLimits
 } from '../src/server.js';
 import { _buildCtx, _getCtxHelpers } from '../src/server/ctx.js';
@@ -22,6 +25,7 @@ import { exceedsEnvelopeDepth } from '../src/server/validate.js';
 import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
+import { toArrayBuffer } from './helpers/encode.js';
 
 function makeAdapterClone(base, requestId, traceCtx = null) {
 	function PlatformClone(reqId) {
@@ -105,6 +109,50 @@ describe('server and client hot-path optimizations', () => {
 		expect(setterCalled).toBe(false);
 		expect(ctxSetter.platform.requestId).toBe('op-5');
 		expect(setterBase.requestId).toBe('base-req');
+	});
+
+	it('looks at the platform of a connection once for each call, and sees what was added to it since the last one', async () => {
+		const base = mockPlatform();
+		const conn = makeAdapterClone(base, 'conn-1', { traceparent: 'x' });
+		const ws = mockWs({ id: 'u1' });
+		const late = Symbol('late');
+		let seen;
+		__register('look/once', live((ctx) => {
+			seen = [ctx.platform.lane, ctx.platform[late], ctx.platform.hidden];
+			ctx.publish('room', 'set', 1);
+			return true;
+		}));
+		let calls = 0;
+		const call = async () => {
+			const id = 'c' + ++calls;
+			expect(handleRpc(ws, toArrayBuffer({ rpc: 'look/once', id, args: [] }), conn)).toBe(true);
+			await vi.waitFor(() => expect(base.sent.find((frame) => frame.event === id)?.data).toMatchObject({ ok: true }));
+		};
+		const look = vi.spyOn(Reflect, 'ownKeys');
+		try {
+			await call();
+			expect(look.mock.calls.filter(([object]) => object === conn)).toHaveLength(1);
+		} finally {
+			look.mockRestore();
+		}
+		expect(seen).toEqual([undefined, undefined, undefined]);
+		conn.lane = 'fast';
+		await call();
+		expect(seen).toEqual(['fast', undefined, undefined]);
+		delete conn.lane;
+		conn[late] = 1;
+		await call();
+		expect(seen).toEqual([undefined, 1, undefined]);
+		delete conn[late];
+		Object.defineProperty(conn, 'hidden', { value: 2, configurable: true });
+		await call();
+		expect(seen).toEqual([undefined, undefined, 2]);
+		delete conn.hidden;
+		const own = vi.fn(() => true);
+		Object.defineProperty(conn, 'publish', { value: own });
+		await call();
+		await vi.waitFor(() => expect(own).toHaveBeenCalledWith('room', 'set', 1, undefined));
+		_prepareHmr();
 	});
 
 	it('skips helper bag allocation on idle socket close', () => {

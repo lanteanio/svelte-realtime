@@ -29,7 +29,7 @@ import { _getBus } from './bus.js';
 import { _ensureWrap, _relayUnwrapped, _armWireSubscribe, _prepareDynamicDerivedSources } from './reactive.js';
 import { followPageTopic, reserveDerivedSources } from './watcher-sources.js';
 import { _endStreamAdmissions } from './stream-admission.js';
-import { _contextFailure, _getCtxHelpers, _buildCtx, _startCall, _endCall } from './ctx.js';
+import { _contextFailure, _getCtxHelpers, _buildCtx, _callCtx, _startCall, _endCall } from './ctx.js';
 import { _rateLimitConfig, _checkRegistryRateLimit } from './rate-limit.js';
 import { _recordRpcMetrics, _recordRpcDelivery, _recordRejectedRpc, _recordRpcOverload, _registeredPathLabel, _rpcClosedSockets } from './metrics.js';
 import { _shouldShed } from './admission.js';
@@ -1217,23 +1217,25 @@ function _rejectInvalidRpc(ws, platform, msg) {
 
 /**
  * Fast path for an ordinary RPC on an already opened socket: no tracing,
- * middleware, module guard, stream subscribe, lazy loading or beforeExecute,
- * and a free admission place. Returns false, having done nothing, for every
- * other call.
+ * middleware, stream subscribe, lazy loading or beforeExecute, and a free
+ * admission place. Returns false, having done nothing, for every other call.
+ * A call of a batch passes what it shares with the others and its place there.
  * @param {any} ws
  * @param {{ rpc: string, id: string, args?: any[], stream?: boolean, cursor?: any, idempotencyKey?: any }} msg
  * @param {import('svelte-adapter-uws').Platform} platform
  * @param {{ beforeExecute?: (ws: any, rpcPath: string, args: any[]) => Promise<void> | void, onError?: (path: string, error: unknown, ctx: any) => void }} [options]
+ * @param {import('./ctx.js').CallGroup} [group]
+ * @param {number} [index]
  * @returns {boolean}
  */
-function _tryExecutePlainRpc(ws, msg, platform, options) {
+function _tryExecutePlainRpc(ws, msg, platform, options, group, index) {
 	if (platform?.trace?.enabled || _hasMiddleware() || options?.beforeExecute || !_isLazyResolved()) return false;
 	const { rpc: path, args } = msg;
 	if (!_validPathRe.test(path) || (args !== undefined && !Array.isArray(args))) return false;
 	const fn = registry.get(path);
 	if (!fn || /** @type {any} */ (fn).__lazy || /** @type {any} */ (fn).__isStream || _notPlain.has(fn)) return false;
 	const modulePath = modulePathFor(path);
-	if (_hasModuleGuard(modulePath)) return false;
+	const guarded = _hasModuleGuard(modulePath) ? modulePath : null;
 	if (_protocolRejection(ws, platform) || _isShuttingDown(platform)) return false;
 
 	const route = /** @type {any} */ (fn)[RPC_ROUTE] || _rpcRoute(path, fn);
@@ -1242,7 +1244,7 @@ function _tryExecutePlainRpc(ws, msg, platform, options) {
 	let user;
 	try { user = ws.getUserData(); } catch { _releaseRpc(route, conn, null); return false; }
 	_enterInFlight();
-	_executePlainRpc(ws, msg, platform, options, fn, user, route, conn);
+	_executePlainRpc(ws, msg, platform, options, fn, user, route, conn, guarded, group, index);
 	return true;
 }
 
@@ -1253,7 +1255,8 @@ function _tryExecutePlainRpc(ws, msg, platform, options) {
  * the permit released one turn after it settles, and the reply leaves two turns
  * later. So work a handler queued, publishes a single worker groups until the
  * next turn, error hooks and the replies to other calls keep one order whichever
- * path a call takes. Never rejects.
+ * path a call takes. A call of a batch hands its result over one turn after the
+ * permit went back. Never rejects.
  * @param {any} ws
  * @param {{ rpc: string, id: string, args?: any[], cursor?: any, idempotencyKey?: any }} msg
  * @param {import('svelte-adapter-uws').Platform} platform
@@ -1262,8 +1265,11 @@ function _tryExecutePlainRpc(ws, msg, platform, options) {
  * @param {any} user
  * @param {any} route
  * @param {import('./rpc-admission.js').RpcConn} conn
+ * @param {string | null} guarded The module whose guard decides about the call
+ * @param {import('./ctx.js').CallGroup | undefined} group
+ * @param {number | undefined} index
  */
-async function _executePlainRpc(ws, msg, platform, options, fn, user, route, conn) {
+async function _executePlainRpc(ws, msg, platform, options, fn, user, route, conn, guarded, group, index) {
 	const { rpc: path, id } = msg;
 	const arrived = rpcTick;
 	const requestId = _operationRequestId(id);
@@ -1274,7 +1280,7 @@ async function _executePlainRpc(ws, msg, platform, options, fn, user, route, con
 	let result = null;
 	try {
 		try {
-			ctx = _buildCtx(user, ws, platform, _getCtxHelpers(platform), msg.cursor !== undefined ? msg.cursor : null, msg.idempotencyKey, requestId);
+			ctx = _callCtx(user, ws, platform, msg.cursor !== undefined ? msg.cursor : null, msg.idempotencyKey, requestId, group);
 			ctx[CALL_PATH] = path;
 			ctx[CALL_HANDLER] = fn;
 		} catch (err) {
@@ -1286,8 +1292,12 @@ async function _executePlainRpc(ws, msg, platform, options, fn, user, route, con
 			_startCall(ctx, conn, route.ticks === 0 ? -1 : arrived + route.ticks);
 			const registrationRevision = state.registrationRevision;
 			let settled = false;
-			await _settled;
+			if (guarded === null) await _settled;
 			try {
+				if (guarded !== null) {
+					const guardFn = await _resolveGuard(guarded);
+					if (guardFn) await _runGuard(guardFn, ctx);
+				}
 				const retryAfter = _checkRegistryRateLimit(fn, path, ctx);
 				if (retryAfter !== null) {
 					result = { id, ok: false, code: 'RATE_LIMITED', error: 'Too many requests', retryAfter };
@@ -1315,10 +1325,16 @@ async function _executePlainRpc(ws, msg, platform, options, fn, user, route, con
 		result = _withFailureRequestId(result, requestId);
 	} catch {
 		result = null;
-		_reportDispatchFailure();
+		if (group === undefined) _reportDispatchFailure();
 	}
 	_releaseRpc(route, conn, ctx ? _endCall(ctx) : null);
 	await _settled;
+	if (group !== undefined) {
+		_exitInFlight();
+		if (result === null) _dispatchFailed();
+		else group.settled(/** @type {number} */ (index), result);
+		return;
+	}
 	await _settled;
 	_exitInFlight();
 	if (result === null) return;
@@ -1544,7 +1560,7 @@ function _trySmoothCommand(binding, platform, path, args, options, accepts, data
 	let ctx;
 	try {
 		if (handler.contextual) {
-			ctx = _buildCtx(user, ws, platform, _getCtxHelpers(platform), null, undefined, _nextCallId());
+			ctx = _callCtx(user, ws, platform, null, undefined, _nextCallId());
 			_startCall(ctx, permit, route.ticks === 0 ? -1 : rpcTick + route.ticks);
 		}
 		_assertRegistrationRevision(revision);
@@ -1719,14 +1735,19 @@ async function _executeBatch(ws, msg, platform, options) {
 			if (track.pending) await track.pending;
 		}
 	} else {
+		/** @param {number} i @param {any} result */
+		const settled = (i, result) => {
+			try { done(i, result); } catch { _dispatchFailed(); }
+		};
+		// None of these calls runs before all of them have their context.
+		const group = { helpers: null, bound: null, settled };
 		batch.forEach((call, i) => {
 			const invalid = _invalidBatchEntry(call, _batchMetricsStart);
 			if (invalid) return done(i, invalid);
 			const track = (call.stream === true || options?.onError) ? { stream: call.stream === true } : undefined;
 			if (track) (streamTracks ||= [])[i] = track;
-			_executeSingleRpc(ws, call, platform, options, track, undefined, false, msg, result => {
-				try { done(i, result); } catch { _dispatchFailed(); }
-			}, _dispatchFailed);
+			if (!track && _tryExecutePlainRpc(ws, call, platform, options, group, i)) return;
+			_executeSingleRpc(ws, call, platform, options, track, undefined, false, msg, result => settled(i, result), _dispatchFailed);
 		});
 	}
 }
@@ -2029,16 +2050,17 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		if (/** @type {any} */ (fn).__derivedDynamic) {
 			const scopeKey = /** @type {any} */ (fn).__derivedScopeKey;
 			const admittedScope = _derivedScope(ctx, streamArgs, scopeKey, isShared);
-			subscribedRef.validate = () => {
+			const validate = () => {
 				try {
 					if (subscribedRef.isActive && !subscribedRef.isActive()) throw new Error('Subscription revoked');
 					const user = ws.getUserData();
-					const current = _buildCtx(user, ws, platform, _getCtxHelpers(platform), ctx.cursor);
+					const current = _callCtx(user, ws, platform, ctx.cursor);
 					const scope = _derivedScope(current, streamArgs, scopeKey, isShared);
 					if (_resolveTenant(user) === ctx.tenantId && scope[0] === admittedScope[0] && scope[1] === admittedScope[1]) return;
 				} catch {}
 				throw new LiveError('FORBIDDEN', 'Derived scope changed; resubscribe to receive the current view');
 			};
+			subscribedRef.validate = validate;
 		}
 		// First-joiner owner and presence delivery: open the per-(socket, topic)
 		// claim barriers now that authorization and topic resolution succeeded, then
@@ -2710,7 +2732,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		if (resolved.reason !== undefined) return { id, ..._overloaded(path, resolved, _metricsStart, ws) };
 		if (resolved.failure) {
 			if (options?.onError) {
-				try { _report(options, 'onError', path, resolved.error, _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, requestId)); } catch {}
+				try { _report(options, 'onError', path, resolved.error, _callCtx(ws.getUserData(), ws, platform, clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, requestId)); } catch {}
 			}
 			_recordRpcMetrics(path, 'INTERNAL_ERROR', _metricsStart);
 			return { id, ...resolved.failure };
@@ -2757,7 +2779,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 
 	let ctx;
 	try {
-		ctx = _buildCtx(user, ws, platform, _getCtxHelpers(platform), clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, requestId);
+		ctx = _callCtx(user, ws, platform, clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, requestId);
 		ctx[CALL_PATH] = path;
 		ctx[CALL_HANDLER] = fn;
 	} catch (err) {
@@ -3023,7 +3045,7 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 		}
 		if (resolved.failure) {
 			if (options?.onError) {
-				try { _report(options, 'onError', path, resolved.error, _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), null, null, requestId)); } catch {}
+				try { _report(options, 'onError', path, resolved.error, _callCtx(ws.getUserData(), ws, platform, null, null, requestId)); } catch {}
 			}
 			_recordRpcMetrics(path, 'INTERNAL_ERROR', _metricsStart);
 			_respond(ws, platform, id, resolved.failure, requestId, path);
@@ -3057,7 +3079,7 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 
 	let ctx;
 	try {
-		ctx = _buildCtx(user, ws, platform, _getCtxHelpers(platform), null, null, requestId);
+		ctx = _callCtx(user, ws, platform, null, null, requestId);
 		ctx[CALL_PATH] = path;
 		ctx[CALL_HANDLER] = fn;
 	} catch (err) {
