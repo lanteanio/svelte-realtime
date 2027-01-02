@@ -10,9 +10,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 const PACKAGE = 'svelte-adapter-uws-extensions';
 const root = fileURLToPath(new URL('..', import.meta.url));
 // The package exports no ./package.json; walk up from a resolved subpath to its root.
+// A folder inside the package can have a package.json too, without a name.
+const manifest = (dir) => existsSync(join(dir, 'package.json')) && JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
 let extensionsDir = dirname(createRequire(import.meta.url).resolve(PACKAGE + '/breaker'));
-while (!existsSync(join(extensionsDir, 'package.json'))) extensionsDir = dirname(extensionsDir);
-const extensionsExports = JSON.parse(readFileSync(join(extensionsDir, 'package.json'), 'utf8')).exports;
+while (manifest(extensionsDir)?.name !== PACKAGE) extensionsDir = dirname(extensionsDir);
+const extensionsExports = manifest(extensionsDir).exports;
 const TEXT = new Set(['.js', '.mjs', '.cjs', '.ts', '.md', '.svelte']);
 
 // Every import or export statement that names an extensions module, in any of
