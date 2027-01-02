@@ -10,12 +10,6 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vite
 import { _generateSsrStubs } from '../src/vite/codegen-ssr.js';
 import { removeFixture } from './process-fixtures.js';
 
-const opened = vi.hoisted(() => vi.fn());
-vi.mock('../src/client/adapter-link.js', async (original) => {
-	const link = /** @type {any} */ (await original());
-	return { ...link, openConnection: () => { opened(); return link.openConnection(); } };
-});
-
 const nativeImport = createRequire(import.meta.url)('./helpers/native-import.cjs');
 const ASKED = Symbol.for('svelte-adapter-uws.early');
 let root, asked, count = 0;
@@ -82,14 +76,21 @@ it('renders without an adapter that asks', async () => {
 	expect((await render(IMPORT, '<p>{$todos ?? "none"}</p>'))()).toContain('none');
 });
 
-it('configure() goes through the adapter for each page that calls it, not only for the first', async () => {
-	// The adapter reports the page when it is asked for the connection.
+it('configure() reports each page that calls it, and opens nothing for it', async () => {
 	const { configure } = await import('../src/client.js');
+	const { connect } = await import('svelte-adapter-uws/client');
 	expect(typeof window).toBe('undefined');
 	configure({});
+	// A client in Node that was closed stays closed.
+	const connection = connect();
+	connection.close();
+	let status;
+	connection.status.subscribe((value) => { status = value; });
 	for (let i = 0; i < 2; i++) {
-		opened.mockClear();
+		asked.mockClear();
 		configure({});
-		expect(opened).toHaveBeenCalled();
+		expect(asked).toHaveBeenCalledTimes(1);
+		expect(asked.mock.calls[0]).toEqual([]);
 	}
+	expect(status).toBe('failed');
 });
