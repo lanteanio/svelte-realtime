@@ -372,7 +372,7 @@ async function _drainOfflineQueue() {
 		// Before the first send of a call its stored copy gets a mark of the
 		// server, and the server judges a repeat by that: the clock of the device
 		// can be corrected at any time. A server that does not know the question
-		// gives no mark, and then nothing but this page can tell how long ago it was.
+		// gives no mark, and then that clock has to do.
 		const ask = () => _sendRpc(RETRY_MARK_PATH, [], undefined, _MARK_TIMEOUT_MS, {});
 		/** @type {ReturnType<typeof ask> | undefined} */
 		let asked;
@@ -381,6 +381,10 @@ async function _drainOfflineQueue() {
 			if (_offlineQueue.some(entry => entry.sentAt === undefined && !_waiting(entry, now()))) (asked = ask()).catch(() => {});
 			verified = await _reconcileOfflineBeforeDrain(scope);
 			if (scope !== _offlineScope() || lock.isReleased() || closed() || clientState.isOffline || clientState.terminated || !clientState.socketUp) return;
+			if (scope.rereadIn) {
+				contendedRetry = true;
+				return;
+			}
 		}
 		const readyAt = now();
 		// Before the latest backoff ends only set-aside calls that are due and
@@ -959,7 +963,7 @@ async function _drainOfflineQueue() {
 			if (again && !clientState.isOffline && !clientState.terminated) {
 				_scheduleRedrain(Math.max(0, heldUntil - at));
 			} else if (contendedRetry && !clientState.isOffline && !clientState.terminated && clientState.socketUp && _offlineQueue.length > 0) {
-				_scheduleRedrain(250);
+				_scheduleRedrain(scope.rereadIn || 250);
 			}
 		}
 		// The wakes: the next set-aside call to come due, sooner for one that

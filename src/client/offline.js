@@ -219,6 +219,9 @@ function _newScope(store = null, persistKey = 'default', persist = undefined) {
 		repliedTo: new Set(), following: false, leads: false,
 		// Whether calls are set aside because the store takes no mark for them.
 		storeGivenUp: false,
+		// How often in a row stored copies could not be read, and when the upload
+		// that waits for them starts again (ms from now, 0 if it need not wait).
+		rereads: 0, rereadIn: 0,
 		unreadableRows: 0, failedWrites: 0, failedErasure: false, retentionMs: DEFAULT_RETENTION_MS, erased: false
 	};
 }
@@ -1027,10 +1030,12 @@ export async function _dropUnmarkedCopy(entry) {
 
 /**
  * @internal What a repeat tells the server about the first time: its own mark,
- * or for how long this page has known of it. The larger of two clocks, because
- * one can be set back and the other can stand still while the device sleeps. A
- * time from an earlier page would depend on the clock of the device, and under
- * another name the server finds nothing, so then it is told that nobody knows.
+ * or how long ago it was. In the page that sent it that is the larger of two
+ * clocks, because one can be set back and the other can stand still while the
+ * device sleeps. A later page has only the clock of the device. That one can be
+ * wrong, but to refuse every such call would drop the ones that never arrived.
+ * Under another name the server finds nothing, so then it is told that nobody
+ * knows.
  * @param {any} entry
  * @param {string} path the name it is sent under now
  * @returns {{ since?: string, age?: number | null }}
@@ -1039,7 +1044,9 @@ export function _sentBefore(entry, path) {
 	if (entry.sentAt === undefined) return {};
 	if ((entry.sentAs ?? entry.path) === path) {
 		if (entry.since !== undefined) return { since: entry.since };
-		if (entry.sentTick !== undefined) return { age: Math.max(now() - entry.sentAt, monotonicNow() - entry.sentTick) };
+		const age = now() - entry.sentAt;
+		if (entry.sentTick !== undefined) return { age: Math.max(age, monotonicNow() - entry.sentTick) };
+		if (age >= 0) return { age };
 	}
 	return { age: null };
 }
@@ -1461,6 +1468,7 @@ export async function _flushOfflineWrites(scope) {
  * @returns {Promise<boolean>}
  */
 export async function _reconcileOfflineBeforeDrain(scope) {
+	if (scope) scope.rereadIn = 0;
 	if (!scope?.store || !_isDurableStore(scope.store)) return true;
 	await _flushOfflineWrites(scope);
 	if (scope !== _scope || !scope.store) return false;
@@ -1512,9 +1520,15 @@ export async function _reconcileOfflineBeforeDrain(scope) {
 			scope.following = false;
 		}
 	} catch {}
-	if (!missing || scope !== _scope) return false;
+	if (scope !== _scope) return false;
+	if (!missing) {
+		if (scope.rereads) _readLater(scope, candidates.filter(e => e.sentAt === undefined));
+		return false;
+	}
 	const values = await reading;
 	if (scope !== _scope) return false;
+	/** @type {any[]} */
+	const unread = [];
 	for (const entry of candidates) {
 		if (missing.has(entry) || (entry.sentAt !== undefined && scope.batch.failedSeq === Infinity)) continue;
 		const value = values.get(entry.rowKey);
@@ -1522,8 +1536,8 @@ export async function _reconcileOfflineBeforeDrain(scope) {
 			if (Number.isFinite(value.retryAt) && value.retryAt > (entry.retryAt ?? 0)) entry.retryAt = value.retryAt;
 			if (entry.sentAt === undefined) Object.assign(entry, _sendMarkOf(value));
 		} else if (entry.sentAt === undefined && !scope.batch.clean) {
-			// It cannot be read, and an upload was cut off: it may have been sent.
-			entry.sentAt = entry.queuedAt;
+			// It cannot be read, and an upload was cut off: another tab may have sent it.
+			unread.push(entry);
 		}
 	}
 	if (missing.size) {
@@ -1548,7 +1562,20 @@ export async function _reconcileOfflineBeforeDrain(scope) {
 		}
 		_bumpPending();
 	}
+	_readLater(scope, unread);
 	return true;
+}
+
+/**
+ * The stored copy of these calls could not be read, and it may say that another
+ * tab sent them. The whole upload waits for it, or the calls behind them would
+ * overtake them. After eight seconds they count as sent.
+ * @param {any} scope @param {any[]} unread
+ */
+function _readLater(scope, unread) {
+	if (!unread.length) scope.rereads = 0;
+	else if (scope.rereads < 4) scope.rereadIn = 250 * 2 ** ++scope.rereads;
+	else for (const entry of unread) entry.sentAt = entry.queuedAt;
 }
 
 /**

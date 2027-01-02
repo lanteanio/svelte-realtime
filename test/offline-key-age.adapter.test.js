@@ -465,19 +465,46 @@ describe('a stored call after the page was closed', () => {
 		expect(reports).toEqual([]);
 	});
 
-	it('is refused when the page only noted the time by the clock of the device', async () => {
+	it.each([
+		['is refused without a mark of the server when a store in memory began after it', 0, expect.any(Number)],
+		['is refused without a mark of the server when the clock of the device was set back', -HOUR, null]
+	])('%s', async (_what, device, age) => {
 		const storage = pageStorage();
 		__register('age/unmarked', live.idempotent({}, async () => { runs++; return 'added'; }));
 		await closeAndReopen(storage);
 		await storeAndLose(storage, 'age/unmarked');
 		for (const row of storage.rows.values()) if (row.path === 'age/unmarked') delete row.since;
+		pass(2000);
 		_resetIdempotencyStore();
+		pass(3000);
+		ahead.device += device;
 		await closeAndReopen(storage);
 		client.resumeOnline();
 		await until(() => reports.length === 1, 'the report');
 		expect(reports[0].error.code).toBe('IDEMPOTENCY_KEY_EXPIRED');
-		expect(sendsOf('age/unmarked').at(-1).retry.age).toBeNull();
+		expect(sendsOf('age/unmarked').at(-1).retry.age).toEqual(age);
 		expect(runs).toBe(1);
+	});
+
+	it.each([['an hour', HOUR, 1], ['three days', 3 * DAY, 0]])('with a key of the app that never arrived, repeated by the next page after %s', async (_when, time, expected) => {
+		const storage = pageStorage(), path = 'age/keyed-' + expected;
+		__register(path, live.idempotent({ store: sharedStore() }, async () => { runs++; return 'paid'; }));
+		await closeAndReopen(storage);
+		client.resumeOnline();
+		await until(() => lossy.link.sockets.at(-1).readyState === 1, 'the connection');
+		const pay = client.__rpc(path).with({ idempotencyKey: 'order-5' });
+		const lost = loseCalls(path);
+		await expect(pay(1)).rejects.toMatchObject({ code: 'DISCONNECTED' });
+		expect(lost.count).toBe(1);
+		lossy.link.outbound = null;
+		pay(1).catch(() => {});
+		await until(() => [...storage.rows.values()].some((row) => row.path === path), 'the stored call');
+		pass(time);
+		await closeAndReopen(storage);
+		client.resumeOnline();
+		await until(() => runs + reports.length === 1, 'the repeat');
+		expect(runs).toBe(expected);
+		expect(reports.map((r) => r.error.code)).toEqual(expected ? [] : ['IDEMPOTENCY_KEY_EXPIRED']);
 	});
 
 	it('is stored as sent before it leaves', async () => {
