@@ -136,17 +136,29 @@ function _inherited(platform) {
 	}
 }
 
+/** @type {Map<number, Capabilities>} */
+const tables = new Map();
+
 /** Resolve a stable platform once. Wrappers can omit worker methods but
  * cannot re-enable a capability excluded from the worker declaration.
+ * Each connection has a platform of its own, and nearly all of them can do the
+ * same, so platforms with the same capabilities share one table of 1.7 kB.
  * @param {object} platform @param {Capabilities} [declared]
  */
 function _resolveView(platform, declared) {
-	/** @type {Record<string, boolean>} */
-	const effective = Object.create(null);
+	// One bit for each member. A number keeps 53 of them apart.
+	let content = 0, bit = 1;
 	for (const name of REALTIME_REQUIRED_MEMBERS) {
-		effective[name] = (!declared || declared[name]) && _matchesKind(platform, name);
+		if ((!declared || declared[name]) && _matchesKind(platform, name)) content += bit;
+		bit *= 2;
 	}
-	const caps = Object.freeze(effective);
+	let caps = tables.get(content);
+	if (!caps) {
+		/** @type {Record<string, boolean>} */
+		const effective = Object.create(null);
+		REALTIME_REQUIRED_MEMBERS.forEach((name, index) => { effective[name] = Math.floor(content / 2 ** index) % 2 === 1; });
+		tables.set(content, caps = Object.freeze(effective));
+	}
 	views.set(platform, caps);
 	return caps;
 }
