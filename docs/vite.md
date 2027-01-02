@@ -55,26 +55,26 @@ A production build gives each page the parts of the stream client it uses. Nothi
 - Write the options of a stream as an object in the call, with `merge` as a string. For options from a variable, a spread or a function the build cannot tell the kind, and the page loads all of them. It also does when the live file takes `live` or `pipe` from anywhere but `svelte-realtime/server`, changes `live` or hands it to a function. The build does not see a change of `live` made in another file.
 - If the server uses a merge kind that a page was built without, the stream stops: its `status` becomes `'error'`, and its `error` and the console say why. A new page shows no rows, an open one keeps those it has, so show the [`error`](error-handling.md) next to rows too, not only in their place. To ask for a reload after such a deploy, raise [`protocolVersion`](schema-evolution.md#rename-retype-or-remove-a-field). If the server numbers the events of a stream and the page was built without that, for example a page that is still open after `replay` was added, the stream goes on as it did before, without an `error`. It loads everything after a reconnect, but does not notice an event that is lost in between. The console says so once.
 - Write a method by its name. A name put together at runtime (`stream['mu' + 'tate']`) works in development, but in a build the call throws an error that says so. So does a method that is named only in another bundle, for a stream one bundle of a page hands to the other. A `.current` that no code names still has the right value, but the page does not update with it, and the console says so once.
-- A page that only calls functions opens the connection without the topics of the adapter's client. The first page with a stream adds them to the same connection, without the code for topics that a page subscribes itself. This needs an adapter with [`withManagedTopics()`](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/client.md#rpc-only-clients). With adapter `0.6.0` a page of calls loads 0.5 KB more, and one with a stream 3.7 KB more.
+- A page that only calls functions opens the connection without the topics of the adapter's client. The first page with a stream adds them to the same connection, without the code for topics that a page subscribes itself. This needs an adapter with [`withManagedTopics()`](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/client.md#rpc-only-clients). With adapter `0.6.0` a page with a stream loads 3.2 KB more.
 - Development, Vitest, a library build (`build.lib`) and a direct import from `svelte-realtime/client` have all parts.
 
 What Realtime and the adapter add to a page of a SvelteKit 3 app, minified and compressed with Brotli. The adapter is the one released with this version. In an app with one kind of page:
 
 | Page | `0.5.17` | `0.6.0` | Now, at the start | Now, all files |
 |---|---|---|---|---|
-| Calls a function | 5.8 KB | 12.1 KB | 10.8 KB | 10.8 KB |
-| Shows rows | 10.2 KB | 30.1 KB | 23.8 KB | 23.8 KB |
-| Shows rows and changes them with `mutate()` | 10.2 KB | 36.1 KB | 26.5 KB | 26.5 KB |
-| Imports such a list after the start | - | 1.3 KB | 1.2 KB | 26.9 KB |
+| Calls a function | 5.8 KB | 12.1 KB | 11.3 KB | 11.3 KB |
+| Shows rows | 10.2 KB | 30.1 KB | 24.3 KB | 24.3 KB |
+| Shows rows and changes them with `mutate()` | 10.2 KB | 36.1 KB | 27.0 KB | 27.0 KB |
+| Imports such a list after the start | - | 1.3 KB | 1.2 KB | 27.4 KB |
 
 A bundler shares code between pages by whole files, so a page starts with more when other pages of the app use other parts. The seven kinds here are calls, calls next to a stream, rows, rows with page data, rows with `mutate()`, a room and a smooth view. The app for `0.5.17` has the first five:
 
 | Page, in an app with seven kinds of pages | `0.5.17` | `0.6.0` | Now, at the start |
 |---|---|---|---|
-| Calls a function | 12.3 KB | 19.0 KB | 18.5 KB |
-| Shows rows | 12.5 KB | 38.6 KB | 32.7 KB |
-| Shows rows and changes them with `mutate()` | 12.5 KB | 45.5 KB | 36.0 KB |
-| Shows a `live.smooth()` view | - | 50.2 KB | 49.4 KB |
+| Calls a function | 12.3 KB | 19.0 KB | 19.0 KB |
+| Shows rows | 12.5 KB | 38.6 KB | 33.2 KB |
+| Shows rows and changes them with `mutate()` | 12.5 KB | 45.5 KB | 36.5 KB |
+| Shows a `live.smooth()` view | - | 50.2 KB | 49.9 KB |
 
 ### Open the connection while the page loads
 

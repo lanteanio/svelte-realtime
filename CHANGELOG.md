@@ -25,15 +25,16 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `live.idempotent` with a `store` and without `ttlSeconds` remembers calls from a browser's offline queue for as long as the queue can repeat them, up to seven days. Calls made online keep the 48 hours. To keep 48 hours for all calls, set `ttlSeconds: 172800`.
 - Before an upload the offline queue asks the server for a mark, with a call to `__offline/mark` that runs no code of the app. This takes one more round trip. Each edit is then stored as sent right before it leaves, and the upload waits for that write. A test with a mocked connection has to answer it, or the upload starts five seconds later.
 - `createIndexedDbStore()` puts writes that come together into one transaction. If that fails, each of them is tried again on its own.
+- `live.idempotent` refuses a call with a key of the app with `IDEMPOTENCY_KEY_EXPIRED` if the page sends it again after a lost answer and the server cannot know any more whether it ran, for example after a restart with the in-process store. It used to run again.
 - If a stored edit is given up after a reload and there is no `onReplayError`, the console says so once per page.
 - `checkSimGoldens` is not `ok` if a seed that is missing from the baseline fails, if the replay of a seed gave another outcome, or if the baseline is empty. A swarm that ran no seed is not `ok` either.
 - `runLiveSim` reports `live.stream-unobserved` for a topic with an expected state that nobody subscribed to. It compares the expected state with everything a subscriber shows, so name the rows of the loader too. `api.expect` throws after the run has ended.
 - Pages load less of the client. In an app with one kind of page, one that shows rows
-  and changes them with `mutate()` goes from 36.1 to 26.5 KB, one that only shows
-  rows from 30.1 to 23.8 KB, and one that only calls functions from 12.1 to 10.8 KB.
+  and changes them with `mutate()` goes from 36.1 to 27.0 KB, one that only shows
+  rows from 30.1 to 24.3 KB, and one that only calls functions from 12.1 to 11.3 KB.
   `optimistic()`, `rune()`, the updates of `.current` and `with()` of a function come
   with the pages that name them, see [what a page loads](docs/vite.md#what-a-page-loads).
-  Up to 3.7 KB of it need svelte-adapter-uws 0.6.1.
+  Up to 3.2 KB of it need svelte-adapter-uws 0.6.1.
 - The console warning about a proxy that drops the cookies of the WebSocket upgrade is shorter.
 - A page that shows rows no longer loads the code of a `live.smooth` view (7 KB) or a `live.multiplayer` room (9 KB) that the same live file declares.
 

@@ -202,9 +202,9 @@ export const view = live.smooth({ topic: 'view', apply, initial: { x: 0 } });`;
 		// getSendConnection() brings less, so each has a size of its own.
 		const core = readFileSync(fileURLToPath(import.meta.resolve('svelte-adapter-uws/client/core')), 'utf8');
 		it.each([
-			['only calls a function', CALL, { whole: 10_998, inParts: 10_469 }],
-			['shows rows', ROWS, { whole: 25_800, inParts: 22_066 }],
-			['edits rows', EDITS, { whole: 29_648, inParts: 25_912 }]
+			['only calls a function', CALL, { whole: 10_998, inParts: 10_968 }],
+			['shows rows', ROWS, { whole: 25_800, inParts: 22_636 }],
+			['edits rows', EDITS, { whole: 29_648, inParts: 26_428 }]
 		])('that %s, together with the adapter', async (_what, code, sizes) => {
 			const size = sizes[core.includes('getSendConnection') ? 'inParts' : 'whole'];
 			const { brotli } = await page(code, ORDERS, true);
