@@ -19,6 +19,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - `live.idempotent` with a `store` and without `ttlSeconds` remembers calls from a browser's offline queue for as long as the queue can repeat them, up to seven days. Calls made online keep the 48 hours. To keep 48 hours for all calls, set `ttlSeconds: 172800`.
 - Before an upload the offline queue asks the server for a mark, with a call to `__offline/mark` that runs no code of the app. This takes one more round trip. Each edit is then stored as sent right before it leaves, and the upload waits for that write. A test with a mocked connection has to answer it, or the upload starts five seconds later.
+- `createIndexedDbStore()` puts writes that come together into one transaction. If that fails, each of them is tried again on its own.
 - If a stored edit is given up after a reload and there is no `onReplayError`, the console says so once per page.
 
 ### Fixed

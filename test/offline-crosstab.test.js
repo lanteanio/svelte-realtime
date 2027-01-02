@@ -76,6 +76,25 @@ function createSharedIndexedDb(opts = {}) {
 							return req;
 						},
 						openKeyCursor(range) { return this.openCursor(range, true); },
+						getAllKeys(range) { return this.getAll(range, true); },
+						getAll(range, keysOnly = false) {
+							pending++;
+							const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+							const keys = [...map.keys()].filter((k) => k >= range.lower && k <= range.upper).sort();
+							later(() => {
+								if (aborted) return;
+								if (readFails) {
+									req.error = new Error('transient read abort');
+									req.onerror?.();
+									tx.abort();
+									return;
+								}
+								req.result = keysOnly ? keys : keys.map((k) => structuredClone(map.get(k)));
+								req.onsuccess?.();
+								if (--pending === 0 && !aborted) tx.oncomplete?.();
+							});
+							return req;
+						},
 						openCursor(range, keysOnly = false) {
 							pending++;
 							const req = { result: null, error: null, onsuccess: null, onerror: null };

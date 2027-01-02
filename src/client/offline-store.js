@@ -64,6 +64,8 @@ function _checkpointDue(value, at, occupied) {
 }
 
 const STORAGE_TIMEOUT_MS = 5000;
+// The most writes in one transaction, which has to end within that time.
+const MAX_WRITES = 50;
 /**
  * Spread and independently loaded clients retain memory-store identity
  * and health information without adding fields to serialized records.
@@ -266,14 +268,109 @@ export function createIndexedDbStore() {
 	}
 
 	/**
-	 * One read-write transaction. Resolves once it commits and rejects when
-	 * the database cannot open or the transaction aborts: a request can
-	 * succeed and its transaction still abort after it (a full quota does).
-	 * @param {(store: IDBObjectStore, tx: IDBTransaction) => void} fn
+	 * Writes that wait for a transaction. What the queue writes in one go shares
+	 * one, because an upload waits for it and it costs far more than a write in it.
+	 * @type {Array<{ key: string, fn: (store: IDBObjectStore) => void, operation: string, resolve: (value?: any) => void, reject: (err: any) => void }>}
+	 */
+	let writes = [];
+	/** @type {((write: any) => boolean) | null} Adds a write to the open transaction, if that still takes one. */
+	let join = null;
+	/** The newest write of each key that has not ended. */
+	const newest = new Map();
+
+	/**
+	 * One write. Resolves once its transaction commits and rejects when the
+	 * database cannot open or the transaction aborts: a request can succeed and
+	 * its transaction still abort after it (a full quota does).
+	 * @param {string} key
+	 * @param {(store: IDBObjectStore) => void} fn
 	 * @returns {Promise<void>}
 	 */
-	async function commit(fn, operation) {
-		return withDb((db) => commitDb(db, fn, operation));
+	function commit(key, fn, operation) {
+		return new Promise((resolve, reject) => {
+			const write = { key, fn, operation, resolve, reject };
+			newest.set(key, write);
+			if (!writes.length && join?.(write)) return;
+			if (writes.push(write) === 1) void startWrites(writes);
+		});
+	}
+	/** Open a transaction for `list`. Until it is open, more can come in. */
+	async function startWrites(list) {
+		try {
+			await withDb(async (db) => {
+				const tx = db.transaction(STORE_NAME, 'readwrite');
+				if (writes === list) writes = [];
+				runWrites(tx, list);
+			});
+		} catch (err) {
+			if (writes === list) writes = [];
+			for (const write of list) endWrite(write, err);
+		}
+	}
+	/** @param {any} write @param {any} [err] */
+	function endWrite(write, err) {
+		if (newest.get(write.key) === write) newest.delete(write.key);
+		if (err === undefined) write.resolve(); else write.reject(err);
+	}
+	/** @param {IDBTransaction} tx @param {typeof writes} list */
+	function runWrites(tx, list) {
+		const store = tx.objectStore(STORE_NAME);
+		/** @type {typeof writes} */
+		const taken = [];
+		let ended = false, timedOut = false;
+		const fail = (write, err) => {
+			_warnStorage(err, write.operation);
+			endWrite(write, err || new Error('[svelte-realtime] offline store write aborted'));
+		};
+		const end = () => { ended = true; if (join === add) join = null; clearTimer(timer); };
+		// A slow transaction is aborted, see commitDb.
+		const timer = setTimer(() => {
+			timedOut = true;
+			try { tx.abort(); } catch {}
+		}, STORAGE_TIMEOUT_MS);
+		tx.oncomplete = () => {
+			if (ended) return;
+			end();
+			for (const write of taken) endWrite(write);
+		};
+		tx.onabort = () => {
+			if (ended) return;
+			end();
+			const err = tx.error || (timedOut ? new Error('database write timed out') : null);
+			for (const write of taken) {
+				// One of them can have failed the others, so each gets a try of its own,
+				// unless a later write of its key has overtaken it.
+				if (taken.length > 1 && !timedOut && newest.get(write.key) === write) void startWrites([write]);
+				else fail(write, err);
+			}
+		};
+		const add = (write) => {
+			if (taken.length === MAX_WRITES) return false;
+			try { write.fn(store); } catch (err) {
+				// It takes writes until the code that opened it has run to its end.
+				if (/** @type {any} */ (err)?.name === 'TransactionInactiveError' && join === add) { join = null; return false; }
+				fail(write, err);
+				return true;
+			}
+			taken.push(write);
+			return true;
+		};
+		for (let i = 0; i < list.length; i++) {
+			if (!add(list[i])) { void startWrites(list.slice(i)); break; }
+		}
+		if (!taken.length) return end();
+		join = add;
+		// Saying that no more follows spares the browser from asking, which a busy
+		// page answers late.
+		let seen = 0, quiet = 0;
+		const close = () => {
+			if (ended || join !== add) return;
+			if (seen !== taken.length) { seen = taken.length; quiet = 0; }
+			if (++quiet < 16) return void Promise.resolve().then(close);
+			join = null;
+			try { tx.commit?.(); } catch {}
+		};
+		close();
 	}
 	async function commitDb(db, fn, operation) {
 		await new Promise((resolve, reject) => {
@@ -334,18 +431,18 @@ export function createIndexedDbStore() {
 				const store = tx.objectStore(STORE_NAME);
 				const range = exact ? null : IDBKeyRange.bound(prefix, prefix + '\uffff');
 				const out = [];
-				const req = exact ? store.get(prefix) : keysOnly ? store.openKeyCursor(range) : store.openCursor(range);
+				const req = exact ? store.get(prefix) : keysOnly ? store.getAllKeys(range) : store.openCursor(range);
 				req.onsuccess = () => {
 					if (settled) return;
 					try {
 						const result = req.result;
-						if (exact) {
-							health.unreadable.delete(prefix);
-							settled = true; clearTimer(timer); resolve(result); return;
+						if (exact || keysOnly) {
+							if (exact) health.unreadable.delete(prefix);
+							settled = true; clearTimer(timer); resolve(exact ? result : result.map(String)); return;
 						}
 						const cursor = result;
 						if (cursor) {
-							out.push(keysOnly ? String(cursor.key) : { key: String(cursor.key), value: cursor.value });
+							out.push({ key: String(cursor.key), value: cursor.value });
 							cursor.continue();
 						} else {
 							settled = true;
@@ -360,6 +457,43 @@ export function createIndexedDbStore() {
 				fail(err);
 			}
 		});
+	}
+	/**
+	 * The values of `keys`, which are sorted, with those of the keys between
+	 * them. One that cannot be read fails them all.
+	 * @param {IDBDatabase} db @param {string[]} keys @returns {Promise<Map<string, any>>}
+	 */
+	function readRangeDb(db, keys) {
+		return new Promise((resolve, reject) => {
+			const tx = db.transaction(STORE_NAME, 'readonly');
+			const timer = setTimer(() => { reject(new Error('database read timed out')); try { tx.abort(); } catch {} }, STORAGE_TIMEOUT_MS);
+			const store = tx.objectStore(STORE_NAME);
+			const range = IDBKeyRange.bound(keys[0], keys[keys.length - 1]);
+			const found = store.getAllKeys(range), values = store.getAll(range);
+			tx.oncomplete = () => {
+				clearTimer(timer);
+				try { resolve(new Map(found.result.map((key, i) => [String(key), values.result[i]]))); } catch (err) { reject(err); }
+			};
+			tx.onabort = () => { clearTimer(timer); reject(tx.error); };
+		});
+	}
+	/** @type {{ keys: string[], values: Promise<Map<string, any> | undefined> } | null} */
+	let asking = null;
+	/** One value. Those asked for together are read in one transaction. */
+	async function readOne(key) {
+		if (!asking) {
+			/** @type {any} */
+			const group = asking = { keys: [] };
+			const start = () => { if (asking === group) asking = null; };
+			group.values = withDb(async (db) => { start(); return group.keys.length > 1 ? readRangeDb(db, group.keys.sort()) : undefined; }).catch(start);
+		}
+		const group = asking;
+		group.keys.push(key);
+		const values = await group.values;
+		// On its own if that failed, or if it came too late.
+		if (!values?.has(key)) return read(key, false, true);
+		health.unreadable.delete(key);
+		return values.get(key);
 	}
 	async function deleteExpiredDb(db, key, at, retentionMs) {
 		let removed = false;
@@ -492,19 +626,19 @@ export function createIndexedDbStore() {
 		[_STORE_META]: meta,
 		getAll(prefix) { noteScan(prefix); return read(prefix); },
 		keys(prefix) { noteScan(prefix); return read(prefix, true); },
-		get(key) { return read(key, false, true); },
+		get(key) { return readOne(key); },
 		async deleteExpired(key, options) {
 			return withDb((db) => deleteExpiredDb(db, key, options.now, options.retentionMs));
 		},
 		async put(key, value) {
-			await commit((store) => { store.put(value, key); }, 'write');
+			await commit(key, (store) => { store.put(value, key); }, 'write');
 		},
 		async delete(key) {
 			// Settled once committed or failed; a failure is swallowed.
-			await commit((store) => { store.delete(key); }, 'delete').catch(() => {});
+			await commit(key, (store) => { store.delete(key); }, 'delete').catch(() => {});
 		},
 		async clear(prefix) {
-			await commit((store) => { store.delete(IDBKeyRange.bound(prefix, prefix + '\uffff')); }, 'clear').catch(() => {});
+			await withDb((db) => commitDb(db, (store) => { store.delete(IDBKeyRange.bound(prefix, prefix + '\uffff')); }, 'clear')).catch(() => {});
 		}
 	};
 	return store;

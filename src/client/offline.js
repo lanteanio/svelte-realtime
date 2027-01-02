@@ -213,7 +213,7 @@ function _newScope(store = null, persistKey = 'default', persist = undefined) {
 		rehydratePromise: null, restoring: false, unstamped: [], scanFailed: false,
 		recoveryFailures: 0, recoveryRetryAt: 0,
 		batch: { failedSeq: Infinity, clean: true }, droppedUnnumbered: false,
-		checkpointDirty: false, checkpointUnknown: false, entries: new Set(), peerSettled: false,
+		checkpointDirty: false, checkpointUnknown: false, checkpointWaits: false, entries: new Set(), peerSettled: false,
 		// The tabs whose calls this page replays, whether another tab replays calls
 		// of this one, and whether the shared checkpoint is this page's to write.
 		repliedTo: new Set(), following: false, leads: false,
@@ -1399,17 +1399,22 @@ function _putCheckpoint(scope = _scope) {
 		scope.checkpointDirty = true;
 		return;
 	}
-	const value = {
-		...scope.checkpoint,
-		batchFailedSeq: scope.batch.failedSeq === Infinity ? null : scope.batch.failedSeq,
-		batchClean: scope.batch.clean,
-		// The checkpoint names its persistKey, so it expires like the rows:
-		// the built-in store deletes it at open once it is past this and no
-		// row of its namespace remains.
-		expiresAt: now() + scope.retentionMs
-	};
+	// One that waits for the write before it takes the newest state with it.
+	if (scope.checkpointWaits) return;
+	scope.checkpointWaits = true;
 	const key = _checkpointKey(scope);
-	void _write(store, key, () => store.put(key, value)).catch(() => {});
+	void _write(store, key, () => {
+		scope.checkpointWaits = false;
+		return store.put(key, {
+			...scope.checkpoint,
+			batchFailedSeq: scope.batch.failedSeq === Infinity ? null : scope.batch.failedSeq,
+			batchClean: scope.batch.clean,
+			// The checkpoint names its persistKey, so it expires like the rows:
+			// the built-in store deletes it at open once it is past this and no
+			// row of its namespace remains.
+			expiresAt: now() + scope.retentionMs
+		});
+	}).catch(() => {});
 }
 
 /** @type {Array<() => void>} Other modules' offline state to reset with this one. */

@@ -285,6 +285,26 @@ function fakeIndexedDb({ openFails = false, abortWrites = false, abortDeletes = 
 					return req;
 				},
 				openKeyCursor(range) { return this.openCursor(range, true); },
+				getAllKeys(range) { return this.getAll(range, true); },
+				getAll(range, keysOnly = false) {
+					const keys = [...map.keys()].filter((k) => k >= range.lower && k <= range.upper).sort();
+					/** @type {any} */
+					const req = {};
+					tx.pending++;
+					later(() => {
+						if (readHangs) return;
+						if (readFails || (!keysOnly && keys.some((key) => unreadableKeys.has(key)))) {
+							req.error = new Error('Failed to read large IndexedDB value');
+							req.onerror?.();
+							tx.abort();
+							return;
+						}
+						if (abortReads) { tx.error = new Error('AbortError'); tx.onabort?.(); return; }
+						req.result = keysOnly ? keys : keys.map((key) => structuredClone(map.get(key)));
+						req.onsuccess?.(); completed();
+					});
+					return req;
+				},
 				openCursor(range, keysOnly = false) {
 					const keys = [...map.keys()].filter((k) => k >= range.lower && k <= range.upper).sort();
 					/** @type {any} */
