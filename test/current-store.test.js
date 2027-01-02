@@ -1033,7 +1033,7 @@ it('suppresses redundant initial microtask notification when value and version a
 	try {
 		writeFileSync(resolve(dir, 'run.js'), `
 import assert from 'node:assert/strict';
-const { _withCurrent } = await import('../../src/client/current.js');
+const { _withCurrent } = await import('../../src/client/snapshots.js');
 let val = { n: 1 };
 let ver = 1;
 let notify;
@@ -1200,7 +1200,7 @@ it('handles interleaved stop/remount without deadlocking, keeps tick-0 effects s
 		writeFileSync(resolve(dir, 'tick0-effect.js'), `
 import assert from 'node:assert/strict';
 import { watchEffect, watchDerived, makeDerived } from './helpers.js';
-import { _withCurrent } from '../../src/client/current.js';
+import { _withCurrent } from '../../src/client/snapshots.js';
 let val = 1;
 let emit;
 let subCalls = 0;
@@ -1265,7 +1265,6 @@ console.log('interleave and tick0 effect checks passed');
 		expect(res1.error, res1.stdout + res1.stderr).toBeUndefined();
 		expect(res1.status, res1.stdout + res1.stderr).toBe(0);
 		expect(res1.stdout).toContain('interleave and tick0 effect checks passed');
-		const currentSrc = readFileSync(resolve('src/client/current.js'), 'utf8');
 		const { _writeSvelte5Client, _isCurrentModule, _injectSvelte5ClientInOptimizer } = await import('../src/vite/svelte5-client.js');
 		expect(_isCurrentModule('/pkg/src/client/current.js')).toBe(true);
 		expect(_isCurrentModule('C:\\pkg\\src\\client\\current.js?v=123')).toBe(true);
@@ -1274,13 +1273,16 @@ console.log('interleave and tick0 effect checks passed');
 		const rolldownCfg = { optimizeDeps: { esbuildOptions: { define: { __CUSTOM__: '"ok"' } } } };
 		_injectSvelte5ClientInOptimizer(rolldownCfg, true);
 		expect(rolldownCfg.optimizeDeps.rolldownOptions.transform.define).toEqual({ __CUSTOM__: '"ok"' });
-		const transformed = _writeSvelte5Client(currentSrc);
-
-		writeFileSync(resolve(dir, 'current-transformed.js'), transformed.replace("'../client-runtime.js'", "'../../src/client-runtime.js'"));
+		for (const name of ['current', 'current-default', 'deferred', 'snapshot-state', 'snapshots']) {
+			const source = readFileSync(resolve('src/client', name + '.js'), 'utf8');
+			const written = _writeSvelte5Client(source);
+			expect(written !== null, name).toBe(_isCurrentModule('/pkg/src/client/' + name + '.js'));
+			writeFileSync(resolve(dir, name + '.js'), (written ?? source).replace("'../client-runtime.js'", "'../../src/client-runtime.js'"));
+		}
 		writeFileSync(resolve(dir, 'sync-rt.js'), `
 import assert from 'node:assert/strict';
 import { watchDerived, makeDerived } from './helpers.js';
-import { _withCurrent } from './current-transformed.js';
+import { _withCurrent } from './snapshots.js';
 let val = [1, 2];
 let emit;
 const store = _withCurrent({
@@ -1356,13 +1358,50 @@ console.log('static svelte5 runtime check passed');
 		expect(res2.error, res2.stdout + res2.stderr).toBeUndefined();
 		expect(res2.status, res2.stdout + res2.stderr).toBe(0);
 		expect(res2.stdout).toContain('static svelte5 runtime check passed');
-		const fallbackSrc = currentSrc.replace('const _SVELTE5_CLIENT = null;', 'const _SVELTE5_CLIENT = {};')
-			.replace('import.meta.env?.DEV', 'true');
-		writeFileSync(resolve(dir, 'current-fallback.js'), fallbackSrc.replace("'../client-runtime.js'", "'../../src/client-runtime.js'"));
+		// A build puts null here, and adds current.js where the code names .current.
+		writeFileSync(resolve(dir, 'current-default.js'), 'export const addByDefault = null;');
+		writeFileSync(resolve(dir, 'unnamed.js'), `
+import assert from 'node:assert/strict';
+import { watchEffect } from './helpers.js';
+import { _withCurrent, _notifyCurrent } from './snapshots.js';
+const errors = [];
+console.error = message => errors.push(message);
+let val = 1, emit;
+const store = _withCurrent({ subscribe(run) { emit = run; run(val); return () => { emit = null; }; } }, () => val);
+assert.equal(store.current, 1);
+assert.deepEqual(errors, [], 'a read that nothing follows needs no message');
+const seen = [], again = [];
+const stop = watchEffect(store, v => seen.push(v)), stopAgain = watchEffect(store, v => again.push(v));
+await new Promise(setImmediate);
+val = 2; _notifyCurrent(store);
+await new Promise(setImmediate);
+assert.equal(store.current, 2);
+assert.deepEqual([seen, again, emit], [[1], [1], undefined]);
+assert.equal(errors.length, 1);
+assert.match(errors[0], /no module of this bundle names it. Write .current in the code that reads it/);
+stop(); stopAgain();
+// The next page names it. The store is the one from before.
+(await import('./current.js')).__addCurrent();
+const stopNamed = watchEffect(store, v => seen.push(v));
+await new Promise(setImmediate);
+val = 3; emit(val);
+await new Promise(setImmediate);
+assert.deepEqual(seen, [1, 2, 3]);
+stopNamed();
+console.log('unnamed current check passed');
+`);
+		const unnamed = spawnSync(process.execPath, ['--conditions=browser', resolve(dir, 'unnamed.js')], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+		expect(unnamed.error, unnamed.stdout + unnamed.stderr).toBeUndefined();
+		expect(unnamed.status, unnamed.stdout + unnamed.stderr).toBe(0);
+		expect(unnamed.stdout).toContain('unnamed current check passed');
+		writeFileSync(resolve(dir, 'current-default.js'), readFileSync(resolve('src/client/current-default.js')));
+		const fallbackSrc = readFileSync(resolve('src/client/current.js'), 'utf8').replace('const _SVELTE5_CLIENT = null;', 'const _SVELTE5_CLIENT = {};')
+			.replace('const _SUPPLIED = false;', 'const _SUPPLIED = true;').replace('import.meta.env?.DEV', 'true');
+		writeFileSync(resolve(dir, 'current.js'), fallbackSrc.replace("'../client-runtime.js'", "'../../src/client-runtime.js'"));
 		writeFileSync(resolve(dir, 'fallback-plain.js'), `
 import assert from 'node:assert/strict';
 import { watchEffect } from './helpers.js';
-import { _withCurrent } from './current-fallback.js';
+import { _withCurrent } from './snapshots.js';
 let val = 'a';
 let emit;
 const store = _withCurrent({

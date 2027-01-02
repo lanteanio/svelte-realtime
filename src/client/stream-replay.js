@@ -1,10 +1,12 @@
 // @ts-check
-// Numbered events: a stream with `replay` counts what the server's buffer
-// holds, one with `delta.fromSeq` follows the numbers of the application. The
-// part puts events in their order, asks for missing ones and reads the answers.
+// Numbered events and versions: a stream with `replay` counts what the server's
+// buffer holds, one with `delta.fromSeq` follows the numbers of the application
+// and one with `delta.diff` asks for what changed since a version. The part puts
+// events in their order, asks for missing ones and reads the answers.
 import { clearTimer, randomFloat, setTimer } from '../client-runtime.js';
 import { envelopeWeight, WAITING_WEIGHT_MAX } from './payload-weight.js';
 import { sameData } from './same-data.js';
+import { createArrivals } from './stream-arrivals.js';
 
 /** Frames held back or remembered at most. */
 const _FRAMES_MAX = 1024;
@@ -32,6 +34,7 @@ function _replayContinues(response, { seq, epoch }) {
 /** @param {any} core What a stream shows its parts, see `_numbers` in stream.js. */
 export function __replay(core) {
 	const { at, early, shape } = core;
+	const arrivals = core.arrivals(createArrivals);
 	// Frames of the replay buffer's numbering that arrived ahead of their turn.
 	// Two publishing replicas reach a client in either order, so the number in
 	// between is usually still on its way through the relay.
@@ -236,6 +239,22 @@ export function __replay(core) {
 		appFirst = appWeight = 0;
 	}
 
+	/** @type {any} Last known version for delta sync */
+	let version;
+	// Events of the server so far, how many of them there were at the last request
+	// and how many `version` covers. A version that comes back to an earlier
+	// value cannot tell the difference.
+	let received = 0;
+	let asked = 0;
+	let covered = 0;
+
+	/** The next request asks for everything. */
+	function _forget() {
+		_stopResume();
+		resetApplication();
+		version = undefined;
+	}
+
 	/** @param {any} frame */
 	function _rememberApplication(frame) {
 		const weight = envelopeWeight(frame, WAITING_WEIGHT_MAX);
@@ -331,7 +350,7 @@ export function __replay(core) {
 	 */
 	function _orderBuffer(head, epoch, replay) {
 		// A fold happened in order and within one numbering.
-		const { folded, consecutive, first, last: lastArrived } = core.arrived();
+		const { folded, consecutive, first, last: lastArrived } = arrivals.read();
 		if (folded) {
 			if (!_counted(early.frames[0], epoch)) return head;
 			if (first <= head + 1) {
@@ -379,7 +398,7 @@ export function __replay(core) {
 
 	return {
 		clearHeld,
-		resetApplication,
+		forget: _forget,
 		retry: _retryResume,
 		stop: _stopResume,
 		end: _endResume,
@@ -392,11 +411,20 @@ export function __replay(core) {
 		},
 		/** The session ended. */
 		reset() {
-			_stopResume();
+			_forget();
 			holeWait = _HOLE_WAIT_MS;
 			askedAfter = Infinity;
 			otherEpochs = null;
-			resetApplication();
+		},
+
+		/** An event of the server arrived. */
+		count() { received++; },
+		get versioned() { return version !== undefined; },
+
+		/** @param {any} request @param {boolean} full */
+		ask(request, full) {
+			asked = received;
+			if (!full && version !== undefined) request.version = version;
 		},
 
 		/** Take a live event of a stream with a position. @param {any} envelope @returns {boolean} false when the stream shows it as it is */
@@ -410,18 +438,23 @@ export function __replay(core) {
 
 		/** Only frames after the requested cursor can overlap its replay. @param {any} response @param {any} request */
 		overlaps: (response, request) => fromBuffer(response) && request.seq !== undefined && early.weight >= 0 &&
-			_counted(early.frames[0], response.epoch) && core.arrived().first <= request.seq,
+			_counted(early.frames[0], response.epoch) && arrivals.read().first <= request.seq,
 
 		/**
 		 * Read an answer against the early frames.
 		 * @param {any} response
 		 * @param {any} request
 		 * @param {number} waiting - frames received before the request went out
+		 * @param {boolean} moved - the answer is for another topic than the rows
 		 * @returns {{ head: any, events: any } | null} null when only a full snapshot helps
 		 */
-		read(response, request, waiting) {
+		read(response, request, waiting, moved) {
 			const replayAnswer = fromBuffer(response);
 			earlyEpochs = holdForeign = null;
+			if (moved && (response.replay || response.unchanged || response.delta)) return null;
+			// The rows moved on since their version was read and the version did
+			// not, or it moved back.
+			if (response.unchanged && asked !== covered) return null;
 			// A buffer replay that cannot fill the gap is not applied: the
 			// stream subscribes again without a cursor and takes the full
 			// snapshot. A `delta.fromSeq` answer carries the application's own
@@ -430,7 +463,7 @@ export function __replay(core) {
 			let head = response.seq;
 			const counted = Number.isSafeInteger(response.epoch) && Number.isSafeInteger(head);
 			const prevReplayEpoch = at.epoch;
-			const { folded, first } = core.arrived();
+			const { folded, first } = arrivals.read();
 			let events = response.data;
 			// The loader ran after the request and saw everything before it.
 			if (waiting && response.replay !== true) {
@@ -470,15 +503,41 @@ export function __replay(core) {
 			return { head, events };
 		},
 
-		/** A whole answer starts the application's numbering over. @param {any} response */
-		baseline(response) {
-			if (!(response.applicationSeq === true && response.replay === true)) resetApplication();
-			if (at.application !== undefined) appHigh = at.seq;
+		/**
+		 * A whole answer starts the application's numbering over.
+		 * @param {any} response
+		 * @param {boolean} replaces - it takes the place of any older version too, even without one
+		 */
+		baseline(response, replaces) {
+			if (!response.unchanged && response.delta !== true) {
+				at.application = response.applicationSeq;
+				if (!(response.applicationSeq === true && response.replay === true)) resetApplication();
+				if (at.application !== undefined) appHigh = at.seq;
+			}
+			if (response.version !== undefined || replaces) {
+				version = response.version;
+				covered = asked;
+			}
 		},
 
-		/** @param {any} response @param {any} frame */
-		remember(response, frame) {
-			if (response.applicationSeq === true && frame.seq !== undefined) _rememberApplication(frame);
+		/**
+		 * What to apply from an answer that continues the rows.
+		 * @param {any} response
+		 * @param {any[]} events - as `read` returned them
+		 * @returns {Iterable<any>}
+		 */
+		events(response, events) {
+			if (response.delta !== true) {
+				if (response.applicationSeq === true) for (const frame of events) if (frame.seq !== undefined) _rememberApplication(frame);
+				return events;
+			}
+			// The rows update what the server has. A displayed optimistic create
+			// need not exist there yet, so ask when it is the turn of a row.
+			return (function* () {
+				for (const item of response.data) {
+					yield { event: item._deleted ? 'deleted' : core.index().has(item[shape.key]) ? 'updated' : 'created', data: item };
+				}
+			})();
 		},
 
 		/**

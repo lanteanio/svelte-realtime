@@ -1,14 +1,14 @@
 // @ts-check
-import * as _adapterClient from 'svelte-adapter-uws/client';
 import { MAX_RPC_BATCH_CALLS, STREAM_BATCH_BYTES } from '../shared/rpc-limits.js';
-import { isValidSourceGapNotice } from '../shared/source-gap.js';
+import { isSourceGapNotice } from '../shared/source-gap.js';
 import { derived, writable } from 'svelte/store';
-import { _withCurrent, _peekCurrent, _hasCurrent, _currentVersion, _fromStore, _notifyCurrent, _untrack } from './current.js';
+import { _withCurrent, _peekCurrent, _currentVersion, _notifyCurrent } from './snapshots.js';
 import { mergeKeyField, rebuildIndex, dedupeRows, isPage, limitRows, prepareRows } from '../shared/merge.js';
 import { sanitizeRowData, hasReservedKey } from '../shared/safe-assign.js';
 import { now, monotonicNow, randomFloat, setTimer, clearTimer, microtask } from '../client-runtime.js';
 import { createJitterDispatch } from './jitter-dispatch.js';
-import { pageParts } from './stream-page-parts.js';
+import { named as _part, pageParts } from './stream-page-parts.js';
+import { setManaged } from './topic-plane.js';
 import { _managedRefAcquire, _listenToTopic, _sendManagedRelease, _subscribeSent, _subscribeNamed, _subscribeDone, _orphanSubscribe } from './subscribe-release.js';
 import { envelopeWeight, WAITING_WEIGHT_MAX } from './payload-weight.js';
 import { __devtools, _devtoolsStream, _devtoolsStreamEvent, _devtoolsStreamError } from './devtools-instrument.js';
@@ -22,44 +22,6 @@ import { _maybeHintPublishRate } from './rpc.js';
 
 // A local flag lets bundlers drop recording hooks before minification.
 const devtools = import.meta.env?.DEV === true && __devtools;
-
-/**
- * First-class reactive-stream primitive for Svelte 5 fine-grained reactivity:
- * wrap any store-shaped source (an object with `subscribe`, or a bare
- * subscribe function) into a `{ readonly current }` handle backed by Svelte's
- * `createSubscriber` protocol - only the `$derived` / template expressions
- * that actually READ `.current` re-evaluate when the source updates, and the
- * upstream subscription starts on first read and stops when the last reader's
- * effect tears down.
- *
- * Implemented over `svelte/store`'s `fromStore`, which drives
- * `createSubscriber` internally on Svelte 5.7+ - routing through the store
- * module (a namespace import whose missing exports become `undefined`, not
- * module-load errors) is what keeps this file loadable under the `^4 || ^5`
- * peer range while `svelte/reactivity` itself only exists on 5. Under Svelte
- * 4 this throws with guidance; the `{ subscribe }` store contract is the
- * version-portable baseline.
- *
- * Realtime stores already have `.current` and are returned unchanged.
- * Foreign stores follow fromStore semantics, including a temporary
- * subscription when read outside a reaction.
- *
- * @param {{ subscribe: (fn: (value: any) => void) => (() => void) } | ((fn: (value: any) => void) => (() => void))} source
- * @returns {{ readonly current: any }}
- */
-export function createReactiveStream(source) {
-	if (_hasCurrent(source)) return source;
-	if (typeof _fromStore !== 'function') {
-		throw new Error(
-			'[svelte-realtime] createReactiveStream requires Svelte 5 for foreign stores (svelte/store does not export fromStore)'
-		);
-	}
-	const store = typeof source === 'function' ? { subscribe: source } : source;
-	if (!store || typeof store.subscribe !== 'function') {
-		throw new Error('[svelte-realtime] createReactiveStream requires a store ({ subscribe }) or a subscribe function');
-	}
-	return _fromStore(/** @type {any} */ (store));
-}
 
 /**
  * Microtask-batched stream subscribe RPCs.
@@ -265,128 +227,124 @@ const _evictable = /* @__PURE__ */ new Set();
  * brought, see stream-page-parts.js.
  * @param {string} path
  * @param {any} options
- * @param {boolean | undefined} isDynamic
  * @param {import('./stream-page-parts.js').MergeKinds} kinds - The merge kind the live file declares
  * @internal
  */
-/* @__NO_SIDE_EFFECTS__ */ export function __pageStream(path, options, isDynamic, kinds) {
-	return _stream(path, options, isDynamic, pageParts, kinds);
+/* @__NO_SIDE_EFFECTS__ */ export function __pageStream(path, options, kinds) {
+	return _createStream(path, options, undefined, undefined, pageParts, kinds);
 }
 
 /**
- * @template T
- * @param {T | null} part
- * @param {string} method
- * @returns {T}
- */
-function _part(part, method) {
-	if (part) return part;
-	throw new Error('[svelte-realtime] .' + method + '() is missing from this bundle, because none of its modules names it. Write the method name in the code that calls it, or in the bundle the stream comes from.');
-}
-
-/**
- * A stream store, or for a dynamic stream the function that makes and caches
- * one for each set of arguments. See `__stream` in stream-whole.js.
+ * `__pageStream` for a topic with arguments: the function that gives the store
+ * for each set of them.
  * @param {string} path
  * @param {any} options
- * @param {boolean | undefined} isDynamic
+ * @param {import('./stream-page-parts.js').MergeKinds} kinds
+ * @internal
+ */
+/* @__NO_SIDE_EFFECTS__ */ export function __pageStreams(path, options, kinds) {
+	return _dynamicStream(path, options, pageParts, kinds);
+}
+
+/**
+ * The function that makes and caches a stream store for each set of arguments.
+ * See `__stream` in stream-whole.js.
+ * @param {string} path
+ * @param {any} options
  * @param {import('./stream-page-parts.js').StreamParts} parts
  * @param {import('./stream-page-parts.js').MergeKinds} kinds
  */
-export function _stream(path, options, isDynamic, parts, kinds) {
-	if (isDynamic) {
-		// Escape control characters once so a path cannot end inside an argument tag.
-		const prefix = JSON.stringify(path).slice(1, -1);
-		const stringPrefix = prefix + '\x01';
-		const numberPrefix = prefix + '\x02';
-		const jsonPrefix = prefix + '\0';
-		const dynamicStream = function dynamicStream(...args) {
-			let cacheKey;
-			if (args.length === 1) {
-				const arg = args[0];
-				if (typeof arg === 'number') cacheKey = numberPrefix + arg;
-					else if (typeof arg === 'string') cacheKey = stringPrefix + arg;
-				else if (arg === undefined) cacheKey = prefix + '\x03';
+export function _dynamicStream(path, options, parts, kinds) {
+	// Escape control characters once so a path cannot end inside an argument tag.
+	const prefix = JSON.stringify(path).slice(1, -1);
+	const stringPrefix = prefix + '\x01';
+	const numberPrefix = prefix + '\x02';
+	const jsonPrefix = prefix + '\0';
+	const dynamicStream = function dynamicStream(...args) {
+		let cacheKey;
+		if (args.length === 1) {
+			const arg = args[0];
+			if (typeof arg === 'number') cacheKey = numberPrefix + arg;
+			else if (typeof arg === 'string') cacheKey = stringPrefix + arg;
+			else if (arg === undefined) cacheKey = prefix + '\x03';
+		}
+		cacheKey ??= jsonPrefix + JSON.stringify(args);
+		const cached = _streamCache.get(cacheKey);
+		if (cached) return cached.store;
+
+		// Check overflow dedupe for active stores that didn't fit in the main cache
+		const overflow = _streamOverflow.get(cacheKey);
+		if (overflow) return overflow.store;
+
+		const store = _createStream(path, options, args, undefined, parts, kinds);
+		const rawSubscribe = store.subscribe.bind(store);
+
+		if (_streamCache.size >= _STREAM_CACHE_MAX) {
+			for (const k of _evictable) {
+				_streamCache.delete(k);
+				_evictable.delete(k);
+				if (_streamCache.size < _STREAM_CACHE_MAX) break;
 			}
-			cacheKey ??= jsonPrefix + JSON.stringify(args);
-			const cached = _streamCache.get(cacheKey);
-			if (cached) return cached.store;
+		}
 
-			// Check overflow dedupe for active stores that didn't fit in the main cache
-			const overflow = _streamOverflow.get(cacheKey);
-			if (overflow) return overflow.store;
-
-			const store = _createStream(path, options, args, undefined, parts, kinds);
-			const rawSubscribe = store.subscribe.bind(store);
-
-			if (_streamCache.size >= _STREAM_CACHE_MAX) {
-				for (const k of _evictable) {
-					_streamCache.delete(k);
-					_evictable.delete(k);
-					if (_streamCache.size < _STREAM_CACHE_MAX) break;
+		if (_streamCache.size < _STREAM_CACHE_MAX) {
+			_streamCache.set(cacheKey, { store, refCount: 0 });
+			_evictable.add(cacheKey);
+		} else {
+			if (_streamOverflow.size >= _STREAM_CACHE_MAX) {
+				for (const [k, e] of _streamOverflow) {
+					if (e.refCount <= 0) { _streamOverflow.delete(k); break; }
 				}
 			}
+			_streamOverflow.set(cacheKey, { store, refCount: 0 });
+		}
 
-			if (_streamCache.size < _STREAM_CACHE_MAX) {
-				_streamCache.set(cacheKey, { store, refCount: 0 });
+		function releaseCacheRef() {
+			const mainEntry = _streamCache.get(cacheKey);
+			if (mainEntry && mainEntry.store === store && --mainEntry.refCount <= 0) {
 				_evictable.add(cacheKey);
-			} else {
-				if (_streamOverflow.size >= _STREAM_CACHE_MAX) {
-					for (const [k, e] of _streamOverflow) {
-						if (e.refCount <= 0) { _streamOverflow.delete(k); break; }
-					}
-				}
-				_streamOverflow.set(cacheKey, { store, refCount: 0 });
 			}
-
-			function releaseCacheRef() {
-				const mainEntry = _streamCache.get(cacheKey);
-				if (mainEntry && mainEntry.store === store && --mainEntry.refCount <= 0) {
-					_evictable.add(cacheKey);
-				}
-				const overflowEntry = _streamOverflow.get(cacheKey);
-				if (overflowEntry && overflowEntry.store === store && --overflowEntry.refCount <= 0) {
-					_streamOverflow.delete(cacheKey);
-				}
+			const overflowEntry = _streamOverflow.get(cacheKey);
+			if (overflowEntry && overflowEntry.store === store && --overflowEntry.refCount <= 0) {
+				_streamOverflow.delete(cacheKey);
 			}
+		}
 
-			store.subscribe = function cachedSubscribe(fn) {
-				const mainEntry = _streamCache.get(cacheKey);
-				if (mainEntry && mainEntry.store === store) {
-					mainEntry.refCount++;
-					_evictable.delete(cacheKey);
-				}
-				const overflowEntry = _streamOverflow.get(cacheKey);
-				if (overflowEntry && overflowEntry.store === store) overflowEntry.refCount++;
+		store.subscribe = function cachedSubscribe(fn) {
+			const mainEntry = _streamCache.get(cacheKey);
+			if (mainEntry && mainEntry.store === store) {
+				mainEntry.refCount++;
+				_evictable.delete(cacheKey);
+			}
+			const overflowEntry = _streamOverflow.get(cacheKey);
+			if (overflowEntry && overflowEntry.store === store) overflowEntry.refCount++;
 
-				let unsub;
-				try {
-					unsub = rawSubscribe(fn);
-				} catch (err) {
-					releaseCacheRef();
-					throw err;
-				}
-				return () => {
-					if (!unsub) return;
-					const release = unsub;
-					unsub = null;
-					release();
-					releaseCacheRef();
-				};
+			let unsub;
+			try {
+				unsub = rawSubscribe(fn);
+			} catch (err) {
+				releaseCacheRef();
+				throw err;
+			}
+			return () => {
+				if (!unsub) return;
+				const release = unsub;
+				unsub = null;
+				release();
+				releaseCacheRef();
 			};
-
-			return store;
 		};
-		// Stamp metadata so test-affordances like `subscribeAt` (from
-		// `svelte-realtime/testing/client`) can construct a parallel store
-		// at a chosen `schemaVersion` without needing the user to pass
-		// the path string by hand.
-		/** @type {any} */ (dynamicStream).__streamPath = path;
-		/** @type {any} */ (dynamicStream).__streamOptions = options;
-		/** @type {any} */ (dynamicStream).__streamIsDynamic = true;
-		return dynamicStream;
-	}
-	return _createStream(path, options, undefined, undefined, parts, kinds);
+
+		return store;
+	};
+	// Stamp metadata so test-affordances like `subscribeAt` (from
+	// `svelte-realtime/testing/client`) can construct a parallel store
+	// at a chosen `schemaVersion` without needing the user to pass
+	// the path string by hand.
+	/** @type {any} */ (dynamicStream).__streamPath = path;
+	/** @type {any} */ (dynamicStream).__streamOptions = options;
+	/** @type {any} */ (dynamicStream).__streamIsDynamic = true;
+	return dynamicStream;
 }
 
 /**
@@ -403,9 +361,10 @@ export function _stream(path, options, isDynamic, parts, kinds) {
  * @template T, U
  * @param {{ subscribe: (fn: (v: any) => void) => () => void }} source
  * @param {(item: T) => U} fn
+ * @param {import('./stream-page-parts.js').StreamParts} parts
  * @returns {{ subscribe: (fn: (v: U[]) => void) => () => void, rune: () => { readonly current: U[] }, map: <V>(g: (item: U) => V) => any }}
  */
-function _createMappedStore(source, fn) {
+function _createMappedStore(source, fn, parts) {
 	let initialized = false;
 	let sourceVersion;
 	let current;
@@ -437,13 +396,13 @@ function _createMappedStore(source, fn) {
 	return _withCurrent({
 		subscribe: out.subscribe,
 		rune() {
-			return createReactiveStream(this);
+			return _part(parts.rune, 'rune')(this);
 		},
 		map(g) {
 			if (typeof g !== 'function') {
 				throw new Error('[svelte-realtime] .map(fn): fn must be a function');
 			}
-			return _createMappedStore(this, g);
+			return _createMappedStore(this, g, parts);
 		}
 	}, () => snapshot(_peekCurrent(source)), () => _currentVersion(source));
 }
@@ -472,14 +431,15 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 	if (!Number.isInteger(pendingDelay) || pendingDelay < 0 || pendingDelay > 2147483647) {
 		throw new RangeError('[svelte-realtime] pendingDelay must be an integer from 0 to 2147483647');
 	}
-	let _configuredMax = options?.max || (options?.merge === 'latest' ? 50 : 0);
+	const _max = options?.max || (options?.merge === 'latest' ? 50 : 0);
 	/**
 	 * How the rows are held; the server can change it. An object of its own,
-	 * because the merge kinds read it for every event. `rowVersion` is the crud
-	 * field that orders writes to one row.
-	 * @type {{ merge: string, key: string, prepend: boolean, max: number, rowVersion: string | null }}
+	 * because the merge kinds read it for every event. Further pages and local
+	 * rows raise `max` above `configuredMax`. `rowVersion` is the crud field
+	 * that orders writes to one row.
+	 * @type {{ merge: string, key: string, prepend: boolean, max: number, configuredMax: number, rowVersion: string | null }}
 	 */
-	const shape = { merge: options?.merge || 'crud', key: options?.key || 'id', prepend: options?.prepend || false, max: _configuredMax, rowVersion: options?.rowVersion || null };
+	const shape = { merge: options?.merge || 'crud', key: options?.key || 'id', prepend: options?.prepend || false, max: _max, configuredMax: _max, rowVersion: options?.rowVersion || null };
 	/**
 	 * Where the stream stands: the first answer is in (`loaded`), the last known
 	 * sequence number for replay and the generation it belongs to. `application`
@@ -636,48 +596,31 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 	 * @type {{ frames: Array<{ event: string, data: any, seq?: number }>, weight: number }}
 	 */
 	const early = { frames: [], weight: 0 };
-	let folded = false;
-	// Coalescing must not turn a gap or generation reset into an apparent
-	// continuation, or erase the proof that a numbered run was contiguous.
-	/** @type {number | undefined} */
-	let firstBufferedSeq;
-	/** @type {number | undefined} */
-	let lastBufferedSeq;
-	/** @type {number | undefined} */
-	let bufferedEpoch;
-	let mixedEpochs = false;
-	let consecutive = true;
-	/** @type {number[] | null} Weights of frames we might coalesce. */
-	let frameWeights = null;
+	/** How they arrived, if a merge kind or numbered events ask for it. @type {ReturnType<typeof import('./stream-arrivals.js').createArrivals> | null} */
+	let _arrivals = null;
 	let measuring = false;
 
 	function resetBuffer() {
 		early.frames = [];
 		early.weight = 0;
-		folded = false;
-		firstBufferedSeq = lastBufferedSeq = undefined;
-		bufferedEpoch = undefined;
-		mixedEpochs = false;
-		consecutive = true;
-		frameWeights = null;
-		for (const kind of _kinds.values()) kind.resetFold?.();
+		_arrivals?.reset();
 	}
 
 	function _loseBuffer() {
 		early.frames.length = 0;
-		frameWeights = null;
-		for (const kind of _kinds.values()) kind.resetFold?.();
+		_arrivals?.forgetFold();
 		early.weight = -1;
 		_resnapshotOwed = true;
 	}
+
+	const _fits = () => early.frames.length <= _PRE_ANSWER_MAX && early.weight <= WAITING_WEIGHT_MAX;
 
 	/** @param {{ event: string, data: any, seq?: number, epoch?: number }} envelope */
 	function bufferBeforeAnswer(envelope) {
 		if (early.weight < 0) return;
 		const batch = early.frames;
 		const i = batch.length;
-		if ((measuring && early.weight > WAITING_WEIGHT_MAX) || (i >= _PRE_ANSWER_MAX &&
-			(measuring || !consecutive || mixedEpochs || !_kind.fold))) {
+		if ((measuring && early.weight > WAITING_WEIGHT_MAX) || (i >= _PRE_ANSWER_MAX && (measuring || !_arrivals?.foldable()))) {
 			_loseBuffer();
 			return;
 		}
@@ -687,32 +630,12 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		const nested = measuring;
 		measuring = true;
 		try {
-			const seq = envelope.seq;
-			if (envelope.epoch !== undefined) {
-				bufferedEpoch ??= envelope.epoch;
-				if (bufferedEpoch !== envelope.epoch) mixedEpochs = true;
-			}
-			if (i === 0) firstBufferedSeq = seq;
-			else if (lastBufferedSeq === undefined ? seq !== undefined : seq !== lastBufferedSeq + 1) consecutive = false;
-			if (seq !== undefined && (!Number.isSafeInteger(seq) || seq < 0)) consecutive = false;
-			lastBufferedSeq = seq;
+			_arrivals?.note(envelope, i);
 			const weight = envelopeWeight(envelope, WAITING_WEIGHT_MAX);
 			if (early.frames !== batch || at.loaded || early.weight < 0) return;
 			early.weight += weight;
-			if (_kind.weighs) (frameWeights ??= [])[i] = weight;
-			if (weight > WAITING_WEIGHT_MAX || (folded && (!consecutive || mixedEpochs))) { _loseBuffer(); return; }
-			if (batch.length <= _PRE_ANSWER_MAX && early.weight <= WAITING_WEIGHT_MAX) return;
-
-			// A pending local edit can observe intermediate confirmations.
-			if (!nested && _kind.fold && consecutive && !mixedEpochs && !_edits?.queued && !_edits?.rollbacks) {
-				try { _kind.fold(batch, i, weight, frameWeights); }
-				catch { if (early.frames === batch && !at.loaded) _loseBuffer(); return; }
-				if (early.frames !== batch || at.loaded || early.weight < 0) return;
-				if (early.frames.length <= _PRE_ANSWER_MAX && early.weight <= WAITING_WEIGHT_MAX) {
-					folded = true;
-					return;
-				}
-			}
+			_arrivals?.weigh(i, weight);
+			if (weight <= WAITING_WEIGHT_MAX && !_arrivals?.broken() && (_fits() || (!nested && _arrivals?.fold(batch, i, weight)))) return;
 			_loseBuffer();
 		} finally { measuring = nested; }
 	}
@@ -834,13 +757,6 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 	/** @type {number | undefined} Schema version from server */
 	let _schemaVersion = initialSchemaVersion;
 
-	/** @type {any} Last known version for delta sync */
-	let _lastVersion = undefined;
-	// Events of the server so far, and how many of them `_lastVersion` covers. A
-	// version that comes back to an earlier value cannot tell the difference.
-	let _received = 0;
-	let _versionCovers = 0;
-
 	/** @type {string | null} Server-assigned participant key on shared room streams */
 	let _self = null;
 	/** @type {Set<(v: string | null) => void> | null} */
@@ -861,7 +777,16 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		ownRows: _ownRows,
 		limitRows: _limitRows,
 		rebuildIndexFn: _rebuildIndexFn,
-		warnMissingKey: _warnMissingKey
+		warnMissingKey: _warnMissingKey,
+		/** @param {typeof import('./stream-arrivals.js').createArrivals} create */
+		arrivals: (create) => _arrivals ??= create(rows),
+		fits: _fits,
+		lose: _loseBuffer,
+		kind: () => _kind,
+		editing: () => _edits?.queued || _edits?.rollbacks,
+		syncIndexKind: _syncIndexKind,
+		/** The merge kinds this stream has used: one, unless the server declares another. @type {Map<string, any>} */
+		kinds: new Map()
 	};
 
 	/** What numbered events read and change of it. Every stream makes both objects, so they have no accessors. */
@@ -869,8 +794,9 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		shape,
 		early,
 		at,
-		/** How the frames that wait for an answer arrived. */
-		arrived: () => ({ folded, consecutive, first: firstBufferedSeq, last: lastBufferedSeq }),
+		arrivals: rows.arrivals,
+		/** Where the rows of the server are. */
+		index: () => _edits?.serverIndex ?? view.index,
 		resetBuffer,
 		bufferBeforeAnswer,
 		snapshotNext() { _replayNeedsSnapshot = true; },
@@ -938,6 +864,11 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		get phase() { return _phase; },
 		get heldTopic() { return _managedHeldTopic; },
 		get topic() { return topic; },
+		/** Page data replaces the rows: whether the server has to be asked. @param {() => boolean} differs */
+		outdated: (differs) => _inGracePeriod || (!_channel && (at.loaded || at.seq !== null || _replay?.versioned
+			|| _hasMore || _cursor != null || _paging?.loading
+			|| ((fetching || _resnapshotOwed || topicUnsub) && view.value !== undefined)) && differs()),
+		reload: _reloadPage,
 		/** An answer named another topic: these rows are of another list, such as the one of another user. */
 		leaveTopic() {
 			_releaseTopicSubscription();
@@ -945,8 +876,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		}
 	};
 
-	/** The merge kinds this stream has used: one, unless the server declares another. @type {Map<string, any>} */
-	const _kinds = new Map();
+	const _kinds = rows.kinds;
 	/** @param {string} name */
 	function _useKind(name) {
 		let kind = _kinds.get(name);
@@ -1143,7 +1073,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		const data = _kind.keyed ? sanitizeRowData(envelope.data) : envelope.data;
 
 		if (event === 'refreshed') {
-			if (!local) shape.max = _configuredMax;
+			if (!local) shape.max = shape.configuredMax;
 			value = _ownRows(data, index);
 			if (!local) for (const kind of _kinds.values()) kind.refreshed?.();
 			return { value, replaced: true, modified: true };
@@ -1544,7 +1474,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 				// or apply it as a live event. Only an unseen source-gap notice
 				// on an incremental resume still triggers a fresh snapshot,
 				// since it may have landed while this stream was detached.
-				if (isValidSourceGapNotice(envelope, topic)) {
+				if (isSourceGapNotice(envelope)) {
 					if (envelope !== _lastSourceGap) {
 						_lastSourceGap = envelope;
 						if (!skipCachedSourceGap) _onGapMarker(envelope);
@@ -1555,13 +1485,13 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 				return;
 			}
 			if (!envelope) return;
-			if (isValidSourceGapNotice(envelope, topic)) {
+			if (isSourceGapNotice(envelope)) {
 				_lastSourceGap = envelope;
 				_onGapMarker(envelope);
 				return;
 			}
 			_lastSourceGap = null;
-			_received++;
+			_replay?.count();
 			if (_hiddenAt !== null) _hiddenAt = now();
 			if (_hydration !== null) _hydration.remember(envelope);
 			if (!at.loaded) bufferBeforeAnswer(envelope);
@@ -1674,7 +1604,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		// resubscribe-batch skips it. Under wire-subscribe authorization that
 		// is what keeps a legitimate reconnect from racing the server's
 		// re-subscribe. Must precede _subscribeLive().
-		_adapterClient.setTopicManaged(topic);
+		setManaged(topic);
 		// Hold an adapter ref across listener replacement and pending requests.
 		// A topic switch transfers that ownership to the new wire topic.
 		if (_managedHeldTopic !== topic) {
@@ -1961,15 +1891,14 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		}
 		const request = { rpc: path, id, args: dynamicArgs || [], stream: true, attach: true };
 		const snapshotFromLive = _replayNeedsSnapshot;
-		if (!snapshotFromLive) {
-			if (at.seq !== null) {
-				request.seq = at.seq;
-				if (at.epoch !== undefined) request.epoch = at.epoch;
-				if (at.application !== undefined) request.applicationSeq = at.application;
-			}
-			if (_lastVersion !== undefined) request.version = _lastVersion;
+		if (!snapshotFromLive && at.seq !== null) {
+			request.seq = at.seq;
+			if (at.epoch !== undefined) request.epoch = at.epoch;
+			if (at.application !== undefined) request.applicationSeq = at.application;
 		}
-		const receivedBefore = _received;
+		_replay?.ask(request, snapshotFromLive);
+		/** Whether the request asks for everything. */
+		const full = request.seq === undefined && request.version === undefined;
 		const resumeTopic = topic;
 		if (_schemaVersion !== undefined) request.schemaVersion = _schemaVersion;
 		/** @type {import('./subscribe-release.js').SubscribeTicket} */
@@ -2005,7 +1934,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 			if (!_replay?.retry(late)) {
 				if (_replay?.exhausted) _fallbackRetries = _SLOW_RETRIES;
 				_replay?.stop();
-				if (!_retryRefused(late, request.seq === undefined && request.version === undefined)) _setError(late);
+				if (!_retryRefused(late, full)) _setError(late);
 			}
 		}, timeout);
 
@@ -2035,23 +1964,10 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 				// Without early attach the listener installs here; the initial-
 				// emission guard skips any retained frame already in the store,
 				// including a cached source-gap notice from before this full load.
-				_subscribeLive(request.seq === undefined && request.version === undefined);
+				_subscribeLive(full);
 				_attachInstalledListener = false;
 				_attachAcquiredRef = false;
-				// Early attachment only knows the local declaration. If the
-				// server needs more history, retry under its actual settings.
-				if (folded) {
-					const changedMerge = response.merge && response.merge !== shape.merge;
-					const changedLimit = response.max !== undefined &&
-						((shape.merge === 'latest' && response.max > shape.max) || (shape.merge === 'cursor' && response.max !== shape.max));
-					if (changedMerge || changedLimit) {
-						if (changedMerge) { shape.merge = response.merge; _syncIndexKind(true); }
-						_configuredMax = response.max ?? (shape.merge === 'latest' ? 50 : 0);
-						shape.max = _configuredMax;
-						_loseBuffer();
-					}
-					if (_replay?.overlaps(response, request)) _loseBuffer();
-				}
+				_arrivals?.check(response, request, _replay);
 				if (early.weight < 0) { _recoverAnswerOverflow(); return; }
 				// A gap or hydrate() can invalidate this answer before the
 				// replacement request leaves.
@@ -2060,20 +1976,15 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 					return;
 				}
 				// The rows on the page are of another topic, and so is what this
-				// answer continues. Or they moved on since their version was read
-				// and the version did not, or it moved back.
-				if ((resumeTopic !== null && response.topic !== resumeTopic && (response.replay || response.unchanged || response.delta))
-					|| (response.unchanged && receivedBefore !== _versionCovers)) {
-					retryFullSubscribe();
-					return;
-				}
+				// answer continues.
+				const moved = resumeTopic !== null && response.topic !== resumeTopic;
 				let head = response.seq;
 				let events = response.data;
 				if (_replay !== null) {
-					const read = _replay.read(response, ticket.request, waiting);
+					const read = _replay.read(response, request, waiting, moved);
 					if (read === null) { retryFullSubscribe(); return; }
 					({ head, events } = read);
-				} else if (response.replay === true && ticket.request.seq !== undefined) {
+				} else if (response.replay === true && (moved || request.seq !== undefined)) {
 					// Only the numbers could tell whether these events are all
 					// that is missing, so load everything.
 					retryFullSubscribe();
@@ -2082,12 +1993,10 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 				// A loader snapshot or a flag seeded without a resume cursor can
 				// establish a lower baseline after a reset. Incremental replies
 				// only advance the held sequence.
-				// Application cursors have no replay epoch. A snapshot for a new
-				// schema must retire those cursors and the old delta version too.
+				// A snapshot for a new schema must retire the cursors too.
 				const schemaChanged = request.schemaVersion !== undefined && response.schemaVersion !== undefined
 					&& request.schemaVersion !== response.schemaVersion;
-				if (response.delta !== true && !response.unchanged) at.application = _replay ? response.applicationSeq : undefined;
-				const replacesCursor = response.replay !== true || ticket.request.seq === undefined;
+				const replacesCursor = response.replay !== true || request.seq === undefined;
 				if (head !== undefined && (replacesCursor || at.seq === null || head > at.seq)) {
 					at.seq = head;
 					at.epoch = _replay && Number.isSafeInteger(response.epoch) ? response.epoch : undefined;
@@ -2099,14 +2008,8 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 					_replayNeedsSnapshot = false;
 				}
 
-				if (!response.unchanged && response.delta !== true) _replay?.baseline(response);
+				_replay?.baseline(response, snapshotFromLive || schemaChanged);
 				_channel = response.channel === true;
-				// A full reply after tentative live events replaces its version
-				// baseline too. Do not retain an older version when none is returned.
-				if (response.version !== undefined || snapshotFromLive || schemaChanged) {
-					_lastVersion = response.version;
-					_versionCovers = receivedBefore;
-				}
 
 				// Install server-provided options BEFORE applying diffs/replay,
 				// so _applyMerge uses the correct merge strategy and key field.
@@ -2123,11 +2026,11 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 				const incrementalReply = response.unchanged === true || keepsValue
 					|| ((response.delta === true || response.replay === true) && Array.isArray(response.data));
 				if (response.max !== undefined) {
-					_configuredMax = response.max;
+					shape.configuredMax = response.max;
 					if (incrementalReply && (shape.merge === 'latest' || (shape.merge === 'crud' && shape.prepend))) {
-						shape.max = Math.max(shape.max, _configuredMax);
+						shape.max = Math.max(shape.max, shape.configuredMax);
 					} else {
-						shape.max = _configuredMax;
+						shape.max = shape.configuredMax;
 					}
 					_edits?.rollbacks?.setMax?.(shape.max);
 				}
@@ -2152,17 +2055,8 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 				const oldServer = _edits?.serverValue;
 				let replacedRows = false;
 
-				if (response.delta === true && Array.isArray(response.data)) {
-					// Delta rows update the same baseline that _applyMerge writes.
-					// A displayed optimistic create need not exist on the server yet.
-					_applyBatch((function* () {
-						for (const item of response.data) {
-							yield { event: item._deleted ? 'deleted' : (_edits?.serverIndex ?? view.index).has(item[shape.key]) ? 'updated' : 'created', data: item };
-						}
-					})());
-				} else if (response.replay === true && Array.isArray(response.data)) {
-					if (_replay) for (const evt of events) _replay.remember(response, evt);
-					_applyBatch(events);
+				if (incremental) {
+					_applyBatch(_replay ? _replay.events(response, events) : events);
 				} else if (keepsValue) {
 					// Channels have no loader and answer with an empty placeholder, and
 					// degraded snapshots indicate a transient shared-store read failure
@@ -2177,7 +2071,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 					// through this response.
 				} else {
 					replacedRows = true;
-					shape.max = _configuredMax;
+					shape.max = shape.configuredMax;
 					if (_edits?.queued) {
 						_edits.replaceServer(response.data);
 					} else {
@@ -2273,7 +2167,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 					return;
 				}
 				if (clientState.terminated && err && err.code === 'CONNECTION_CLOSED') _closedForGood();
-				else if (!_retryRefused(err, request.seq === undefined && request.version === undefined)) _setError(err instanceof RpcError ? err : new RpcError('STREAM_ERROR', err?.message || 'Stream failed'));
+				else if (!_retryRefused(err, full)) _setError(err instanceof RpcError ? err : new RpcError('STREAM_ERROR', err?.message || 'Stream failed'));
 			},
 			timer,
 			false,
@@ -2296,7 +2190,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 				_subscribeNamed(ticket, attachTopic);
 				// A full load starts after this early attach. The adapter's
 				// cached notice predates it, but a new delivery can supersede it.
-				_subscribeLive(request.seq === undefined && request.version === undefined);
+				_subscribeLive(full);
 				_attachAcquiredRef = heldBefore !== _managedHeldTopic;
 				_attachInstalledListener = listenerBefore === null && topicUnsub !== null;
 			},
@@ -2304,6 +2198,24 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		));
 
 		_batchedSubscribe(ticket);
+	}
+
+	function _reloadPage() {
+		// Page data carries no replay position. A full load in flight
+		// already covers the change, but a pending resume cannot.
+		_hydratingPage = true;
+		const fullLoad = fetching && _ticket?.request.seq === undefined && _ticket?.request.version === undefined;
+		if ((!subCount && !_pendingCleanup) || fullLoad || (_phase === 'failed' && !topicUnsub) || _closedForGoodNow()) {
+			_dropResumeCursors();
+		} else {
+			// Coalesce the reload with any gap and let same-turn
+			// optimistic edits settle before the subscribe goes out.
+			// The stream was live, so one refusal must not end it.
+			_snapshotRetries = 3;
+			_onGapMarker({});
+			_trackInFlight(true);
+			_setPhase('attaching');
+		}
 	}
 
 	function _releaseTopicSubscription() {
@@ -2320,7 +2232,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 	/**
 	 * Tear down WS-level subscription handles, transient flags, and any
 	 * in-flight subscribe request. Leaves the in-memory data model
-	 * (view.value, view.index, _history, at.seq, _lastVersion, _cursor,
+	 * (view.value, view.index, _history, at.seq, the version, _cursor,
 	 * _hasMore, _schemaVersion, topic) intact so that a subscribe() call
 	 * landing during the resume-grace window can reattach listeners,
 	 * call fetchAndSubscribe() with the retained seq and version, and
@@ -2413,13 +2325,11 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 	}
 
 	function _dropCursors() {
-		_replay?.stop();
-		_replay?.resetApplication();
+		_replay?.forget();
 		at.seq = null;
 		at.application = undefined;
 		at.epoch = undefined;
 		_replayNeedsSnapshot = false;
-		_lastVersion = undefined;
 	}
 
 	/**
@@ -2448,11 +2358,10 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		at.application = undefined;
 		at.epoch = undefined;
 		_replayNeedsSnapshot = false;
-		_lastVersion = undefined;
 		_schemaVersion = initialSchemaVersion;
 		_paging?.reset();
 		_hydratingPage = false;
-		shape.max = _configuredMax;
+		shape.max = shape.configuredMax;
 		_downAt = null;
 		_graceStartAt = null;
 		// A store subscriber can synchronously ask for a page or undo.
@@ -2788,7 +2697,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 					if (_listenerDown && _status === 'connected') _setReconnecting();
 				} else if (_inGracePeriod) {
 					// Resume during the grace window: WS handles were released but
-					// session state (view.value, at.seq, _lastVersion, _cursor)
+					// session state (view.value, at.seq, the version, _cursor)
 					// is intact. Re-attach lifecycle listeners and call
 					// fetchAndSubscribe() sends the retained seq and version on the
 					// subscribe envelope. A gap can use the application log or the loader.
@@ -2908,7 +2817,8 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 		 * @returns {() => void} Rollback function
 		 */
 		optimistic(event, data) {
-			return (_edits ??= _part(parts.edits, 'optimistic')(core())).optimistic(event, data);
+			const byHand = _part(parts.optimistic, 'optimistic');
+			return (_edits ??= _part(parts.edits, 'optimistic')(core())).byHand(byHand).optimistic(event, data);
 		},
 
 		/**
@@ -2974,65 +2884,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 			// close() can run inside another store notification, before the
 			// adapter delivers its terminal status to the client listener.
 			_switchSession(_sessionEpoch() + +(!clientState.terminated && _closedForGoodNow()));
-			// Dev-only shape check: keyed and array-shaped merge strategies
-			// (crud, latest, presence, cursor) hand later code an array; if a
-			// load() callsite returns the wrong shape (a forgotten `.data`
-			// unwrap, an object instead of an array, etc.), the failure surfaces
-			// downstream as a confusing TypeError. Warn early with the stream
-			// path and merge name so the fix is obvious. Stripped in production.
-			if (_IS_DEV) {
-				if (initialData != null && shape.merge !== 'set' && !Array.isArray(initialData)) {
-					console.warn(
-						`[svelte-realtime] hydrate('${path}') merge='${shape.merge}' expects an array, got ` +
-						(typeof initialData === 'object' ? initialData.constructor?.name || 'object' : typeof initialData) +
-						'.\n  See: https://svti.me/merge'
-					);
-				}
-			}
-			// A $derived can hydrate a store that $store already subscribes to.
-			// Both draining earlier frames and replacing the rows notify Svelte.
-			_untrack(() => {
-				_drainReceivedFrames();
-				// An optimistic delete can hide a row the server has already sent.
-				const baseline = _edits?.rollbacks ? _edits.rollbacks.base.value
-					: _edits?.queued ? _edits.serverValue : view.value;
-				const edits = _edits?.rollbacks?.pending() ?? [];
-				_edits?.replaceSnapshot();
-				// Edits and events change the array on the page. The app keeps its own.
-				const rows = _prepareRows(Array.isArray(initialData) ? initialData.slice() : initialData);
-				// A gap clears the cursors before its replacement loader answers or fails.
-				const hasBaseline = at.loaded || at.seq !== null || _lastVersion !== undefined
-					|| _hasMore || _cursor != null || _paging?.loading
-					|| ((fetching || _resnapshotOwed || topicUnsub) && view.value !== undefined);
-				const reload = _inGracePeriod || (!_channel && hasBaseline && !hydration.same(baseline, rows));
-				hydration.replace(rows, baseline, edits, reload);
-				if (reload) {
-					// Page data carries no replay position. A full load in flight
-					// already covers the change, but a pending resume cannot.
-					_hydratingPage = true;
-					const fullLoad = fetching && _ticket?.request.seq === undefined && _ticket?.request.version === undefined;
-					if ((!subCount && !_pendingCleanup) || fullLoad || (_phase === 'failed' && !topicUnsub) || _closedForGoodNow()) {
-						_dropResumeCursors();
-					} else {
-						// Coalesce the reload with any gap and let same-turn
-						// optimistic edits settle before the subscribe goes out.
-						// The stream was live, so one refusal must not end it.
-						_snapshotRetries = 3;
-						_onGapMarker({});
-						_trackInFlight(true);
-						_setPhase('attaching');
-					}
-				}
-				if (_edits?.queued) {
-					// The queue drain promotes the server state. Preserve the hydrated
-					// rows under the optimistic changes until then.
-					view.value = _edits.hydrate(rows);
-				} else {
-					view.value = rows;
-				}
-				_rebuildIndex();
-				store.set(view.value);
-			});
+			hydration.show(initialData);
 			return this;
 		},
 
@@ -3096,7 +2948,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 
 		/** Compatible alias of this store; `.current` is available directly. */
 		rune() {
-			return createReactiveStream(this);
+			return _part(parts.rune, 'rune')(this);
 		},
 
 		/**
@@ -3134,7 +2986,7 @@ export function _createStream(path, options, dynamicArgs, initialSchemaVersion, 
 			if (typeof fn !== 'function') {
 				throw new Error('[svelte-realtime] .map(fn): fn must be a function');
 			}
-			return _createMappedStore(this, fn);
+			return _createMappedStore(this, fn, parts);
 		},
 
 		/**

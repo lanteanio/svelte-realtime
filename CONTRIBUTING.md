@@ -22,6 +22,14 @@ The package ships source directly. The checks build the scaffold in
 `test/fixture`, so `npm test`, `verify:fast`, `verify:unit` and `verify:pr`
 also need the fixture install.
 `npm test` runs the checks first, then the unit suite.
+
+`npm run check:page-sizes` downloads the newest published version and compares
+what both add to each kind of page, built by the same Vite. It fails when a page
+grows by more than one percent. Make the page smaller, or write into
+`scripts/page-growth.json` how many bytes it may grow and what a visitor gets for
+them: `"since": "0.6.0", "pages": { "edits rows": { "bytes": 300, "why": "..." } }`.
+The entries count until the next version is published.
+
 `npm run check:publish` packs the package and checks every public export with
 publint and Are The Types Wrong in ESM-only mode. CommonJS and legacy Node 10
 resolution are outside this ESM package contract; ESM and bundler findings fail. For one test while editing,

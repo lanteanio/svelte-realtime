@@ -1,7 +1,9 @@
 // @ts-check
 // Merge kind `set`: one whole value.
+import { createArrivals } from './stream-arrivals.js';
 
 export function __mergeSet(/** @type {any} */ core) {
+	core.arrivals(createArrivals);
 	return {
 		keyed: false,
 		/** @param {any} value @param {any} _index @param {string} _event @param {any} data */

@@ -1,13 +1,11 @@
 // @ts-check
-// Optimistic edits of a stream: `mutate()`, `optimistic()` and what confirms,
-// replays and takes back their changes. The stream creates this part with the
-// first edit and hands it every event from then on.
+// Optimistic edits of a stream: `mutate()` and what confirms, replays and takes
+// back its changes. The stream creates this part with the first edit and hands
+// it every event from then on. Edits made with `optimistic()` are in
+// stream-optimistic.js.
 import { assert } from '../shared/assert.js';
-import { mergeKeyField, rebuildIndex, isStaleRow } from '../shared/merge.js';
-import { sanitizeRowData } from '../shared/safe-assign.js';
-import { _devtoolsStreamEvent } from './devtools-instrument.js';
+import { mergeKeyField } from '../shared/merge.js';
 import { clientState } from './internal-state.js';
-import { createManualRollbacks, settleHandle } from './manual-rollback.js';
 import { pageParts } from './stream-page-parts.js';
 
 const _NO_OPTIMISTIC_KEY = /* @__PURE__ */ Symbol('no optimistic key');
@@ -56,30 +54,16 @@ function _deepEqual(a, b, depth = 0) {
 function _cloneCrud(index) {
 	const copy = new /** @type {any} */ (index.constructor)(Math.max(16, index.len), new Map(index.map));
 	if (index.len > 0) copy.ranks.set(index.ranks.subarray(0, index.len));
-	copy.len = index.len;
-	copy.minRank = index.minRank;
-	copy.maxRank = index.maxRank;
+	copy.truncate(index.len);
 	copy.hasDuplicates = index.hasDuplicates;
 	return copy;
-}
-
-/** @param {any} rows @param {string} keyField @returns {Map<any, number>} */
-function _denseMap(rows, keyField) {
-	const m = new Map();
-	if (Array.isArray(rows)) {
-		for (let i = 0; i < rows.length; i++) {
-			const item = rows[i];
-			if (item != null && item[keyField] !== undefined) m.set(item[keyField], i);
-		}
-	}
-	return m;
 }
 
 /**
  * @param {any} core What a stream shows its parts, see `core` in stream.js.
  */
 export function createEdits(core) {
-	const { view, shape, path, store, applyMergeFn, prepareRows, prepareAndIndex, limitRows, rebuildIndex: rebuildDisplayIndex, rebuildIndexFn, applyNow, drainReceivedFrames, publish, recordHistory, syncHistoryControls, reportMutateError } = core;
+	const { view, shape, store, applyMergeFn, prepareAndIndex, limitRows, rebuildIndexFn, drainReceivedFrames, publish, recordHistory, syncHistoryControls, reportMutateError } = core;
 
 	/**
 	 * Always-on optimistic mutation queue. Each entry holds a pending
@@ -97,16 +81,8 @@ export function createEdits(core) {
 	 * @type {Array<{ change: any, optimisticKey: any, touched: Map<any, 'write' | 'remove'> | null | undefined, pendingKeys: Map<any, 'write' | 'remove'> | null | undefined, serverConfirmed: boolean, superseded: boolean, hidden: boolean }>}
 	 */
 	let queue = [];
-	/** @type {ReturnType<typeof createManualRollbacks> | null} */
-	let rollbacks = null;
-	let manualSnapshot = 0;
-	/** Tells when the app has dropped the function that takes an edit back. @type {FinalizationRegistry<any> | undefined} */
-	let handles;
-	function _replaceManualSnapshot() {
-		rollbacks?.clear();
-		manualSnapshot++;
-		rollbacks = null;
-	}
+	/** Edits made with `optimistic()`, created with the first one. @type {any} */
+	let byHand = null;
 	/** How many queue entries a replay has hidden; see `_replayQueue`. */
 	let hiddenCount = 0;
 
@@ -134,144 +110,6 @@ export function createEdits(core) {
 		return new Map(src);
 	}
 
-	/** @param {any} value @param {Map<any, number>} plainMap */
-	function _adoptModelIndex(value, plainMap) {
-		const own = core.newIndex();
-		if (!own.rebuild) return plainMap;
-		own.rebuild(value, shape.key);
-		return own;
-	}
-
-	/** @param {any} value @param {any} index @returns {Map<any, number>} */
-	function _asDenseMap(value, index) {
-		return index.rebuild ? _denseMap(value, shape.key) : index;
-	}
-
-	function _trackManualMerge(envelope, manual, frame, materialize = false) {
-		const { merge, key, prepend, max, rowVersion } = shape;
-		let rollback = rollbacks;
-		let corrected;
-		let stale = false;
-		const keyed = merge === 'crud' || merge === 'presence' || merge === 'cursor';
-		const keyField = keyed ? mergeKeyField(merge, key) : key;
-		if (manual) {
-			if (manual.cancelled || manual.snapshot !== manualSnapshot) return null;
-			if (!rollback) {
-				const queued = queue.length > 0;
-				const baseVal = queued ? serverValue : view.value;
-				const created = createManualRollbacks(
-					baseVal,
-					_asDenseMap(baseVal, queued ? serverIndex : view.index),
-					keyField, merge === 'crud' && prepend, merge, max,
-					{
-						rowVersion,
-						onEmpty: () => { if (rollbacks === created) rollbacks = null; }
-					}
-				);
-				rollback = created;
-				rollbacks = rollback;
-			}
-			const isWhole = envelope.event === 'refreshed' || ((merge === 'presence' || merge === 'cursor') && envelope.event === 'set');
-			const sanitized = keyed ? sanitizeRowData(envelope.data) : envelope.data;
-			const data = isWhole ? prepareRows(sanitized, true) : sanitized;
-			const change = { event: envelope.event, data };
-			const rowKey = keyed && !isWhole && data != null && typeof data === 'object' ? data[keyField] : undefined;
-			manual.owner = rollback;
-			manual.entry = rollback.add(change, rowKey, manual, rowKey !== undefined && (serverIndex ?? view.index).has(rowKey));
-			if (!rollback.active) { rollback.clear(); rollbacks = null; }
-		} else if (rollback) {
-			if (envelope.event === 'refreshed' || merge === 'set' || ((merge === 'presence' || merge === 'cursor') && envelope.event === 'set')) {
-				if (materialize) {
-					const { value, index } = rollback.base;
-					corrected = { value: applyMergeFn(value, index, envelope).value, index: new Map(index) };
-				}
-				rollback.clear();
-				rollbacks = null;
-			} else {
-				const rowKey = keyed && envelope.data != null && typeof envelope.data === 'object' ? envelope.data[keyField] : undefined;
-				const base = rollback.base;
-				const rosterWrite = (merge === 'presence' || merge === 'cursor') && !serverIndex && !materialize &&
-					rowKey !== undefined && (envelope.event === 'update' || (merge === 'presence' && envelope.event === 'join'));
-				const slot = rosterWrite ? view.index.get(rowKey) : undefined;
-				if (rosterWrite && rollback.canPatchRoster(rowKey, slot)) {
-					// Admit publisher marks once. The server and visible slots may
-					// differ because optimistic insertions have their own ranks.
-					const result = applyMergeFn(base.value, base.index, envelope);
-					if (!result.modified) return null;
-					base.value = result.value;
-					const row = base.value[base.index.get(rowKey)];
-					const visible = frame ? core.frameValue : view.value;
-					if (slot === undefined) {
-						rollback.row(envelope.event, rowKey);
-						view.index.set(rowKey, visible.length);
-						visible.push(row);
-					} else visible[slot] = row;
-					return true;
-				}
-				// A server update can confirm a row introduced by a local create,
-				// but must not re-insert a server row the bounded window evicted.
-				const confirmed = merge === 'crud' && rowKey !== undefined && envelope.event === 'updated' &&
-					!base.index.has(rowKey) && rollback.hasLocalCreate(rowKey);
-				const change = confirmed ? { event: 'created', data: envelope.data } : envelope;
-				// A confirmation that only updates a retained row cannot reorder
-				// the window. Check before confirm() consumes the pending edits.
-				const changesWindow = merge === 'crud' && max > 0 &&
-					(change.event !== 'updated' || rollback.hasLocalCreate(rowKey));
-				const first = rowKey !== undefined ? base.value?.[0]?.[keyField] : undefined;
-				const last = rowKey !== undefined ? base.value?.at?.(-1)?.[keyField] : undefined;
-				const presenceDelta = rollback.hasWhole && merge === 'presence' && change.event === 'update' ? {} : null;
-				const result = applyMergeFn(base.value, base.index, change, false, presenceDelta);
-				base.value = result.value;
-				const keyedWrite = rowKey !== undefined && (
-					(merge === 'crud' && (change.event === 'created' || change.event === 'updated' || change.event === 'deleted')) ||
-					(merge === 'presence' && (change.event === 'join' || change.event === 'update' || change.event === 'leave')) ||
-					(merge === 'cursor' && (change.event === 'update' || change.event === 'remove'))
-				);
-				const isInsertLike = change.event === 'created' || change.event === 'join' ||
-					(merge === 'presence' && change.event === 'update') ||
-					(merge === 'cursor' && change.event === 'update');
-				const evictedCandidate = merge === 'crud' && prepend ? last : first;
-				const wasEvicted = result.modified && keyedWrite && isInsertLike &&
-					evictedCandidate !== undefined && evictedCandidate !== rowKey && !base.index.has(evictedCandidate);
-				if (result.modified && keyedWrite) {
-					const row = rollback.hasWhole && !base.index.has(rowKey) ? sanitizeRowData(change.data) : undefined;
-					rollback.row(change.event, rowKey, last, wasEvicted ? evictedCandidate : undefined, row, presenceDelta?.data);
-				}
-				if (merge === 'latest') {
-					rollback.append(1);
-				} else if (merge === 'presence' || merge === 'cursor') {
-					if (!result.modified) stale = true;
-					else {
-						if (keyedWrite) rollback.confirm(rowKey);
-						corrected = rollback.display();
-					}
-				} else if (keyedWrite && result.modified && rollback.confirm(rowKey)) {
-					const visibleIndex = (serverIndex ?? view.index).get(rowKey);
-					const visible = serverIndex ? serverValue : frame ? core.frameValue : view.value;
-					const visibleRow = visibleIndex === undefined ? undefined : visible[visibleIndex];
-					// On capped crud windows, confirming a local create can differ in
-					// order or eviction from merging onto the capped visible copy; also
-					// rebuild if the optimistic edit removed the row or supplied a
-					// version that would conceal a real server write.
-					if (changesWindow || (visibleIndex === undefined && envelope.event === 'updated') ||
-						(rowVersion && visibleRow && isStaleRow(rowVersion, envelope.data, visibleRow, envelope.event === 'deleted'))) {
-						corrected = rollback.display();
-					}
-				} else if (merge === 'crud' && !result.modified) {
-					stale = true;
-				}
-				if (!stale && !corrected && (
-					((materialize || rollback.hasWhole) && result.modified) ||
-					(wasEvicted && (serverIndex ?? view.index).has(evictedCandidate))
-				)) {
-					corrected = rollback.display();
-				}
-				if (!rollback.active || !rollback.hasLive) { rollback.clear(); rollbacks = null; }
-			}
-		}
-		return stale ? null : corrected;
-	}
-
 	/**
 	 * Take an event before the stream merges it: track it for the undo functions
 	 * `optimistic()` returned, and while calls are in flight merge it into the
@@ -283,22 +121,9 @@ export function createEdits(core) {
 	 *   as usual, otherwise what its `_applyMerge` returns
 	 */
 	function apply(envelope, frame, manual) {
-		if (manual || rollbacks) {
-			const corrected = _trackManualMerge(envelope, manual, frame);
-			if (corrected === null || corrected === true) return corrected;
-			if (corrected) {
-				if (queue.length > 0) {
-					_adoptModel(corrected);
-					_absorbCheck(envelope);
-					return false;
-				}
-				if (frame) core.replaceFrame(corrected.value);
-				else {
-					view.value = corrected.value;
-					rebuildDisplayIndex();
-				}
-				return true;
-			}
+		if (byHand !== null) {
+			const applied = byHand.apply(envelope, frame, manual);
+			if (applied !== undefined) return applied;
 		}
 		if (queue.length === 0) return undefined;
 		// optimistic.queue invariant: when queue is non-empty the un-overlaid
@@ -319,13 +144,6 @@ export function createEdits(core) {
 		if (result.modified) serverChangedInQueue = true;
 		if (!manual) _absorbCheck(envelope);
 		return false;
-	}
-
-	/** Make a display model of the undo tracker the server state. @param {{ value: any, index: Map<any, number> }} model */
-	function _adoptModel(model) {
-		serverValue = model.value;
-		serverIndex = _adoptModelIndex(model.value, model.index);
-		serverChangedInQueue = true;
 	}
 
 	/**
@@ -562,39 +380,11 @@ export function createEdits(core) {
 	 * @param {any} change
 	 */
 	function _commitChange(change) {
-		const manual = rollbacks, queued = serverIndex !== null;
-		let model;
-		if (!manual) {
-			if (queued) {
-				serverValue = _applyChange(serverValue, serverIndex, change);
-				serverChangedInQueue = true;
-			} else view.value = _applyChange(view.value, view.index, change);
-			return;
-		}
-		if (typeof change !== 'function') {
-			// The tracker owns the baseline. Admitting the event
-			// again against its display consumes publisher marks twice.
-			model = _trackManualMerge(change, null, false, true);
-			if (!model) return;
-		} else {
-			const base = manual.base;
-			const prior = base.value;
-			base.value = _applyChange(prior, base.index, change);
-			const replaced = shape.merge === 'set' || !Array.isArray(base.value);
-			if (!replaced && shape.merge === 'latest') {
-				manual.append(Math.max(0, (base.value?.length ?? 0) - (prior?.length ?? 0)));
-			} else if (!replaced) {
-				manual.reindex(prior);
-				for (const changed of (_diffKeys(prior, base.value)?.keys() ?? [])) manual.confirm(changed);
-			}
-			model = replaced ? { value: base.value, index: new Map(base.index) } : manual.display();
-			if (replaced || !manual.active || !manual.hasLive) _replaceManualSnapshot();
-		}
-		if (queued) _adoptModel(model);
-		else {
-			view.value = model.value;
-			rebuildDisplayIndex();
-		}
+		if (byHand?.commit(change)) return;
+		if (serverIndex !== null) {
+			serverValue = _applyChange(serverValue, serverIndex, change);
+			serverChangedInQueue = true;
+		} else view.value = _applyChange(view.value, view.index, change);
 	}
 
 	/**
@@ -694,11 +484,11 @@ export function createEdits(core) {
 	return {
 		apply,
 		recompute: _recomputeDisplay,
-		replaceSnapshot: _replaceManualSnapshot,
+		replaceSnapshot() { byHand?.replaceSnapshot(); },
 		/** Whether a call is in flight, so that the display is the server state plus its changes. */
 		get queued() { return queue.length > 0; },
 		/** The undo tracker while an undo function of `optimistic()` can still matter. */
-		get rollbacks() { return rollbacks; },
+		get rollbacks() { return byHand && byHand.rollbacks; },
 		get serverValue() { return serverValue; },
 		get serverIndex() { return serverIndex; },
 		commit: _commitChange,
@@ -733,10 +523,7 @@ export function createEdits(core) {
 		},
 
 		/** Let the undo function of an edit reach the tracker of the restored rows. @param {any} manual */
-		rebase(manual) {
-			manual.snapshot = manualSnapshot;
-			manual.owner = manual.entry = null;
-		},
+		rebase: (manual) => byHand.rebase(manual),
 
 		/** @param {boolean} forceRebuild */
 		syncIndexKind(forceRebuild) {
@@ -777,29 +564,7 @@ export function createEdits(core) {
 		 * @param {(value: any[], index: any, page: any[], accepted?: any[] | null) => any[]} appendPage
 		 * @returns {any} the new display model, or null when the stream appends the page itself
 		 */
-		page(data, appendPage) {
-			const manual = rollbacks;
-			let model = null;
-			if (manual && data !== undefined) {
-				const base = manual.base;
-				if (Array.isArray(data) && Array.isArray(base.value)) {
-					const { merge, key, prepend } = shape;
-					const prior = base.value;
-					const accepted = merge !== 'latest' && merge !== 'set' ? [] : null;
-					base.value = appendPage(prior, base.index, data, accepted);
-					manual.setMax?.(shape.max);
-					if (merge === 'latest' && !prepend) manual.append(data.length);
-					if (accepted) {
-						const k = mergeKeyField(merge, key);
-						manual.reindex(prior, accepted);
-						for (const row of accepted) manual.confirm(row[k]);
-					}
-					if (merge !== 'set') model = manual.display();
-					if (!manual.active || !manual.hasLive) _replaceManualSnapshot();
-				} else _replaceManualSnapshot();
-			}
-			return model;
-		},
+		page: (data, appendPage) => byHand ? byHand.page(data, appendPage) : null,
 
 		/**
 		 * Queue mode: the display is an overlay recomputed from the server state
@@ -820,7 +585,7 @@ export function createEdits(core) {
 		 * @param {(value: any[], index: any, page: any[]) => any[]} appendPage
 		 */
 		queuedPage(data, model, appendPage) {
-			if (model) _adoptModel(model);
+			if (model) byHand.adopt(model);
 			else if (Array.isArray(data) && Array.isArray(serverValue)) {
 				serverValue = appendPage(serverValue, serverIndex, data);
 				serverChangedInQueue = true;
@@ -832,46 +597,24 @@ export function createEdits(core) {
 		},
 
 		/**
-		 * Apply an optimistic update to the store immediately.
-		 * Returns a rollback function that undoes the change.
-		 *
-		 * @param {string} event - 'created', 'updated', 'deleted' (crud); 'set' (set); 'push' (latest)
-		 * @param {any} data - The data to apply
-		 * @returns {() => void} Rollback function
+		 * The edits made with `optimistic()`, see stream-optimistic.js.
+		 * @param {typeof import('./stream-optimistic.js').createByHand} create
 		 */
-		optimistic(event, data) {
-			core.enterSession();
-			drainReceivedFrames();
-			if (import.meta.env?.DEV === true && !import.meta.env?.PROD) _devtoolsStreamEvent(path, event, data);
-			const manual = { snapshot: manualSnapshot, cancelled: false, owner: null, entry: null, discarded: false };
-			core.hydration?.remember({ event, data }, manual);
-			applyNow({ event, data }, manual);
-			const rollback = () => {
-				if (manual.cancelled) return;
-				drainReceivedFrames();
-				manual.cancelled = true;
-				const owner = manual.owner;
-				let model;
-				if (owner && owner === rollbacks && owner.remove(manual.entry)) {
-					model = owner.display();
-				}
-				manual.owner = null;
-				manual.entry = null;
-				if (!model) return;
-				if (!owner.active || !owner.hasLive) { owner.clear(); rollbacks = null; }
-				if (queue.length > 0) {
-					_adoptModel(model);
-					_recomputeDisplay();
-				} else {
-					view.value = model.value;
-					rebuildDisplayIndex();
-					store.set(view.value);
-				}
-			};
-			// The handle stays the same when its edit moves to another tracker.
-			if (typeof FinalizationRegistry === 'function') (handles ??= new FinalizationRegistry(settleHandle)).register(rollback, manual);
-			return rollback;
-		},
+		byHand: (create) => byHand ??= create(core, {
+			get queued() { return queue.length > 0; },
+			get value() { return serverValue; },
+			get index() { return serverIndex; },
+			/** Make this the server state below the changes in flight. @param {any} value @param {any} index */
+			replace(value, index) {
+				serverValue = value;
+				serverIndex = index;
+				serverChangedInQueue = true;
+			},
+			absorb: _absorbCheck,
+			applyChange: _applyChange,
+			diffKeys: _diffKeys,
+			recompute: _recomputeDisplay
+		}),
 
 		/**
 		 * Apply an optimistic update + run an async operation with auto-rollback.

@@ -517,6 +517,8 @@ export function scanRuntimeErrors(files = runtimeSources()) {
 						const calleeAt = depth => parents.at(depth)?.type === 'CallExpression' ? parents.at(depth).callee?.name : undefined;
 						const callee = calleeAt(-1) === 'createDiagnostic' ? calleeAt(-2) : calleeAt(-1);
 						if (callee && Object.hasOwn(DELIVERY, callee)) row.delivery.add(DELIVERY[callee]);
+						// It writes its line by itself, to keep the formatter out of browsers.
+						else if (path === 'src/shared/assert.js') row.delivery.add(CONSOLE_ONLY);
 						// An unresolved severity counts as a failure, never as informational.
 						for (const severity of severities.length ? severities : ['unresolved']) row.severities.add(severity);
 					}

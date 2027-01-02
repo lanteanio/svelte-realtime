@@ -585,6 +585,21 @@ describe('relay gap markers', () => {
 		}
 	});
 
+	it('asks the server again for a complete source notice only, whatever the wire claims', async () => {
+		const { ws, off, value } = await loadedStream();
+		const notice = { topic: 'items', event: '__realtime.gap', data: { source: 'pg' }, sourceGap: true };
+		try {
+			for (const wrong of [{ event: 'created' }, { seq: 1 }, { type: 'application' }, { id: 'm1' }, { epoch: 1 }, { data: null }, { data: ['pg'] }, { data: { source: ' ' } }, { data: { source: 'pg', reason: 7 } }, { j: -1 }, { j: 60001 }, { j: '100' }]) {
+				ws.receive({ ...notice, ...wrong });
+				await tick();
+				expect(subscribes(ws, 'items/list'), JSON.stringify(wrong)).toHaveLength(1);
+			}
+			expect(value()).toEqual([{ id: 1 }]);
+			ws.receive(notice);
+			await expect.poll(() => subscribes(ws, 'items/list')).toHaveLength(2);
+		} finally { off(); }
+	});
+
 	it('coalesces source notices and discards a snapshot superseded during its jitter window', async () => {
 		const { ws, off, value } = await loadedStream();
 		try {

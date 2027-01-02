@@ -13,7 +13,10 @@ export { configure, combine, onSignal, onPush, _resetPushHandlers } from './clie
 export { pendingMutations, uploading, offlineCheckpoint, offlinePersistence, clearOffline, _resetOffline } from './client/offline.js';
 export { createIndexedDbStore, createMemoryStore } from './client/offline-store.js';
 export { __stream, _createStreamAtSchemaVersion } from './client/stream-whole.js';
-export { __pageStream, createReactiveStream } from './client/stream.js';
+export { __pageStream, __pageStreams } from './client/stream.js';
+export { __addForms } from './client/stream-forms.js';
+export { createReactiveStream, __addRune } from './client/stream-rune.js';
+export { __addCurrent } from './client/stream-current.js';
 export { __allMerges } from './client/stream-merges.js';
 export { __mergeCrud } from './client/stream-merge-crud.js';
 export { __mergeCursor } from './client/stream-merge-cursor.js';
@@ -22,6 +25,7 @@ export { __mergePresence } from './client/stream-merge-presence.js';
 export { __mergeSet } from './client/stream-merge-set.js';
 export { __replay } from './client/stream-replay.js';
 export { __addEdits } from './client/stream-edits.js';
+export { __addOptimistic } from './client/stream-optimistic.js';
 export { __addPaging } from './client/stream-paging.js';
 export { __addUndo } from './client/stream-undo.js';
 export { __addHydrate } from './client/stream-hydrate.js';
@@ -49,7 +53,8 @@ export { __addWhen } from './client/stream-when.js';
  * its `status` view so a collaborative surface can react to connectivity
  * without a separate adapter import.
  */
-export { onDerived, __events } from './client/adapter-topics.js';
+export { __events } from './client/adapter-topics.js';
+export { onDerived } from './client/on-derived.js';
 export { failure, revoked, status } from './client/connection-stores.js';
 export { simulateOffline, resumeOnline } from './client/connection.js';
 

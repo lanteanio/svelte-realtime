@@ -1,4 +1,5 @@
 // @ts-check
+import { parse } from '@babel/parser';
 import { _readCached } from './source-cache.js';
 import { _isDynamicExport } from './extract-types.js';
 import { _liveSource, _extractFunctionTimeout, _extractStreamOptions, _extractChannelOptions, _extractAggregateWindows, _extractRoomInfo, _extractMultiplayerInfo } from './extract-options.js';
@@ -51,14 +52,15 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 	/** @param {string} name */
 	const safeModulePath = (name) => JSON.stringify(modulePath + '/' + name);
 	const declared = lean ? _declaredStreams(source) : null;
-	const streamImport = lean ? '__pageStream as __stream' : '__stream';
+	/** What makes a stream, or the streams of a topic with arguments. @param {boolean} dynamic */
+	const streamImport = (dynamic) => !lean ? '__stream' : dynamic ? '__pageStreams as __streams' : '__pageStream as __stream';
 	/**
 	 * A stream of the module.
 	 * @param {string} path @param {any} options @param {boolean} dynamic
 	 * @param {{ merge: string, replay: boolean }} [known] - missing when its options could not be read
 	 */
 	const stream = (path, options, dynamic, known) => {
-		imports.add(streamImport);
+		imports.add(streamImport(dynamic));
 		let kinds = '';
 		if (lean) {
 			const merge = declared && known?.merge === options.merge ? MERGE_KINDS[/** @type {keyof typeof MERGE_KINDS} */ (options.merge)] : undefined;
@@ -66,7 +68,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			if (merge && known?.replay) imports.add('__replay');
 			kinds = ', ' + (merge ? `{ ${options.merge}: ${merge}${known?.replay ? ', replay: __replay' : ''} }` : '__allMerges');
 		}
-		return `__stream(${JSON.stringify(path)}, ${JSON.stringify(options)}${dynamic ? ', true' : lean ? ', false' : ''}${kinds})`;
+		return `${lean && dynamic ? '__streams' : '__stream'}(${JSON.stringify(path)}, ${JSON.stringify(options)}${dynamic && !lean ? ', true' : ''}${kinds})`;
 	};
 	/** @param {string} name */
 	const timeoutArgument = (name) => {
@@ -273,7 +275,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 		if (!/^\w+$/.test(name)) continue;
 		if (!exportedNames.has(name)) {
 			exportedNames.add(name);
-			imports.add(streamImport);
+			imports.add(streamImport(true));
 			imports.add('__rpc');
 			imports.add('status');
 			imports.add('__mpFields');
@@ -456,7 +458,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 		if (!/^\w+$/.test(name)) continue;
 		if (!exportedNames.has(name)) {
 			exportedNames.add(name);
-			imports.add(streamImport);
+			imports.add(streamImport(true));
 			imports.add('__rpc');
 			// Room generates a namespace object with data, presence, cursors, and actions
 			// Extract room config to determine which sub-streams exist
@@ -620,25 +622,72 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 	let body = lines.join('\n') + '\n';
 	// Vite 8 drops an unused object only when each call in it says it is pure,
 	// so the streams of a room would stay on pages that do not show the room.
-	if (lean) body = body.replace(/^(  \w+: )(?=__(?:rpc|stream)\()/gm, '$1/* @__PURE__ */ ');
+	if (lean) body = body.replace(/^(  \w+: )(?=__(?:rpc|streams?)\()/gm, '$1/* @__PURE__ */ ');
 	return importLine + reexport + body + hmrAccept;
 }
 
 /**
- * Put the functions of a generated module in a module of their own when it has
- * other exports too. A bundler keeps a module in one piece, so a page that only
- * calls a function would load the streams that another page shows. Returns null
- * when there is nothing to separate.
+ * Take a generated module apart when it has exports of several kinds. A bundler
+ * keeps a module in one piece, so a page that only calls a function would load
+ * the streams that another page shows, and a page with a list the code of a
+ * smooth view or a multiplayer room that the same live file declares. So the
+ * functions get a module of their own, and so does everything that needs more
+ * than `svelte-realtime/client`. Returns null when there is nothing to separate.
  * @param {string} code - from _generateClientStubs
  * @param {string} modulePath
- * @returns {{ calls: string, rest: string } | null}
+ * @returns {{ calls?: string, views?: string, rest: string } | null}
  */
-export function _separateCalls(code, modulePath) {
+export function _separateExports(code, modulePath) {
 	const calls = [...code.matchAll(/^export const (\w+) = (__rpc|__binaryRpc)\(.*\);\n/gm)];
-	const rest = calls.reduce((text, [line]) => text.replace(line, () => ''), code);
-	if (calls.length === 0 || !/^export const /m.test(rest)) return null;
+	const without = calls.reduce((text, [line]) => text.replace(line, () => ''), code);
+	if (!/^export const /m.test(without)) return null;
+	/** @param {string[]} names @param {string} part */
+	const from = (names, part) => `export { ${names.join(', ')} } from ${JSON.stringify('$live/' + modulePath + '?' + part)};\n`;
+	const { views, names, rest } = separateViews(without);
+	if (calls.length === 0 && names.length === 0) return null;
 	return {
-		calls: `import { ${[...new Set(calls.map(call => call[2]))].join(', ')} } from 'svelte-realtime/client';\n` + calls.map(([line]) => line).join(''),
-		rest: `export { ${calls.map(call => call[1]).join(', ')} } from ${JSON.stringify('$live/' + modulePath + '?calls')};\n` + rest
+		...(calls.length > 0 && { calls: `import { ${[...new Set(calls.map(call => call[2]))].join(', ')} } from 'svelte-realtime/client';\n` + calls.map(([line]) => line).join('') }),
+		...(names.length > 0 && { views }),
+		rest: (calls.length > 0 ? from(calls.map(call => call[1]), 'calls') : '') + (names.length > 0 ? from(names, 'views') : '') + rest
 	};
+}
+
+/**
+ * The exports that use an import from elsewhere or a statement beside them, and
+ * the other ones. All of `code` is the rest when only one of the two is there.
+ * @param {string} code
+ * @returns {{ views: string, names: string[], rest: string }}
+ */
+function separateViews(code) {
+	const whole = { views: '', names: [], rest: code };
+	/** @param {any} node @param {Set<string>} [found] @returns {Set<string>} the variables that a statement uses */
+	const used = (node, found = new Set()) => {
+		if (Array.isArray(node)) node.forEach((item) => used(item, found));
+		else if (typeof node?.type === 'string') {
+			if (node.type === 'Identifier') found.add(node.name);
+			for (const key in node) {
+				const isName = !node.computed && ((key === 'property' && node.type === 'MemberExpression') || (key === 'key' && /^Object(?:Property|Method)$/.test(node.type)));
+				if (!isName && key !== 'loc') used(node[key], found);
+			}
+		}
+		return found;
+	};
+	const parsed = parse(code, { sourceType: 'module' }).program.body.map((/** @type {any} */ node) => ({
+		node, text: code.slice(node.start, node.end) + '\n', uses: used(node),
+		name: node.type === 'ExportNamedDeclaration' ? node.declaration?.declarations?.[0].id.name : undefined
+	}));
+	const client = parsed.find(({ node }) => node.type === 'ImportDeclaration' && node.source.value === 'svelte-realtime/client');
+	const exported = parsed.filter(({ name }) => name !== undefined);
+	// What stands beside the exports, such as the state that a room shares. The
+	// line for hot updates and what the live file passes on stay with the rest.
+	const beside = parsed.filter((one) => one !== client && one.name === undefined && !/^(?:if \(import\.meta\.hot\) import\.meta\.hot\.accept\(\)|export )/.test(one.text));
+	const declared = new Set(beside.flatMap(({ node }) => [...(node.specifiers ?? []), ...(node.declarations ?? []).map((/** @type {any} */ one) => ({ local: one.id })), ...(node.id ? [{ local: node.id }] : [])].map(({ local }) => local.name)));
+	const apart = exported.filter((one) => [...one.uses].some((name) => declared.has(name)) || beside.some(({ uses }) => uses.has(one.name)));
+	if (!client || apart.length === 0 || apart.length === exported.length) return whole;
+	/** @param {typeof parsed} statements */
+	const assemble = (statements) => {
+		const names = client.node.specifiers.filter((/** @type {any} */ { local }) => statements.some(({ uses }) => uses.has(local.name)));
+		return `import { ${names.map((/** @type {any} */ { imported, local }) => imported.name === local.name ? local.name : imported.name + ' as ' + local.name).join(', ')} } from 'svelte-realtime/client';\n` + statements.map(({ text }) => text).join('');
+	};
+	return { views: assemble(parsed.filter((one) => beside.includes(one) || apart.includes(one))), names: apart.map(({ name }) => name), rest: assemble(parsed.filter((one) => one !== client && !beside.includes(one) && !apart.includes(one))) };
 }

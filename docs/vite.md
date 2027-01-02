@@ -40,40 +40,57 @@ A production build gives each page the parts of the stream client it uses. Nothi
 |---|---|
 | Merge kind (`crud`, `set`, `latest`, `presence`, `cursor`) | Pages with a stream, for each kind declared in the live file it comes from |
 | Numbered events | The same, when a stream of the live file has `replay` or `delta`, or the file has a flag or a room with an owner |
-| [Optimistic edits](optimistic-updates.md) | Pages whose code names `mutate`, `optimistic` or `createOptimistic` |
+| [Optimistic edits](optimistic-updates.md) | Pages whose code names `mutate` or `createOptimistic` |
+| [Edits without a call](optimistic-updates.md) | Pages whose code names `optimistic` |
+| [Options of one call](idempotency.md) | Pages whose code names `with` or `createOptimistic` of anything |
+| A stream for each argument | Pages with a stream whose topic is a function, or with a room |
+| `live.smooth`, `live.multiplayer` and `live.doc` | Pages that use such an export, not other pages of the same live file |
 | [Further pages](pagination.md) | Pages whose code names `loadMore` |
 | [Undo](undo-redo.md) | Pages whose code names `enableHistory`, `undo`, `redo`, `pauseHistory` or `resumeHistory` |
 | [Page data](ssr-hydration.md) | Pages whose code names `hydrate` |
-| `when()` | Pages whose code names `when` |
+| `when()` and `rune()` | Pages whose code names `when` or `rune` |
+| Updates of `.current` | Pages whose code reads `.current`, `.hasMore`, `.cursor`, `.canUndo` or `.canRedo` of anything |
 
 - The code of a page includes its components, the modules they import and dependencies. A module loaded later brings its parts with it.
 - Write the options of a stream as an object in the call, with `merge` as a string. For options from a variable, a spread or a function the build cannot tell the kind, and the page loads all of them. It also does when the live file takes `live` or `pipe` from anywhere but `svelte-realtime/server`, changes `live` or hands it to a function. The build does not see a change of `live` made in another file.
-- If the server uses a merge kind that a page was built without, the stream stops, and its `error` and the console say so. A new page shows no rows, an open one keeps those it has. If the server numbers the events of a stream and the page was built without that, for example a page that is still open after `replay` was added, the stream goes on. It loads everything after a reconnect, but does not notice an event that is lost in between. The console says so once.
-- Write a method by its name. A name put together at runtime (`stream['mu' + 'tate']`) works in development, but in a build the call throws an error that says so. So does a method that is named only in another bundle, for a stream one bundle of a page hands to the other.
-- A page that only calls functions opens the connection without the topics of the adapter's client. The first page with a stream adds them to the same connection. This needs an adapter with [`getCoreConnection()`](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/client.md#rpc-only-clients); with another one the page loads the topics too.
+- If the server uses a merge kind that a page was built without, the stream stops: its `status` becomes `'error'`, and its `error` and the console say why. A new page shows no rows, an open one keeps those it has, so show the [`error`](error-handling.md) next to rows too, not only in their place. To ask for a reload after such a deploy, raise [`protocolVersion`](schema-evolution.md#rename-retype-or-remove-a-field). If the server numbers the events of a stream and the page was built without that, for example a page that is still open after `replay` was added, the stream goes on as it did before, without an `error`. It loads everything after a reconnect, but does not notice an event that is lost in between. The console says so once.
+- Write a method by its name. A name put together at runtime (`stream['mu' + 'tate']`) works in development, but in a build the call throws an error that says so. So does a method that is named only in another bundle, for a stream one bundle of a page hands to the other. A `.current` that no code names still has the right value, but the page does not update with it, and the console says so once.
+- A page that only calls functions opens the connection without the topics of the adapter's client. The first page with a stream adds them to the same connection, without the code for topics that a page subscribes itself. This needs an adapter with [`withManagedTopics()`](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/client.md#rpc-only-clients). With adapter `0.6.0` a page of calls loads 0.5 KB more, and one with a stream 3.7 KB more.
 - Development, Vitest, a library build (`build.lib`) and a direct import from `svelte-realtime/client` have all parts.
 
 What Realtime and the adapter add to a page of a SvelteKit 3 app, minified and compressed with Brotli. The adapter is the one released with this version. In an app with one kind of page:
 
-| Page | `0.5.12` | `0.6.0-next.93` | Now, at the start | Now, all files |
+| Page | `0.5.17` | `0.6.0` | Now, at the start | Now, all files |
 |---|---|---|---|---|
-| Calls a function | 5.9 KB | 18.6 KB | 11.9 KB | 11.9 KB |
-| Shows rows | 10.6 KB | 32.0 KB | 30.3 KB | 30.3 KB |
-| Shows rows and changes them with `mutate()` | 10.6 KB | 32.0 KB | 36.4 KB | 36.4 KB |
-| Imports such a list after the start | - | - | 1.4 KB | 36.8 KB |
+| Calls a function | 5.8 KB | 12.1 KB | 10.8 KB | 10.8 KB |
+| Shows rows | 10.2 KB | 30.1 KB | 23.8 KB | 23.8 KB |
+| Shows rows and changes them with `mutate()` | 10.2 KB | 36.1 KB | 26.5 KB | 26.5 KB |
+| Imports such a list after the start | - | 1.3 KB | 1.2 KB | 26.9 KB |
 
-A bundler shares code between pages by whole files, so a page starts with more when other pages of the app use other parts. The seven kinds here are calls, calls next to a stream, rows, rows with page data, rows with `mutate()`, a room and a smooth view. The app for `0.5.12` has the first five:
+A bundler shares code between pages by whole files, so a page starts with more when other pages of the app use other parts. The seven kinds here are calls, calls next to a stream, rows, rows with page data, rows with `mutate()`, a room and a smooth view. The app for `0.5.17` has the first five:
 
-| Page, in an app with seven kinds of pages | `0.5.12` | `0.6.0-next.93` | Now, at the start |
+| Page, in an app with seven kinds of pages | `0.5.17` | `0.6.0` | Now, at the start |
 |---|---|---|---|
-| Calls a function | 12.5 KB | 35.4 KB | 18.3 KB |
-| Shows rows | 12.7 KB | 35.6 KB | 37.9 KB |
-| Shows rows and changes them with `mutate()` | 12.7 KB | 35.6 KB | 44.9 KB |
-| Shows a `live.smooth()` view | - | 46.6 KB | 48.8 KB |
+| Calls a function | 12.3 KB | 19.0 KB | 18.5 KB |
+| Shows rows | 12.5 KB | 38.6 KB | 32.7 KB |
+| Shows rows and changes them with `mutate()` | 12.5 KB | 45.5 KB | 36.0 KB |
+| Shows a `live.smooth()` view | - | 50.2 KB | 49.4 KB |
+
+### Open the connection while the page loads
+
+The first stream or call of a page opens the connection, after all code of the page has arrived. In an app whose pages all show live data, `src/hooks.client.js` can open it earlier:
+
+```js
+import { configure } from 'svelte-realtime/client';
+
+configure({});
+```
+
+Put the options of the app there if it has some. SvelteKit runs this file as soon as it has arrived and does not wait for the code of the page. On a slow phone (150 ms to the server, 1.6 Mbit/s, TLS, a processor six times slower than a desktop) a list had its rows after 2.00 instead of 2.17 seconds. Every page then opens a connection, also one without live data and one that a visitor sees before signing in.
 
 ### Load a list after the start
 
-To show the page before the client is there, put the list into a component of its own and import that in `onMount()`: `({ default: List } = await import('./List.svelte'))`, with `let List = $state.raw()`. In an app with only that page it then starts with 1.4 KB, but the rows arrive one download later and are not in the HTML from the server. If the import fails, for example without a network, it rejects: catch that, show a button, and import again when it is pressed, which loads the list in Chromium.
+To show the page before the client is there, put the list into a component of its own and import that in `onMount()`: `({ default: List } = await import('./List.svelte'))`, with `let List = $state.raw()`. In an app with only that page it then starts with 1.2 KB, but the rows arrive one download later and are not in the HTML from the server. If the import fails, for example without a network, it rejects: catch that, show a button, and import again when it is pressed, which loads the list in Chromium.
 
 ## Which exports count
 

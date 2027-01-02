@@ -9,7 +9,7 @@
 // and queue writes degrade to in-memory behavior when storage fails.
 // Explicit erasure is awaited and rejects when deletion cannot be verified.
 
-import { _withCurrent, _localValue } from './current.js';
+import { _withCurrent, _localValue } from './snapshots.js';
 import { randomUuid, now, monotonicNow, setTimer, clearTimer } from '../client-runtime.js';
 import { _offlineQueue, RpcError, _IS_DEV, clientState } from './internal-state.js';
 import { resolveOfflineStore, _isDurableStore, _isTabScopedStore, _offlineStoreHealth, _markOfflineRowsErased, _leaveExpired, _offlineExpiry, DEFAULT_RETENTION_MS } from './offline-store.js';

@@ -1,5 +1,5 @@
 // @ts-check
-import { copyErrorIssues, copyErrorMetadata, copyProtocolMismatch } from '../shared/error-metadata.js';
+import { copyErrorIssues, copyErrorMetadata, copyProtocolMismatch, readOwn } from '../shared/error-metadata.js';
 import { RPC_ERROR_BRAND } from '../shared/error-brand.js';
 
 /** @param {number} ms */
@@ -7,10 +7,11 @@ export function formatTimeout(ms) {
 	return ms < 1000 ? ms + 'ms' : ms / 1000 + 's';
 }
 
-const _OVERLOAD_REASONS = new Set(['concurrency_limit', 'queue_full']);
-const _OVERLOAD_SCOPES = new Set(['connection', 'route', 'global']);
+/** Which admission limit refused an OVERLOADED call, and the scopes it has. */
+const _OVERLOADS = ['concurrency_limit', 'queue_full'];
+const _OVERLOAD_SCOPES = ['connection', 'route', 'global'];
 // Refusals of a stream subscribe that no admission scope stands for.
-const _STREAM_REFUSALS = new Set(['shed', 'topic_limit']);
+const _STREAM_REFUSALS = ['shed', 'topic_limit'];
 
 /**
  * Typed error for RPC failures.
@@ -26,33 +27,22 @@ export class RpcError extends Error {
 		this.code = code;
 		if (metadata !== undefined) {
 			Object.assign(this, copyErrorMetadata(metadata));
-			if (metadata !== null && typeof metadata === 'object') {
-				const issues = copyErrorIssues(metadata);
-				if (issues !== undefined) /** @type {any} */ (this).issues = issues;
-				// Which admission limit refused an OVERLOADED call, as the server named it.
-				if (code === 'OVERLOADED') {
-					try {
-						const reasonDesc = Object.getOwnPropertyDescriptor(metadata, 'reason');
-						const scopeDesc = Object.getOwnPropertyDescriptor(metadata, 'scope');
-						if (reasonDesc && 'value' in reasonDesc && _STREAM_REFUSALS.has(reasonDesc.value)) {
-							/** @type {any} */ (this).reason = reasonDesc.value;
-						} else if (reasonDesc && 'value' in reasonDesc && scopeDesc && 'value' in scopeDesc
-							&& _OVERLOAD_REASONS.has(reasonDesc.value) && _OVERLOAD_SCOPES.has(scopeDesc.value)) {
-							/** @type {any} */ (this).reason = reasonDesc.value;
-							/** @type {any} */ (this).scope = scopeDesc.value;
-						}
-					} catch { /* ignore invalid metadata */ }
+			/** @type {any} */
+			const error = this;
+			const issues = copyErrorIssues(metadata);
+			if (issues !== undefined) error.issues = issues;
+			if (code === 'OVERLOADED') {
+				const reason = readOwn(metadata, 'reason'), scope = readOwn(metadata, 'scope');
+				if (_STREAM_REFUSALS.includes(reason)) error.reason = reason;
+				else if (_OVERLOADS.includes(reason) && _OVERLOAD_SCOPES.includes(scope)) {
+					error.reason = reason;
+					error.scope = scope;
 				}
-				// Protocol compatibility details carried on a strict PROTOCOL_MISMATCH reply.
-				if (code === 'PROTOCOL_MISMATCH') {
-					try {
-						const protoDesc = Object.getOwnPropertyDescriptor(metadata, 'protocol');
-						if (protoDesc && 'value' in protoDesc && protoDesc.value !== undefined) {
-							const protocol = copyProtocolMismatch(protoDesc.value);
-							if (protocol) /** @type {any} */ (this).protocol = protocol;
-						}
-					} catch { /* ignore invalid metadata */ }
-				}
+			}
+			// Protocol compatibility details carried on a strict PROTOCOL_MISMATCH reply.
+			if (code === 'PROTOCOL_MISMATCH') {
+				const protocol = copyProtocolMismatch(readOwn(metadata, 'protocol'));
+				if (protocol) error.protocol = protocol;
 			}
 		}
 	}

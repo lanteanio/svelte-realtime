@@ -1,9 +1,9 @@
 // @ts-check
-import * as _adapterClient from 'svelte-adapter-uws/client';
 import { monotonicNow, setTimer, clearTimer, microtask } from '../client-runtime.js';
 import { _getTimeout } from './connection.js';
 import { _onTopic } from './adapter-topics.js';
 import { clientState, PendingEntry, pending } from './internal-state.js';
+import { setManaged } from './topic-plane.js';
 
 // The adapter sends the wire unsubscribe when its final local subscription
 // is released, including managed topics. Keep an adapter ref while a stream
@@ -38,7 +38,7 @@ let _waitingTimer = null;
 export function _managedRefAcquire(t) {
 	const held = _managedTopicRefs.get(t);
 	if (held) { held.count++; return; }
-	_adapterClient.setTopicManaged(t);
+	setManaged(t);
 	const release = _onTopic(t).subscribe(() => {});
 	_managedTopicRefs.set(t, { count: 1, listeners: 0, release });
 }

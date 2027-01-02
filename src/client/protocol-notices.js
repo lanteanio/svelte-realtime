@@ -1,5 +1,5 @@
 // @ts-check
-import { _conn, _followBinding } from './connection.js';
+import { _awaitingTopics, _conn, _followBinding } from './connection.js';
 import { onReserved } from './adapter-link.js';
 import { _IS_DEV } from './internal-state.js';
 import { createJitterDispatch } from './jitter-dispatch.js';
@@ -68,6 +68,20 @@ function _applySystemNotice(envelope) {
 	}
 }
 
+/** Whether the server holds back topics of this connection, as soon as it has any. */
+const _onLeaseDegraded = /* @__PURE__ */ _followBinding((connection, fn) => {
+	fn(false);
+	let stop = () => {};
+	const start = () => {
+		if (typeof connection._onLeaseDegraded !== 'function') return false;
+		_awaitingTopics.delete(start);
+		stop = connection._onLeaseDegraded(fn);
+		return true;
+	};
+	if (!start()) _awaitingTopics.add(start);
+	return () => { _awaitingTopics.delete(start); stop(); };
+});
+
 /**
  * Observe the bound connection once even when both protocol opt-in and a
  * health consumer need its system notices. The dispatcher preserves the
@@ -76,9 +90,9 @@ function _applySystemNotice(envelope) {
 export function _ensureProtocolNotices() {
 	if (_stopNotices) return;
 	const jitter = createJitterDispatch(_applySystemNotice);
-	const conn = _conn();
+	_conn();
 	const offTopic = onReserved(_followBinding, '__realtime', (/** @type {any} */ envelope) => { if (envelope) jitter.dispatch(envelope); });
-	const offFlow = conn._onLeaseDegraded((/** @type {boolean} */ degraded) => {
+	const offFlow = _onLeaseDegraded((/** @type {boolean} */ degraded) => {
 		_flowDegraded = !!degraded;
 		_onHealthChange?.();
 	});

@@ -1,13 +1,16 @@
 // @ts-check
-import { _withCurrent, _peekCurrent, _canPeek, _currentVersion, _sampleCurrent } from './current.js';
+import { _withCurrent, _peekCurrent, _canPeek, _currentVersion } from './snapshots.js';
+import { _sampleCurrent } from './sample.js';
 import { connectWith } from './adapter-link.js';
 import { _onTopic } from './adapter-topics.js';
 import { now, setTimer, clearTimer } from '../client-runtime.js';
 import { RETRY_MARK_PATH } from '../shared/retry-mark.js';
 import { clientState, RpcError, _offlineQueue, _IS_DEV, _isConnectionLoss } from './internal-state.js';
 import { DEFAULT_RETENTION_MS } from './offline-store.js';
-import { _sendRpc, _startCallerLimits } from './rpc.js';
-import { _conn, _closedForGoodNow, _connectionClosedError } from './connection.js';
+import { withRequests } from './requests.js';
+import { _sendRpc } from './rpc.js';
+import { _startCallerLimits } from './rpc-forms.js';
+import { _conn, _closedForGoodNow, _connectionClosedError, _followBinding } from './connection.js';
 import { _ensureProtocolNotices } from './protocol-notices.js';
 import { _configureOfflinePersistence, _offlineReady, _offlineScope, _startOfflineDrain, _finishOfflineDrain, _ownOfflineReplay, _keepIfStored, _isHeldAfterClose, _settlePersist, _bumpPending, _setUploading, _clearGapIfClean, _trimQueue, _batchState, _beginBatch, _noteBatchFailure, _carryBatch, _endBatch, _queueLimit, _notifyReplayError, _settleDropped, _endReplies, _setRetryAt, _storeAgain, _markSent, _unmarkSent, _dropUnmarkedCopy, _sentBefore, _callOf, _onOfflineReset, _onOfflineRecover, _withOfflineFlushLock, _reconcileOfflineBeforeDrain, _flushOfflineWrites } from './offline.js';
 
@@ -1250,13 +1253,14 @@ let _pushDispatcherUnsub = null;
 
 function _ensurePushDispatcher() {
 	if (_pushDispatcherUnsub) return;
-	_pushDispatcherUnsub = _conn().onRequest(async (event, data) => {
+	_conn();
+	_pushDispatcherUnsub = _followBinding((connection) => withRequests(connection).onRequest(async (/** @type {string} */ event, /** @type {any} */ data) => {
 		const handler = _pushHandlers.get(event);
 		if (!handler) {
 			throw new Error("[svelte-realtime] no push handler registered for event '" + event + "'");
 		}
 		return await handler(data);
-	});
+	}))(() => {});
 }
 
 /**

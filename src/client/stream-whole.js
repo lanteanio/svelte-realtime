@@ -1,16 +1,18 @@
 // @ts-check
 // The stream client with all its parts, for every import that no build has
 // looked at.
-import { _createStream, _stream } from './stream.js';
+import { _createStream, _dynamicStream } from './stream.js';
 import { __allMerges } from './stream-merges.js';
 import { createEdits } from './stream-edits.js';
+import { createByHand } from './stream-optimistic.js';
 import { createPaging } from './stream-paging.js';
 import { createUndo } from './stream-undo.js';
 import { createHydration } from './stream-hydrate.js';
 import { createWhen } from './stream-when.js';
+import { createReactiveStream } from './stream-rune.js';
 
 /** @type {import('./stream-page-parts.js').StreamParts} */
-const allParts = { edits: createEdits, paging: createPaging, undo: createUndo, hydrate: createHydration, when: createWhen };
+const allParts = { edits: createEdits, optimistic: createByHand, paging: createPaging, undo: createUndo, hydrate: createHydration, when: createWhen, rune: createReactiveStream };
 
 /**
  * Create a reactive stream store for a given path.
@@ -25,7 +27,7 @@ const allParts = { edits: createEdits, paging: createPaging, undo: createUndo, h
  * @returns {import('svelte/store').Readable<any> | ((...args: any[]) => import('svelte/store').Readable<any>)}
  */
 /* @__NO_SIDE_EFFECTS__ */ export function __stream(path, options, isDynamic) {
-	return _stream(path, options, isDynamic, allParts, __allMerges);
+	return isDynamic ? _dynamicStream(path, options, allParts, __allMerges) : _createStream(path, options, undefined, undefined, allParts, __allMerges);
 }
 
 /**

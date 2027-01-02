@@ -13,7 +13,7 @@ import { _findInCode, _holdLiveImports } from './scanner.js';
 import { _hasServerInit, _holdInit } from './hooks-exports.js';
 import { _moduleExports, _liveSource } from './extract-options.js';
 import { _generateServerCalls, _serverVariant, KIT_SERVER, SERVER_VARIANTS } from './codegen-server-calls.js';
-import { _generateClientStubs, _separateCalls } from './codegen-client.js';
+import { _generateClientStubs, _separateExports } from './codegen-client.js';
 import { _streamPartsHelper } from './stream-parts.js';
 import { _reportUnreadExports } from './unread-exports.js';
 import { _noticeOwnTopics } from './own-topics.js';
@@ -610,8 +610,8 @@ export default function svelteRealtime(options) {
 
 				/** @param {string | null} code */
 				const separate = (code) => {
-					const parts = code !== null && isBuild ? _separateCalls(code, modulePath) : null;
-					return parts ? { code: from === 'calls' ? parts.calls : parts.rest, moduleSideEffects: false } : code;
+					const parts = code !== null && isBuild ? _separateExports(code, modulePath) : null;
+					return parts ? { code: (from === 'calls' || from === 'views' ? parts[from] : undefined) ?? parts.rest, moduleSideEffects: false } : code;
 				};
 				// Code gen cache: avoid re-parsing when source content hasn't changed
 				const lean = !ssr && streamParts.active(this);

@@ -22,7 +22,7 @@ const FLAG_VALUES = { true: 'true'.padEnd(GUARD.length, ' '), false: 'false'.pad
  * The optimizer plugin loads only these, so a dependency pre-bundle does not
  * read every file twice.
  */
-export const OFFLINE_FLAG_FILES = ['connection.js', 'misc.js', 'rpc.js'];
+export const OFFLINE_FLAG_FILES = ['connection.js', 'misc.js', 'rpc-forms.js', 'rpc.js'];
 const FLAG_FILE_FILTER = new RegExp('[\\\\/]client[\\\\/](?:' + OFFLINE_FLAG_FILES.map((name) => name.replace('.', '\\.')).join('|') + ')$');
 
 /**

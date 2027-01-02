@@ -149,6 +149,43 @@ export const shape = live.smooth({ topic: (ctx, id) => 'shape:' + id, apply, ini
 		expect(code).toContain('$createSmoothView($smoothAdapter, $smoothNetwork, shape, target, $smoothStatus, __events');
 	});
 
+	it('puts views with a runtime of their own beside the streams of a live file in a build', () => {
+		setup({
+			'game.js': `
+import { live } from 'svelte-realtime/server';
+export const add = live(async (ctx, name) => {});
+export const items = live.stream('items', async (ctx) => [], { merge: 'crud', key: 'id' });
+export const arena = live.smooth({ topic: 'arena', apply: (state) => state, initial: { x: 0 } });
+export const board = live.multiplayer({ topic: (ctx, id) => 'board:' + id, init: async () => [], presence: () => ({}), cursors: true });
+`
+		});
+		const plugin = createPlugin();
+		plugin.configResolved({ root: testRoot, build: {}, command: 'build' });
+		const load = (part) => plugin.load('\0live:game' + part, { ssr: false }).code;
+		const [rest, calls, views] = [load(''), load('?calls'), load('?views')];
+		expect(rest).toContain('export { add } from "$live/game?calls";\nexport { arena, board } from "$live/game?views";\n');
+		expect(rest).toContain('export const items = __stream("game/items"');
+		expect(rest).not.toMatch(/smooth|multiplayer|MultiplayerRoom|localKeySource/);
+		expect(calls).toContain('export const add = __rpc("game/add")');
+		// A view keeps what it shares with the statements beside it.
+		expect([...views.matchAll(/^export const (\w+)/gm)].map(([, name]) => name)).toEqual(['arena', 'board']);
+		expect(views).toContain("from 'svelte-realtime/smooth';");
+		expect(views).toContain('_board_me ??= localKeySource();');
+		expect(views).toContain('board.move = MultiplayerRoom.bindRpc(');
+		expect(views).not.toContain('"game/items"');
+		for (const code of [rest, calls, views]) {
+			const [line, names] = /^import \{ ([^}]*) \} from 'svelte-realtime\/client';$/m.exec(code);
+			for (const name of names.split(', ')) expect(code.replace(line, ''), name).toContain(name.split(' as ').at(-1));
+		}
+	});
+
+	it('leaves a live file with views alone as it is', () => {
+		setup({ 'arena.js': "import { live } from 'svelte-realtime/server';\nexport const arena = live.smooth({ topic: 'arena', apply: (state) => state, initial: { x: 0 } });\n" });
+		const plugin = createPlugin();
+		plugin.configResolved({ root: testRoot, build: {}, command: 'build' });
+		expect(plugin.load('\0live:arena', { ssr: false })).toContain('export const arena = {');
+	});
+
 	it('generates mixed __rpc and __stream stubs', () => {
 		setup({
 			'items.js': `

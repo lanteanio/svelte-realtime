@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { parse } from '@babel/parser';
 import { fileURLToPath } from 'node:url';
+import { VIRTUAL_PREFIX } from './constants.js';
 
 // Some methods of a stream need code that most pages never run. A build puts
 // that code on exactly the pages that can call the method: every browser
@@ -11,17 +12,27 @@ import { fileURLToPath } from 'node:url';
 
 /** Names that need a part, as an app writes them on a stream. */
 const PARTS = {
-	edits: ['mutate', 'optimistic', 'createOptimistic'],
+	edits: ['mutate', 'createOptimistic'],
+	forms: ['with', 'createOptimistic'],
+	optimistic: ['optimistic'],
 	paging: ['loadMore'],
 	undo: ['enableHistory', 'undo', 'redo', 'pauseHistory', 'resumeHistory'],
 	hydrate: ['hydrate'],
-	when: ['when']
+	when: ['when'],
+	rune: ['rune'],
+	current: ['current', 'hasMore', 'cursor', 'canUndo', 'canRedo']
 };
 
+/** Names that count only where a property stands, because a variable or a word of the language has them too. */
+const PROPERTIES = new Set(['with', ...PARTS.current]);
+
+/** Words an app also uses for something else: not when they stand in a sentence. */
+const COMMON = new Set(['when', 'rune', ...PROPERTIES]);
+
 const PUBLIC_PREFIX = 'virtual:svelte-realtime/stream-';
-/** @type {Map<string, string>} */
-const PART_OF = new Map(Object.entries(PARTS).flatMap(([part, names]) => names.map((name) => /** @type {[string, string]} */ ([name, part]))));
-const NAMES = new RegExp('(?<![\\w$])(?:' + [...PART_OF.keys()].join('|') + ')(?![\\w$])', 'g');
+/** @param {string} name */
+const partsOf = (name) => Object.entries(PARTS).flatMap(([part, names]) => names.includes(name) ? [part] : []);
+const NAMES = new RegExp('(?<![\\w$])(?:' + [...new Set(Object.values(PARTS).flat())].join('|') + ')(?![\\w$])', 'g');
 
 // These define the names or use them for something else, and never call them
 // on a stream of the app: the framework, the parser it reads page data with
@@ -35,17 +46,31 @@ const _isOwn = (id) => {
 	return file.startsWith(OWN) || file.includes('/node_modules/svelte-realtime/');
 };
 
+// What a build puts in the place of a file of src/client/, if the client of the
+// installed adapter has the exports that the other code uses.
+const CORE = ['connectCore', 'getCoreConnection', 'onReservedEvent'];
+const SLIM = ['getSendConnection', 'withManagedTopics'];
+/** @type {Record<string, { code: string, needs?: string[] }>} */
+const IN_A_BUILD = {
+	'current-default.js': { code: 'export const addByDefault = null;' },
+	'rpc-forms-default.js': { code: 'export const addByDefault = null;' },
+	'adapter-link.js': { code: "export * from './adapter-link-core.js';", needs: CORE },
+	'adapter-open.js': { code: "export { getSendConnection as openShared } from 'svelte-adapter-uws/client/core';", needs: SLIM },
+	'topic-plane.js': { code: "export * from './managed-topics.js';", needs: [...CORE, ...SLIM] },
+	'requests.js': { code: "export { getCoreConnection as withRequests } from 'svelte-adapter-uws/client/core';", needs: [...CORE, ...SLIM] }
+};
+
 /**
- * Whether the installed adapter can open its connection without topics and
- * hand over the answers of the server. Older ones cannot, so ask the file.
- * @param {any} context @param {string} importer
+ * Whether the connection of the installed adapter has these exports. Older ones
+ * do not, so ask the file.
+ * @param {any} context @param {string} importer @param {string[]} names
  */
-async function opensWithoutTopics(context, importer) {
+async function adapterHas(context, importer, names) {
 	const core = await context.resolve('svelte-adapter-uws/client/core', importer);
 	if (!core || core.external) return false;
 	try {
 		const code = readFileSync(core.id.split('?')[0], 'utf8');
-		return ['connectCore', 'getCoreConnection', 'onReservedEvent'].every((name) => new RegExp('\\bexport\\b[^;]*\\b' + name + '\\b').test(code));
+		return names.every((name) => new RegExp('\\bexport\\b[^;]*\\b' + name + '\\b').test(code));
 	} catch { return false; }
 }
 
@@ -53,26 +78,45 @@ async function opensWithoutTopics(context, importer) {
  * The parts a browser module can need, judged by the names in its code. A name
  * counts wherever it could lead to the method: as an identifier, a property or
  * inside a string. Comments do not, and neither does the English word "when"
- * inside a sentence.
+ * inside a sentence. `current` and the like are properties to read, so a
+ * variable of that name does not count, and neither does the `with` of an
+ * import attribute.
  * @param {string} code
  * @returns {string[]}
  */
 export function _namedStreamParts(code) {
-	const parts = new Set(Array.from(code.matchAll(NAMES), ([name]) => PART_OF.get(name)));
+	const parts = new Set(Array.from(code.matchAll(NAMES), ([name]) => partsOf(name)).flat());
 	if (parts.size === 0) return [];
 	/** @type {any} */
 	let tokens;
 	// Code that Babel cannot read counts with every word in it.
 	try { ({ tokens } = parse(code, { sourceType: 'unambiguous', errorRecovery: true, tokens: true, plugins: ['jsx'] })); } catch { return /** @type {string[]} */ ([...parts]); }
+	tokens = tokens.filter((/** @type {any} */ token) => token.type !== 'CommentBlock' && token.type !== 'CommentLine');
 	parts.clear();
 	// A compiled component calls Svelte's own `$.mutate()`.
 	const compiled = /import \* as \$ from ['"]svelte\/internal\/client['"]/.test(code);
 	tokens.forEach((/** @type {any} */ token, /** @type {number} */ i) => {
-		if (typeof token.value !== 'string' || token.type === 'CommentBlock' || token.type === 'CommentLine') return;
+		if (typeof token.value !== 'string') return;
 		if (compiled && token.value === 'mutate' && tokens[i - 2]?.value === '$') return;
-		for (const [name] of token.value.matchAll(NAMES)) if (name !== 'when' || token.value === name) parts.add(PART_OF.get(name));
+		for (const [name] of token.value.matchAll(NAMES)) {
+			if (COMMON.has(name) && token.value !== name) continue;
+			if (!PROPERTIES.has(name) || !isWord(token) || isProperty(tokens, i)) for (const part of partsOf(name)) parts.add(part);
+		}
 	});
 	return /** @type {string[]} */ ([...parts]);
+}
+
+/** Whether a token is a name or a keyword, and not a text. @param {any} token */
+const isWord = ({ type }) => type.label === 'name' || !!type.keyword;
+
+/**
+ * Whether a name stands where a property does: after a dot, or between the
+ * braces of a pattern or an object.
+ * @param {any[]} tokens @param {number} i
+ */
+function isProperty(tokens, i) {
+	const before = tokens[i - 1]?.type.label;
+	return before === '.' || before === '?.' || ((before === '{' || before === ',') && ['}', ',', ':', '='].includes(tokens[i + 1]?.type.label));
 }
 
 /**
@@ -135,10 +179,14 @@ export function _streamPartsHelper() {
 			/** @this {any} @param {string} code @param {string} id @param {{ ssr?: boolean }} [options] */
 			async transform(code, id, options) {
 				if (!state.active(this) || !browser(this, options) || id.startsWith('\0' + PUBLIC_PREFIX)) return null;
+				// The generated module of a live file makes streams and calls nothing on them.
+				// It has the word `cursor` as a merge kind, and the names of the app's functions.
+				if (id.startsWith(VIRTUAL_PREFIX)) return null;
 				if (/\.(?:css|s[ac]ss|less|styl(?:us)?|json)(?:\?|$)/.test(id)) return null;
 				const file = id.replaceAll('\\', '/');
 				if (_isOwn(file)) {
-					return file.endsWith('/client/adapter-link.js') && await opensWithoutTopics(this, id) ? { code: "export * from './adapter-link-core.js';", map: null } : null;
+					const other = IN_A_BUILD[file.match(/\/client\/([\w-]+\.js)$/)?.[1] ?? ''];
+					return other && (!other.needs || await adapterHas(this, id, other.needs)) ? { code: other.code, map: null } : null;
 				}
 				if (RUNTIME.test(file)) return null;
 				const parts = _namedStreamParts(code);
