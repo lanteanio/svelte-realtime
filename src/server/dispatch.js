@@ -2733,7 +2733,11 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 	if (fn === undefined || /** @type {any} */ (fn).__lazy) {
 		// The offline queue asks this before it sends calls. No application code runs.
 		if (path === RETRY_MARK_PATH && accepts === undefined) {
-			return { id, ok: true, data: _retryMark(_buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), null, undefined, requestId)) };
+			try {
+				return { id, ok: true, data: _retryMark(_buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), null, undefined, requestId)) };
+			} catch (err) {
+				return { id, ..._contextFailure(path, requestId, err, options) };
+			}
 		}
 		const resolved = fn === undefined ? await _resolveForCall(path, requestId) : await _resolveWhenLoaded(ws, fn, path, requestId, frame);
 		if (resolved.reason !== undefined) return { id, ..._overloaded(path, resolved, _metricsStart, ws) };

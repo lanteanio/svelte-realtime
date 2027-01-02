@@ -5,6 +5,7 @@
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { afterEach, expect, it, vi } from 'vitest';
 import { live, __register, handleRpc, _prepareHmr, _resetIdempotencyStore } from '../src/server.js';
+import { _resetTenantResolver, _setTenantResolver } from '../src/server/tenant.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { toArrayBuffer } from './helpers/encode.js';
@@ -102,4 +103,14 @@ it('hashes the identity of a connected user once, and again when the id changes'
 	user.id = 'bob';
 	await call('three');
 	expect(ownerOf(keys[2])).not.toBe(ownerOf(keys[0]));
+});
+
+it('answers the offline queue when the tenant of the caller cannot be told', async () => {
+	_setTenantResolver(() => { throw new Error('no tenant'); });
+	try {
+		const platform = mockPlatform();
+		handleRpc(mockWs({ id: 'ada' }), toArrayBuffer({ rpc: '__offline/mark', id: 'mark', args: [] }), platform);
+		// Without an answer the upload of the page waits for five seconds.
+		await vi.waitFor(() => expect(platform.sent).toMatchObject([{ event: 'mark', data: { ok: false, code: 'INTERNAL_ERROR' } }]));
+	} finally { _resetTenantResolver(); }
 });
