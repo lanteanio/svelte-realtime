@@ -266,6 +266,113 @@ test('a waiting owner honors the retry time stored by a peer', async ({ browser 
 	} finally { await releaseActors([owner]); }
 });
 
+/** Change the stored calls of a room behind the page's back, as if days had passed. */
+function age(page, change) {
+	return page.evaluate(async change => {
+		const db = await new Promise((resolve, reject) => {
+			const request = indexedDB.open('svelte-realtime');
+			request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error);
+		});
+		const rows = await window.__gapTest.stored();
+		await new Promise((resolve, reject) => {
+			const tx = db.transaction('offline', 'readwrite');
+			tx.oncomplete = resolve; tx.onabort = () => reject(tx.error);
+			for (const { key, value } of rows) {
+				for (const [field, by] of Object.entries(change)) if (field in value) value[field] = typeof by === 'number' ? value[field] - by : by;
+				tx.objectStore('offline').put(value, key);
+			}
+		});
+		db.close();
+	}, change);
+}
+const DAY = 24 * 60 * 60 * 1000;
+
+for (const [what, parameters, tabs] of [['the next page', {}, 1], ['one of two tabs that open at once', {}, 2], ['a page with a store around IndexedDB', { delegate: '1' }, 1]]) {
+	test('a call that expired while the page was closed is reported by ' + what, async ({ browser }) => {
+		const room = randomUUID(), owner = await openActor(browser, 'reader', room, 'queue'), { page } = owner;
+		try {
+			await page.evaluate(async () => { const q = window.__gapTest; await q.pause(); q.queue('old'); await q.waitPersisted('old'); });
+			await age(page, { queuedAt: 8 * DAY, expiresAt: 8 * DAY });
+			const pages = [page];
+			while (pages.length < tabs) pages.push(await owner.context.newPage());
+			await Promise.all(pages.map(async tab => {
+				await tab.goto(process.env.REALTIME_GAP_BASE_URL + '/queue?' + new URLSearchParams({ room, offline: '1', ...parameters }));
+				await expect(tab.getByTestId('ready')).toHaveText('ready');
+				await expect.poll(() => tab.evaluate(() => window.__gapTest.read().persistence.status)).toBe('ready');
+			}));
+			const failures = (await Promise.all(pages.map(tab => tab.evaluate(() => window.__gapTest.failures())))).flat();
+			expect(failures).toMatchObject([{ code: 'STALE' }]);
+			expect(await page.evaluate(() => window.__gapTest.stored())).toEqual([]);
+			for (const tab of pages) expect(await tab.evaluate(() => window.__gapWire.sent().filter(f => f.rpc === 'gaps/queued'))).toEqual([]);
+		} finally { await releaseActors([owner]); }
+	});
+}
+
+test('a call whose answer was lost before the page closed is not run again once the server forgot it', async ({ browser }) => {
+	const room = randomUUID(), actors = [];
+	const sent = page => page.evaluate(() => window.__gapWire.sent().filter(f => f.rpc === 'gaps/queued'));
+	try {
+		const reader = await openActor(browser, 'reader', room, 'queue'); actors.push(reader);
+		const authority = await openActor(browser, 'authority-observer', room); actors.push(authority);
+		const { page } = reader;
+		await page.evaluate(async () => {
+			const q = window.__gapTest;
+			await q.pause(); q.queue('sent'); await q.waitPersisted('sent');
+			window.__gapWire.arm({ topic: '__rpc', rpc: 'gaps/queued', mode: 'drop', key: 'sent' });
+			q.resume(); await window.__gapWire.waitFor('dropped', 1);
+			await q.pause();
+		});
+		const [stored] = await page.evaluate(() => window.__gapTest.stored());
+		expect(stored.value.sentAt).toBeGreaterThanOrEqual(stored.value.queuedAt);
+		const [time, ...rest] = stored.value.since.split('.');
+		const since = [(parseInt(time, 36) - 3 * DAY).toString(36), ...rest].join('.');
+		// Another key stands for a result the server no longer has.
+		await age(page, { queuedAt: 3 * DAY, since, idempotencyKey: 'forgotten' });
+		await page.goto(process.env.REALTIME_GAP_BASE_URL + '/queue?' + new URLSearchParams({ room, offline: '1' }));
+		await expect(page.getByTestId('pending')).toHaveText('1');
+		await page.evaluate(() => window.__gapTest.resume());
+		await drain(page);
+		await expect.poll(() => page.evaluate(() => window.__gapTest.failures())).toMatchObject([{ code: 'IDEMPOTENCY_KEY_EXPIRED' }]);
+		expect((await sent(page))[0].retry).toMatchObject({ since });
+		expect((await authority.page.evaluate(() => window.__gapTest.inspect())).effects).toBe(1);
+
+		// One of the same age that never left the page runs.
+		await page.evaluate(async () => { const q = window.__gapTest; await q.pause(); q.queue('unsent'); await q.waitPersisted('unsent'); });
+		await age(page, { queuedAt: 3 * DAY, idempotencyKey: 'new' });
+		await page.goto(process.env.REALTIME_GAP_BASE_URL + '/queue?' + new URLSearchParams({ room, offline: '1' }));
+		await expect(page.getByTestId('pending')).toHaveText('1');
+		await page.evaluate(() => window.__gapTest.resume());
+		await drain(page);
+		expect((await sent(page))[0].retry).not.toHaveProperty('since');
+		expect((await authority.page.evaluate(() => window.__gapTest.inspect())).effects).toBe(2);
+		expect(await page.evaluate(() => window.__gapTest.failures())).toEqual([]);
+	} finally { await releaseActors(actors); }
+});
+
+test('two tabs show the same gap, and the same end of it', async ({ browser }) => {
+	const room = randomUUID(), owner = await openActor(browser, 'reader', room, 'queue'), { page } = owner;
+	const url = process.env.REALTIME_GAP_BASE_URL + '/queue?' + new URLSearchParams({ room });
+	const checkpoint = tab => tab.evaluate(() => window.__gapTest.read().checkpoint);
+	try {
+		await page.evaluate(async () => {
+			const q = window.__gapTest;
+			await q.pause(); q.queue('refused', true); q.queue('second');
+			await Promise.all([q.waitPersisted('refused'), q.waitPersisted('second')]);
+		});
+		const peer = await owner.context.newPage();
+		await peer.goto(url);
+		await expect(page.getByTestId('pending')).toHaveText('0');
+		await drain(peer);
+		for (const tab of [peer, page]) await expect.poll(() => checkpoint(tab)).toEqual({ lastUploadedSeq: 2, gapDetected: true });
+		await peer.goto('about:blank');
+		await page.evaluate(async () => { const q = window.__gapTest; q.queue('third'); await q.waitPersisted('third'); });
+		await peer.goto(url);
+		await expect(page.getByTestId('pending')).toHaveText('0');
+		await drain(peer);
+		for (const tab of [peer, page]) await expect.poll(() => checkpoint(tab)).toEqual({ lastUploadedSeq: 3, gapDetected: false });
+	} finally { await releaseActors([owner]); }
+});
+
 test('a missing row reports an unknown outcome and leaves a gap before a later success', async ({ browser }) => {
 	const room = randomUUID(), owner = await openActor(browser, 'reader', room, 'queue');
 	try {

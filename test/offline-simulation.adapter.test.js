@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
 import { MockWebSocket } from './helpers/mock-websocket.js';
+import { answersMark } from './helpers/retry-mark.js';
 
 // The real adapter client over a scripted WebSocket: simulateOffline() and
 // resumeOnline() reach the adapter's own pause, and the realtime client sees
@@ -11,13 +12,19 @@ let adapter, client;
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const sockets = () => MockWebSocket.sockets;
-const rpcFrames = (ws) => ws.messages().filter((f) => f.rpc !== undefined);
+const rpcFrames = (ws) => ws.messages().filter((f) => f.rpc !== undefined && f.rpc !== '__offline/mark');
+class AnsweringWebSocket extends MockWebSocket {
+	send(data) {
+		super.send(data);
+		answersMark(this.messages().at(-1), (event, payload) => queueMicrotask(() => this.receive({ topic: '__rpc', event, data: payload })));
+	}
+}
 const answer = (ws, frame, data) => ws.receive({ topic: '__rpc', event: frame.id, data });
 
 beforeEach(async () => {
 	vi.resetModules();
 	MockWebSocket.sockets = [];
-	globalThis.WebSocket = /** @type {any} */ (MockWebSocket);
+	globalThis.WebSocket = /** @type {any} */ (AnsweringWebSocket);
 	globalThis.window = /** @type {any} */ ({
 		location: { protocol: 'http:', host: 'localhost:5173' },
 		addEventListener() {},
@@ -135,5 +142,33 @@ describe('simulateOffline() and resumeOnline() (real adapter)', () => {
 		}
 		expect(sockets()).toHaveLength(5);
 		expect(warn.mock.calls.flat().join(' ')).not.toContain('Cloudflare');
+	});
+
+	it('shows a gap when a call goes up after one that a final close dropped', async () => {
+		client.configure({ offline: { queue: true } });
+		await tick();
+		const save = client.__rpc('items/save');
+		client.simulateOffline();
+		await tick();
+		const dropped = save('first');
+		const reason = dropped.catch((e) => e.code);
+		adapter.connect().close();
+		await expect(reason).resolves.toBe('CONNECTION_CLOSED');
+
+		adapter.connect();
+		await tick();
+		client.simulateOffline();
+		await tick();
+		const saved = save('second');
+		client.resumeOnline();
+		let frame;
+		for (let i = 0; i < 50 && !frame; i++) {
+			await new Promise((r) => setTimeout(r, 10));
+			frame = rpcFrames(sockets().at(-1))[0];
+		}
+		expect(frame.args).toEqual(['second']);
+		answer(sockets().at(-1), frame, { ok: true, data: 'ok' });
+		await expect(saved).resolves.toBe('ok');
+		expect(client.offlineCheckpoint()).toEqual({ lastUploadedSeq: 2, gapDetected: true });
 	});
 });

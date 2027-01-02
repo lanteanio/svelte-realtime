@@ -1,5 +1,5 @@
 // @ts-check
-import { now as runtimeNow, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
+import { now as runtimeNow, monotonicNow, randomFloat, randomUuid, setTimer, clearTimer } from '../shared/runtime.js';
 import { assert } from '../shared/assert.js';
 import { state as serverState } from './state.js';
 import { LiveError } from './live-error.js';
@@ -114,6 +114,99 @@ const _IDEMPOTENCY_FORGET_GRACE_MS = 1000;
 
 const _OWN_SHARE = 1;
 const _SHARED_LIMIT = 2;
+
+const _DEFAULT_TTL_SECONDS = 48 * 3600;
+// How long a browser keeps a stored offline edit by default. A queue that keeps
+// its edits for longer is not remembered for longer.
+const _MAX_QUEUED_TTL_SECONDS = 7 * 24 * 3600;
+// Two servers, or a server and its store, can disagree about the time by what
+// an ordinary correction of a clock moves it. Within this much of the limit a
+// repeat counts as past it; for a short limit within a tenth of it.
+const _MAX_CLOCK_SLACK_MS = 3600 * 1000;
+
+// The results in memory begin with this process, or with a reload of the module.
+let _startedAt = monotonicNow();
+/**
+ * What a mark says of them: a name, and a clock that nobody sets. Its zero is
+ * random, so that a mark does not tell how long the server has been running.
+ * @type {{ id: string, zero: number } | null}
+ */
+let _ownMemory = null;
+const _memoryMark = () => _ownMemory ??= { id: randomUuid().replaceAll('-', '').slice(0, 12), zero: randomFloat() * 2 ** 40 - monotonicNow() };
+
+/**
+ * How long to remember a call, in seconds: the default TTL, or as long as the
+ * offline queue that sent it can repeat it.
+ * @param {any} keep milliseconds, from the client
+ */
+function _queuedTtl(keep) {
+	if (typeof keep !== 'number' || !(keep > _DEFAULT_TTL_SECONDS * 1000)) return _DEFAULT_TTL_SECONDS;
+	return Math.min(Math.ceil(keep / 1000), _MAX_QUEUED_TTL_SECONDS);
+}
+
+/**
+ * Whether it is a guest, and too few bits to say who it is but enough to notice
+ * that it is somebody else.
+ * @param {string | null | undefined} tenant @param {string | null} user
+ */
+function _callerHint(tenant, user) {
+	return (user === null ? 'a' : 'u') + parseInt(_sha256(JSON.stringify([tenant ?? null, user])).slice(0, 4), 16).toString(36);
+}
+
+/**
+ * What the offline queue stores with a call before it sends it: the time here,
+ * which process that is with the time of its own clock, and whose call it will
+ * be. Opaque to the client, which returns it if it has to repeat the call.
+ * @param {{ tenantId?: string | null, user?: any }} ctx
+ */
+export function _retryMark(ctx) {
+	const { id, zero } = _memoryMark();
+	return [Math.floor(runtimeNow()).toString(36), id, Math.floor(zero + monotonicNow()).toString(36), _callerHint(ctx.tenantId, _getAuthenticatedId(ctx))].join('.');
+}
+
+/** @param {number} age @param {number} kept for how long the result was kept, in ms */
+function _isRemembered(age, kept) {
+	const slack = Math.min(_MAX_CLOCK_SLACK_MS, kept / 10);
+	return age > -slack && age + slack < kept;
+}
+
+/**
+ * Whether a call that the client sent before can have run although the store has
+ * nothing under its key. With a mark (`since`) this needs no clock but the
+ * server's own. Without one the page measured how long ago it was (`age`), or
+ * does not know it, and then nobody does.
+ * @param {{ since?: unknown, age?: unknown }} retry from the client
+ * @param {number} ttl for how long a result is kept, in ms
+ * @param {any} memory the store of this process, if the call uses that
+ * @param {any} meta the caller as that store knows it
+ * @param {string} caller its `_callerHint`
+ * @returns {LiveError | null} what to answer then
+ */
+function _mayHaveRun({ since, age }, ttl, memory, meta, caller) {
+	if (ttl === 0) return null;
+	const tick = monotonicNow();
+	let remembered;
+	if (since !== undefined) {
+		const [time, id, ticks, who] = typeof since === 'string' ? since.split('.') : [];
+		// Results are kept apart by caller: as somebody else it would not find its
+		// own. A guest can sign in again, and the queue waits for that.
+		if (who !== caller && who?.[0] === 'u' && caller[0] === 'a') {
+			return new LiveError('UNAUTHENTICATED', 'this call was sent before by a signed-in user; sign in to send it again');
+		}
+		const age = runtimeNow() - parseInt(time, 36);
+		if (!memory) remembered = _isRemembered(age, ttl);
+		else {
+			const own = _memoryMark();
+			const sentTick = parseInt(ticks, 36) - own.zero;
+			remembered = id === own.id && sentTick > memory.lostUntil(meta) && _isRemembered(Math.max(age, tick - sentTick), ttl);
+		}
+		remembered &&= who === caller;
+	} else {
+		if (age === undefined) return null;
+		remembered = typeof age === 'number' && _isRemembered(age, memory ? Math.min(ttl, tick - _startedAt, tick - memory.lostUntil(meta)) : ttl);
+	}
+	return remembered ? null : new LiveError('IDEMPOTENCY_KEY_EXPIRED', 'this call was sent before and its answer was lost; the server no longer knows whether it ran, so the handler was not run again');
+}
 
 /**
  * Stream a deterministic canonical representation of `root` directly into a
@@ -384,10 +477,11 @@ class Line {
 /**
  * A key, from the call that takes it until its result is given up. While the
  * call runs `line` is null, and the promise is made for the first caller that
- * waits for it: most keys are used once.
+ * waits for it: most keys are used once. `tick` is when the result was stored,
+ * in monotonic time.
  * @typedef {{
  *   key: string, owner: Principal, user: UserRecord | null,
- *   value: any, expiresAt: number, line: Line | null, before: Entry | null, after: Entry | null,
+ *   value: any, tick: number, expiresAt: number, line: Line | null, before: Entry | null, after: Entry | null,
  *   promise: Promise<Settled> | null, resolve: ((settled: Settled) => void) | null, reject: ((error: Error) => void) | null
  * }} Entry
  * @typedef {{ value: any, fallback: boolean }} Settled
@@ -453,6 +547,17 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 	const entries = new Map();
 	/** @param {Entry} entry */
 	const settlementOf = (entry) => entry.promise ??= new Promise((resolve, reject) => { entry.resolve = resolve; entry.reject = reject; });
+	/**
+	 * Results that were given up before their time, by who can ask for them
+	 * again: when the newest of them had been stored (monotonic), and when the
+	 * last of them would have expired (wall). All anonymous callers of a tenant
+	 * are one, since a visitor comes back on another connection.
+	 * @type {Map<string, { tick: number, until: number }>}
+	 */
+	const givenUp = new Map();
+	// The same for results that were erased. One time for everybody, so that
+	// nothing here says whose they were.
+	let erasedTick = -Infinity;
 	// Right-to-erasure reverse index. Idempotency cache keys are opaque
 	// (RPC path + tenant + a sha256 identity fingerprint), so `live.forget`
 	// cannot find a user's keys by substring without risking a collision miss
@@ -571,6 +676,12 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 			if (entry.expiresAt <= now) _drop(entry);
 			else if (entry.expiresAt < nextExpiry) nextExpiry = entry.expiresAt;
 		}
+		for (const [who, { until }] of givenUp) if (until <= now) givenUp.delete(who);
+	}
+
+	/** @param {string | null | undefined} tenant @param {string} principal */
+	function _askerOf(tenant, principal) {
+		return (tenant ?? '') + '\0' + (principal[0] === 'c' ? 'c' : principal);
 	}
 
 	/**
@@ -609,6 +720,9 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 					}
 					throw new LiveError('IDEMPOTENCY_CAPACITY', 'The idempotency store is full; the handler has not run. Retry after capacity becomes available.');
 				}
+				const asker = _askerOf(tenant, principal);
+				const before = givenUp.get(asker);
+				givenUp.set(asker, { tick: Math.max(oldest.tick, before?.tick ?? oldest.tick), until: Math.max(oldest.expiresAt, before?.until ?? oldest.expiresAt) });
 				_drop(oldest);
 				_recordCapacity('replaced');
 			}
@@ -625,7 +739,7 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 		owner.slots.count++;
 		const charged = owner;
 		/** @type {Entry} */
-		const entry = { key, owner, user, value: undefined, expiresAt: 0, line: null, before: null, after: null, promise: null, resolve: null, reject: null };
+		const entry = { key, owner, user, value: undefined, tick: 0, expiresAt: 0, line: null, before: null, after: null, promise: null, resolve: null, reject: null };
 		entries.set(key, entry);
 
 		let settled = false;
@@ -658,8 +772,10 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 				// purge, matching the old cached-wall over-drop.
 				const tomb = user?.purgedAt;
 				const forgotten = tomb !== undefined && tomb + _IDEMPOTENCY_FORGET_GRACE_MS >= acquiredAt;
+				if (forgotten) erasedTick = monotonicNow();
 				if (ttlMs > 0 && !forgotten && !fallback) {
 					entry.value = value;
+					entry.tick = monotonicNow();
 					entry.expiresAt = runtimeNow() + ttlMs;
 					if (entry.expiresAt < nextExpiry) nextExpiry = entry.expiresAt;
 					let line = charged.results;
@@ -686,7 +802,33 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 		};
 	}
 
+	// The principal capacity is charged to: the authenticated identity, else
+	// the anonymous caller's connection, else cron or the tenant's alarms,
+	// else one bucket for the remaining calls (server-side loads, actions).
+	function _principalOf(meta) {
+		const connection = meta?.connection;
+		const origin = meta?.origin;
+		return meta?.user != null ? 'u:' + String(meta.user) : connection != null ? 'c:' + connection
+			: origin === 'cron' ? 's' : origin === 'alarm' ? 'a' : 'd';
+	}
+
 	return {
+		/**
+		 * The monotonic time up to which a result of this caller can be gone before
+		 * its time.
+		 * @param {any} meta @returns {number}
+		 */
+		lostUntil(meta) {
+			return Math.max(erasedTick, givenUp.get(_askerOf(meta?.tenant, _principalOf(meta)))?.tick ?? -Infinity);
+		},
+		/**
+		 * Whether a call with this key gets an answer without running.
+		 * @param {string} key
+		 */
+		holds(key) {
+			const entry = entries.get(key);
+			return entry !== undefined && (entry.line === null || entry.expiresAt > runtimeNow());
+		},
 		async acquire(key, ttlSec, meta) {
 			const now = runtimeNow();
 			// Snapshot the acquire time at ARRIVAL (MONOTONIC), before the inflight
@@ -738,13 +880,7 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 					return { result: again.value };
 				}
 			}
-			// The principal capacity is charged to: the authenticated identity, else
-			// the anonymous caller's connection, else cron or the tenant's alarms,
-			// else one bucket for the remaining calls (server-side loads, actions).
-			const connection = meta?.connection;
-			const origin = meta?.origin;
-			const principal = meta?.user != null ? 'u:' + String(meta.user) : connection != null ? 'c:' + connection
-				: origin === 'cron' ? 's' : origin === 'alarm' ? 'a' : 'd';
+			const principal = _principalOf(meta);
 			// Only an envelope key from an identified caller or a connection is
 			// that caller's own; the other buckets hold callers that cannot be told
 			// apart, and a keyFrom key may be shared on purpose.
@@ -768,6 +904,7 @@ export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 			// stamp the purge below an in-flight acquire and let the commit through,
 			// re-caching the erased user's PII for the full TTL.
 			const stamp = monotonicNow();
+			erasedTick = stamp;
 			purgedAt.set(idemUser, stamp);
 			const user = users.get(idemUser);
 			if (!user) return 0;
@@ -893,6 +1030,8 @@ function _idempotencyFault() {
  */
 export function _resetIdempotencyStore() {
 	_defaultIdempotencyStore = null;
+	_ownMemory = null;
+	_startedAt = monotonicNow();
 }
 
 /**
@@ -1183,6 +1322,12 @@ function _isHeldAround(slot, wrapper, target, store, key) {
  * Pending durable slots are polled for up to five seconds, then return
  * retryable `IDEMPOTENCY_IN_PROGRESS`; retry the same key and payload.
  * Waiting never cancels the original owner.
+ * A client that sends a call again because its answer was lost says when it
+ * sent it first. If the result may have been forgotten since, the call
+ * gets `LiveError('IDEMPOTENCY_KEY_EXPIRED')` and the handler does not run. A
+ * call from the browser's offline queue is remembered for as long as the
+ * queue can repeat it, up to seven days, unless `ttlSeconds` is set or the
+ * default store is used.
  * The default store belongs to one worker thread. For several workers or
  * servers, pass `store: createIdempotencyStore(redis)` from
  * svelte-adapter-uws-extensions. With several workers and no `store`, a call
@@ -1217,10 +1362,12 @@ const _liveIdempotent = function idempotent(config, fn) {
 	if (ttlSeconds !== undefined && ttl !== undefined && ttlSeconds !== ttl) {
 		throw new Error('[svelte-realtime] live.idempotent: ttlSeconds and ttl must agree when both are set');
 	}
-	const ttlSec = ttlSeconds ?? ttl ?? 172800;
+	const ttlSec = ttlSeconds ?? ttl ?? _DEFAULT_TTL_SECONDS;
 	const keyFrom = cfg.keyFrom || null;
 	// The worker's own store is the default one, with its shares and its erasure.
 	const customStore = cfg.store && cfg.store !== workerIdempotencyStore ? cfg.store : null;
+	// The store in memory has few slots and loses them with the process anyway.
+	const followsQueue = customStore !== null && ttlSeconds === undefined && ttl === undefined;
 	const refused = !cfg.store && _severalIoWorkers;
 	// Tell the operator when the file loads, not only when somebody calls.
 	if (refused) _idempotencyFault();
@@ -1270,10 +1417,22 @@ const _liveIdempotent = function idempotent(config, fn) {
 		const acquireMeta = store === _defaultIdempotencyStore
 			? { user: uid ?? undefined, tenant: ctx.tenantId ?? null, connection: uid === null ? _connectionId(ctx.ws) : null, origin: _workOrigin(ctx), shared: !!keyFrom }
 			: uid !== null ? { user: uid, tenant: ctx.tenantId } : undefined;
+		const retry = ctx._retry;
+		const keepSec = followsQueue && retry ? _queuedTtl(retry.keep) : ttlSec;
+		const memory = customStore ? null : store;
+		// A server that gave no mark is older, and did not remember it for longer.
+		const judgedSec = followsQueue && retry && retry.since === undefined ? _DEFAULT_TTL_SECONDS : keepSec;
+		const mayHaveRun = retry && _mayHaveRun(retry, judgedSec * 1000, memory, acquireMeta, _callerHint(ctx.tenantId, uid));
+		// The store in memory would give up another result for a call that does not run.
+		if (mayHaveRun && memory && !memory.holds(key)) throw mayHaveRun;
 		const started = customStore ? monotonicNow() : 0;
-		let slot = await store.acquire(key, ttlSec, acquireMeta);
+		let slot = await store.acquire(key, keepSec, acquireMeta);
 		for (;;) {
 			if (slot && slot.acquired) {
+				if (mayHaveRun) {
+					try { await slot.abort(); } catch {}
+					throw mayHaveRun;
+				}
 				const stopRenewing = customStore && _renewIdempotencyClaim(slot, started);
 				try {
 					let data, run;
@@ -1341,7 +1500,7 @@ const _liveIdempotent = function idempotent(config, fn) {
 				}
 			}
 			if (slot && slot.pending) {
-				slot = await _waitPendingIdempotency(store, key, ttlSec, acquireMeta);
+				slot = await _waitPendingIdempotency(store, key, keepSec, acquireMeta);
 				continue;
 			}
 			const cached = slot.result;

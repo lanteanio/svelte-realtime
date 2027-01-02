@@ -101,6 +101,12 @@ export const CODE_GUIDANCE = Object.freeze({
 		automaticRecovery: 'Offline-queue replays pause and try again after a backoff that doubles from one second; once a call would hold the queue past 30 seconds in all it is set aside, reported through `onReplayError` but kept queued, and the calls behind it replay. Other callers are not retried.',
 		nextAction: 'Retry with the same key and payload after a short backoff. If it keeps happening, look for slow handlers or pending entries that never clear in the store.'
 	}),
+	IDEMPOTENCY_KEY_EXPIRED: Object.freeze({
+		cause: 'A client repeats a call because the first answer was lost, mostly from its offline queue, and the server has no result for the key although there may have been one. The first send is longer ago than the server keeps results (the `ttlSeconds` of `live.idempotent`). Or the default in-process store is not the one that saw it: the server restarted, the call reached another one, or the store had to replace or erase results since. Also when the caller is signed in as somebody else now, or the call goes by another name.',
+		consequence: 'The call rejects with an IDEMPOTENCY_KEY_EXPIRED LiveError (RpcError on the client) and the handler does not run again. The first call may have run or not. A queued edit is dropped and given to `onReplayError`.',
+		automaticRecovery: 'None. The key answers this way from now on.',
+		nextAction: 'Look the effect up in your own data, and make the call again with a new key if it is missing. To avoid the case, pass a durable `store` and leave out `ttlSeconds`: calls from an offline queue are then remembered for as long as the queue can repeat them, up to seven days.'
+	}),
 	IDEMPOTENCY_KEY_REUSED: Object.freeze({
 		cause: 'An idempotency key that already has a cached result arrives with request arguments whose fingerprint differs from the original call.',
 		consequence: 'The call rejects with an IDEMPOTENCY_KEY_REUSED LiveError (RpcError on the client). The handler does not run, and the earlier cached result is not returned.',
@@ -196,6 +202,12 @@ export const CODE_GUIDANCE = Object.freeze({
 		consequence: 'The original caller rejects. The server may already have applied the mutation.',
 		automaticRecovery: 'None. Sending a second time could repeat a write.',
 		nextAction: 'Read the authoritative state before retrying. Use the same idempotency key if the handler supports it.'
+	}),
+	OFFLINE_STORE_FAILED: Object.freeze({
+		cause: 'The offline queue could neither update nor delete the stored copy of a call, for example because the disk is full. Sent now, the call would be sent again by the next page, which finds that copy.',
+		consequence: 'The call is not sent. It stays queued and stored, and `onReplayError` reports it. Calls without a stored copy go ahead.',
+		automaticRecovery: 'The queue tries again after a backoff that doubles from one second up to five minutes, and after every reconnect, until the retention or `maxAge` of the call ends. Then it is dropped as `STALE`.',
+		nextAction: 'Tell the visitor that the device has no room left. `offlinePersistence()` shows `degraded`. In a custom store, check why `put` and `delete` fail.'
 	}),
 	OFFLINE_SCOPE_CHANGED: Object.freeze({
 		cause: '`configure({ offline })` changes the persistence store or `persistKey`, or rebuilds a scope whose stored queue could not be read, while mutations are queued.',

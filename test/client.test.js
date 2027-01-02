@@ -6,6 +6,7 @@ import { derived as realDerived } from 'svelte/store';
 // fresh client and, for the multiplayer cases, a fresh server after reset.
 import '../src/client.js';
 import '../src/server.js';
+import { answersMark } from './helpers/retry-mark.js';
 
 let __rpc, __stream, __binaryRpc, __upload, _resetUploadAutoDiscovery, RpcError, batch, configure, combine, onSignal, onDerived, failure, quiescent, _resetQuiescence, health, _resetHealth, onPush, _resetPushHandlers, __devtools, MAX_OPTIMISTIC_QUEUE_DEPTH, _setCapsForTest, _resetCapsForTest, assert, getAssertionCounters, _resetAssertCounters, _resetDedupCoalesceWarned, _resetClientPublishRateWarning;
 let topicCallbacks;
@@ -64,6 +65,7 @@ function sendMockFrame(frame) {
 			}
 		}
 	}
+	if (answersMark(frame, simulateRpcResponse)) return true;
 	return sendQueuedFn(frame);
 }
 

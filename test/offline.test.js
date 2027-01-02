@@ -13,6 +13,7 @@ import { resolve } from 'path';
 import { pathToFileURL } from 'url';
 import { compileModule } from 'svelte/compiler';
 import { writable } from 'svelte/store';
+import { answersMark, MARK } from './helpers/retry-mark.js';
 
 let realStatusStore;
 
@@ -104,7 +105,7 @@ async function loadClient(realStatus = false) {
 	// factory, stores and request hook.
 	const adapterMock = {
 		connect: vi.fn(() => ({
-			send: sendFn,
+			send: (frame) => { if (!socketOpen || !answersMark(frame, simulateRpcResponse)) sendFn(frame); },
 			sendQueued: sendQueuedFn,
 			bufferedAmount: 0,
 			on: adapterMock.on,
@@ -284,6 +285,26 @@ function fakeIndexedDb({ openFails = false, abortWrites = false, abortDeletes = 
 					return req;
 				},
 				openKeyCursor(range) { return this.openCursor(range, true); },
+				getAllKeys(range) { return this.getAll(range, true); },
+				getAll(range, keysOnly = false) {
+					const keys = [...map.keys()].filter((k) => k >= range.lower && k <= range.upper).sort();
+					/** @type {any} */
+					const req = {};
+					tx.pending++;
+					later(() => {
+						if (readHangs) return;
+						if (readFails || (!keysOnly && keys.some((key) => unreadableKeys.has(key)))) {
+							req.error = new Error('Failed to read large IndexedDB value');
+							req.onerror?.();
+							tx.abort();
+							return;
+						}
+						if (abortReads) { tx.error = new Error('AbortError'); tx.onabort?.(); return; }
+						req.result = keysOnly ? keys : keys.map((key) => structuredClone(map.get(key)));
+						req.onsuccess?.(); completed();
+					});
+					return req;
+				},
 				openCursor(range, keysOnly = false) {
 					const keys = [...map.keys()].filter((k) => k >= range.lower && k <= range.upper).sort();
 					/** @type {any} */
@@ -384,21 +405,24 @@ describe('offline queue - durability', () => {
 		expect(mod.offlineCheckpoint().lastUploadedSeq).toBe(1);
 	});
 
-	it('settling waits for a delayed enqueue write before deleting the stored mutation', async () => {
+	it('a call waits for its first write before it is sent, and is deleted after it', async () => {
 		const store = fakeStore();
 		const put = store.put;
 		let finishWrite;
-		store.put = (key, value) => key.startsWith('q:')
-			? new Promise((resolve) => { finishWrite = () => resolve(put(key, value)); })
-			: put(key, value);
+		const slow = new Promise((resolve) => { finishWrite = resolve; });
+		store.put = (key, value) => key.startsWith('q:') ? slow.then(() => put(key, value)) : put(key, value);
 		const [pending] = await goOfflineAndQueue({ persist: store }, [['todos/add', ['queued']]]);
 		simulateStatus('open');
 		await flush();
-		await respondAll(() => ({ ok: true, data: 'saved' }));
-		await expect(pending).resolves.toBe('saved');
-		expect(store.ops.filter(([op]) => op === 'delete')).toEqual([]);
+		// A page that closed now would leave a copy behind that says it was never sent.
+		expect(sentCalls()).toEqual([]);
 		finishWrite();
 		await flush();
+		expect(store.map.get(storedKeys(store)[0])).toMatchObject({ since: MARK });
+		await respondAll(() => ({ ok: true, data: 'saved' }));
+		await expect(pending).resolves.toBe('saved');
+		await flush();
+
 		expect(storedKeys(store)).toEqual([]);
 		mod = await loadClient();
 		mod.configure({ offline: { queue: true, persist: store } });
@@ -1874,7 +1898,10 @@ describe('offline queue - a drop during the drain', () => {
 		expect(w2.settled).toBe(false);
 		expect(onReplayError).not.toHaveBeenCalled();
 		expect(storedKeys(store)).toEqual(['q:default:000000000001', 'q:default:000000000002']);
-		expect(queuedPuts(store)).toBe(2);
+		// Two when they were queued, and one before the first was sent.
+		expect(queuedPuts(store)).toBe(3);
+		expect(store.map.get('q:default:000000000001').sentAt).toBeTypeOf('number');
+		expect(store.map.get('q:default:000000000002').sentAt).toBeUndefined();
 		expect(pendingSeen).toBe(2);
 		expect(uploadingNow).toBe(false);
 		expect(sentCalls()).toHaveLength(1);
@@ -1948,7 +1975,7 @@ describe('offline queue - a drop during the drain', () => {
 		expect(w1.settled).toBe(false);
 		expect(w3.settled).toBe(false);
 		expect(storedKeys(store)).toEqual(['q:default:000000000001', 'q:default:000000000003']);
-		expect(queuedPuts(store)).toBe(3);
+		expect(queuedPuts(store)).toBe(6);
 
 		simulateStatus('open');
 		await flush();
@@ -2410,7 +2437,7 @@ describe('offline queue - a drop during the drain', () => {
 		expect(w2.settled).toBe(false);
 		expect(sentCalls()).toHaveLength(1);
 		expect(storedKeys(store)).toEqual(['q:default:000000000002']);
-		expect(queuedPuts(store)).toBe(2);
+		expect(store.map.get('q:default:000000000002').sentAt).toBeUndefined();
 
 		simulateStatus('open');
 		await flush();
@@ -3366,8 +3393,10 @@ describe('offline persistence health and isolated value reads', () => {
 		simulateStatus('disconnected');
 		await until(() => mod.offlinePersistence().status !== 'restoring');
 		simulateStatus('open');
-		await until(() => wire.some(frame => frame.rpc));
-		await respondAll(() => ({ ok: true, data: true }));
+		for (const sent of [1, 2]) {
+			await until(() => wire.filter(frame => frame.rpc).length === sent);
+			await respondAll(() => ({ ok: true, data: true }));
+		}
 		await until(() => [...idb.map.keys()].filter(key => key.startsWith('q:')).length === 1);
 		expect(wire.filter(frame => frame.rpc).map(frame => frame.args)).toEqual([['readable'], ['new']]);
 		expect([...idb.map.keys()].filter(key => key.startsWith('q:'))).toEqual([brokenKey]);
@@ -3572,6 +3601,161 @@ it('database open purges expired retired-account values without replaying them',
 		expect([...idb.map]).toEqual([]);
 		expect(mod.offlinePersistence().unreadableRows).toBe(0);
 	} finally { warn.mockRestore(); vi.unstubAllGlobals(); }
+});
+
+describe('a call that expired while the page was closed', () => {
+	const WEEK = 7 * 24 * 60 * 60 * 1000;
+	const old = (row) => { row[1].queuedAt -= WEEK + 1000; return row; };
+	let idb, onReplayError;
+	beforeEach(() => {
+		idb = fakeIndexedDb();
+		onReplayError = vi.fn();
+		vi.stubGlobal('indexedDB', idb);
+		vi.stubGlobal('IDBKeyRange', { bound: (lower, upper) => ({ lower, upper }) });
+	});
+	afterEach(() => vi.unstubAllGlobals());
+	const open = async (options) => {
+		mod.configure({ offline: { queue: true, persist: true, persistKey: 'ann', onReplayError, ...options } });
+		simulateStatus('disconnected');
+		await until(() => mod.offlinePersistence().status !== 'restoring');
+	};
+
+	it('is deleted and reported, and the calls after it show the gap', async () => {
+		const expired = old(seedEntry('ann', 1, 'notes/save', ['first'], 'k1'));
+		expired[1].sentAt = expired[1].queuedAt + 5;
+		for (const row of [expired, seedEntry('ann', 2, 'notes/save', ['second'], 'k2')]) idb.map.set(...row);
+		await open();
+		expect(onReplayError.mock.calls).toEqual([[
+			{ path: 'notes/save', args: ['first'], queuedAt: expired[1].queuedAt, sentAt: expired[1].sentAt },
+			expect.objectContaining({ code: 'STALE' })
+		]]);
+		expect(idb.map.has(expired[0])).toBe(false);
+		simulateStatus('open');
+		await until(() => sentCalls().length === 1);
+		await respondAll(() => ({ ok: true, data: 'saved' }));
+		await until(() => mod.offlineCheckpoint().lastUploadedSeq === 2);
+		expect(mod.offlineCheckpoint()).toEqual({ lastUploadedSeq: 2, gapDetected: true });
+		expect(sentCalls().map((call) => call.args)).toEqual([['second']]);
+		expect(onReplayError).toHaveBeenCalledTimes(1);
+	});
+
+	it('is deleted without a report when it belongs to another account or cannot be read as a call', async () => {
+		const other = old(seedEntry('bob', 1, 'notes/save', ['secret'], 'k1'));
+		const broken = old(seedEntry('ann', 1, 'notes/save', ['x'], 'k2'));
+		delete broken[1].path;
+		for (const row of [other, broken]) idb.map.set(...row);
+		await open();
+		await until(() => idb.map.size === 0);
+		expect([...idb.map.keys()].filter((key) => key.startsWith('q:'))).toEqual([]);
+		expect(onReplayError).not.toHaveBeenCalled();
+	});
+
+	it('is reported by a store of the app too, once it is gone', async () => {
+		const store = fakeStore(Object.fromEntries([old(seedEntry('ann', 1, 'notes/save', ['first'], 'k1'))]));
+		await open({ persist: store });
+		expect(storedKeys(store)).toEqual([]);
+		expect(onReplayError).toHaveBeenCalledTimes(1);
+		const stuck = fakeStore(Object.fromEntries([old(seedEntry('ann', 1, 'notes/save', ['kept'], 'k1'))]));
+		stuck.delete = async () => {};
+		await open({ persist: stuck });
+		expect(mod.offlinePersistence().status).toBe('degraded');
+		expect(onReplayError).toHaveBeenCalledTimes(1);
+	});
+
+	/** A store of the app with these expired calls. */
+	const expiredStore = (...args) => fakeStore(Object.fromEntries(args.map((arg, i) => old(seedEntry('ann', i + 1, 'notes/save', [arg], 'k' + i)))));
+	const reported = (hook = onReplayError) => hook.mock.calls.map(([call, error]) => error.code + ' ' + call.args[0]).sort();
+
+	it('is reported although another one cannot be deleted', async () => {
+		const first = expiredStore('first', 'second', 'third');
+		const { map } = first;
+		// The deletion that fails ends long before the one that works.
+		first.deleteExpired = async (key) => {
+			if (key.endsWith('1')) throw new Error('locked');
+			if (key.endsWith('2')) await new Promise((resolve) => setTimeout(resolve, 50));
+			return map.delete(key);
+		};
+		await open({ persist: first });
+		expect(storedKeys(first)).toHaveLength(1);
+		expect(mod.offlinePersistence().status).toBe('degraded');
+		expect(reported()).toEqual(['STALE second', 'STALE third']);
+
+		const plain = expiredStore('first', 'second');
+		plain.delete = async (key) => { if (key.endsWith('1')) throw new Error('locked'); plain.map.delete(key); };
+		onReplayError.mockClear();
+		await open({ persist: plain });
+		expect(storedKeys(plain)).toHaveLength(1);
+		expect(mod.offlinePersistence().status).toBe('degraded');
+		expect(reported()).toEqual(['STALE second']);
+	});
+
+	it('is reported although the store cannot confirm that it is gone', async () => {
+		const store = expiredStore('first');
+		const { getAll } = store;
+		store.getAll = (prefix) => storedKeys(store).length === 0 && prefix.startsWith('q:') ? Promise.reject(new Error('gone')) : getAll(prefix);
+		await open({ persist: store });
+		expect(reported()).toEqual(['STALE first']);
+		expect(mod.offlinePersistence().status).toBe('degraded');
+	});
+
+	it('is reported to the hook of its own queue when the app moves on to another one', async () => {
+		const store = expiredStore('first');
+		let finish;
+		store.deleteExpired = async (key) => { await new Promise((resolve) => { finish = resolve; }); return store.map.delete(key); };
+		mod.configure({ offline: { queue: true, persist: store, persistKey: 'ann', onReplayError } });
+		await until(() => finish);
+		const next = vi.fn();
+		mod.configure({ offline: { queue: true, persist: store, persistKey: 'bob', onReplayError: next } });
+		finish();
+		await until(() => onReplayError.mock.calls.length);
+		expect(reported()).toEqual(['STALE first']);
+		expect(next).not.toHaveBeenCalled();
+	});
+
+	it('is reported when the store of the app hands its calls to IndexedDB', async () => {
+		const other = old(seedEntry('bob', 1, 'notes/save', ['secret'], 'k1'));
+		for (const row of [old(seedEntry('ann', 1, 'notes/save', ['first'], 'k1')), other]) idb.map.set(...row);
+		const inner = mod.createIndexedDbStore();
+		await open({ persist: { getAll: (prefix) => inner.getAll(prefix), put: (key, value) => inner.put(key, value), delete: (key) => inner.delete(key), clear: (prefix) => inner.clear(prefix) } });
+		expect(reported()).toEqual(['STALE first']);
+		expect([...idb.map.keys()].filter((key) => key.startsWith('q:'))).toEqual([]);
+	});
+
+	it('is reported when it expires in an open page whose database was closed', async () => {
+		const [key, row] = seedEntry('ann', 1, 'notes/save', ['first'], 'k1');
+		row.queuedAt -= WEEK - 60_000;
+		idb.map.set(key, row);
+		await open();
+		expect(onReplayError).not.toHaveBeenCalled();
+		const { opens } = idb;
+		idb.db.close(); idb.db.onclose();
+		vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_000);
+		onTestFinished(() => vi.restoreAllMocks());
+		simulateStatus('open');
+		await until(() => onReplayError.mock.calls.length);
+		expect(idb.opens).toBeGreaterThan(opens);
+		expect(reported()).toEqual(['STALE first']);
+		expect(sentCalls()).toEqual([]);
+	});
+
+	it('is named in the console once when the app has no hook', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		onTestFinished(() => vi.restoreAllMocks());
+		await open({ persist: expiredStore('first', 'second'), onReplayError: undefined });
+		const given = warn.mock.calls.filter(([text]) => text.includes('given up'));
+		expect(given).toHaveLength(1);
+		expect(given[0][0]).toContain('STALE, notes/save');
+		expect(given[0][0]).not.toMatch(/first|second/);
+	});
+
+	it('is not reported after clearOffline()', async () => {
+		idb.map.set(...old(seedEntry('ann', 1, 'notes/save', ['first'], 'k1')));
+		mod.configure({ offline: { queue: true, persist: true, persistKey: 'ann', onReplayError } });
+		await mod.clearOffline();
+		await until(() => mod.offlinePersistence().status !== 'restoring');
+		expect(idb.map.size).toBe(0);
+		expect(onReplayError).not.toHaveBeenCalled();
+	});
 });
 
 it('an obsolete restore cannot resurrect rows after clearOffline resolves', async () => {

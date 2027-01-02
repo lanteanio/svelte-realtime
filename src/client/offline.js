@@ -10,9 +10,9 @@
 // Explicit erasure is awaited and rejects when deletion cannot be verified.
 
 import { _withCurrent, _localValue } from './current.js';
-import { randomUuid, now, setTimer, clearTimer } from '../client-runtime.js';
+import { randomUuid, now, monotonicNow, setTimer, clearTimer } from '../client-runtime.js';
 import { _offlineQueue, RpcError, _IS_DEV, clientState } from './internal-state.js';
-import { resolveOfflineStore, _isDurableStore, _isTabScopedStore, _offlineStoreHealth, _markOfflineRowsErased, _offlineExpiry, DEFAULT_RETENTION_MS } from './offline-store.js';
+import { resolveOfflineStore, _isDurableStore, _isTabScopedStore, _offlineStoreHealth, _markOfflineRowsErased, _leaveExpired, _offlineExpiry, DEFAULT_RETENTION_MS } from './offline-store.js';
 
 // A replay in a different tab must return its actual outcome to the caller.
 // Address only this queue lifetime. Results never enter persistent storage.
@@ -28,6 +28,25 @@ function _closeReplies() {
 	_scope.replies = null;
 	_scope.clears?.close();
 	_scope.clears = null;
+	_scope.following = false;
+}
+
+/**
+ * Show the checkpoint of the tab that replays calls of this page. It stores it
+ * for both, and only it knows which calls belong to the batch and whether the
+ * batch ended clean, so nothing is worked out here.
+ * @param {any} scope
+ * @param {{ checkpoint?: any, ended?: boolean }} message from the other tab; an
+ *   older version sends neither. The flag is settled only when its upload has
+ *   ended, after the last answer.
+ */
+function _followCheckpoint(scope, { checkpoint, ended }) {
+	// Once this page uploads itself, it has read what the other tab left, and a
+	// message that comes late is older than that.
+	if (scope.leads || !checkpoint || typeof checkpoint !== 'object') return;
+	if (_validSeq(checkpoint.lastUploadedSeq)) scope.checkpoint.lastUploadedSeq = Math.max(scope.checkpoint.lastUploadedSeq, checkpoint.lastUploadedSeq);
+	scope.checkpoint.gapDetected = checkpoint.gapDetected === true;
+	scope.following = !ended;
 }
 
 function _settlePeer(scope, entry, data) {
@@ -50,8 +69,14 @@ function _listenForReplies(scope) {
 	if (!scope.tabId || scope.replies || pageHidden || !_pageShowInstalled || typeof globalThis.BroadcastChannel !== 'function') return;
 	try {
 		const channel = scope.replies = new globalThis.BroadcastChannel(replyPrefix + scope.tabId);
-		channel.onmessage = ({ data }) => {
-			if (scope !== _scope || channel !== scope.replies || typeof data?.ok !== 'boolean' || typeof data.key !== 'string') return;
+		channel.onmessage = ({ data: message }) => {
+			if (scope !== _scope || channel !== scope.replies || !message) return;
+			const { checkpoint, ended, ...data } = message;
+			_followCheckpoint(scope, { checkpoint, ended });
+			if (typeof data.ok !== 'boolean' || typeof data.key !== 'string') {
+				if (ended) _bumpPending();
+				return;
+			}
 			const index = _offlineQueue.findIndex(e => !e.restored && e.rowKey === data.key);
 			const entry = index >= 0 ? _offlineQueue[index] : [...scope.entries].find(e => !e.restored && e.rowKey === data.key);
 			if (_settlePeer(scope, entry, data)) _bumpPending();
@@ -67,7 +92,13 @@ function _listenForReplies(scope) {
 				if (!keys.has(entry.rowKey)) continue;
 				settled = _settlePeer(scope, entry, { ok: false, code: 'OFFLINE_CLEARED', message: 'Offline mutation was cleared' }) || settled;
 			}
-			if (settled) _bumpPending();
+			if (settled) {
+				// The other tab erased the checkpoint along with the calls.
+				scope.checkpoint = { lastUploadedSeq: 0, gapDetected: false };
+				scope.batch = { failedSeq: Infinity, clean: true };
+				scope.following = false;
+				_bumpPending();
+			}
 		};
 	} catch {
 		scope.replies?.close();
@@ -77,18 +108,29 @@ function _listenForReplies(scope) {
 	}
 }
 
-function _sendReply(key, ok, result) {
-	const id = /:t([0-9a-f]{12})$/.exec(key)?.[1];
-	if (!id || !_pageShowInstalled || typeof globalThis.BroadcastChannel !== 'function') return;
+/** @param {string} tabId @param {any} message */
+function _postToTab(tabId, message) {
+	if (!_pageShowInstalled || typeof globalThis.BroadcastChannel !== 'function') return;
 	let channel;
 	try {
-		channel = new globalThis.BroadcastChannel(replyPrefix + id);
-		// Copy only public error fields. Error.message is non-enumerable.
-		channel.postMessage(ok ? { key, ok, result } : {
-			key, ok, ...new RpcError(result.code, result.message, result), message: result.message
-		});
+		channel = new globalThis.BroadcastChannel(replyPrefix + tabId);
+		channel.postMessage(message);
 	} catch { /* Never retry a committed mutation to recover its response. */ }
 	finally { channel?.close(); }
+}
+
+/**
+ * Tell the tab that made a call how it ended here, with the checkpoint after it.
+ * @param {any} scope @param {any} checkpoint @param {string} key @param {boolean} ok @param {any} result
+ */
+function _sendReply(scope, checkpoint, key, ok, result) {
+	const id = /:t([0-9a-f]{12})$/.exec(key)?.[1];
+	if (!id) return;
+	// A call dropped by a full queue belongs to no upload that could still end.
+	const ended = !scope.draining;
+	if (!ended) scope.repliedTo.add(id);
+	// Copy only public error fields. Error.message is non-enumerable.
+	_postToTab(id, { ...(ok ? { result } : { ...new RpcError(result.code, result.message, result), message: result.message }), key, ok, checkpoint: { ...checkpoint }, ended });
 }
 
 function _sendClear(persistKey, keys) {
@@ -166,12 +208,17 @@ let _erasures = /* @__PURE__ */ new WeakMap();
 /** A queue scope owns its counters and storage for its entire lifetime. */
 function _newScope(store = null, persistKey = 'default', persist = undefined) {
 	return {
-		store, configuredStore: store, persistKey, persist, seq: 0, tabId: '', replies: null, clears: null,
+		store, configuredStore: store, persistKey, persist, hook: undefined, seq: 0, tabId: '', replies: null, clears: null,
 		checkpoint: { lastUploadedSeq: 0, gapDetected: false },
 		rehydratePromise: null, restoring: false, unstamped: [], scanFailed: false,
 		recoveryFailures: 0, recoveryRetryAt: 0,
 		batch: { failedSeq: Infinity, clean: true }, droppedUnnumbered: false,
-		checkpointDirty: false, checkpointUnknown: false, entries: new Set(), peerSettled: false,
+		checkpointDirty: false, checkpointUnknown: false, checkpointWaits: false, entries: new Set(), peerSettled: false,
+		// The tabs whose calls this page replays, whether another tab replays calls
+		// of this one, and whether the shared checkpoint is this page's to write.
+		repliedTo: new Set(), following: false, leads: false,
+		// Whether calls are set aside because the store takes no mark for them.
+		storeGivenUp: false,
 		unreadableRows: 0, failedWrites: 0, failedErasure: false, retentionMs: DEFAULT_RETENTION_MS, erased: false
 	};
 }
@@ -185,13 +232,27 @@ export const _isHeldAfterClose = (entry) => _heldAfterClose.has(entry);
 // can finish against a newer lifetime of the same namespace without replacing
 // that lifetime's checkpoint. Entries leave this set when their drain ends.
 const _retiredScopes = /* @__PURE__ */ new Set();
-export function _startOfflineDrain(scope) { scope.draining = true; scope.peerSettled = false; }
+export function _startOfflineDrain(scope) { scope.draining = true; scope.peerSettled = false; scope.leads = false; }
 /** Capture ownership only when calls leave the current queue for replay. */
 export function _ownOfflineReplay(scope, entries) {
 	scope.entries = new Set(entries);
 	for (const entry of entries) _entryScopes.set(entry, scope);
 }
-export function _finishOfflineDrain(scope) { scope.draining = false; scope.entries.clear(); _retiredScopes.delete(scope); }
+export function _finishOfflineDrain(scope) {
+	scope.draining = scope.leads = false;
+	scope.entries.clear();
+	_retiredScopes.delete(scope);
+	_endReplies(scope);
+}
+/**
+ * @internal The upload has ended: give its checkpoint to the tabs whose calls
+ * went up with it. Before the next tab gets the lock, which goes on from there.
+ */
+export function _endReplies(scope) {
+	const { checkpoint } = scope.successor || scope;
+	for (const id of scope.repliedTo) _postToTab(id, { ended: true, checkpoint: { ...checkpoint } });
+	scope.repliedTo.clear();
+}
 /** @internal A drain captures this identity so a later scope cannot borrow it. */
 export function _offlineScope() { return _scope; }
 
@@ -305,7 +366,7 @@ export const uploading = /* @__PURE__ */ _readonlyStore(_uploadingStore);
 
 /** @internal Recompute the pending count from the live queue. */
 export function _bumpPending() {
-	if (!_offlineQueue.length && !_scope.draining) _closeReplies();
+	if (!_offlineQueue.length && !_scope.draining && !_scope.following) _closeReplies();
 	_pendingStore.set(_offlineQueue.length);
 }
 
@@ -461,14 +522,16 @@ export function _configureOfflinePersistence(offlineOpts) {
 	const key = offlineOpts.persistKey ?? _scope.persistKey;
 	const store = persist === _scope.persist ? _scope.configuredStore : (persist ? resolveOfflineStore(persist) : null);
 	const retentionMs = offlineOpts.retentionMs ?? _scope.retentionMs;
-	if (store === _scope.configuredStore && key === _scope.persistKey && !_scope.scanFailed) { _scope.retentionMs = retentionMs; return; }
-	_switchOfflineScope(store, key, persist, retentionMs);
+	if (store === _scope.configuredStore && key === _scope.persistKey && !_scope.scanFailed) _scope.retentionMs = retentionMs;
+	else _switchOfflineScope(store, key, persist, retentionMs);
+	_scope.hook = offlineOpts.onReplayError;
 }
 
 function _switchOfflineScope(store, key, persist, retentionMs, code = 'OFFLINE_SCOPE_CHANGED') {
 	const previous = _scope;
 	const next = _newScope(store, key, persist);
 	next.retentionMs = retentionMs;
+	next.hook = previous.hook;
 	if (previous.draining) _retiredScopes.add(previous);
 	_releaseScopeLocks(previous);
 	for (const retired of _retiredScopes) {
@@ -485,7 +548,10 @@ function _switchOfflineScope(store, key, persist, retentionMs, code = 'OFFLINE_S
 	// Install the new scope before rejecting or notifying any application code.
 	const queued = _offlineQueue.splice(0);
 	for (const entry of [...queued, ...previous.entries]) {
-		entry.reject(new RpcError(code, code === 'OFFLINE_CLEARED' ? 'Offline mutation was cleared' : 'Offline queue scope changed before this mutation settled'));
+		const error = new RpcError(code, code === 'OFFLINE_CLEARED' ? 'Offline mutation was cleared' : 'Offline queue scope changed before this mutation settled');
+		// The next page finds no stored copy of it either.
+		if (entry.restored && !entry.persisted && !previous.erased) _notifyReplayError(_callOf(entry), error, previous, true);
+		entry.reject(error);
 	}
 	previous.entries.clear();
 	for (const waiting of previous.unstamped) waiting.resolve(false);
@@ -495,6 +561,25 @@ function _switchOfflineScope(store, key, persist, retentionMs, code = 'OFFLINE_S
 		next.rehydratePromise = _rehydrate(next).catch(() => {});
 	}
 	_bumpPending();
+}
+
+/**
+ * The stored values of some rows by key, without those that cannot be read.
+ * @param {any} store @param {string} prefix @param {string[]} keys
+ * @returns {Promise<Map<string, any>>}
+ */
+async function _storedValues(store, prefix, keys) {
+	const values = new Map();
+	if (typeof store.get === 'function') {
+		for (let i = 0; i < keys.length; i += 100) {
+			await Promise.all(keys.slice(i, i + 100).map(async key => {
+				try { values.set(key, await store.get(key)); } catch { /* left out */ }
+			}));
+		}
+	} else if (keys.length) {
+		try { for (const row of _rowsOf(await store.getAll(prefix))) values.set(row.key, row.value); } catch { /* none can be read */ }
+	}
+	return values;
 }
 
 /** Read keys without loading values when the store supports it. */
@@ -550,13 +635,34 @@ export function clearOffline({ persistKey = _scope.persistKey } = {}) {
  * reloaded), so their settle surfaces only through onReplayError/onConflict.
  * Entries queued meanwhile get their seq and their write once the counter is
  * past the stored rows, before the promise a drain awaits resolves.
+ *
+ * An edit that expired is deleted and reported once the restore has ended, so
+ * the hook finds a queue it can use. Also when the restore failed or the app
+ * moved on to another queue meanwhile: nothing else knows of the edit any more.
  */
 async function _rehydrate(scope, isRecovery = false) {
+	/** @type {Array<{ path: string, args: any[], queuedAt: number }>} */
+	const lost = [];
+	try { await _restore(scope, isRecovery, lost); }
+	finally {
+		for (const call of lost) {
+			// After clearOffline() the app wants to hear of none.
+			if (!scope.erased) _notifyReplayError(call, new RpcError('STALE', 'Offline mutation expired'), scope, true);
+		}
+	}
+}
+
+/**
+ * @param {any} scope @param {boolean} isRecovery
+ * @param {Array<{ path: string, args: any[], queuedAt: number }>} lost takes the edits it deletes
+ */
+async function _restore(scope, isRecovery, lost) {
 	let read = false;
 	let rowsRead = false;
 	let restoredCount = 0;
 	try {
 		if (!scope.store) return;
+		_leaveExpired(scope.store, scope.persistKey);
 		const erasure = _erasures.get(scope.store)?.get(scope.persistKey);
 		if (erasure) { await erasure; if (scope !== _scope) return; }
 		const stored = Promise.resolve(_isDurableStore(scope.store));
@@ -582,16 +688,19 @@ async function _rehydrate(scope, isRecovery = false) {
 			// over it.
 			if (seq > maxSeq) maxSeq = seq;
 			const value = row.value;
-			if (!value || typeof value.path !== 'string' || !Array.isArray(value.args)) continue;
-			const queuedAt = Number.isFinite(value.queuedAt) ? value.queuedAt : 0;
+			const valid = value && typeof value.path === 'string' && Array.isArray(value.args);
+			const queuedAt = Number.isFinite(value?.queuedAt) ? value.queuedAt : 0;
+			const sentAt = Number.isFinite(value?.sentAt) ? value.sentAt : undefined;
 			const expiresAt = _offlineExpiry(value, scope.retentionMs);
 			if (expiresAt <= restoreTime) {
-				expired.push(row.key);
+				expired.push({ key: row.key, call: valid ? _callOf({ path: value.path, args: value.args, queuedAt, sentAt }) : null });
+				if (!valid) continue;
 				scope.batch.failedSeq = Math.min(scope.batch.failedSeq, seq);
 				scope.batch.clean = false;
 				scope.checkpointDirty = true;
 				continue;
 			}
+			if (!valid) continue;
 			restored.push({
 				path: value.path,
 				args: value.args,
@@ -601,6 +710,7 @@ async function _rehydrate(scope, isRecovery = false) {
 				idempotencyKey: typeof value.idempotencyKey === 'string' ? value.idempotencyKey : undefined,
 				timeout: typeof value.timeout === 'number' ? value.timeout : undefined,
 				retryAt: Number.isFinite(value.retryAt) ? value.retryAt : undefined,
+				..._sendMarkOf(value),
 				seq,
 				rowKey: row.key,
 				restored: true,
@@ -609,23 +719,41 @@ async function _rehydrate(scope, isRecovery = false) {
 			});
 		}
 		if (expired.length) {
-			try {
-				const conditional = typeof scope.store.deleteExpired === 'function';
-				for (let i = 0; i < expired.length; i += 10) {
-					if (scope !== _scope || scope.erased) return;
-					await Promise.all(expired.slice(i, i + 10).map(key => _write(scope.store, key, async () => {
-						if (!conditional) return scope.store.delete(key);
-						const removed = await scope.store.deleteExpired(key, { now: restoreTime, retentionMs: scope.retentionMs });
-						if (typeof removed !== 'boolean') throw new Error('offline store deleteExpired must return a boolean');
-					})));
+			const { store } = scope;
+			const conditional = typeof store.deleteExpired === 'function';
+			/** @type {typeof expired} */
+			const deleted = [];
+			for (let i = 0; i < expired.length; i += 10) {
+				if (scope !== _scope || scope.erased) return;
+				// Each on its own: one that fails must not hide that another is gone.
+				await Promise.all(expired.slice(i, i + 10).map(async (row) => {
+					try {
+						await _write(store, row.key, async () => {
+							if (!conditional) {
+								await store.delete(row.key);
+								deleted.push(row);
+								return;
+							}
+							const removed = await store.deleteExpired(row.key, { now: restoreTime, retentionMs: scope.retentionMs });
+							if (typeof removed !== 'boolean') throw new Error('offline store deleteExpired must return a boolean');
+							// Only one of several tabs deletes it, and that one reports it.
+							if (removed && row.call) lost.push(row.call);
+						});
+					} catch { scope.failedErasure = true; }
+				}));
+			}
+			// Conditional stores confirm their transaction and may retain a
+			// fresh replacement. Legacy stores need a separate verification. Without
+			// an answer to it their word counts: silence would hide a lost edit.
+			if (deleted.length) {
+				/** @type {Set<string>} */
+				let remaining = new Set();
+				try { remaining = new Set(await _storedKeys(store, prefix)); } catch { scope.failedErasure = true; }
+				for (const { key, call } of deleted) {
+					if (remaining.has(key)) scope.failedErasure = true;
+					else if (call) lost.push(call);
 				}
-				// Conditional stores confirm their transaction and may retain a
-				// fresh replacement. Legacy stores need a separate verification.
-				if (!conditional) {
-					const remaining = new Set(await _storedKeys(scope.store, prefix));
-					scope.failedErasure = expired.some(key => remaining.has(key));
-				}
-			} catch { scope.failedErasure = true; }
+			}
 			if (scope !== _scope) return;
 		}
 		rowsRead = true;
@@ -799,14 +927,33 @@ function _rowValue(entry) {
 		timeout: entry.timeout
 	};
 	if (entry.retryAt !== undefined) value.retryAt = entry.retryAt;
-	return value;
+	return Object.assign(value, _sendMarkOf(entry));
 }
 
 /**
- * @internal Store a queued call again after a change. Settles once that is
- * done, also when it failed.
+ * What a queued call, or its stored copy, says about having been sent: when by
+ * the clock of the device, the server's mark from just before, for how long the
+ * queue could repeat it then, and the name it was sent under if that is not its
+ * own. Nothing if it was not sent.
+ * @param {any} value
+ * @returns {{ sentAt?: number, since?: string, keep?: number, sentAs?: string }}
+ */
+function _sendMarkOf(value) {
+	/** @type {any} */
+	const mark = {};
+	if (!Number.isFinite(value.sentAt)) return mark;
+	mark.sentAt = value.sentAt;
+	if (typeof value.since === 'string') mark.since = value.since;
+	if (Number.isFinite(value.keep)) mark.keep = value.keep;
+	if (typeof value.sentAs === 'string') mark.sentAs = value.sentAs;
+	return mark;
+}
+
+/**
+ * @internal Store a queued call again after a change.
  * @param {any} entry
- * @returns {Promise<void> | undefined} nothing for a call without a stored copy
+ * @returns {Promise<boolean> | undefined} whether it is stored as it is now;
+ *   nothing for a call without a place in the store
  */
 export function _storeAgain(entry) {
 	const scope = _entryScopes.get(entry) || _scope;
@@ -814,7 +961,133 @@ export function _storeAgain(entry) {
 	const store = scope.store;
 	const key = entry.rowKey;
 	const value = _rowValue(entry);
-	return _write(store, key, () => store.put(key, value)).catch(() => { scope.failedWrites++; });
+	const written = _write(store, key, () => store.put(key, value))
+		.then(() => entry.persisted = true, () => { scope.failedWrites++; return false; });
+	// A call whose first write failed can outlive the page after all.
+	if (!entry.persisted) entry.stored = written.then(() => entry.persisted === true && _isDurableStore(store));
+	return written;
+}
+
+/**
+ * @internal A queued call is about to be sent for the first time. Its stored
+ * copy has to say so before the call leaves: if the page closes before the
+ * answer arrives, nothing else tells the next page that the call may have run.
+ * @param {any} entry
+ * @param {string} path the name it is sent under
+ * @param {number} keep for how long the queue can repeat the call, in ms
+ * @param {string} [since] the server's mark
+ * @returns {Promise<boolean> | undefined} whether the stored copy says so, to
+ *   wait for before sending; nothing if no copy can outlive the page
+ */
+export function _markSent(entry, path, keep, since) {
+	entry.sentAt = now();
+	entry.sentTick = monotonicNow();
+	entry.keep = keep;
+	if (since !== undefined) entry.since = since;
+	if (path !== entry.path) entry.sentAs = path;
+	const stored = _storeAgain(entry);
+	return stored && _isDurableStore((_entryScopes.get(entry) || _scope).store) ? stored : undefined;
+}
+
+/**
+ * @internal The first send of a queued call did not happen, or the server
+ * refused it: the call did not run.
+ * @param {any} entry
+ * @param {boolean} queued whether it stays in the queue, and so needs its stored copy
+ */
+export function _unmarkSent(entry, queued) {
+	for (const field of ['sentAt', 'sentTick', 'keep', 'since', 'sentAs']) delete entry[field];
+	if (queued) void _storeAgain(entry);
+}
+
+/**
+ * @internal The mark of `_markSent` could not be stored. The copy in the store
+ * now says that the call was never sent, and a later page would send it as new.
+ * So try once more, and then take the copy out: the call goes on in memory, as
+ * if its first write had failed. Deleting also makes room in a full store.
+ * @param {any} entry
+ * @returns {Promise<boolean>} false if the store does not do that either: then
+ *   the call must not be sent
+ */
+export async function _dropUnmarkedCopy(entry) {
+	const scope = _entryScopes.get(entry) || _scope;
+	const { store } = scope;
+	const key = entry.rowKey;
+	if (!store || !entry.persisted || await _storeAgain(entry)) return true;
+	try {
+		await _write(store, key, () => store.delete(key));
+		// The built-in store swallows a deletion that failed.
+		if ((await _storedKeys(store, key)).includes(key)) return false;
+	} catch { return false; }
+	entry.persisted = false;
+	entry.stored = Promise.resolve(false);
+	void _storeAgain(entry);
+	return true;
+}
+
+/**
+ * @internal What a repeat tells the server about the first time: its own mark,
+ * or for how long this page has known of it. The larger of two clocks, because
+ * one can be set back and the other can stand still while the device sleeps. A
+ * time from an earlier page would depend on the clock of the device, and under
+ * another name the server finds nothing, so then it is told that nobody knows.
+ * @param {any} entry
+ * @param {string} path the name it is sent under now
+ * @returns {{ since?: string, age?: number | null }}
+ */
+export function _sentBefore(entry, path) {
+	if (entry.sentAt === undefined) return {};
+	if ((entry.sentAs ?? entry.path) === path) {
+		if (entry.since !== undefined) return { since: entry.since };
+		if (entry.sentTick !== undefined) return { age: Math.max(now() - entry.sentAt, monotonicNow() - entry.sentTick) };
+	}
+	return { age: null };
+}
+
+/**
+ * The calls with a key of the app whose answer never arrived, by path and key.
+ * They may have run, so a call made again with that key says how old it is.
+ * @type {Map<string, { path: string, sentAt: number, sentTick: number }>}
+ */
+const _lost = /* @__PURE__ */ new Map();
+const _MAX_LOST = 1000;
+// What a call ends with when its answer did not arrive, or says nothing yet.
+const _UNANSWERED = /* @__PURE__ */ new Set(['TIMEOUT', 'DISCONNECTED', 'CONNECTION_CLOSED', 'IDEMPOTENCY_IN_PROGRESS']);
+
+/** @internal @param {string} path @param {string} key */
+export function _lostBefore(path, key) { return _lost.size ? _lost.get(path + '\0' + key) : undefined; }
+
+/**
+ * @internal Note it if a call with a key of the app ends without an answer.
+ * @param {string} path @param {string} key @param {(e: any) => void} reject
+ * @returns {(e: any) => void}
+ */
+export function _noteIfLost(path, key, reject) {
+	const sentAt = now();
+	return (e) => {
+		const name = path + '\0' + key;
+		// Without a connection only a frame that was never sent runs out of time.
+		if (!_lost.has(name) && _UNANSWERED.has(e?.code) && (e.code !== 'TIMEOUT' || clientState.socketUp)) {
+			if (_lost.size >= _MAX_LOST) _lost.delete(/** @type {string} */ (_lost.keys().next().value));
+			// The other clock is read only here, as it costs more than the rest of the
+			// call. Was this one set back meanwhile, nobody knows how long it took.
+			const waited = now() - sentAt;
+			_lost.set(name, { path, sentAt, sentTick: waited < 0 ? -Infinity : monotonicNow() - waited });
+		}
+		reject(e);
+	};
+}
+
+/**
+ * @internal Forget that the answer to a call was lost once it arrives after all.
+ * @param {string} path @param {string} key @param {(v: any) => void} resolve
+ * @returns {(v: any) => void}
+ */
+export function _noteFound(path, key, resolve) {
+	return (v) => {
+		_lost.delete(path + '\0' + key);
+		resolve(v);
+	};
 }
 
 /**
@@ -850,12 +1123,18 @@ export function _settlePersist(entry, success, hadEarlierFailure, result) {
 	if (original.store && typeof entry.rowKey === 'string') {
 		const store = original.store;
 		const key = entry.rowKey;
-		if (entry.restored) _sendReply(key, success, result);
 		void _write(store, key, () => store.delete(key)).catch(() => {});
 	}
+	_settleCheckpoint(scope, entry, success, hadEarlierFailure);
+	if (entry.restored && original.store && typeof entry.rowKey === 'string') _sendReply(original, scope.checkpoint, entry.rowKey, success, result);
+}
+
+/** @param {any} scope @param {any} entry @param {boolean} success @param {boolean} [hadEarlierFailure] */
+function _settleCheckpoint(scope, entry, success, hadEarlierFailure) {
 	if (typeof entry.seq !== 'number') return;
 	if (entry.seq > scope.seq) scope.seq = entry.seq;
 	if (success) {
+		_lost.delete(entry.path + '\0' + entry.idempotencyKey);
 		if (entry.seq > scope.checkpoint.lastUploadedSeq) scope.checkpoint.lastUploadedSeq = entry.seq;
 		if (hadEarlierFailure) scope.checkpoint.gapDetected = true;
 		_putCheckpoint(scope);
@@ -881,14 +1160,38 @@ export function _queueLimit(offlineOpts) {
 }
 
 /**
+ * @internal What the app's hooks see of a queued call. `sentAt` is there only
+ * if the call was sent before and its answer never came.
+ * @param {any} entry
+ * @param {{ path: string, args: any[] }} [as] what it is sent as instead
+ * @returns {{ path: string, args: any[], queuedAt: number, sentAt?: number }}
+ */
+export function _callOf(entry, as = entry) {
+	/** @type {{ path: string, args: any[], queuedAt: number, sentAt?: number }} */
+	const call = { path: as.path, args: as.args, queuedAt: entry.queuedAt };
+	if (entry.sentAt !== undefined) call.sentAt = entry.sentAt;
+	return call;
+}
+
+/**
  * @internal Tell `offline.onReplayError` about a queued call that will not
  * be applied. An observer: an error it throws is ignored.
- * @param {{ path: string, args: any[], queuedAt: number }} call
+ * @param {{ path: string, args: any[], queuedAt: number, sentAt?: number }} call
  * @param {any} err
+ * @param {any} [scope] the queue it belongs to. One that the app has left since
+ *   keeps its own hook: the edit can be somebody else's.
+ * @param {boolean} [gone] the edit is given up and nobody holds its promise, so
+ *   without a hook only the console is left to say so
  */
-export function _notifyReplayError(call, err) {
-	const hook = clientState.config.offline?.onReplayError;
-	if (typeof hook !== 'function') return;
+export function _notifyReplayError(call, err, scope = _scope, gone = false) {
+	const { hook } = scope;
+	if (typeof hook !== 'function') {
+		if (gone && !_unheardWarned) {
+			_unheardWarned = true;
+			console.warn('[svelte-realtime] a stored offline edit was given up (' + err.code + ', ' + call.path + ') and the app does not hear of it. Set offline.onReplayError to tell the visitor. Warned once per page.');
+		}
+		return;
+	}
 	try {
 		hook(call, err);
 	} catch (hookErr) {
@@ -923,6 +1226,9 @@ export function _trimQueue(max) {
 	if (dropped.length > 0) _putCheckpoint();
 	return dropped;
 }
+
+/** Whether the console said that an edit was given up without a hook. */
+let _unheardWarned = false;
 
 /** True while a full-queue drop is being reported to onReplayError. */
 let _reportingDrops = false;
@@ -966,7 +1272,7 @@ export function _settleDropped(dropped) {
  * @param {any} err
  */
 function _reportDrop(entry, err) {
-	_notifyReplayError({ path: entry.path, args: entry.args, queuedAt: entry.queuedAt }, err);
+	_notifyReplayError(_callOf(entry), err, undefined, entry.restored);
 }
 
 /**
@@ -1060,9 +1366,15 @@ function _dropClosed(entry, makeError) {
 	const i = _offlineQueue.indexOf(entry);
 	if (i === -1) return;
 	_offlineQueue.splice(i, 1);
-	(_entryScopes.get(entry) || _scope).entries.delete(entry);
+	const scope = _entryScopes.get(entry) || _scope;
+	scope.entries.delete(entry);
+	// It never goes up, like a call that a full queue dropped.
+	if (scope === _scope && typeof entry.seq === 'number') _noteBatchFailure(entry.seq);
 	_bumpPending();
-	entry.reject(makeError());
+	const error = makeError();
+	// Nobody waits for a restored call, and its stored copy is gone.
+	if (entry.restored) _reportDrop(entry, error);
+	entry.reject(error);
 }
 
 /**
@@ -1087,17 +1399,22 @@ function _putCheckpoint(scope = _scope) {
 		scope.checkpointDirty = true;
 		return;
 	}
-	const value = {
-		...scope.checkpoint,
-		batchFailedSeq: scope.batch.failedSeq === Infinity ? null : scope.batch.failedSeq,
-		batchClean: scope.batch.clean,
-		// The checkpoint names its persistKey, so it expires like the rows:
-		// the built-in store deletes it at open once it is past this and no
-		// row of its namespace remains.
-		expiresAt: now() + scope.retentionMs
-	};
+	// One that waits for the write before it takes the newest state with it.
+	if (scope.checkpointWaits) return;
+	scope.checkpointWaits = true;
 	const key = _checkpointKey(scope);
-	void _write(store, key, () => store.put(key, value)).catch(() => {});
+	void _write(store, key, () => {
+		scope.checkpointWaits = false;
+		return store.put(key, {
+			...scope.checkpoint,
+			batchFailedSeq: scope.batch.failedSeq === Infinity ? null : scope.batch.failedSeq,
+			batchClean: scope.batch.clean,
+			// The checkpoint names its persistKey, so it expires like the rows:
+			// the built-in store deletes it at open once it is past this and no
+			// row of its namespace remains.
+			expiresAt: now() + scope.retentionMs
+		});
+	}).catch(() => {});
 }
 
 /** @type {Array<() => void>} Other modules' offline state to reset with this one. */
@@ -1149,7 +1466,7 @@ export async function _reconcileOfflineBeforeDrain(scope) {
 	if (scope !== _scope || !scope.store) return false;
 	const prefix = 'q:' + scope.persistKey + ':';
 	// A disconnect during either read can enqueue calls after this snapshot.
-	const candidates = _offlineQueue.filter(e => e.rowKey && (e.restored || e.persisted));
+	const candidates = _offlineQueue.filter(e => e.rowKey && e.persisted);
 	let missing;
 	// Do not replace another tab's checkpoint with stale local counters.
 	scope.unverified = true;
@@ -1158,6 +1475,9 @@ export async function _reconcileOfflineBeforeDrain(scope) {
 		missing = new Set(candidates.filter(e => !stored.has(e.rowKey)));
 	} catch { /* Still merge the checkpoint before sending local calls. */ }
 	if (scope !== _scope) return false;
+	// A peer may have sent or deferred a call after this page read it, so what
+	// the store says about those calls counts.
+	const reading = missing && _storedValues(scope.store, prefix, candidates.filter(e => !missing.has(e)).map(e => e.rowKey));
 	// A lock handoff can beat delivery of a posted result, especially with
 	// a synchronous custom store. Give that task a chance to run.
 	if (candidates.some(e => !e.restored && (!missing || missing.has(e)))) {
@@ -1170,13 +1490,15 @@ export async function _reconcileOfflineBeforeDrain(scope) {
 		const cp = _rowsOf(await scope.store.getAll(_checkpointKey(scope)));
 		if (scope === _scope) {
 			scope.unverified = false;
+			scope.leads = true;
 			for (const row of cp) {
 				const value = row && row.value;
 				if (row && row.key === _checkpointKey(scope) && value && (value.lastUploadedSeq === 0 || _validSeq(value.lastUploadedSeq))) {
 					const storedAdvanced = value.lastUploadedSeq > scope.checkpoint.lastUploadedSeq;
 					scope.checkpoint = {
 						lastUploadedSeq: Math.max(scope.checkpoint.lastUploadedSeq, value.lastUploadedSeq),
-						gapDetected: storedAdvanced ? !!value.gapDetected : (scope.checkpoint.gapDetected || !!value.gapDetected)
+						// What this page follows is a copy from before the other tab's upload ended.
+						gapDetected: storedAdvanced || scope.following ? !!value.gapDetected : (scope.checkpoint.gapDetected || !!value.gapDetected)
 					};
 					const storedFailedSeq = value.batchFailedSeq === 0 || _validSeq(value.batchFailedSeq) ? value.batchFailedSeq : Infinity;
 					scope.batch = {
@@ -1187,21 +1509,22 @@ export async function _reconcileOfflineBeforeDrain(scope) {
 					if (scope.batch.failedSeq !== Infinity && scope.batch.failedSeq > scope.seq) scope.seq = scope.batch.failedSeq;
 				}
 			}
+			scope.following = false;
 		}
 	} catch {}
 	if (!missing || scope !== _scope) return false;
-	// A peer may have deferred an entry after this page read it. Only a
-	// carried failure needs a second scan that reads the payloads.
-	if (scope.batch.failedSeq !== Infinity && candidates.length > missing.size) {
-		try {
-			const rows = _rowsOf(await scope.store.getAll(prefix));
-			if (scope !== _scope) return false;
-			const waits = new Map(rows.map(row => [row.key, row.value?.retryAt]));
-			for (const entry of candidates) {
-				const retryAt = waits.get(entry.rowKey);
-				if (Number.isFinite(retryAt) && retryAt > (entry.retryAt ?? 0)) entry.retryAt = retryAt;
-			}
-		} catch { /* The keys were verified. Keep the known retry times. */ }
+	const values = await reading;
+	if (scope !== _scope) return false;
+	for (const entry of candidates) {
+		if (missing.has(entry) || (entry.sentAt !== undefined && scope.batch.failedSeq === Infinity)) continue;
+		const value = values.get(entry.rowKey);
+		if (value) {
+			if (Number.isFinite(value.retryAt) && value.retryAt > (entry.retryAt ?? 0)) entry.retryAt = value.retryAt;
+			if (entry.sentAt === undefined) Object.assign(entry, _sendMarkOf(value));
+		} else if (entry.sentAt === undefined && !scope.batch.clean) {
+			// It cannot be read, and an upload was cut off: it may have been sent.
+			entry.sentAt = entry.queuedAt;
+		}
 	}
 	if (missing.size) {
 		const unknown = [];
@@ -1403,6 +1726,8 @@ export function _resetOffline() {
 	_retiredScopes.clear();
 	_reportingDrops = false;
 	_dropsToReport = [];
+	_lost.clear();
+	_unheardWarned = false;
 	_writes = new WeakMap();
 	_pendingStore.set(0);
 	_uploadingStore.set(false);
