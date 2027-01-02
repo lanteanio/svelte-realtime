@@ -78,7 +78,7 @@ A bundler shares code between pages by whole files, so a page starts with more w
 
 ### Open the connection while the page loads
 
-A page whose components read a stream while the server renders them opens the connection while the browser reads the HTML. That takes no code, see [the guide of the adapter](https://github.com/lanteanio/svelte-adapter-uws/blob/main/docs/client.md#the-connection-opens-while-the-page-loads) for the pages it leaves out and for `websocket.earlyConnection`. Rooms, smooth views and documents open the connection when their code has loaded, unless the page reads a stream as well. On a slow phone (150 ms to the server, 1.6 Mbit/s, TLS, a processor six times slower than a desktop) a list had its rows after 1.67 seconds. It took 2.20 with `0.6.0` and 2.04 with `0.5.17`.
+A page whose components read a stream while the server renders them opens the connection while the browser reads the HTML. That takes no code, see [the guide of the adapter](https://github.com/lanteanio/svelte-adapter-uws/blob/main/docs/client.md#the-connection-opens-while-the-page-loads) for the pages it leaves out and for `websocket.earlyConnection`. Rooms, smooth views and documents open the connection when their code has loaded, unless the page reads a stream as well. On a slow phone (150 ms to the server, 1.6 Mbit/s, TLS, a processor six times slower than a desktop) a list had its rows after 1.7 seconds. It took 2.2 with `0.6.0` and 2.0 with `0.5.17`.
 
 A page that only calls functions opens the connection with its first call, because the server cannot see whether a visitor will make one. If each visitor does, call `configure({})` in the script of the page. The server sees that, and the HTML opens the connection:
 
