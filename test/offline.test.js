@@ -406,6 +406,77 @@ describe('offline queue - durability', () => {
 		expect(replayedPaths()).toEqual([]);
 	});
 
+	describe('callers that share a queued call', () => {
+		let store, outcomes;
+		/** Queues one call for callers with these timeouts and notes their outcomes as they come in. */
+		async function share(...timeouts) {
+			vi.spyOn(console, 'warn').mockImplementation(() => {});
+			onTestFinished(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+			store = fakeStore();
+			const reports = [];
+			mod.configure({ offline: { queue: true, persist: store, onReplayError: (call, error) => reports.push(error.code) } });
+			await flush();
+			simulateStatus('disconnected');
+			const save = mod.__rpc('todos/save');
+			outcomes = timeouts.map(() => 'waiting');
+			timeouts.forEach((timeout, i) => save.with({ idempotencyKey: 'k', timeout })('x').then((v) => { outcomes[i] = v; }, (e) => { outcomes[i] = e.code; }));
+			await flush();
+			expect(storedKeys(store)).toHaveLength(1);
+			vi.useFakeTimers();
+			return reports;
+		}
+
+		it('each wait for their own time once it is sent, in any order', async () => {
+			for (const timeouts of [[400, 80, 20], [20, 80, 400], [80, 400, 80]]) {
+				mod = await loadClient();
+				const reports = await share(...timeouts);
+				expect(store.map.get(storedKeys(store)[0]).timeout).toBe(400);
+				// The time before the call is sent counts for nobody.
+				await vi.advanceTimersByTimeAsync(5_000);
+				expect(outcomes).toEqual(['waiting', 'waiting', 'waiting']);
+				simulateStatus('open');
+				await vi.advanceTimersByTimeAsync(300);
+				expect(sentCalls()).toHaveLength(1);
+				expect(outcomes).toEqual(timeouts.map((ms) => ms === 400 ? 'waiting' : 'TIMEOUT'));
+				simulateRpcResponse(sentCalls()[0].id, { ok: true, data: 'saved' });
+				await vi.advanceTimersByTimeAsync(1_000);
+				expect(outcomes).toEqual(timeouts.map((ms) => ms === 400 ? 'saved' : 'TIMEOUT'));
+				expect(reports).toEqual([]);
+				expect(storedKeys(store)).toEqual([]);
+				vi.useRealTimers();
+			}
+		});
+
+		it('start over when the connection cuts the call off', async () => {
+			await share(400, 80);
+			simulateStatus('open');
+			await vi.advanceTimersByTimeAsync(60);
+			simulateStatus('disconnected');
+			await vi.advanceTimersByTimeAsync(60);
+			expect(outcomes).toEqual(['waiting', 'waiting']);
+			simulateStatus('open');
+			await vi.advanceTimersByTimeAsync(60);
+			expect(sentCalls()).toHaveLength(2);
+			expect(outcomes).toEqual(['waiting', 'waiting']);
+			simulateRpcResponse(sentCalls()[1].id, { ok: true, data: 'saved' });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(outcomes).toEqual(['saved', 'saved']);
+			expect(vi.getTimerCount()).toBe(0);
+		});
+
+		it('all hear that the call failed, and it is stored with the longest time once', async () => {
+			const reports = await share(...Array.from({ length: 50 }, (_, i) => 100 + i));
+			expect(store.ops.filter(([op, key]) => op === 'put' && key.startsWith('q:'))).toHaveLength(2);
+			expect(store.map.get(storedKeys(store)[0]).timeout).toBe(149);
+			simulateStatus('open');
+			await vi.advanceTimersByTimeAsync(10);
+			simulateRpcResponse(sentCalls()[0].id, { ok: false, code: 'FORBIDDEN', error: 'no' });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(outcomes).toEqual(Array(50).fill('FORBIDDEN'));
+			expect(reports).toEqual(['FORBIDDEN']);
+		});
+	});
+
 	it('checkpoint writes finish in upload order even when the first write is delayed', async () => {
 		const store = fakeStore();
 		const put = store.put;

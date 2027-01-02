@@ -14,6 +14,9 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Changed
 
 - A call costs the server about 10 percent less than in 0.6.0, each of several calls in one frame about 20 percent less, and a call with an idempotency key about 40 percent less. A call no longer leaves objects behind that only a full garbage collection can free, which happened to the first tens of thousands of calls after a start.
+### Fixed
+
+- Calls with the same idempotency key in one turn share a request, but each now waits for its own `timeout`, also in the offline queue. The later ones used to get that of the first.
 
 ## [0.6.0] - 2026-12-31
 

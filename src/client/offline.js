@@ -803,6 +803,21 @@ function _rowValue(entry) {
 }
 
 /**
+ * @internal Store a queued call again after a change. Settles once that is
+ * done, also when it failed.
+ * @param {any} entry
+ * @returns {Promise<void> | undefined} nothing for a call without a stored copy
+ */
+export function _storeAgain(entry) {
+	const scope = _entryScopes.get(entry) || _scope;
+	if (scope.erased || !scope.store || typeof entry.rowKey !== 'string') return undefined;
+	const store = scope.store;
+	const key = entry.rowKey;
+	const value = _rowValue(entry);
+	return _write(store, key, () => store.put(key, value)).catch(() => { scope.failedWrites++; });
+}
+
+/**
  * @internal Hold a queued call back until `retryAt` (wall-clock ms), or with
  * `undefined` stop holding it, and record that in its stored copy so a page
  * load honours it too. The call stays queued.
@@ -812,12 +827,7 @@ function _rowValue(entry) {
 export function _setRetryAt(entry, retryAt) {
 	if (retryAt === undefined) delete entry.retryAt;
 	else entry.retryAt = retryAt;
-	const scope = _entryScopes.get(entry) || _scope;
-	if (scope.erased || !scope.store || typeof entry.rowKey !== 'string') return;
-	const store = scope.store;
-	const key = entry.rowKey;
-	const value = _rowValue(entry);
-	void _write(store, key, () => store.put(key, value)).catch(() => { scope.failedWrites++; });
+	void _storeAgain(entry);
 }
 
 /**
